@@ -67,6 +67,39 @@ impl Transactor for CheckCreateTransactor {
         if tx.fields.get("SendMax").is_none() {
             return TxResult::Malformed;
         }
+        // CheckCreate::preflight (CheckCreate.cpp:40-74), in its order: a check
+        // to oneself is temREDUNDANT; SendMax must be a legal positive amount —
+        // `isLegalNet` caps XRP at 1e17 drops — else temBAD_AMOUNT; the reserved
+        // "XRP" code on an issued amount is temBAD_CURRENCY; Expiration 0 is
+        // temBAD_EXPIRATION.
+        if tx.fields.get("Destination").and_then(parse_account_id) == Some(tx.account) {
+            return TxResult::Redundant;
+        }
+        match &tx.fields["SendMax"] {
+            serde_json::Value::String(s) => {
+                const MAX_NATIVE_DROPS: u128 = 100_000_000_000_000_000;
+                match s.parse::<u128>() {
+                    Ok(d) if d > 0 && d <= MAX_NATIVE_DROPS => {}
+                    _ => return TxResult::BadAmount,
+                }
+            }
+            serde_json::Value::Object(o) => {
+                let value = o.get("value").and_then(|v| v.as_str()).unwrap_or("0");
+                let positive = !value.starts_with('-')
+                    && keylet::amount_mant_exp(&serde_json::json!({ "value": value })).is_some_and(|(m, _)| m > 0);
+                if !positive {
+                    return TxResult::BadAmount;
+                }
+                let cur = o.get("currency").and_then(|c| c.as_str()).unwrap_or("");
+                if cur == "XRP" || cur.eq_ignore_ascii_case("0000000000000000000000005852500000000000") {
+                    return TxResult::BadCurrency;
+                }
+            }
+            _ => {}
+        }
+        if tx.fields.get("Expiration").and_then(|e| e.as_u64()) == Some(0) {
+            return TxResult::BadExpiration;
+        }
         TxResult::Success
     }
 
@@ -832,6 +865,49 @@ mod tests {
             TxResult::Success,
             "a tagged check satisfies the requirement",
         );
+    }
+
+    /// CheckCreate::preflight (CheckCreate.cpp:40-74): a check to oneself, a
+    /// SendMax that is not a legal positive amount (XRP above 1e17 drops,
+    /// zero, negative), the reserved "XRP" code on an issued SendMax and an
+    /// Expiration of 0 are all refused before any state is read. The fuzzer
+    /// found the first (#108530700 E39C3D86BC35, SendMax 1e17 nudged up).
+    #[test]
+    fn check_create_preflight_shape_rules() {
+        let acct = [0x01u8; 20];
+        let dest = [0x02u8; 20];
+        let tx = |fields: serde_json::Value| TxFields {
+            account: acct,
+            tx_type: "CheckCreate".into(),
+            fee: 12,
+            sequence: 5,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields,
+            inner_batch: false,
+        };
+        let with = |send_max: serde_json::Value, extra: serde_json::Value| {
+            let mut f = serde_json::json!({ "Destination": hex::encode(dest), "SendMax": send_max });
+            for (k, v) in extra.as_object().unwrap() {
+                f[k] = v.clone();
+            }
+            CheckCreateTransactor.preflight(&tx(f))
+        };
+        let usd = |value: &str| serde_json::json!({"currency": "USD", "issuer": hex::encode([0x03u8; 20]), "value": value});
+        assert_eq!(with(serde_json::json!("100000000000000000"), serde_json::json!({})), TxResult::Success, "1e17 drops is legal");
+        assert_eq!(with(serde_json::json!("100000000000000001"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(serde_json::json!("100010000000000000"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(serde_json::json!("0"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(usd("5"), serde_json::json!({})), TxResult::Success);
+        assert_eq!(with(usd("0"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(usd("-5"), serde_json::json!({})), TxResult::BadAmount);
+        let mut xrp_code = usd("5");
+        xrp_code["currency"] = serde_json::json!("XRP");
+        assert_eq!(with(xrp_code, serde_json::json!({})), TxResult::BadCurrency);
+        assert_eq!(with(serde_json::json!("1000000"), serde_json::json!({"Expiration": 0})), TxResult::BadExpiration);
+        assert_eq!(with(serde_json::json!("1000000"), serde_json::json!({"Expiration": 1})), TxResult::Success);
+        let to_self = serde_json::json!({ "Destination": hex::encode(acct), "SendMax": "1000000" });
+        assert_eq!(CheckCreateTransactor.preflight(&tx(to_self)), TxResult::Redundant);
     }
 
     #[test]
