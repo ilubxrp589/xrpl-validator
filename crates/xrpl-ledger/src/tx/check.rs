@@ -467,8 +467,21 @@ impl Transactor for CheckCashTransactor {
         // byte off.
         if creator != tx.account {
             if leg.xrp {
-                let mut liquid = ox::available(sandbox, &creator, &leg);
-                liquid = (liquid.0.saturating_add(ox::XRP_RESERVE_INC), liquid.1);
+                // CheckCash.cpp:347: srcLiquid = xrpLiquid(writer, sponsored ? 0 : -1)
+                // — the balance less the reserve at ONE FEWER owned object (the
+                // check about to go), floored at zero. The preclaim gate above
+                // floors at the full reserve and adds the increment back
+                // (accountFunds + increment); the two agree only while the writer
+                // holds at least its full reserve. Below it, the gate passes and
+                // this is what refuses (tecUNFUNDED_PAYMENT) or caps a DeliverMin.
+                let liquid = {
+                    let w = ox::json_at(sandbox, &keylet::account_root_key(&creator)).unwrap_or_default();
+                    let bal: u128 = w["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let oc = w["OwnerCount"].as_u64().unwrap_or(0);
+                    let adj = if check.get("Sponsor").is_some() { 0 } else { 1 };
+                    let reserve = crate::ledger::fees::account_reserve(sandbox, oc.saturating_sub(adj)) as u128;
+                    (bal.saturating_sub(reserve), 0)
+                };
                 let deliver = if deliver_min.is_some() {
                     let m = if ox::me_cmp(cap, liquid).is_lt() { cap } else { liquid };
                     if ox::me_cmp(value, m).is_gt() { value } else { m }
