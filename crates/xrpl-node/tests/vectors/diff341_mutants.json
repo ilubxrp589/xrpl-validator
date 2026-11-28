@@ -403,5 +403,17 @@
     "Flags": 3229876224
    }
   }
+ },
+ {
+  "base": "c20_m_9_g_s1_pays_dst2_no_depositauth_2_xrp_s1_iss_kyc_testnet_20976558",
+  "label": "H11: 0.5 XRP to a missing account naming a credential that does not exist (destination tec first)",
+  "tx": {
+   "Destination": "rPqyUBUia8yhtG7jeH2TVPrQpSLdc7nxpU",
+   "Amount": "500000",
+   "CredentialIDs": [
+    "40D7B24654061FD6F325DAC5BA052804CA955FD15E4F20846BEE17AA388AFA2F"
+   ]
+  },
+  "pre": {}
  }
 ]
