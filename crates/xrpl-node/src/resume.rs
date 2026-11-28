@@ -225,8 +225,8 @@ pub async fn verify_state_at_bookmark<N: Network>(net: &N, db: &Arc<rocksdb::DB>
     let seq = read_bookmark(db).ok_or("state.rocks has no meta:last_seq bookmark")?;
     let gap = net.validated_seq().await.map(|v| v.saturating_sub(seq)).unwrap_or(0);
     let (root, entries, build_secs) = rebuild_root(db, hash_comp).await?;
-    let (n, gap) = tries();
-    check_root(seq, &root, account_hash_with_retries(net, seq, n, gap).await.as_deref(), None)?;
+    let (n, pause) = tries();
+    check_root(seq, &root, account_hash_with_retries(net, seq, n, pause).await.as_deref(), None)?;
     Ok(Verified { seq, root, gap, entries, build_secs })
 }
 
@@ -253,8 +253,8 @@ pub async fn run_warm_resume<N: Network>(
     let wallets = tokio::task::spawn_blocking(move || whc.scan_wallet_count(wdb.as_ref()));
     let (root, entries, build_secs) = rebuild_root(db, hash_comp).await?;
     wallets.await.map_err(|e| format!("wallet-count scan task failed: {e}"))?;
-    let (n, gap) = tries();
-    let network_hash = account_hash_with_retries(net, seq, n, gap).await;
+    let (n, pause) = tries();
+    let network_hash = account_hash_with_retries(net, seq, n, pause).await;
     check_root(seq, &root, network_hash.as_deref(), ticket.as_ref().map(|t| t.account_hash.as_str()))?;
     Ok(Verified { seq, root, gap, entries, build_secs })
 }
