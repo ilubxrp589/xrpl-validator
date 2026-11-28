@@ -415,5 +415,11 @@
    ]
   },
   "pre": {}
+ },
+ {
+  "base": "c26b_ob18_ticketoffer_own_iou_at_r_oc_exact_testnet_21249039",
+  "label": "H12: the ledger's ReserveIncrement is 0.25 XRP (a passed reserve vote); the offer sits at the old 0.2 XRP edge",
+  "tx": {},
+  "pre": {}
  }
 ]
