@@ -499,7 +499,7 @@ impl StateTreeFetch {
         } else {
             let q = query_depth_for(depth);
             let n = (self.reply_cap as f64 * OVERASK / self.estimate(depth, q)).ceil() as usize;
-            (q, n.clamp(1, MAX_IDS))
+            (q, n.clamp(1, self.max_ids))
         };
         let set = if stubborn { &mut self.stubborn } else { &mut self.available };
         let mut ids = Vec::new();
