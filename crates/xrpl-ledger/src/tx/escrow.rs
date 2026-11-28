@@ -267,8 +267,8 @@ impl Transactor for EscrowCreateTransactor {
                 // Frozen sender or destination is tecFROZEN (:233-238):
                 // the issuer's global freeze, or the ISSUER's side of that
                 // party's line. The destination needs no line — only a
-                // present-and-frozen one condemns. (The canAdd precision test
-                // :252-254 is not modeled.)
+                // present-and-frozen one condemns. (The canAdd precision test,
+                // :252-256, follows the funds test below.)
                 //
                 // Before the freeze tests, Legacy `requireAuth` on the sender
                 // and then on the destination (:225-231): under the issuer's
@@ -307,6 +307,13 @@ impl Transactor for EscrowCreateTransactor {
                     || ox::me_cmp(bal, want) == std::cmp::Ordering::Less
                 {
                     return TxResult::InsufficientFunds;
+                }
+                // `canAdd(spendableAmount, amount)` (EscrowCreate.cpp:254-256,
+                // STAmount.cpp:487-498): an amount the holding cannot absorb
+                // back without losing more than 1e-4 of either is
+                // tecPRECISION_LOSS.
+                if !can_add_iou(bal, want) {
+                    return TxResult::PrecisionLoss;
                 }
             }
         }
@@ -1378,6 +1385,30 @@ impl Transactor for EscrowCancelTransactor {
 
         TxResult::Success
     }
+}
+
+/// rippled `canAdd` for two issued amounts (STAmount.cpp:487-498), both
+/// positive here: `lhs = divide((a - b) + b, a) - 1`, `rhs = divide((b - a) + a, b) - 1`,
+/// and the sum fits when `|lhs| + |rhs| <= 1e-4`. Sums go through the ported
+/// STAmount addition (`stamount_signed_add`), the quotients through STAmount
+/// `divide` (`st_divide_legacy`), as rippled computes them.
+fn can_add_iou(a: (u128, i32), b: (u128, i32)) -> bool {
+    use crate::tx::offer::{me_cmp, st_divide_legacy, stamount_signed_add as add};
+    if a.0 == 0 || b.0 == 0 {
+        return true;
+    }
+    const ONE: (u128, i32) = (1_000_000_000_000_000, -15);
+    const MAX_LOSS: (u128, i32) = (1_000_000_000_000_000, -19);
+    let rel = |x: (u128, i32), y: (u128, i32)| -> (u128, i32) {
+        // |divide((x - y) + y, x) - 1|
+        let (n1, d) = add(false, x, true, y);
+        let (n2, s) = add(n1, d, false, y);
+        let q = if s.0 == 0 { (0, 0) } else { st_divide_legacy(s, x) };
+        let (_, r) = add(n2, q, true, ONE);
+        r
+    };
+    let (_, sum) = add(false, rel(a, b), false, rel(b, a));
+    me_cmp(sum, MAX_LOSS) != std::cmp::Ordering::Greater
 }
 
 // ===========================================================================
