@@ -373,5 +373,35 @@
     "Flags": 3229876224
    }
   }
+ },
+ {
+  "base": "c22_i_creates_an_xrp_usd_amm_devnet_5531476",
+  "label": "H9: the issuer creating the pool has its own GlobalFreeze set",
+  "tx": {},
+  "pre": {
+   "779D1AB34D8301C63B6660D7728887CA5640D83F260CF8A436AF49ADB713B794": {
+    "Flags": 12582912
+   }
+  }
+ },
+ {
+  "base": "c17_1_1_m1_asks_37_301075_usd_for_18650537d_o1_testnet_20976472",
+  "label": "H10: the seller deep-froze its own side of the line it sells from",
+  "tx": {},
+  "pre": {
+   "5703CF5BA4CF9BE1ED48AD098345F6DDEDA0A765C7A142968A29C98A0C4A9580": {
+    "Flags": 37814272
+   }
+  }
+ },
+ {
+  "base": "c26b_re4_h2_finishes_1_rate_1_001234567_locked_testnet_21249341",
+  "label": "H3b: the issuer requires authorization; the destination's line is not authorized",
+  "tx": {},
+  "pre": {
+   "69C1B8AB7D32E84D5DC84E888B30280623A7E42CC5F5A98689AA50508391EE30": {
+    "Flags": 3229876224
+   }
+  }
  }
 ]
