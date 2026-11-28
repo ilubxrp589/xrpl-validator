@@ -754,7 +754,7 @@ impl NativeShadow {
         eprintln!("[native-shadow] hydrating in the background from a snapshot at #{as_of} — the sync loop keeps flowing");
         match std::thread::Builder::new()
             .name("shadow-hydrate".into())
-            .spawn(move || build_mirror(snap, header, as_of, audit))
+            .spawn(move || build_mirror(snap, header, as_of, audit, crate::fast_cold::settings().hydrate_threads))
         {
             Ok(h) => self.hydrating = Some(h),
             Err(e) => eprintln!("[native-shadow] hydrate thread failed to spawn: {e}"),
@@ -2241,11 +2241,44 @@ impl NativeShadow {
 /// decoded to the engine's JSON form (and, with the audit on, re-encoded
 /// and compared byte-for-byte). Returns None when the snapshot held no
 /// state to build from.
+/// Decoded objects waiting for the map at most, in a parallel hydrate.
+const HYDRATE_QUEUE: usize = 16_384;
+
+/// One stored object, decoded for the mirror.
+enum Decoded {
+    Ok { json: Vec<u8>, reencode_ok: bool },
+    Undecodable,
+}
+
+/// The mirror's form of one stored object: rippled's binary decoded, addresses as hex, as engine JSON. With `audit`
+/// the decoded object is encoded again and must give the stored bytes back (`reencode_ok`).
+fn decode_for_mirror(v: &[u8], audit: bool) -> Decoded {
+    match xrpl_core::codec::decode::decode_transaction_binary(v) {
+        Ok(mut jv) => {
+            crate::native_apply::hexify_addresses(&mut jv);
+            let reencode_ok = !audit || {
+                let mut cv = jv.clone();
+                crate::native_apply::canon_for_encode(&mut cv);
+                xrpl_core::codec::encode::encode_transaction_json(&cv, false).map(|rb| rb.as_slice() == v).unwrap_or(false)
+            };
+            Decoded::Ok { json: serde_json::to_vec(&jv).unwrap_or_default(), reencode_ok }
+        }
+        Err(_) => Decoded::Undecodable,
+    }
+}
+
+/// `threads` contiguous ranges of the first key byte that cover all 256: (lower bound, exclusive upper bound or none).
+fn key_ranges(threads: usize) -> Vec<(u8, Option<u8>)> {
+    let t = threads.clamp(1, 256);
+    (0..t).map(|i| ((i * 256 / t) as u8, ((i + 1) * 256 / t < 256).then(|| ((i + 1) * 256 / t) as u8))).collect()
+}
+
 fn build_mirror(
     snap: crate::ffi_engine::OwnedSnapshot,
     header: LedgerHeader,
     as_of: u32,
     audit: bool,
+    threads: usize,
 ) -> Option<HydrateOutcome> {
     let t0 = std::time::Instant::now();
     let mut state = LedgerState::new_unverified(header);
@@ -2288,55 +2321,69 @@ fn build_mirror(
         }
         None => as_of,
     };
-    let mut ro = rocksdb::ReadOptions::default();
-    ro.fill_cache(false);
-    let iter = snap.iterator_opt(rocksdb::IteratorMode::Start, ro);
-    for item in iter {
-        let Ok((k, v)) = item else { continue };
-        if k.len() != 32 {
-            continue;
+    // One object at a time, as decoded and audited (on any of the scan's threads), into the mirror (on this one).
+    let mut take = |key: [u8; 32], d: Decoded, len: usize| match d {
+        Decoded::Ok { json, reencode_ok } => {
+            if !reencode_ok {
+                bad_rt += 1;
+                note_bad(key);
+                if bad_rt <= 5 {
+                    eprintln!("[native-shadow] hydrate REENCODE-BAD {} ({len} bytes)", hex::encode_upper(key));
+                }
+            }
+            note_map_op(state.state_map.insert(Hash256(key), json));
+            n += 1;
+            if n % 2_000_000 == 0 {
+                eprintln!(
+                    "[native-shadow] hydrating… {}M objects, RSS {:.1}GB, {}s",
+                    n / 1_000_000,
+                    rss_gb().unwrap_or(0.0),
+                    t0.elapsed().as_secs()
+                );
+            }
         }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&k);
-        match xrpl_core::codec::decode::decode_transaction_binary(&v) {
-            Ok(mut jv) => {
-                crate::native_apply::hexify_addresses(&mut jv);
-                if audit {
-                    let mut cv = jv.clone();
-                    crate::native_apply::canon_for_encode(&mut cv);
-                    let ok = xrpl_core::codec::encode::encode_transaction_json(&cv, false)
-                        .map(|rb| rb.as_slice() == &v[..])
-                        .unwrap_or(false);
-                    if !ok {
-                        bad_rt += 1;
-                        note_bad(key);
-                        if bad_rt <= 5 {
-                            eprintln!(
-                                "[native-shadow] hydrate REENCODE-BAD {} ({} bytes)",
-                                hex::encode_upper(key),
-                                v.len()
-                            );
+        Decoded::Undecodable => {
+            bad += 1;
+            note_bad(key);
+        }
+    };
+    if threads <= 1 {
+        let mut ro = rocksdb::ReadOptions::default();
+        ro.fill_cache(false);
+        for item in snap.iterator_opt(rocksdb::IteratorMode::Start, ro) {
+            let Ok((k, v)) = item else { continue };
+            let Ok(key) = <[u8; 32]>::try_from(&k[..]) else { continue };
+            take(key, decode_for_mirror(&v, audit), v.len());
+        }
+    } else {
+        // Fast cold start (XRPL_SHADOW_HYDRATE_THREADS, crate::fast_cold): the same scan in `threads` key ranges of
+        // the one snapshot, decoded and audited in parallel. Objects cross a bounded channel to this thread, which
+        // alone builds the map, so at most HYDRATE_QUEUE decoded objects are in flight beyond it.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<([u8; 32], Decoded, usize)>(HYDRATE_QUEUE);
+        std::thread::scope(|sc| {
+            for (lo, hi) in key_ranges(threads) {
+                let (tx, snap) = (tx.clone(), &snap);
+                sc.spawn(move || {
+                    let mut ro = rocksdb::ReadOptions::default();
+                    ro.fill_cache(false);
+                    ro.set_iterate_lower_bound(vec![lo]);
+                    if let Some(hi) = hi {
+                        ro.set_iterate_upper_bound(vec![hi]);
+                    }
+                    for item in snap.iterator_opt(rocksdb::IteratorMode::From(&[lo], rocksdb::Direction::Forward), ro) {
+                        let Ok((k, v)) = item else { continue };
+                        let Ok(key) = <[u8; 32]>::try_from(&k[..]) else { continue };
+                        if tx.send((key, decode_for_mirror(&v, audit), v.len())).is_err() {
+                            return;
                         }
                     }
-                }
-                note_map_op(
-                    state.state_map.insert(Hash256(key), serde_json::to_vec(&jv).unwrap_or_default()),
-                );
-                n += 1;
-                if n % 2_000_000 == 0 {
-                    eprintln!(
-                        "[native-shadow] hydrating… {}M objects, RSS {:.1}GB, {}s",
-                        n / 1_000_000,
-                        rss_gb().unwrap_or(0.0),
-                        t0.elapsed().as_secs()
-                    );
-                }
+                });
             }
-            Err(_) => {
-                bad += 1;
-                note_bad(key);
+            drop(tx);
+            for (key, d, len) in rx {
+                take(key, d, len);
             }
-        }
+        });
     }
     let ms = t0.elapsed().as_millis() as u64;
     if n == 0 {
@@ -2357,6 +2404,73 @@ fn build_mirror(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 31 real mainnet/testnet objects (two vector bundles' pre-states), one undecodable value under a 32-byte key,
+    /// and the store's bookmark, in a fresh state.rocks.
+    fn mirror_store() -> (tempfile::TempDir, std::sync::Arc<rocksdb::DB>, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(rocksdb::DB::open_default(dir.path().join("state.rocks")).unwrap());
+        let mut n = 0;
+        for bundle in [
+            include_str!("../tests/vectors/deposit_c14_preauthorized_payment_473859FA8AF3.json"),
+            include_str!("../tests/vectors/ammbid_106692271.json"),
+        ] {
+            let b: Value = serde_json::from_str(bundle).unwrap();
+            for (k, v) in b["pre"].as_object().unwrap() {
+                db.put(hex::decode(k).unwrap(), hex::decode(v.as_str().unwrap()).unwrap()).unwrap();
+                n += 1;
+            }
+        }
+        db.put([0xF7u8; 32], [0xFFu8, 0xFF, 0x00, 0x01]).unwrap();
+        db.put(b"meta:last_seq", 500u32.to_le_bytes()).unwrap();
+        (dir, db, n)
+    }
+
+    fn header_at(seq: u32) -> LedgerHeader {
+        LedgerHeader {
+            sequence: seq,
+            total_coins: 0,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+        }
+    }
+
+    #[test]
+    fn a_threaded_hydrate_builds_the_same_mirror_as_one_thread() {
+        let (_dir, db, n) = mirror_store();
+        let one = build_mirror(crate::ffi_engine::OwnedSnapshot::new(db.clone()), header_at(500), 500, true, 1).unwrap();
+        assert_eq!(one.objects as usize, n);
+        assert_eq!(one.undecodable, 1, "the bad value is counted, not mirrored");
+        for threads in [2, 4, 7, 16] {
+            let many = build_mirror(crate::ffi_engine::OwnedSnapshot::new(db.clone()), header_at(500), 500, true, threads).unwrap();
+            assert_eq!(
+                (many.objects, many.undecodable, many.reencode_bad, many.at_seq),
+                (one.objects, one.undecodable, one.reencode_bad, one.at_seq),
+                "{threads} threads"
+            );
+            assert_eq!(many.state.state_map.len(), one.state.state_map.len());
+            assert_eq!(many.state.state_map.root_hash(), one.state.state_map.root_hash(), "{threads} threads: the same map");
+            assert_eq!(many.bad_keys, one.bad_keys);
+        }
+    }
+
+    #[test]
+    fn key_ranges_cover_every_first_byte_once() {
+        for t in [1, 2, 3, 6, 16, 255, 256, 999] {
+            let r = key_ranges(t);
+            assert_eq!(r[0].0, 0);
+            assert_eq!(r.last().unwrap().1, None);
+            for w in r.windows(2) {
+                assert_eq!(w[0].1, Some(w[1].0), "{t}: contiguous");
+            }
+            assert_eq!(r.len(), t.clamp(1, 256));
+        }
+    }
 
     /// A real testnet ledger with one XRP payment (campaign 14, #20939579),
     /// fed to the shadow the way ws-sync feeds it: the mirror hydrated from

@@ -26,6 +26,8 @@ pub mod peer_fetch;
 pub mod peer_ledgers;
 pub mod fast_resume;
 pub mod skip_list;
+pub mod fast_cold;
+pub mod peer_cache;
 pub mod witness;
 pub mod observe;
 pub mod cold_start;

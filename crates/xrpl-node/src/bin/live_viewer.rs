@@ -576,6 +576,34 @@ async fn main() {
             proposal_tx_for_handler.clone(),
         );
     }
+    // Fast cold start (XRPL_PEER_CACHE, xrpl_node::peer_cache): the addresses that answered the last peer state
+    // fetch, dialled now beside the bootstrap peers instead of waiting for TMEndpoints to name them. Only somewhere to
+    // dial: every message a peer sends is checked as before. At most max_peers of them; the rest wait for discovery.
+    if let Some(path) = std::env::var("XRPL_PEER_CACHE").ok().filter(|p| !p.is_empty()) {
+        let cached: Vec<String> = xrpl_node::peer_cache::read(std::path::Path::new(&path))
+            .into_iter()
+            .filter(|a| !MAINNET_PEERS.contains(&a.as_str()))
+            .take(max_peers)
+            .collect();
+        eprintln!("[peer] {} cached addresses dialled at once ({path})", cached.len());
+        for peer in cached {
+            if known_peers.lock().insert(peer.clone()) {
+                spawn_peer_connection(
+                    peer,
+                    tx2.clone(),
+                    known_peers.clone(),
+                    connected_count.clone(),
+                    max_peers,
+                    seen_msgs.clone(),
+                    connected_peers.clone(),
+                    outbound_tx.clone(),
+                    manifest_frame.clone(),
+                    live_engine.clone(),
+                    proposal_tx_for_handler.clone(),
+                );
+            }
+        }
+    }
 
 
     // Inbound peer listener on port 51235
