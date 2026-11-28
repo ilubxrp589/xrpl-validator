@@ -1,7 +1,17 @@
 //! Fast resume: a warm start after a gap (a peer cold start's ~300 ledgers, or a restart) reaches the network's tip
-//! sooner, with no .39. Measured on .220 on 2026-11-28 (~/xrpl-ops/nox/catchup): start to `[resume] OK` 349 s, of
-//! which 317 s walked 289 peer headers back one at a time; then the mirror loaded for 327 s, and only after that did
-//! the catch-up run at speed; at the tip 913 s after start.
+//! sooner, with no .39. Measured on the build box on 2026-11-28, a non-signing observe twin warm-started on a fresh
+//! peer cold start's store, with the live engine switches:
+//!
+//! | | today | `XRPL_FAST_RESUME=1` |
+//! |---|---|---|
+//! | gap at the start | 289 ledgers | 294 ledgers |
+//! | start to `[resume] OK` | 349 s (317 s walking 289 headers back, one request each) | 70 s (2 skip lists, ~20 requests, 0 header steps) |
+//! | mirror loaded at | +677 s (started at ws-sync's first ledger, +349 s) | +287 s (started at +0.3 s) |
+//! | start to the tip | 913 s | 566 s |
+//! | steady state after | 920/920 own hashes = the quorum's (1 h) | 469/469 (30 min) |
+//!
+//! What is left is the mirror's build (~285 s, now beside the resume) and the peer count: early on only a handful of
+//! peers answer, and each is asked at most once per [`crate::peer_fetch::PEER_GAP`].
 //!
 //! Four changes, each with its own switch and all OFF by default (today's behaviour):
 //!

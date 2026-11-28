@@ -79,12 +79,10 @@ impl Headers for PeerHeaders {
         crate::peer_fetch::fetch_header(hash)
     }
 
-    fn skip_list(&self, hash: [u8; 32], account_hash: [u8; 32]) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send {
-        async move {
-            let key = xrpl_ledger::ledger::keylet::skip_list_key().0;
-            let mut got = crate::peer_fetch::fetch_state_keys(hash, account_hash, vec![key]).await?;
-            Ok(got.remove(&key).flatten())
-        }
+    async fn skip_list(&self, hash: [u8; 32], account_hash: [u8; 32]) -> Result<Option<Vec<u8>>, String> {
+        let key = xrpl_ledger::ledger::keylet::skip_list_key().0;
+        let mut got = crate::peer_fetch::fetch_state_keys(hash, account_hash, vec![key]).await?;
+        Ok(got.remove(&key).flatten())
     }
 }
 
