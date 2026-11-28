@@ -153,10 +153,32 @@ impl Chain {
             (None, Some(c)) => c,
             (None, None) => return Err(format!("no ledger at or after #{seq} has reached quorum here yet")),
         };
+        let mut skip = self.skip;
         while s > seq {
             let header = headers.header(h).await.map_err(|e| format!("walking back to #{seq}, the header of #{s}: {e}"))?;
             if header.hash().0 != h || header.sequence != s {
                 return Err(format!("walking back to #{seq}: the header asked for #{s} is #{}, hash {}", header.sequence, &hex::encode_upper(header.hash().0)[..16]));
+            }
+            if skip && s - seq > SKIP_OVER {
+                match self.skip_back(headers, &header).await {
+                    Ok(oldest) => {
+                        crate::ledger_source::stats().chain_skips.fetch_add(1, Ordering::Relaxed);
+                        if oldest <= seq {
+                            s = seq;
+                            h = self.known[&seq];
+                            break;
+                        }
+                        s = oldest;
+                        h = self.known[&oldest];
+                        continue;
+                    }
+                    Err(e) => {
+                        // Header by header from here, as without the switch: every step is still proven.
+                        eprintln!("[peer-ledgers] walking back to #{seq}: the skip list of #{s}: {e} — one header at a time");
+                        crate::ledger_source::stats().chain_skip_failed.fetch_add(1, Ordering::Relaxed);
+                        skip = false;
+                    }
+                }
             }
             s -= 1;
             h = header.parent_hash.0;
