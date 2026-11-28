@@ -1,0 +1,364 @@
+{
+  "days": {
+    "2026-10-20": {
+      "signed": 6212,
+      "own": 6212,
+      "borrowed": 0,
+      "first": 107787817,
+      "last": 107794028,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-21": {
+      "signed": 21633,
+      "own": 21633,
+      "borrowed": 0,
+      "first": 107794029,
+      "last": 107815767,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-22": {
+      "signed": 21845,
+      "own": 21845,
+      "borrowed": 0,
+      "first": 107815768,
+      "last": 107837737,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-23": {
+      "signed": 22028,
+      "own": 22028,
+      "borrowed": 0,
+      "first": 107837738,
+      "last": 107859765,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-24": {
+      "signed": 21919,
+      "own": 21919,
+      "borrowed": 0,
+      "first": 107859766,
+      "last": 107881783,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-25": {
+      "signed": 21671,
+      "own": 20382,
+      "borrowed": 1289,
+      "first": 107881784,
+      "last": 107903776,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-26": {
+      "signed": 21643,
+      "own": 21643,
+      "borrowed": 0,
+      "first": 107903777,
+      "last": 107925423,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-27": {
+      "signed": 21592,
+      "own": 21592,
+      "borrowed": 0,
+      "first": 107925424,
+      "last": 107947015,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-28": {
+      "signed": 21569,
+      "own": 21569,
+      "borrowed": 0,
+      "first": 107947016,
+      "last": 107968633,
+      "order_on": true,
+      "peers": false
+    },
+    "2026-10-29": {
+      "signed": 21517,
+      "own": 21517,
+      "borrowed": 0,
+      "first": 107968634,
+      "last": 107990190,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-10-30": {
+      "signed": 21525,
+      "own": 21525,
+      "borrowed": 0,
+      "first": 107990191,
+      "last": 108011717,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-10-31": {
+      "signed": 22038,
+      "own": 22038,
+      "borrowed": 0,
+      "first": 108011718,
+      "last": 108033757,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-01": {
+      "signed": 21797,
+      "own": 21797,
+      "borrowed": 0,
+      "first": 108033758,
+      "last": 108055554,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-02": {
+      "signed": 21801,
+      "own": 21801,
+      "borrowed": 0,
+      "first": 108055555,
+      "last": 108077355,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-03": {
+      "signed": 21269,
+      "own": 21269,
+      "borrowed": 0,
+      "first": 108077356,
+      "last": 108098624,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-04": {
+      "signed": 21505,
+      "own": 21505,
+      "borrowed": 0,
+      "first": 108098625,
+      "last": 108120168,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-05": {
+      "signed": 21200,
+      "own": 21200,
+      "borrowed": 0,
+      "first": 108120209,
+      "last": 108141634,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-06": {
+      "signed": 21539,
+      "own": 21539,
+      "borrowed": 0,
+      "first": 108141635,
+      "last": 108163173,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-07": {
+      "signed": 21662,
+      "own": 21662,
+      "borrowed": 0,
+      "first": 108163174,
+      "last": 108184837,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-08": {
+      "signed": 21584,
+      "own": 21584,
+      "borrowed": 0,
+      "first": 108184838,
+      "last": 108206423,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-09": {
+      "signed": 21474,
+      "own": 21474,
+      "borrowed": 0,
+      "first": 108206424,
+      "last": 108227898,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-10": {
+      "signed": 21299,
+      "own": 21299,
+      "borrowed": 0,
+      "first": 108227899,
+      "last": 108249199,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-11": {
+      "signed": 21542,
+      "own": 21542,
+      "borrowed": 0,
+      "first": 108249200,
+      "last": 108270741,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-12": {
+      "signed": 21504,
+      "own": 21504,
+      "borrowed": 0,
+      "first": 108270742,
+      "last": 108292245,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-13": {
+      "signed": 21156,
+      "own": 21156,
+      "borrowed": 0,
+      "first": 108292246,
+      "last": 108313591,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-14": {
+      "signed": 21000,
+      "own": 21000,
+      "borrowed": 0,
+      "first": 108313592,
+      "last": 108334669,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-15": {
+      "signed": 21373,
+      "own": 21373,
+      "borrowed": 0,
+      "first": 108334670,
+      "last": 108356042,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-16": {
+      "signed": 21617,
+      "own": 21617,
+      "borrowed": 0,
+      "first": 108356043,
+      "last": 108377659,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-17": {
+      "signed": 21639,
+      "own": 21639,
+      "borrowed": 0,
+      "first": 108377660,
+      "last": 108399298,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-18": {
+      "signed": 21617,
+      "own": 21617,
+      "borrowed": 0,
+      "first": 108399299,
+      "last": 108420954,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-19": {
+      "signed": 21488,
+      "own": 21488,
+      "borrowed": 0,
+      "first": 108420955,
+      "last": 108442512,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-20": {
+      "signed": 21562,
+      "own": 21562,
+      "borrowed": 0,
+      "first": 108442513,
+      "last": 108464074,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-21": {
+      "signed": 21520,
+      "own": 21520,
+      "borrowed": 0,
+      "first": 108464075,
+      "last": 108485594,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-22": {
+      "signed": 21582,
+      "own": 21582,
+      "borrowed": 0,
+      "first": 108485595,
+      "last": 108507247,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-23": {
+      "signed": 21615,
+      "own": 21615,
+      "borrowed": 0,
+      "first": 108507248,
+      "last": 108528862,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-24": {
+      "signed": 21733,
+      "own": 21733,
+      "borrowed": 0,
+      "first": 108528863,
+      "last": 108550595,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-25": {
+      "signed": 21689,
+      "own": 21689,
+      "borrowed": 0,
+      "first": 108550596,
+      "last": 108572284,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-26": {
+      "signed": 22023,
+      "own": 22023,
+      "borrowed": 0,
+      "first": 108572285,
+      "last": 108594307,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-27": {
+      "signed": 21891,
+      "own": 21891,
+      "borrowed": 0,
+      "first": 108594308,
+      "last": 108616198,
+      "order_on": true,
+      "peers": true
+    },
+    "2026-11-28": {
+      "signed": 129,
+      "own": 129,
+      "borrowed": 0,
+      "first": 108616199,
+      "last": 108616327,
+      "order_on": true,
+      "peers": true
+    }
+  }
+}
