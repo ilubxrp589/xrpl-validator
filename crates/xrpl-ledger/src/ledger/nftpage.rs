@@ -53,6 +53,10 @@ pub fn page_key(owner: &[u8; 20], bound: &[u8; 12]) -> Hash256 {
 
 /// The owner's last page — bound `FF…FF`. Exists whenever the owner holds any
 /// tokens.
+/// fixNFTokenPageLinks (mainnet-enabled): an emptied last page absorbs the
+/// page before it instead of being deleted.
+const FIX_NFTOKEN_PAGE_LINKS: &str = "C7981B764EC4439123A86CC7CCBA436E9B3FF73B3F10A0AE51882E404522FC41";
+
 pub fn max_page_key(owner: &[u8; 20]) -> Hash256 {
     page_key(owner, &[0xFF; 12])
 }
@@ -432,6 +436,35 @@ pub fn page_remove(sandbox: &mut Sandbox, owner: &[u8; 20], id: &Hash256) -> Opt
         // Page emptied — delete it and relink neighbours.
         let prev = parse_page_ref(page.get("PreviousPageMin"));
         let next = parse_page_ref(page.get("NextPageMin"));
+        // fixNFTokenPageLinks (NFTokenHelpers.cpp:433-467): the owner's LAST
+        // page (the max key) never goes away while an earlier page exists. The
+        // earlier page's tokens move into it, it takes over that page's
+        // PreviousPageMin (relinking the page before, if any), and the EARLIER
+        // page is erased — one page fewer, as with a plain delete.
+        if let Some(pk) = prev {
+            if cur == max_page_key(owner)
+                && super::amendments::enabled(sandbox, FIX_NFTOKEN_PAGE_LINKS)
+            {
+                if let Some(pp) = read_page(sandbox, &pk) {
+                    page["NFTokens"] = pp["NFTokens"].clone();
+                    match parse_page_ref(pp.get("PreviousPageMin")) {
+                        Some(ppk) => {
+                            page["PreviousPageMin"] = serde_json::json!(hex::encode_upper(ppk.0));
+                            if let Some(mut np) = read_page(sandbox, &ppk) {
+                                np["NextPageMin"] = serde_json::json!(hex::encode_upper(cur.0));
+                                sandbox.write(ppk, serde_json::to_vec(&np).unwrap_or_default());
+                            }
+                        }
+                        None => {
+                            page.as_object_mut().map(|o| o.remove("PreviousPageMin"));
+                        }
+                    }
+                    sandbox.write(cur, serde_json::to_vec(&page).unwrap_or_default());
+                    sandbox.delete(pk);
+                    return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged: 0 });
+                }
+            }
+        }
         sandbox.delete(cur);
         if let Some(pk) = prev {
             if let Some(mut pp) = read_page(sandbox, &pk) {
@@ -455,7 +488,16 @@ pub fn page_remove(sandbox: &mut Sandbox, owner: &[u8; 20], id: &Hash256) -> Opt
                 sandbox.write(nk, serde_json::to_vec(&np).unwrap_or_default());
             }
         }
-        return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged: 0 });
+        // removeToken (NFTokenHelpers.cpp:500-511) then tries to consolidate
+        // the two pages that now neighbour each other ("should always return
+        // false", kept by rippled in case that analysis is wrong).
+        let mut pages_merged = 0u32;
+        if let (Some(pk), Some(nk)) = (prev, next) {
+            if merge_pages(sandbox, &pk, &nk) {
+                pages_merged += 1;
+            }
+        }
+        return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged });
     }
     None
 }
