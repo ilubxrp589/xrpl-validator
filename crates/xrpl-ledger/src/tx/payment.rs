@@ -2094,10 +2094,7 @@ impl Transactor for PaymentTransactor {
         // Subject and carry lsfAccepted, else tecBAD_CREDENTIALS. Expiry is
         // judged in doApply (removeExpiredCredentials → tecEXPIRED), not here.
         // `checkFields` (preflight): non-empty, at most 8, no duplicates.
-        let cv = crate::tx::credential::credentials_valid(sandbox, tx, &tx.account);
-        if cv != TxResult::Success {
-            return cv;
-        }
+        // (Placement: after the destination tests below — Payment.cpp:474-476.)
 
         // If destination doesn't exist, amount must meet reserve
         let dest = match Self::destination(tx) {
@@ -2136,6 +2133,15 @@ impl Transactor for PaymentTransactor {
             if requires_tag {
                 return TxResult::DstTagNeeded;
             }
+        }
+        // `credentials::valid` comes AFTER every destination test in rippled's
+        // Payment::preclaim (Payment.cpp:474-476, behind tecNO_DST :400,
+        // tecNO_DST_INSUF_XRP :433 and tecDST_TAG_NEEDED :453): a payment to a
+        // missing or tag-requiring destination that also names a bad
+        // credential is the destination's tec, not tecBAD_CREDENTIALS.
+        let cv = crate::tx::credential::credentials_valid(sandbox, tx, &tx.account);
+        if cv != TxResult::Success {
+            return cv;
         }
 
         // Funding LAST. rippled decides every DESTINATION question in
