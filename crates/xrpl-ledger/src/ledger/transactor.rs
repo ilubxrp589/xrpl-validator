@@ -273,7 +273,9 @@ pub enum TxResult {
     BadExpiration,
     /// temBAD_QUORUM — SignerListSet quorum of zero or beyond the weights' sum.
     BadQuorum,
-    /// temINVALID — an inner of a disallowed type (Batch inside Batch, pseudo types).
+    /// temINVALID_COUNT — TicketCreate TicketCount outside 1..=250.
+    InvalidCount,
+    /// temINVALID —an inner of a disallowed type (Batch inside Batch, pseudo types).
     InvalidTx,
     /// temBAD_SRC_ACCOUNT — a pseudo-transaction whose Account is not the zero account (Change::preflight).
     BadSrcAccount,
@@ -512,6 +514,7 @@ impl TxResult {
             TxResult::BadTransferRate => "temBAD_TRANSFER_RATE",
             TxResult::BadExpiration => "temBAD_EXPIRATION",
             TxResult::BadQuorum => "temBAD_QUORUM",
+            TxResult::InvalidCount => "temINVALID_COUNT",
             TxResult::InvalidFlag => "temINVALID_FLAG",
             TxResult::Redundant => "temREDUNDANT",
             TxResult::BadSendXrpMax => "temBAD_SEND_XRP_MAX",

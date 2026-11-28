@@ -30,10 +30,12 @@ impl Transactor for TicketCreateTransactor {
         if tx.fee_missing() {
             return TxResult::BadFee;
         }
-        // temINVALID_COUNT: 1..=250 tickets per transaction.
+        // rippled TicketCreate::preflight: a count outside 1..=250 is temINVALID_COUNT. TicketCount is
+        // a required field, so a missing one stays temMALFORMED (the template check).
         match ticket_count(tx) {
             Some(n) if (1..=250).contains(&n) => TxResult::Success,
-            _ => TxResult::Malformed,
+            Some(_) => TxResult::InvalidCount,
+            None => TxResult::Malformed,
         }
     }
 
@@ -234,12 +236,20 @@ mod tests {
         assert_eq!(tr.preclaim(&tx(id, 500, 10), &sb), TxResult::InsufficientReserve);
     }
 
+    /// rippled 3.4.1 `TicketCreate::preflight`: a count outside 1..=250 is temINVALID_COUNT, not
+    /// temMALFORMED (differential fuzz, mainnet #108525300, TicketCount mutated down by one).
     #[test]
     fn preflight_rejects_zero_and_oversize_counts() {
         let id = [0x42u8; 20];
         let tr = TicketCreateTransactor;
-        assert_eq!(tr.preflight(&tx(id, 1, 0)), TxResult::Malformed);
-        assert_eq!(tr.preflight(&tx(id, 1, 251)), TxResult::Malformed);
+        assert_eq!(tr.preflight(&tx(id, 1, 0)), TxResult::InvalidCount);
+        assert_eq!(tr.preflight(&tx(id, 1, 251)), TxResult::InvalidCount);
+        assert_eq!(tr.preflight(&tx(id, 1, 1)), TxResult::Success);
         assert_eq!(tr.preflight(&tx(id, 1, 250)), TxResult::Success);
+        assert_eq!(TxResult::InvalidCount.code_str(), "temINVALID_COUNT");
+        assert!(!TxResult::InvalidCount.is_claimed());
+        let mut missing = tx(id, 1, 1);
+        missing.fields = serde_json::json!({});
+        assert_eq!(tr.preflight(&missing), TxResult::Malformed, "a missing required field stays temMALFORMED");
     }
 }
