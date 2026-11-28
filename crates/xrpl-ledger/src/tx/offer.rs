@@ -988,6 +988,13 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         if line["Flags"].as_u64().unwrap_or(0) & issuer_freeze != 0 {
             return (0, 0);
         }
+        // getLineIfUsable (TokenHelpers.cpp:285-291) also refuses a line that
+        // `isDeepFrozen` — EITHER side's deep-freeze bit (lsfLowDeepFreeze
+        // 0x02000000, lsfHighDeepFreeze 0x04000000), so a holder that
+        // deep-froze its own side has nothing to spend.
+        if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
+            return (0, 0);
+        }
         let (neg, bal) = signed_value(&line["Balance"]);
         let holds = if id < &leg.issuer { !neg } else { neg }; // positive toward the party?
         // Balance is from the LOW account's perspective: positive = high owes
