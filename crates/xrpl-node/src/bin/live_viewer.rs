@@ -301,6 +301,9 @@ async fn main() {
     let (outbound_tx, _) = broadcast::channel::<Vec<u8>>(relay::OWN_FRAMES);
     // Independence 4.1 (XRPL_PEER_FETCH=1): each validated ledger fetched from peers too, and compared.
     xrpl_node::peer_fetch::start();
+    if xrpl_node::ledger_source::peers() {
+        eprintln!("[fast-resume] {}", xrpl_node::fast_resume::settings().summary());
+    }
     // Independence 7.1 (XRPL_PEER_PONG=1): regular peers' pings answered.
     if peer_pong_on() {
         eprintln!("[peer] pings ANSWERED (XRPL_PEER_PONG=1): regular peers keep their sessions");
@@ -787,6 +790,18 @@ async fn main() {
                 // peer-driven legacy incremental syncer stays off for good, as in the bulk branch — it
                 // would otherwise write later ledgers into state.rocks while the checks run.
                 incremental_syncer.backfilling.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Fast resume (XRPL_EARLY_MIRROR): from peers the mirror loads at once anyway; start it now, beside
+                // the checks below, instead of at ws-sync's first ledger. state.rocks is not written before then.
+                #[cfg(feature = "ffi")]
+                if xrpl_node::ledger_source::peers() && xrpl_node::fast_resume::early_mirror() {
+                    match xrpl_node::resume::read_bookmark(&db) {
+                        Some(at) if xrpl_node::native_shadow::start_early(&db, at) => {
+                            eprintln!("[fast-resume] the mirror loads now, from the store at #{at}, beside the resume checks");
+                        }
+                        Some(_) => eprintln!("[fast-resume] the mirror did not start early: ws-sync loads it at its first ledger"),
+                        None => eprintln!("[fast-resume] no bookmark in state.rocks: the mirror waits for ws-sync"),
+                    }
+                }
                 let clean = startup_integrity == xrpl_node::startup::StartupIntegrity::CleanResume;
                 let warm_db = db.clone();
                 let warm_hash = state_hash_computer.clone();

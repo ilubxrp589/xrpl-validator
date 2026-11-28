@@ -24,6 +24,8 @@ pub mod own_validated;
 pub mod ledger_source;
 pub mod peer_fetch;
 pub mod peer_ledgers;
+pub mod fast_resume;
+pub mod skip_list;
 pub mod witness;
 pub mod observe;
 pub mod cold_start;

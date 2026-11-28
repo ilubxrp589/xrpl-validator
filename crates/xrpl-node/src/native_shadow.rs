@@ -239,6 +239,31 @@ fn is_singleton_key(key: &Hash256, seq: u32) -> bool {
     *key == xrpl_ledger::shamap::hash::sha512_half(&buf)
 }
 
+/// Fast resume (`XRPL_EARLY_MIRROR`, [`crate::fast_resume`]): the warm start's shadow, whose mirror is already
+/// building from a snapshot of state.rocks while the resume checks run. Nothing writes state.rocks before ws-sync
+/// starts (the engine writes its own local db; the incremental syncer is held off by `backfilling`, set first in
+/// the warm branch), so the snapshot is the store as of its bookmark, the same `as_of` ws-sync's first ledger
+/// would hydrate at. ws-sync takes this shadow ([`take_early`]) instead of making its own; its first ledger finds
+/// the build in flight or landed, and ledgers queue behind it as they always have.
+static EARLY: std::sync::Mutex<Option<NativeShadow>> = std::sync::Mutex::new(None);
+
+/// Start the warm start's mirror now (see [`EARLY`]). False when the shadow is off or the memory budget gate
+/// refused the build: ws-sync then hydrates at its first ledger, as without the switch.
+pub fn start_early(db: &std::sync::Arc<rocksdb::DB>, as_of: u32) -> bool {
+    let Some(mut sh) = NativeShadow::maybe_new() else { return false };
+    sh.hydrate(db, as_of);
+    if !sh.is_active() {
+        return false;
+    }
+    *EARLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(sh);
+    true
+}
+
+/// The shadow [`start_early`] made, once.
+pub fn take_early() -> Option<NativeShadow> {
+    EARLY.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 pub struct NativeShadow {
     state: LedgerState,
     /// The mirror represents post-state of `at_seq`; `on_ledger(at_seq + 1)`
