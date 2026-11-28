@@ -20,6 +20,21 @@
 //! | `XRPL_SHADOW_HYDRATE_THREADS` | 1 | 6 | threads decoding the mirror at the warm start |
 //!
 //! The peer address cache (`--peer-cache FILE` / `XRPL_PEER_CACHE`, [`crate::peer_cache`]) is separate: it needs a path.
+//!
+//! Measured the same way afterwards (build box, 2026-11-28, mainnet #108635232, observe twin, `XRPL_FAST_RESUME=1`
+//! both times):
+//!
+//! | | before | `XRPL_FAST_COLD=1` + peer cache |
+//! |---|---|---|
+//! | state fetch | 933 s, 12 peers, tail ~6 min at ~7k nodes/s | 353 s, 24 peers (26 of 28 dials up), 3,376 of 3,570 replies full |
+//! | store (leaves_to_rocks) | 193 s | 170 s |
+//! | warm start to `[resume] OK` | 70 s | 41 s |
+//! | mirror build | 283 s | 67 s (6 threads) |
+//! | warm start to the tip | 566 s | 178 s |
+//! | **cold start to the tip** | **~28.2 min** | **~11.7 min** |
+//!
+//! Requests per peer did not change (one out, 1.5 s apart), no peer closed a session, and the validator sharing the
+//! IP kept its 125 peers and signed every ledger throughout.
 
 use std::sync::OnceLock;
 
