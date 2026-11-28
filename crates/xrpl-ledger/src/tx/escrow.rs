@@ -267,10 +267,20 @@ impl Transactor for EscrowCreateTransactor {
                 // Frozen sender or destination is tecFROZEN (:233-238):
                 // the issuer's global freeze, or the ISSUER's side of that
                 // party's line. The destination needs no line — only a
-                // present-and-frozen one condemns. (requireAuth :225-230 and
-                // the canAdd precision test :252-254 are not modeled — no
-                // specimen, and neither state occurs on the corpora's
-                // tokens.)
+                // present-and-frozen one condemns. (The canAdd precision test
+                // :252-254 is not modeled.)
+                //
+                // Before the freeze tests, Legacy `requireAuth` on the sender
+                // and then on the destination (:225-231): under the issuer's
+                // RequireAuth an existing line without the issuer-side auth bit
+                // is tecNO_AUTH and a missing one tecNO_LINE.
+                for who in [&tx.account, &dest_id] {
+                    if let Some(t) = ox::require_auth_ter(sandbox, &leg, who, false) {
+                        if t != TxResult::Success {
+                            return t;
+                        }
+                    }
+                }
                 let issuer_side = |who: &[u8; 20]| -> u64 {
                     if &leg.issuer > who { 0x0080_0000 } else { 0x0040_0000 }
                 };
