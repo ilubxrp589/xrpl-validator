@@ -881,6 +881,27 @@ impl Transactor for EscrowFinishTransactor {
                     }
                 }
             }
+            // `escrowFinishPreclaimHelper<Issue>` (EscrowFinish.cpp:141-160):
+            // unless the destination is the issuer, Legacy `requireAuth` on the
+            // destination (an existing but unauthorized line is tecNO_AUTH, a
+            // missing one under RequireAuth tecNO_LINE), then `isDeepFrozen` —
+            // either deep-freeze bit on the destination's line — is tecFROZEN.
+            if let Some((leg, _)) = escrow_iou(&escrow) {
+                const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
+                const LSF_HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
+                let dest_id = escrow.get("Destination").and_then(parse_account_id).unwrap_or(owner_id);
+                if dest_id != leg.issuer {
+                    if let Some(t) = crate::tx::offer::require_auth_ter(sandbox, &leg, &dest_id, false) {
+                        if t != TxResult::Success {
+                            return t;
+                        }
+                    }
+                    let line = crate::tx::offer::json_at(sandbox, &keylet::ripple_state_key(&dest_id, &leg.issuer, &leg.cur));
+                    if line.is_some_and(|l| l["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0) {
+                        return TxResult::Frozen;
+                    }
+                }
+            }
         }
 
         TxResult::Success
