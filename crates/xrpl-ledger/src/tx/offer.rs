@@ -133,8 +133,11 @@ impl Amount {
 // stored byte values are not compared.
 // ===========================================================================
 
-/// Mainnet owner reserve (drops): base 1 XRP + 0.2 XRP per owned object.
+/// Mainnet owner reserve (drops) today: base 1 XRP + 0.2 XRP per owned object.
+/// Tests only — the engine reads the ledger's own schedule (`ledger::fees`).
+#[cfg(test)]
 pub(crate) const XRP_RESERVE_BASE: u128 = 1_000_000;
+#[cfg(test)]
 pub(crate) const XRP_RESERVE_INC: u128 = 200_000;
 
 pub(crate) type Me = (u128, i32);
@@ -945,7 +948,9 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         // Finding 134: `ownerCountHook` — the larger of the current and the
         // count remembered at the flow's first adjustment.
         let oc = owner_count_remembered(id).map_or(oc_now, |r| r.max(oc_now)) as u128;
-        let reserve = XRP_RESERVE_BASE + XRP_RESERVE_INC * oc;
+        // The ledger's reserves (FeeSettings as of the parent, `fees::`), not constants: rippled's
+        // `xrpLiquid` reads `view.fees().accountReserve` (finding H12, pre-freeze hunt).
+        let reserve = crate::ledger::fees::account_reserve(sandbox, oc as u64) as u128;
         // Finding 192: what the account may SPEND is its original balance
         // less its debits in this flow (PaymentSandbox::balanceHook via
         // xrpLiquid) — XRP credited to it earlier in the same flow does not
@@ -1898,7 +1903,7 @@ fn walk_available(
     let oc = (*oc0.entry(*maker).or_insert(cur))
         .max(cur)
         .max(owner_count_remembered(maker).unwrap_or(0));
-    let reserve = XRP_RESERVE_BASE + XRP_RESERVE_INC * oc as u128;
+    let reserve = crate::ledger::fees::account_reserve(sandbox, oc as u64) as u128;
     // Finding 192: the walk's maker funding is `accountFunds` on the
     // PaymentSandbox — the deferred basis (original balance less debits in
     // this flow), never XRP the maker was paid earlier in the same flow.
@@ -10164,7 +10169,7 @@ impl Transactor for OfferCreateTransactor {
             let acct_key = keylet::account_root_key(&tx.account);
             if let Some(a) = json_at(sandbox, &acct_key) {
                 let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp < XRP_RESERVE_BASE + XRP_RESERVE_INC * (oc + 1) {
+                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
                     return if crossed == 0 {
                         TxResult::InsufReserveOffer
                     } else {

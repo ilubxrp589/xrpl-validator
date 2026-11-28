@@ -40,6 +40,14 @@ pub const FIX_CLEANUP_3_3_0: &str =
 pub struct LedgerRules {
     /// `sfAmendments` of the parent's Amendments object, as stored.
     enabled: Vec<String>,
+    /// The parent's owner reserves in drops, `(reserve_base, reserve_increment)`,
+    /// from its FeeSettings object — rippled starts a ledger with
+    /// `fees_(prevLedger.fees_)` (Ledger.cpp:258) and re-reads FeeSettings only
+    /// in `setup()` once the ledger is closed (Ledger.cpp:328, :560-590), so a
+    /// SetFee settled mid-ledger moves no reserve until the next ledger.
+    /// `None`: the parent carries no FeeSettings ([`super::fees`] then reads
+    /// the state as before).
+    pub(crate) reserves: Option<(u64, u64)>,
 }
 
 impl LedgerRules {
@@ -52,12 +60,16 @@ impl LedgerRules {
             .and_then(|v| v.get("Amendments").and_then(|a| a.as_array()).cloned())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        Self { enabled }
+        Self { enabled, reserves: None }
     }
 
     /// The rules of the ledger built on `parent`: its Amendments object as it stands now.
     pub fn of_parent(parent: &LedgerState) -> Self {
-        Self::from_object(parent.read_json(&keylet::amendments_key()).as_deref())
+        let mut rules = Self::from_object(parent.read_json(&keylet::amendments_key()).as_deref());
+        rules.reserves = parent
+            .read_json(&keylet::fee_settings_key())
+            .and_then(|b| super::fees::reserves_of_object(&b));
+        rules
     }
 
     /// Whether the amendment with this 256-bit ID (hex, either case) is enabled.

@@ -402,7 +402,7 @@ impl Transactor for CheckCashTransactor {
         {
             let mut available = ox::available(sandbox, &creator, &leg);
             if leg.xrp && check.get("Sponsor").is_none() {
-                available = (available.0.saturating_add(ox::XRP_RESERVE_INC), available.1);
+                available = (available.0.saturating_add(crate::ledger::fees::reserve_inc(sandbox) as u128), available.1);
             }
             if ox::me_cmp(value, available).is_gt() {
                 return TxResult::PathPartial;

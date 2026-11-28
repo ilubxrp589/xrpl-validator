@@ -1840,49 +1840,15 @@ impl PaymentTransactor {
         }
     }
 
-    /// Read the reserve base from state, or use default.
+    /// The ledger's base reserve — the parent's FeeSettings when the pipeline froze the rules
+    /// (rippled `fees_(prevLedger.fees_)`, Ledger.cpp:258); see `ledger::fees`.
     fn reserve_base(sandbox: &Sandbox) -> u64 {
-        let fee_key = keylet::fee_settings_key();
-        if let Some(data) = sandbox.read(&fee_key) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(r) = v.get("ReserveBase").and_then(|r| r.as_u64()) {
-                    return r;
-                }
-                // Newer format uses ReserveBaseDrops
-                if let Some(r) = v
-                    .get("ReserveBaseDrops")
-                    .and_then(|r| r.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return r;
-                }
-            }
-        }
-        // Default: 10 XRP (changed from 1 XRP in 2024)
-        // Mainnet base reserve since the 2024 vote — the old 10 XRP default
-        // turned real account-creates into phantom tecNO_DST_INSUF_XRP
-        // (#105284279 7423D8FA).
-        1_000_000
+        crate::ledger::fees::reserve_base(sandbox)
     }
 
-    /// Per-owned-object reserve increment from FeeSettings.
+    /// The ledger's per-object reserve increment (as `reserve_base`).
     fn reserve_inc(sandbox: &Sandbox) -> u64 {
-        let fee_key = keylet::fee_settings_key();
-        if let Some(data) = sandbox.read(&fee_key) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(r) = v.get("ReserveIncrement").and_then(|r| r.as_u64()) {
-                    return r;
-                }
-                if let Some(r) = v
-                    .get("ReserveIncrementDrops")
-                    .and_then(|r| r.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return r;
-                }
-            }
-        }
-        200_000
+        crate::ledger::fees::reserve_inc(sandbox)
     }
 }
 
