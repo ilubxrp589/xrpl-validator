@@ -18,6 +18,9 @@ live-tests = []
 # Link against libxrpl via xrpl-ffi for authoritative tx application.
 # Requires ffi/build/libxrpl_shim.a to be built first (see ffi/README).
 ffi = ["dep:xrpl-ffi"]
+# libxrpl's own binary metadata for the Pitwall adapter (`pitwall_eval --engine libxrpl`): needs the shim archive
+# scripts/pitwall_shim_txmeta.sh makes.
+ffi-meta = ["ffi", "xrpl-ffi/tx-meta"]
 
 [dependencies]
 xrpl-core = { workspace = true }
@@ -80,6 +83,14 @@ path = "src/bin/peer_state_sync.rs"
 [[bin]]
 name = "leaves_to_rocks"
 path = "src/bin/leaves_to_rocks.rs"
+
+[[bin]]
+name = "pitwall_eval"
+path = "src/bin/pitwall_eval.rs"
+
+[[bin]]
+name = "pitwall_run"
+path = "src/bin/pitwall_run.rs"
 
 [[bin]]
 name = "parity_probe"

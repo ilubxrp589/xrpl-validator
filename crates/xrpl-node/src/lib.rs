@@ -16,6 +16,7 @@
 
 pub mod native_apply;
 pub mod meta_check;
+pub mod pitwall;
 pub mod native_meta;
 pub mod native_order;
 pub mod independence_days;

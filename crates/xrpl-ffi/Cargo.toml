@@ -8,6 +8,11 @@ license-file = "../../LICENSE"
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# The transaction records (binary TransactionMetaData) the shim's collector receives: needs a shim archive that
+# also holds ffi/xrpl_shim_txmeta.cpp (see that file). The stock archive does not, so this is off by default.
+tx-meta = []
+
 [dependencies]
 
 [dev-dependencies]

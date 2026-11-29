@@ -138,6 +138,23 @@ pub mod ledger_entry_type {
     pub const CHILD: u16 = 0x1CD2;
 }
 
+// The transaction records (`ffi/xrpl_shim_txmeta.cpp`): what `OpenView::apply` handed the collector's
+// `rawTxInsert`, one per transaction the view filed (a Batch's outer and its applied inners).
+#[cfg(feature = "tx-meta")]
+#[link(name = "xrpl_shim", kind = "static")]
+extern "C" {
+    pub fn xrpl_result_tx_count(result: *const XrplApplyResult) -> usize;
+    pub fn xrpl_result_tx_at(
+        result: *const XrplApplyResult,
+        index: usize,
+        out_hash: *mut u8, // [u8; 32]
+        out_tx: *mut *const u8,
+        out_tx_len: *mut usize,
+        out_meta: *mut *const u8,
+        out_meta_len: *mut usize,
+    ) -> bool;
+}
+
 /// Test helper: invokes `CallbackReadView::read(Keylet{keylet_type, key})`
 /// against an in-memory SLE consisting of `sle_bytes`. Returns true if read
 /// returned a non-null SLE. Regression-tests the ltCHILD wildcard fix.
@@ -349,6 +366,35 @@ pub fn apply_with_mutations<P: SleProvider>(
     apply_flags: u32,
     network_id: u32,
 ) -> Option<ApplyOutcome> {
+    apply_impl(tx_bytes, amendments, ledger, provider, apply_flags, network_id, false).map(|(o, _)| o)
+}
+
+/// One transaction record the view filed: (transaction id, serialized transaction, binary TransactionMetaData).
+pub type TxRecord = ([u8; 32], Vec<u8>, Vec<u8>);
+
+/// [`apply_with_mutations`], plus the transaction records libxrpl built (its own metadata, byte for byte; the
+/// TransactionIndex is the view's count, 0 for the first). Needs the `tx-meta` shim archive.
+#[cfg(feature = "tx-meta")]
+pub fn apply_with_tx_records<P: SleProvider>(
+    tx_bytes: &[u8],
+    amendments: &[[u8; 32]],
+    ledger: &LedgerInfo,
+    provider: &P,
+    apply_flags: u32,
+    network_id: u32,
+) -> Option<(ApplyOutcome, Vec<TxRecord>)> {
+    apply_impl(tx_bytes, amendments, ledger, provider, apply_flags, network_id, true)
+}
+
+fn apply_impl<P: SleProvider>(
+    tx_bytes: &[u8],
+    amendments: &[[u8; 32]],
+    ledger: &LedgerInfo,
+    provider: &P,
+    apply_flags: u32,
+    network_id: u32,
+    want_txs: bool,
+) -> Option<(ApplyOutcome, Vec<TxRecord>)> {
     unsafe extern "C" fn trampoline<P: SleProvider>(
         user_data: *mut c_void,
         key_ptr: *const u8,
@@ -471,16 +517,43 @@ pub fn apply_with_mutations<P: SleProvider>(
         }
     }
 
+    let txs = if want_txs { tx_records(result_ptr) } else { Vec::new() };
+
     unsafe { xrpl_result_destroy(result_ptr) };
 
-    Some(ApplyOutcome {
-        ter,
-        ter_name,
-        applied,
-        drops_destroyed,
-        mutations,
-        last_fatal,
-    })
+    Some((
+        ApplyOutcome {
+            ter,
+            ter_name,
+            applied,
+            drops_destroyed,
+            mutations,
+            last_fatal,
+        },
+        txs,
+    ))
+}
+
+#[cfg(feature = "tx-meta")]
+fn tx_records(result_ptr: *const XrplApplyResult) -> Vec<TxRecord> {
+    let n = unsafe { xrpl_result_tx_count(result_ptr) };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut hash = [0u8; 32];
+        let (mut tp, mut tl, mut mp, mut ml): (*const u8, usize, *const u8, usize) = (std::ptr::null(), 0, std::ptr::null(), 0);
+        let ok = unsafe { xrpl_result_tx_at(result_ptr, i, hash.as_mut_ptr(), &mut tp, &mut tl, &mut mp, &mut ml) };
+        if !ok {
+            continue;
+        }
+        let copy = |p: *const u8, l: usize| if p.is_null() || l == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(p, l) }.to_vec() };
+        out.push((hash, copy(tp, tl), copy(mp, ml)));
+    }
+    out
+}
+
+#[cfg(not(feature = "tx-meta"))]
+fn tx_records(_result_ptr: *const XrplApplyResult) -> Vec<TxRecord> {
+    Vec::new()
 }
 
 /// Simple in-memory SleProvider backed by a HashMap, mostly for tests.
