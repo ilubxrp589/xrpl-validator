@@ -120,6 +120,17 @@ pub enum Verdict {
     Late,
 }
 
+/// Whose a validation's signing key is, by the verified list (a signing key or a master key on it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signer {
+    Trusted(Vec<u8>),
+    /// Not on the list: a validator outside the 35, or a trusted one that changed its signing key since the list
+    /// loaded.
+    NotListed,
+    /// The list hasn't loaded (or the tally is off), so the key can't be judged.
+    ListNotLoaded,
+}
+
 impl Tally {
     /// The verified validator list: each master key and its current signing key (hex).
     pub fn set_unl(&mut self, entries: &[(String, Option<String>)]) {
@@ -133,6 +144,14 @@ impl Tally {
             }
             self.masters.push(m);
         }
+    }
+
+    /// Whose a signing key is: a trusted validator's (its master key), or no one's we trust.
+    pub fn signer(&self, signing_key: &[u8]) -> Signer {
+        if self.masters.is_empty() {
+            return Signer::ListNotLoaded;
+        }
+        self.signer.get(signing_key).map_or(Signer::NotListed, |m| Signer::Trusted(m.clone()))
     }
 
     pub fn set_negative_unl(&mut self, masters: Vec<Vec<u8>>) {
@@ -523,6 +542,14 @@ pub fn set_unl(entries: &[crate::unl_fetch::UnlEntry]) {
     eprintln!("[own-validated] ON — {} trusted validators, quorum {}", t.unl_size(), t.quorum());
 }
 
+/// Whose `signing_key` is, by the verified list ([`Signer::ListNotLoaded`] while the tally is off).
+pub fn signer(signing_key: &[u8]) -> Signer {
+    if !enabled() {
+        return Signer::ListNotLoaded;
+    }
+    tally().lock().unwrap_or_else(|p| p.into_inner()).signer(signing_key)
+}
+
 /// The negative UNL of the newest ledger written, from its NegativeUNL object's bytes (None: there is none).
 pub fn set_negative_unl(sle: Option<&[u8]>) {
     if !enabled() {
@@ -780,6 +807,16 @@ mod tests {
 
     fn sk(i: u8) -> Vec<u8> {
         vec![100 + i; 33]
+    }
+
+    #[test]
+    fn signer_names_the_trusted_validator_behind_a_key() {
+        let mut t = Tally::default();
+        assert_eq!(t.signer(&sk(1)), Signer::ListNotLoaded);
+        t.set_unl(&unl(3));
+        assert_eq!(t.signer(&sk(2)), Signer::Trusted(vec![2; 33]));
+        assert_eq!(t.signer(&[2; 33]), Signer::Trusted(vec![2; 33]), "a master key is on the list too");
+        assert_eq!(t.signer(&sk(9)), Signer::NotListed);
     }
 
     #[test]

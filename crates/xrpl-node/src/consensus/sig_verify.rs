@@ -71,6 +71,9 @@ pub static VALIDATION_SIG: SigCounters = SigCounters::new();
 /// Proposals dropped because their signature failed while `XRPL_SIG_ENFORCE=1` (Step 1.2). Observe mode drops
 /// none, so this reads 0 until the switch is on; then it must track `fail`.
 pub static PROPOSALS_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Validations that failed their check although their signing key is on the trusted list. The others come from
+/// validators we don't count anyway; one here is worth a look.
+pub static VALIDATION_FAIL_TRUSTED: AtomicU64 = AtomicU64::new(0);
 
 /// `XRPL_SIG_ENFORCE=1` → callers drop messages that fail verification. Default observe-only.
 pub fn enforce() -> bool {
@@ -292,11 +295,51 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
     SigOutcome::Invalid
 }
 
+/// A failed validation, for the log: the signing key and ledger it names (when the blob gets that far) and why it
+/// failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationFailure {
+    pub signing_key: Option<Vec<u8>>,
+    pub ledger_seq: Option<u32>,
+    pub reason: &'static str,
+}
+
+/// Describe a validation blob that [`verify_validation_blob`] judged invalid. The fields are read as far as the
+/// blob parses, so a blob cut short still names its key and ledger when they come before the break.
+pub fn describe_validation_failure(blob: &[u8]) -> ValidationFailure {
+    let (mut signing_key, mut ledger_seq) = (None, None);
+    let mut i = 0;
+    while i < blob.len() {
+        let Some((t, f, hdr)) = read_field_header(blob, i) else { break };
+        let Some((vlen, pfx)) = field_value_len(blob, i + hdr, t) else { break };
+        let Some(value) = blob.get(i + hdr + pfx..i + hdr + pfx + vlen) else { break };
+        match (t, f) {
+            (2, 6) => ledger_seq = value.try_into().ok().map(u32::from_be_bytes),
+            (7, 3) => signing_key = Some(value.to_vec()),
+            _ => {}
+        }
+        i += hdr + pfx + vlen;
+    }
+    let reason = match split_validation_blob(blob) {
+        None => "the blob does not parse",
+        Some(s) => {
+            let k = &s.signing_pub_key;
+            if k.len() == 33 && matches!(k[0], 0xED | 0x02 | 0x03) {
+                "the signature does not match"
+            } else {
+                "the signing key is not a key type we know"
+            }
+        }
+    };
+    ValidationFailure { signing_key, ledger_seq, reason }
+}
+
 /// Extra /metrics lines (appended after `render_prometheus` output).
 pub fn metrics_text() -> String {
     let (p_ok, p_fail, p_unsup) = PROPOSAL_SIG.snapshot();
     let (v_ok, v_fail, v_unsup) = VALIDATION_SIG.snapshot();
     let (enforcing, dropped) = (u8::from(enforce()), PROPOSALS_DROPPED.load(Ordering::Relaxed));
+    let v_fail_trusted = VALIDATION_FAIL_TRUSTED.load(Ordering::Relaxed);
     format!(
         "# HELP xrpl_proposal_sig_ok_total Peer proposals whose signature verified.\n\
          # TYPE xrpl_proposal_sig_ok_total counter\n\
@@ -313,6 +356,9 @@ pub fn metrics_text() -> String {
          # HELP xrpl_validation_sig_fail_total Peer validations failing signature verification.\n\
          # TYPE xrpl_validation_sig_fail_total counter\n\
          xrpl_validation_sig_fail_total {v_fail}\n\
+         # HELP xrpl_validation_sig_fail_trusted_total Failed validations whose signing key is on the trusted list.\n\
+         # TYPE xrpl_validation_sig_fail_trusted_total counter\n\
+         xrpl_validation_sig_fail_trusted_total {v_fail_trusted}\n\
          # HELP xrpl_validation_sig_unsupported_total Validations with unsupported key types.\n\
          # TYPE xrpl_validation_sig_unsupported_total counter\n\
          xrpl_validation_sig_unsupported_total {v_unsup}\n\
@@ -503,6 +549,37 @@ mod tests {
             }),
             SigOutcome::Invalid
         );
+    }
+
+    #[test]
+    fn a_failed_validation_names_its_key_ledger_and_reason() {
+        let (private_key, public_key) = secp256k1::derive_keypair(&[7_u8; 16]).expect("test keypair");
+        let blob = build_validation_blob(&public_key, |msg| {
+            secp256k1::sign(&private_key, &sha512_half(msg)).expect("sign")
+        });
+        let mut bad = blob.clone();
+        bad[7] ^= 0x01; // inside the LedgerSequence value
+        let f = describe_validation_failure(&bad);
+        assert_eq!(f.signing_key.as_deref(), Some(&public_key[..]));
+        assert_eq!(f.ledger_seq, Some(105_368_524 ^ 0x0001_0000));
+        assert_eq!(f.reason, "the signature does not match");
+
+        // Cut inside the signature: the key and ledger came first, so they are still named.
+        let cut = &blob[..blob.len() - 5];
+        let f = describe_validation_failure(cut);
+        assert_eq!(f.signing_key.as_deref(), Some(&public_key[..]));
+        assert_eq!(f.ledger_seq, Some(105_368_524));
+        assert_eq!(f.reason, "the blob does not parse");
+
+        let mut odd = vec![0x73, 33];
+        odd.extend_from_slice(&[0x04; 33]);
+        odd.extend_from_slice(&[0x76, 2, 0, 0]);
+        let f = describe_validation_failure(&odd);
+        assert_eq!(f.reason, "the signing key is not a key type we know");
+        assert_eq!(f.ledger_seq, None);
+
+        assert_eq!(describe_validation_failure(&[]).signing_key, None);
+        assert!(metrics_text().contains("xrpl_validation_sig_fail_trusted_total "));
     }
 
     #[test]
