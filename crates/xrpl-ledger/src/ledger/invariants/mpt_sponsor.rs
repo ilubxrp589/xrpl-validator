@@ -822,7 +822,9 @@ impl<'v, 'w> PostView<'v, 'w> {
     }
 }
 
-/// The subject's credential key for each of a PermissionedDomain's AcceptedCredentials (as `tx::misc` reads them).
+/// The subject's credential key for each of a PermissionedDomain's AcceptedCredentials. A copy of the private
+/// `domain_credential_keys` in `tx/misc.rs:1758` (this group may not edit that file to make it `pub(crate)`); it must
+/// list the same keys `tx::misc::valid_domain` reads, or the walk would leave a credential at its base version.
 fn domain_credential_keys(pd: &Value, subject: &AccountId) -> Vec<Hash256> {
     let Some(creds) = pd.get("AcceptedCredentials").and_then(|v| v.as_array()) else { return Vec::new() };
     creds
@@ -1937,6 +1939,128 @@ mod tests {
         fails_with(vt(&sav, &t, &x(LSF_HIGH_FREEZE), &pay(), "tesSUCCESS"), "is frozen");
         // Without SingleAssetVault a share's underlying is not consulted.
         assert_eq!(vt(MAINNET, &t, &x(LSF_HIGH_FREEZE), &pay(), "tesSUCCESS"), Ok(()));
+    }
+
+    /// Run check `I` the way a Batch inner is checked: `earlier` is what the outer and the inners before it already
+    /// changed (in the View's overlay, but NOT among this transaction's visited changes), `touches` this one's own.
+    fn run_after<I: Invariant>(
+        state: &LedgerState,
+        earlier: &[(Hash256, Option<Value>)],
+        touches: &[Touch],
+        t: &TxFields,
+        result: &str,
+    ) -> Result<(), String> {
+        let mut overlay: HashMap<Hash256, Option<Value>> = earlier.iter().cloned().collect();
+        for (k, _, after, del) in touches {
+            overlay.insert(*k, if *del { None } else { after.clone() });
+        }
+        let view = View::new(state, &overlay);
+        let cx = Ctx { tx: t, result, fee_drops: 0, ledger_seq: 101, parent_close_time: Some(super::super::testkit::NOW), view: &view };
+        let mut check = I::default();
+        for (k, before, after, del) in touches {
+            check.visit(&Change { key: k, is_delete: *del, before: before.as_ref(), after: after.as_ref() });
+        }
+        check.finalize(&cx)
+    }
+
+    /// Exercises `PostView::walk_mpt`: the object the freeze helper decides on (the vault pseudo-account's trust
+    /// line) was changed by an EARLIER Batch inner, so it is in the overlay but not in this inner's changes. The
+    /// helper must see the overlay's version, not the base's.
+    #[test]
+    fn transfer_sees_what_an_earlier_batch_inner_changed() {
+        let share = mptid(1, PSEUDO);
+        let vk = Hash256([0x44; 32]);
+        let usd = crate::tx::offer::amount_currency20(&json!({"currency": "USD"})).unwrap();
+        let line_key = keylet::ripple_state_key(&PSEUDO, &GW, &usd);
+        const LSF_HIGH_FREEZE: u32 = 0x0080_0000; // GW is the high side.
+        let line = |flags: u32| {
+            json!({"LedgerEntryType": "RippleState", "Flags": flags,
+                   "Balance": {"currency": "USD", "issuer": hx(&[0; 20]), "value": "200"},
+                   "LowLimit": {"currency": "USD", "issuer": hx(&PSEUDO), "value": "0"},
+                   "HighLimit": {"currency": "USD", "issuer": hx(&GW), "value": "0"}})
+        };
+        let t = [
+            modify(tk(&share, &A1), token(&share, &A1, 100, 0, json!({})), token(&share, &A1, 90, 0, json!({}))),
+            modify(tk(&share, &A2), token(&share, &A2, 100, 0, json!({})), token(&share, &A2, 110, 0, json!({}))),
+        ];
+        let base = |line_flags: u32| {
+            ledger(
+                &with(MAINNET, &["SingleAssetVault"]),
+                &t,
+                &[
+                    (ik(&share), issuance(&share, LSF_MPT_CAN_TRANSFER, 200, json!({}))),
+                    (rk(&PSEUDO), root(&PSEUDO, json!({"VaultID": hx(&vk.0), "Sequence": 0}))),
+                    (vk, json!({"LedgerEntryType": "Vault", "Account": hx(&PSEUDO),
+                                "Asset": {"currency": "USD", "issuer": hx(&GW)}, "ShareMPTID": hx(&share)})),
+                    (rk(&GW), root(&GW, json!({}))),
+                    (rk(&A1), root(&A1, json!({}))),
+                    (rk(&A2), root(&A2, json!({}))),
+                    (line_key, line(line_flags)),
+                ],
+            )
+        };
+        // An earlier inner froze the vault's line: this inner's share transfer is refused.
+        let froze = [(line_key, Some(line(LSF_HIGH_FREEZE)))];
+        fails_with(run_after::<ValidMPTTransfer>(&base(0), &froze, &t, &pay(), "tesSUCCESS"), "is frozen");
+        // An earlier inner unfroze it: the transfer is fine, though the base still shows the freeze.
+        let thawed = [(line_key, Some(line(0)))];
+        assert_eq!(run_after::<ValidMPTTransfer>(&base(LSF_HIGH_FREEZE), &thawed, &t, &pay(), "tesSUCCESS"), Ok(()));
+        // Control: with nothing earlier, the base decides.
+        fails_with(run_after::<ValidMPTTransfer>(&base(LSF_HIGH_FREEZE), &[], &t, &pay(), "tesSUCCESS"), "is frozen");
+    }
+
+    /// The DomainID path of `requireAuth`: an MPToken holder lacking lsfMPTAuthorized is still authorized by an
+    /// accepted credential the issuance's PermissionedDomain lists.
+    #[test]
+    fn transfer_authorizes_by_domain_credential() {
+        let domain = Hash256([0x5D; 32]);
+        let cred_issuer: AccountId = [0x70; 20];
+        let ctype = "4B5943"; // "KYC"
+        let ckey = crate::tx::credential::credential_key(&A2, &cred_issuer, &hex::decode(ctype).unwrap());
+        let cred = |accepted: bool| {
+            json!({"LedgerEntryType": "Credential", "Subject": hx(&A2), "Issuer": hx(&cred_issuer),
+                   "CredentialType": ctype, "Flags": if accepted { 0x0001_0000 } else { 0 }})
+        };
+        let (id, t, mut x) = holder_transfer(LSF_MPT_CAN_TRANSFER | LSF_MPT_REQUIRE_AUTH, 0);
+        x[0] = (ik(&id), issuance(&id, LSF_MPT_CAN_TRANSFER | LSF_MPT_REQUIRE_AUTH, 100, json!({"DomainID": hx(&domain.0)})));
+        x.push((domain, json!({"LedgerEntryType": "PermissionedDomain", "Owner": hx(&cred_issuer), "Sequence": 1,
+                               "AcceptedCredentials": [{"Credential": {"Issuer": hx(&cred_issuer), "CredentialType": ctype}}]})));
+        let without = x.clone();
+        x.push((ckey, cred(true)));
+        // A2 (no lsfMPTAuthorized) holds the accepted credential: authorized.
+        assert_eq!(vt(MAINNET, &t, &x, &pay(), "tesSUCCESS"), Ok(()));
+        // No credential: the domain refuses and the token is not authorized.
+        fails_with(vt(MAINNET, &t, &without, &pay(), "tesSUCCESS"), "not authorized");
+        // Through the walk: the base credential is unaccepted; an earlier Batch inner (CredentialAccept) accepted it.
+        let mut pending = without.clone();
+        pending.push((ckey, cred(false)));
+        let state = ledger(MAINNET, &t, &pending);
+        fails_with(run_after::<ValidMPTTransfer>(&state, &[], &t, &pay(), "tesSUCCESS"), "not authorized");
+        assert_eq!(run_after::<ValidMPTTransfer>(&state, &[(ckey, Some(cred(true)))], &t, &pay(), "tesSUCCESS"), Ok(()));
+    }
+
+    /// `pseudoAccountsBefore_`: a pseudo-account this same transaction erases is still judged a pseudo-account
+    /// (exempt from authorization) by what it was before; the post-transaction view no longer has its root.
+    #[test]
+    fn transfer_judges_an_erased_pseudo_account_by_its_root_before() {
+        let id = mptid(5, GW);
+        let iflags = LSF_MPT_CAN_TRANSFER | LSF_MPT_REQUIRE_AUTH;
+        let x = [(ik(&id), issuance(&id, iflags, 100, json!({})))];
+        // The AMM pseudo-account (never authorized) pays out its last 10 to A2.
+        let moves = [
+            modify(tk(&id, &PSEUDO), token(&id, &PSEUDO, 10, 0, json!({})), token(&id, &PSEUDO, 0, 0, json!({}))),
+            modify(tk(&id, &A2), token(&id, &A2, 0, LSF_MPT_AUTHORIZED, json!({})), token(&id, &A2, 10, LSF_MPT_AUTHORIZED, json!({}))),
+        ];
+        let amm_root = root(&PSEUDO, json!({"AMMID": "CD".repeat(32), "Sequence": 0}));
+        let mut erased = moves.to_vec();
+        erased.push(delete(rk(&PSEUDO), amm_root.clone()));
+        assert_eq!(vt(MAINNET, &erased, &x, &pay(), "tesSUCCESS"), Ok(()));
+        // Control: no root before and none after: not a pseudo-account, so unauthorized.
+        fails_with(vt(MAINNET, &moves, &x, &pay(), "tesSUCCESS"), "not authorized");
+        // A root that BECAME a pseudo-account in this transaction is judged by its before: not exempt.
+        let mut became = moves.to_vec();
+        became.push(modify(rk(&PSEUDO), root(&PSEUDO, json!({})), amm_root));
+        fails_with(vt(MAINNET, &became, &x, &pay(), "tesSUCCESS"), "not authorized");
     }
 
     // -----------------------------------------------------------------------------------------------------------
