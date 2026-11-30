@@ -16,7 +16,7 @@
 //! amount outside its asset's range) is an `Err` too: rippled's runner treats an exception in an invariant as a
 //! failed invariant.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 use xrpl_core::types::Hash256;
@@ -51,7 +51,7 @@ const IOU_ZERO_EXPONENT: i32 = -100;
 const LSF_LOAN_DEFAULT: u32 = 0x0001_0000;
 const LSF_LOAN_IMPAIRED: u32 = 0x0002_0000;
 const LSF_LOAN_OVERPAYMENT: u32 = 0x0004_0000;
-/// `spfSponsorFee` (TxFlags.h:459).
+/// `spfSponsorFee` (TxFlags.h:458).
 const SPF_SPONSOR_FEE: u32 = 1;
 
 fn arith<E: std::fmt::Debug>(e: E) -> String {
@@ -987,10 +987,9 @@ pub struct ValidLoanBroker {
     brokers: BTreeMap<[u8; 32], (Option<Value>, Option<Value>)>,
     deleted: Option<Value>,
     multiple_deletions: bool,
-    /// The two issuers (accounts) of every touched trust line.
-    line_accounts: Vec<[u8; 20]>,
-    /// The holder of every touched MPToken.
-    mpt_accounts: Vec<[u8; 20]>,
+    /// The two accounts of every touched trust line and the holder of every touched MPToken, each once: a gateway
+    /// on thirty touched lines has its AccountRoot read once.
+    holders: HashSet<[u8; 20]>,
 }
 
 /// `accountHolds(view, account, asset, IgnoreFreeze, IgnoreAuth)` (TokenHelpers.cpp) on the view AFTER the
@@ -1142,13 +1141,13 @@ impl Invariant for ValidLoanBroker {
             Some("RippleState") => {
                 for field in ["LowLimit", "HighLimit"] {
                     if let Some(issuer) = after.get(field).and_then(|l| account(l, "issuer")) {
-                        self.line_accounts.push(issuer);
+                        self.holders.insert(issuer);
                     }
                 }
             }
             Some("MPToken") => {
                 if let Some(holder) = account(after, "Account") {
-                    self.mpt_accounts.push(holder);
+                    self.holders.insert(holder);
                 }
             }
             _ => {}
@@ -1157,12 +1156,9 @@ impl Invariant for ValidLoanBroker {
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
         let view = cx.view;
-        // :206-233 (the trust-line / MPToken sweep for broker pseudo-accounts) moved ahead of the deletion checks:
+        // :183-211 (the trust-line / MPToken sweep for broker pseudo-accounts) moved ahead of the deletion checks:
         // it cannot fail, so the verdict is the same, and a transaction that reaches no broker returns here.
-        for id in std::mem::take(&mut self.line_accounts) {
-            self.note_pseudo(view, &id);
-        }
-        for id in std::mem::take(&mut self.mpt_accounts) {
+        for id in std::mem::take(&mut self.holders) {
             self.note_pseudo(view, &id);
         }
         if self.brokers.is_empty() && self.deleted.is_none() {
@@ -1237,7 +1233,7 @@ impl ValidLoan {
         let broker_id = hash(after, "LoanBrokerID");
         let name = broker_id.map(|b| format!("Loan of broker {}", hex_key(&b))).unwrap_or_else(|| "Loan".to_string());
 
-        // :63-91: the closed-ended maturity bound, on creation only.
+        // :70-95: the closed-ended maturity bound, on creation only.
         if before.is_none() && cx.is_tes() {
             if let Some(broker) = broker_id.and_then(|b| read_typed(view, &b, "LoanBroker")) {
                 if let Some(vault) = hash(&broker, "VaultID").and_then(|k| read_typed(view, &k, "Vault")) {
@@ -2234,5 +2230,265 @@ mod tests {
         let v = closed(vault(xrp(), "1000", "1000"), NOW - 100, NOW + 1000);
         vl_with(ALL, v.clone(), &[create(LKEY, loan(2, "1000", "1050"))], "LoanSet", "tesSUCCESS").unwrap();
         fails_with(vl_with(ALL, v, &[create(LKEY, loan(3, "1000", "1050"))], "LoanSet", "tesSUCCESS"), "must precede RedemptionDate");
+    }
+
+    // ---------------------------------------------------------------- ValidVault: IOU rounding, MPT assets, sponsors
+
+    /// ALICE withdraws from a USD vault to BOB, whose line (1e9 USD, exponent -6) is coarser than the vault's: what
+    /// the vault paid is below BOB's precision, so his line is touched with a zero delta.
+    fn withdraw_below_precision(vault_before: &str, vault_after: &str) -> Vec<Touch> {
+        vec![
+            modify(VKEY, vault(usd_asset(), vault_before, vault_before), vault(usd_asset(), vault_after, vault_after)),
+            modify(share_key(), issuance(1000), issuance(999)),
+            modify(line_key(&PSEUDO), line(&PSEUDO, vault_before), line(&PSEUDO, vault_after)),
+            modify(line_key(&BOB), line(&BOB, "1000000000"), line(&BOB, "1000000000")),
+            modify(token_key(&ALICE), token(&ALICE, 10), token(&ALICE, 9)),
+            modify(root_key(&ALICE), root(&ALICE, 5000), root(&ALICE, 4990)),
+        ]
+    }
+
+    #[test]
+    fn an_iou_withdrawal_lost_below_the_destinations_precision_is_tolerated_after_fix_cleanup_3_2_0() {
+        let t = txn("VaultWithdraw", &ALICE, json!({"VaultID": hk(&VKEY), "Amount": usd_amount("0.0000000001"), "Destination": h(&BOB)}));
+        // destroyedIsSubUlp: 1e-10 rounds to nothing at BOB's scale (1e-6).
+        vv(ALL, &[], &withdraw_below_precision("1", "0.9999999999"), t.clone()).unwrap();
+        vv(&without(&["fixCleanup3_4_0"]), &[], &withdraw_below_precision("1", "0.9999999999"), t.clone()).unwrap();
+        // Before fixCleanup3_2_0 a destination delta of zero is refused.
+        fails_with(
+            vv(&without(&["fixCleanup3_2_0"]), &[], &withdraw_below_precision("1", "0.9999999999"), t.clone()),
+            "withdrawal must increase destination balance",
+        );
+        // A whole unit that reaches nobody is not sub-ULP at BOB's scale.
+        fails_with(vv(ALL, &[], &withdraw_below_precision("2", "1"), t), "withdrawal must change vault and destination balance by equal amount");
+    }
+
+    /// An MPT issued by ISSUER (sequence 9), the asset of an MPT vault.
+    fn asset_mpt() -> [u8; 24] {
+        let mut id = [0u8; 24];
+        id[..4].copy_from_slice(&9u32.to_be_bytes());
+        id[4..].copy_from_slice(&ISSUER);
+        id
+    }
+
+    fn asset_mpt_json() -> Value {
+        json!({"mpt_issuance_id": hex::encode_upper(asset_mpt())})
+    }
+
+    fn holding_key(holder: &[u8; 20]) -> Hash256 {
+        keylet::mptoken_key(&keylet::mpt_issuance_key(&asset_mpt()), holder)
+    }
+
+    fn holding(holder: &[u8; 20], amount: u64) -> Value {
+        json!({
+            "LedgerEntryType": "MPToken", "Account": h(holder), "MPTokenIssuanceID": hex::encode_upper(asset_mpt()),
+            "MPTAmount": amount.to_string(), "Flags": 0, "OwnerNode": "0",
+        })
+    }
+
+    #[test]
+    fn a_deposit_into_an_mpt_vault_moves_mptokens() {
+        let touches = |alice_after: u64| {
+            vec![
+                modify(VKEY, vault(asset_mpt_json(), "1000", "1000"), vault(asset_mpt_json(), "1100", "1100")),
+                modify(share_key(), issuance(1000), issuance(1100)),
+                modify(holding_key(&ALICE), holding(&ALICE, 500), holding(&ALICE, alice_after)),
+                modify(holding_key(&PSEUDO), holding(&PSEUDO, 1000), holding(&PSEUDO, 1100)),
+                create(token_key(&ALICE), token(&ALICE, 100)),
+                modify(root_key(&ALICE), root(&ALICE, 5000), root(&ALICE, 4990)),
+            ]
+        };
+        let amount = json!({"mpt_issuance_id": hex::encode_upper(asset_mpt()), "value": "100"});
+        let t = txn("VaultDeposit", &ALICE, json!({"VaultID": hk(&VKEY), "Amount": amount}));
+        vv(ALL, &[], &touches(400), t.clone()).unwrap();
+        fails_with(vv(ALL, &[], &touches(450), t.clone()), "deposit must change vault and depositor balance by equal amount");
+        // An MPT is integral: no one-unit tolerance.
+        fails_with(vv(ALL, &[], &touches(399), t), "deposit must change vault and depositor balance by equal amount");
+    }
+
+    /// ALICE withdraws 100 drops to BOB, who sponsors her fee (SponsorFlags = spfSponsorFee); ALICE's root is
+    /// touched with no balance change.
+    fn sponsored_withdraw(bob_after: u64) -> Vec<Touch> {
+        let mut touches = xrp_withdraw(4890);
+        touches.push(modify(root_key(&BOB), root(&BOB, 1000), root(&BOB, bob_after)));
+        touches
+    }
+
+    #[test]
+    fn the_fee_is_added_back_only_to_the_account_root_that_paid_it() {
+        let t = txn(
+            "VaultWithdraw",
+            &ALICE,
+            json!({"VaultID": hk(&VKEY), "Amount": "100", "Destination": h(&BOB), "Sponsor": h(&BOB), "SponsorFlags": 1}),
+        );
+        // Co-signed: BOB's own balance paid the fee, so +90 is +100 net.
+        vv(ALL, &[], &sponsored_withdraw(1090), t.clone()).unwrap();
+        fails_with(vv(ALL, &[], &sponsored_withdraw(1100), t.clone()), "withdrawal must change vault and destination balance by equal amount");
+        // Pre-funded: the fee came out of the Sponsorship object, so BOB's balance shows the whole payout.
+        let prefunded = [(sponsorship_key(&BOB, &ALICE), json!({"LedgerEntryType": "Sponsorship", "Flags": 0}))];
+        vv(ALL, &prefunded, &sponsored_withdraw(1100), t.clone()).unwrap();
+        fails_with(vv(ALL, &prefunded, &sponsored_withdraw(1090), t.clone()), "withdrawal must change vault and destination balance by equal amount");
+        // Before fixCleanup3_4_0 only tx[sfAccount] could get the fee back, and her untouched-balance zero counts as a
+        // second recipient: rippled's legacy verdict.
+        fails_with(vv(&without(&["fixCleanup3_4_0"]), &[], &sponsored_withdraw(1090), t), "withdrawal must change one destination balance");
+    }
+
+    #[test]
+    fn the_sponsorship_key_is_namespace_gt_then_both_accounts() {
+        let mut buf = vec![0x00, b'>'];
+        buf.extend_from_slice(&BOB);
+        buf.extend_from_slice(&ALICE);
+        assert!(sponsorship_key(&BOB, &ALICE) == crate::shamap::hash::sha512_half(&buf));
+        assert!(sponsorship_key(&BOB, &ALICE) != sponsorship_key(&ALICE, &BOB));
+    }
+
+    // ---------------------------------------------------------------- ValidLoanBroker: an MPT asset
+
+    #[test]
+    fn an_mpt_brokers_cover_is_its_mptoken() {
+        let key = holding_key(&BROKER_PSEUDO);
+        let extra = |cover: &str| {
+            vec![
+                (VKEY, vault(asset_mpt_json(), "1000", "1000")),
+                (root_key(&BROKER_PSEUDO), broker_root(0)),
+                (BKEY, broker(cover, 1)),
+            ]
+        };
+        let deposit = |held: u64| vec![modify(BKEY, broker("50", 1), broker("100", 1)), modify(key, holding(&BROKER_PSEUDO, 50), holding(&BROKER_PSEUDO, held))];
+        lb(ALL, &extra("50"), &deposit(100), "LoanBrokerCoverDeposit").unwrap();
+        fails_with(lb(ALL, &extra("50"), &deposit(101), "LoanBrokerCoverDeposit"), "cover available is less than");
+        fails_with(lb(ALL, &extra("50"), &deposit(99), "LoanBrokerCoverDeposit"), "cover available is greater than");
+        // Reached only through the pseudo-account's MPToken.
+        let token_only = [modify(key, holding(&BROKER_PSEUDO, 90), holding(&BROKER_PSEUDO, 100))];
+        lb(ALL, &extra("100"), &token_only, "Payment").unwrap();
+        fails_with(lb(ALL, &extra("90"), &token_only, "Payment"), "cover available is less than");
+    }
+
+    /// A gateway on many touched lines is one candidate.
+    #[test]
+    fn touched_line_holders_are_collected_once() {
+        let mut check = ValidLoanBroker::default();
+        let lines: Vec<(Hash256, Value)> = [ALICE, BOB, OWNER].iter().map(|a| (line_key(a), line(a, "1"))).collect();
+        for (k, v) in &lines {
+            check.visit(&Change { key: k, is_delete: false, before: Some(v), after: Some(v) });
+        }
+        assert_eq!(check.holders.len(), 4, "ALICE, BOB, OWNER and ISSUER once");
+    }
+
+    // ---------------------------------------------------------------- end to end through the engine
+
+    /// What a vault needs, as tx::vault's own tests run it.
+    const E2E_RULES: &[&str] = &[
+        "SingleAssetVault", "LendingProtocol", "MPTokensV1", "PermissionedDomains", "Credentials",
+        "fixCleanup3_1_3", "fixCleanup3_2_0", "fixCleanup3_3_0", "fixCleanup3_4_0",
+    ];
+
+    fn e2e_state() -> crate::ledger::state::LedgerState {
+        let mut st = state_with(E2E_RULES);
+        for a in [OWNER, BOB] {
+            let r = json!({"LedgerEntryType": "AccountRoot", "Account": h(&a), "Balance": "50000000", "Sequence": 5, "OwnerCount": 0, "Flags": 0});
+            put(&mut st, root_key(&a), &r);
+        }
+        st
+    }
+
+    fn e2e_tx(kind: &str, account: &[u8; 20], fields: Value) -> crate::ledger::transactor::TxFields {
+        let mut t = json!({"TransactionType": kind, "Account": h(account), "Fee": "10", "Sequence": 5, "hash": "AB".repeat(32)});
+        for (k, v) in fields.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        tx(t)
+    }
+
+    fn read_obj(st: &crate::ledger::state::LedgerState, key: &Hash256) -> Value {
+        serde_json::from_slice(&st.read_json(key).expect("object")).expect("json")
+    }
+
+    fn edit(st: &mut crate::ledger::state::LedgerState, key: Hash256, change: impl FnOnce(&mut Value)) {
+        let mut v = read_obj(st, &key);
+        change(&mut v);
+        put(st, key, &v);
+    }
+
+    /// Apply through the engine and keep the result (the account's Sequence put back to 5, as tx::vault's tests do).
+    fn commit(st: &mut crate::ledger::state::LedgerState, t: &crate::ledger::transactor::TxFields) {
+        let mods = {
+            let mut sb = Sandbox::new(st);
+            let (r, _) = crate::tx::dispatch::apply_on_sandbox(t, &mut sb);
+            assert_eq!(r.code_str(), "tesSUCCESS", "{} must apply", t.tx_type);
+            sb.into_modifications()
+        };
+        crate::ledger::sandbox::apply_modifications(st, mods).expect("apply");
+        edit(st, root_key(&t.account), |v| v["Sequence"] = json!(5));
+    }
+
+    /// Apply `t` through the engine on `st`, build its metadata changes as the node does, and run every check with
+    /// the keys it wrote back unchanged (or, `with_unchanged` false, without them). Also returns how many there were.
+    fn e2e_check(st: &crate::ledger::state::LedgerState, t: &crate::ledger::transactor::TxFields, with_unchanged: bool) -> (Vec<super::super::Failure>, usize) {
+        let mut sb = Sandbox::new(st);
+        let (r, _) = crate::tx::dispatch::apply_on_sandbox(t, &mut sb);
+        assert_eq!(r.code_str(), "tesSUCCESS", "{} must apply", t.tx_type);
+        let own = sb.into_changes();
+        let mut stamped = own.mods.clone();
+        let tx_hash = "AB".repeat(32);
+        crate::ledger::threading::stamp_threading(&mut stamped, &|k: &Hash256| st.read_json(k), &tx_hash, 101);
+        let nodes = crate::ledger::tx_meta::node_changes(st, &stamped, &own);
+        let mut unchanged: Vec<Hash256> = own.unchanged.iter().copied().collect();
+        unchanged.sort_unstable_by_key(|k| k.0);
+        let count = unchanged.len();
+        let given = if with_unchanged { unchanged } else { Vec::new() };
+        let failures = super::super::check_transaction(st, &HashMap::new(), &nodes, &given, t, "tesSUCCESS", t.fee, 101, Some(NOW));
+        (failures, count)
+    }
+
+    /// A VaultSet re-sending the vault's own Data: the engine writes the vault back unchanged, which the metadata
+    /// leaves out but rippled's checks visit.
+    fn vault_set_unchanged() -> (crate::ledger::state::LedgerState, crate::ledger::transactor::TxFields) {
+        let mut st = e2e_state();
+        commit(&mut st, &e2e_tx("VaultCreate", &OWNER, json!({"Asset": xrp(), "Data": "AB"})));
+        let key = keylet::vault_key(&OWNER, 5);
+        assert_eq!(read_obj(&st, &key)["Data"], json!("AB"));
+        let set = e2e_tx("VaultSet", &OWNER, json!({"VaultID": hk(&key), "Data": "AB"}));
+        (st, set)
+    }
+
+    /// The owner burning the shares left in a vault whose assets were lost: the vault is written back unchanged.
+    fn owner_burn_unchanged() -> (crate::ledger::state::LedgerState, crate::ledger::transactor::TxFields) {
+        let mut st = e2e_state();
+        commit(&mut st, &e2e_tx("VaultCreate", &OWNER, json!({"Asset": xrp()})));
+        let key = keylet::vault_key(&OWNER, 5);
+        commit(&mut st, &e2e_tx("VaultDeposit", &BOB, json!({"VaultID": hk(&key), "Amount": "1000"})));
+        let pseudo = account(&read_obj(&st, &key), "Account").expect("pseudo-account");
+        edit(&mut st, key, |v| {
+            let o = v.as_object_mut().unwrap();
+            o.remove("AssetsTotal");
+            o.remove("AssetsAvailable");
+        });
+        edit(&mut st, root_key(&pseudo), |v| v["Balance"] = json!("0"));
+        let claw = e2e_tx("VaultClawback", &OWNER, json!({"VaultID": hk(&key), "Holder": h(&BOB)}));
+        (st, claw)
+    }
+
+    #[test]
+    fn end_to_end_an_unchanged_vault_is_visited() {
+        for (name, (st, t)) in [("VaultSet", vault_set_unchanged()), ("VaultClawback", owner_burn_unchanged())] {
+            let (failures, unchanged) = e2e_check(&st, &t, true);
+            assert!(unchanged >= 1, "{name}: the engine writes the vault back unchanged");
+            assert!(failures.iter().all(|f| !matches!(f.check, "ValidVault" | "ValidLoanBroker" | "ValidLoan")), "{name}: {failures:?}");
+            // Without the unchanged keys the vault looks untouched: the gap the framework closes.
+            let (failures, _) = e2e_check(&st, &t, false);
+            assert!(
+                failures.iter().any(|f| f.check == "ValidVault" && f.why.contains("without modifying a vault")),
+                "{name}: {failures:?}"
+            );
+        }
+    }
+
+    /// The same two transactions pass all 32 checks, not only this group's.
+    #[test]
+    fn end_to_end_every_check_passes_the_unchanged_vault_transactions() {
+        for (name, (st, t)) in [("VaultSet", vault_set_unchanged()), ("VaultClawback", owner_burn_unchanged())] {
+            let (failures, _) = e2e_check(&st, &t, true);
+            assert!(failures.is_empty(), "{name}: {failures:?}");
+        }
     }
 }
