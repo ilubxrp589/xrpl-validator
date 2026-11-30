@@ -105,6 +105,78 @@ impl Dec {
         }
     }
 
+    /// Exact `self - other`; None when the two are absurdly far apart (more than 2000 digits of alignment, never a
+    /// real STAmount pair), where the caller falls back to the comparison.
+    fn sub(&self, other: &Dec) -> Option<Dec> {
+        if other.digits.is_empty() {
+            return Some(self.clone());
+        }
+        if self.digits.is_empty() {
+            return Some(Dec { neg: !other.neg, ..other.clone() });
+        }
+        let e = self.exp.min(other.exp);
+        let top = (self.digits.len() as i64 + self.exp).max(other.digits.len() as i64 + other.exp);
+        let span = top - e;
+        if span > 2000 {
+            return None;
+        }
+        // Little-endian digits: index i is the 10^(e + i) place.
+        let le = |d: &Dec| -> Vec<u8> {
+            let mut v = vec![0u8; span as usize + 1];
+            let shift = (d.exp - e) as usize;
+            for (i, digit) in d.digits.iter().rev().enumerate() {
+                v[shift + i] = *digit;
+            }
+            v
+        };
+        let (a, b) = (le(self), le(other));
+        let b_neg = !other.neg; // self + (-other)
+        let (neg, out) = if self.neg == b_neg {
+            let mut out = vec![0u8; a.len() + 1];
+            let mut carry = 0u8;
+            for i in 0..a.len() {
+                let t = a[i] + b[i] + carry;
+                out[i] = t % 10;
+                carry = t / 10;
+            }
+            out[a.len()] = carry;
+            (self.neg, out)
+        } else {
+            // Subtract the smaller magnitude from the larger; the result takes the larger one's sign.
+            let a_bigger = a.iter().rev().cmp(b.iter().rev()).is_ge();
+            let (big, small, neg) = if a_bigger { (&a, &b, self.neg) } else { (&b, &a, b_neg) };
+            let mut out = vec![0u8; big.len()];
+            let mut borrow = 0i8;
+            for i in 0..big.len() {
+                let mut t = big[i] as i8 - small[i] as i8 - borrow;
+                borrow = 0;
+                if t < 0 {
+                    t += 10;
+                    borrow = 1;
+                }
+                out[i] = t as u8;
+            }
+            (neg, out)
+        };
+        let mut digits: Vec<u8> = out.into_iter().rev().collect();
+        let mut exp = e;
+        let lead = digits.iter().take_while(|d| **d == 0).count();
+        digits.drain(..lead);
+        while digits.last() == Some(&0) {
+            digits.pop();
+            exp += 1;
+        }
+        if digits.is_empty() {
+            return Some(Dec::zero());
+        }
+        Some(Dec { neg, digits, exp })
+    }
+
+    /// `10^(digits + exp)`: the power of ten just above the magnitude (|x| < 10^this).
+    fn magnitude_ceiling(&self) -> i64 {
+        self.digits.len() as i64 + self.exp
+    }
+
     /// Exact signed comparison.
     fn cmp(&self, other: &Dec) -> std::cmp::Ordering {
         use std::cmp::Ordering::*;
@@ -137,6 +209,9 @@ const LSF_HIGH_FREEZE: u32 = 0x0080_0000;
 const LSF_AMM_NODE: u32 = 0x0100_0000;
 const LSF_LOW_DEEP_FREEZE: u32 = 0x0200_0000;
 const LSF_HIGH_DEEP_FREEZE: u32 = 0x0400_0000;
+/// A balance difference with |d| < 10^this is zero to rippled: IOUAmount's smallest nonzero magnitude is
+/// kMinValue (1e15) x 10^kMinOffset (-96) = 1e-81.
+const IOU_DIFF_ZERO_CEILING: i64 = -81;
 /// `tfLoanDefault` (TxFlags.h).
 const TF_LOAN_DEFAULT: u32 = 0x0001_0000;
 
@@ -327,10 +402,23 @@ impl Invariant for TransfersNotFrozen {
                 None => return,
             }
         };
-        let sign = match after_bal.cmp(&before) {
-            std::cmp::Ordering::Equal => return,
-            std::cmp::Ordering::Greater => 1i8,
-            std::cmp::Ordering::Less => -1i8,
+        // rippled's `balanceAfter - balanceBefore` is STAmount + STAmount = `IOUAmount{Number + Number}`
+        // (STAmount.cpp:372-400), and IOUAmount (IOUAmount.cpp:58-68) normalizes to a 16-digit mantissa in
+        // [1e15, 1e16) and turns an exponent below kMinOffset (-96) into zero. A nonzero difference therefore
+        // survives only when |d| >= 1e15 x 10^-96 = 1e-81; anything smaller is NO change. (Every valid nonzero
+        // balance is itself >= 1e-81, so the paths where one side is zero, which skip IOUAmount, agree.)
+        let sign = match after_bal.sub(&before) {
+            Some(d) => {
+                if d.digits.is_empty() || d.magnitude_ceiling() <= IOU_DIFF_ZERO_CEILING {
+                    return;
+                }
+                d.signum()
+            }
+            None => match after_bal.cmp(&before) {
+                std::cmp::Ordering::Equal => return,
+                std::cmp::Ordering::Greater => 1i8,
+                std::cmp::Ordering::Less => -1i8,
+            },
         };
 
         // recordBalanceChanges (:187-202).
@@ -829,6 +917,61 @@ mod tests {
     }
 
     #[test]
+    fn decimal_subtraction_is_exact() {
+        let d = |s: &str| Dec::parse(s).unwrap();
+        assert_eq!(d("-900").sub(&d("-1000")), Some(d("100")));
+        assert_eq!(d("1").sub(&d("1.5")), Some(d("-0.5")));
+        assert_eq!(d("-2e-80").sub(&d("3e-81")), Some(d("-2.3e-80")));
+        assert_eq!(d("0").sub(&d("7")), Some(d("-7")));
+        assert_eq!(d("1234567890123456e-96").sub(&d("1234567890123455e-96")), Some(d("1e-96")));
+    }
+
+    /// A1 (frozen) sends a dust amount `delta` to A2: A1's line goes from -b1 to -(b1 - delta) etc.
+    fn dust_transfer(a1_before: &str, a1_after: &str, a2_before: &str, a2_after: &str) -> Vec<Touch> {
+        vec![
+            modify(lkey(&G, &A1), line(&G, &A1, a1_before, G_FROZE), line(&G, &A1, a1_after, G_FROZE)),
+            modify(lkey(&G, &A2), line(&G, &A2, a2_before, 0), line(&G, &A2, a2_after, 0)),
+        ]
+    }
+
+    #[test]
+    fn a_difference_below_iou_amounts_minimum_is_no_change() {
+        let s = freeze_state(&[], 0);
+        // Just under: |d| = 999999999999999e-96 (< 1e-81): IOUAmount's exponent would be -97, so zero.
+        let under = dust_transfer(
+            "-1999999999999999e-96",
+            "-1000000000000000e-96",
+            "-1000000000000000e-96",
+            "-1999999999999999e-96",
+        );
+        assert_eq!(run::<TransfersNotFrozen>(&s, &under, &txn("Payment"), "tesSUCCESS", 12), Ok(()));
+        // The smallest step between two dust balances, 1e-96: no change.
+        let tiny = dust_transfer(
+            "-1234567890123456e-96",
+            "-1234567890123455e-96",
+            "-1234567890123455e-96",
+            "-1234567890123456e-96",
+        );
+        assert_eq!(run::<TransfersNotFrozen>(&s, &tiny, &txn("Payment"), "tesSUCCESS", 12), Ok(()));
+        // Exactly at the minimum, |d| = 1e-81 = 1000000000000000e-96: a change, and A1 is frozen.
+        let at = dust_transfer(
+            "-2000000000000000e-96",
+            "-1000000000000000e-96",
+            "-1000000000000000e-96",
+            "-2000000000000000e-96",
+        );
+        assert!(run::<TransfersNotFrozen>(&s, &at, &txn("Payment"), "tesSUCCESS", 12).is_err());
+        // Just over: |d| = 1000000000000001e-96.
+        let over = dust_transfer(
+            "-2000000000000001e-96",
+            "-1000000000000000e-96",
+            "-1000000000000000e-96",
+            "-2000000000000001e-96",
+        );
+        assert!(run::<TransfersNotFrozen>(&s, &over, &txn("Payment"), "tesSUCCESS", 12).is_err());
+    }
+
+    #[test]
     fn a_payment_through_unfrozen_lines_passes() {
         let s = freeze_state(&[], 0);
         assert_eq!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(0, 0), &txn("Payment"), "tesSUCCESS", 12), Ok(()));
@@ -866,6 +1009,25 @@ mod tests {
         let touches = vec![
             modify(lkey(&GH, &A1), line(&GH, &A1, "200", LSF_LOW_FREEZE), line(&GH, &A1, "150", LSF_LOW_FREEZE)),
             modify(lkey(&GH, &A2), line(&GH, &A2, "0", 0), line(&GH, &A2, "50", 0)),
+        ];
+        assert_eq!(run::<TransfersNotFrozen>(&s, &touches, &txn("Payment"), "tesSUCCESS", 12), Ok(()));
+    }
+
+    #[test]
+    fn a_deep_frozen_receiver_with_the_issuer_high_fails() {
+        // GH is HIGH on its lines; GH deep-froze A1 (lsfHighFreeze | lsfHighDeepFreeze). A2 pays A1.
+        let s = freeze_state(&[], 0);
+        let deep = LSF_HIGH_FREEZE | LSF_HIGH_DEEP_FREEZE;
+        let touches = vec![
+            modify(lkey(&GH, &A2), line(&GH, &A2, "200", 0), line(&GH, &A2, "150", 0)),
+            modify(lkey(&GH, &A1), line(&GH, &A1, "100", deep), line(&GH, &A1, "150", deep)),
+        ];
+        let e = run::<TransfersNotFrozen>(&s, &touches, &txn("Payment"), "tesSUCCESS", 12).unwrap_err();
+        assert!(e.contains("deep freeze") && e.contains("received"), "{e}");
+        // Only a plain freeze by GH: receiving is allowed.
+        let touches = vec![
+            modify(lkey(&GH, &A2), line(&GH, &A2, "200", 0), line(&GH, &A2, "150", 0)),
+            modify(lkey(&GH, &A1), line(&GH, &A1, "100", LSF_HIGH_FREEZE), line(&GH, &A1, "150", LSF_HIGH_FREEZE)),
         ];
         assert_eq!(run::<TransfersNotFrozen>(&s, &touches, &txn("Payment"), "tesSUCCESS", 12), Ok(()));
     }
@@ -988,6 +1150,11 @@ mod tests {
         assert!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(0, 0), &loan_default(&loan, 0x0002_0000), "tesSUCCESS", 12).is_err());
         // Without the fix: blocked.
         let (s, loan) = loan_state(&[], usd_g);
+        assert!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(0, 0), &loan_default(&loan, TF_LOAN_DEFAULT), "tesSUCCESS", 12).is_err());
+        // A vault holding an MPT: no issue currency, so no trust-line exemption.
+        let mut mptid = vec![0u8, 0, 0, 7];
+        mptid.extend_from_slice(&G);
+        let (s, loan) = loan_state(&["fixCleanup3_4_0"], json!({"mpt_issuance_id": hex::encode_upper(&mptid)}));
         assert!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(0, 0), &loan_default(&loan, TF_LOAN_DEFAULT), "tesSUCCESS", 12).is_err());
         // A different currency from the vault's: blocked.
         let (s, loan) = loan_state(&["fixCleanup3_4_0"], json!({"currency": "EUR", "issuer": hex::encode(G)}));
