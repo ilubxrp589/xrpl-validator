@@ -542,8 +542,24 @@ fn direct_account_keylets(acct: &[u8; 20]) -> [(Hash256, &'static str); 6] {
 /// `getPseudoAccountFields()`: the AccountRoot fields flagged kSmdPseudoAccount, in template order.
 const PSEUDO_ACCOUNT_FIELDS: &[&str] = &["AMMID", "VaultID", "LoanBrokerID"];
 
-/// The fields whose presence on a deleted account rippled refuses.
-const SPONSORSHIP_FIELDS: &[&str] = &["SponsoredOwnerCount", "SponsoringOwnerCount", "SponsoringAccountCount", "Sponsor"];
+/// The fields whose presence on a deleted account rippled refuses (InvariantCheck.cpp:550-552), with whether the
+/// field is SoeDefault: the three counts are SoeDefault in AccountRoot (ledger_entries.macro:150-152), so at 0
+/// rippled holds them absent; `Sponsor` is a common SoeOptional field (LedgerFormats.cpp:18), present whenever set.
+const SPONSORSHIP_FIELDS: &[(&str, bool)] = &[
+    ("SponsoredOwnerCount", true),
+    ("SponsoringOwnerCount", true),
+    ("SponsoringAccountCount", true),
+    ("Sponsor", false),
+];
+
+/// rippled `isFieldPresent` for a field of the engine JSON: a SoeDefault UInt32 at 0 is absent.
+fn field_present(obj: &Value, field: &str, soe_default: bool) -> bool {
+    match obj.get(field) {
+        None | Some(Value::Null) => false,
+        Some(v) if soe_default => int_of(v) != Some(0),
+        Some(_) => true,
+    }
+}
 
 impl AccountRootsDeletedClean {
     /// The first thing the deleted account left behind, as rippled checks them in order.
@@ -555,7 +571,7 @@ impl AccountRootsDeletedClean {
         if after.get("OwnerCount").and_then(|v| v.as_u64()).unwrap_or(0) != 0 {
             return Some(format!("account deletion left behind a non-zero owner count ({who})"));
         }
-        if let Some(f) = SPONSORSHIP_FIELDS.iter().find(|f| after.get(**f).is_some()) {
+        if let Some((f, _)) = SPONSORSHIP_FIELDS.iter().find(|(f, d)| field_present(after, f, *d)) {
             return Some(format!("account deletion left behind a sponsorship field ({who}, {f})"));
         }
         if let Some(acct) = account_of(before) {
@@ -844,6 +860,78 @@ mod tests {
     }
 
     #[test]
+    fn xrp_not_created_ignores_a_deleted_channels_after() {
+        let s = state_with(&[]);
+        // PaymentChannelClaim closing the channel: its before (1000 - 300 = 700 unclaimed) returns to the owner A1;
+        // the deleted channel's `after` (whatever it holds) does not count.
+        let before = json!({"LedgerEntryType": "PayChannel", "Amount": "1000", "Balance": "300"});
+        let after = json!({"LedgerEntryType": "PayChannel", "Amount": "5000", "Balance": "0"});
+        let t = vec![
+            delete(h(0xC1), before, after),
+            modify(keylet::account_root_key(&A1), root(&A1, "100"), root(&A1, "790")),
+        ];
+        assert!(run::<XRPNotCreated>(&s, &t, &txn("PaymentChannelClaim", "10"), "tesSUCCESS", 10).is_ok());
+    }
+
+    #[test]
+    fn xrp_not_created_counts_a_sponsorships_fee_amount() {
+        let s = state_with(&[]);
+        let sp = |fee: Option<&str>| {
+            let mut v = json!({"LedgerEntryType": "Sponsorship", "Owner": acct_hex(&A1), "Sponsee": acct_hex(&A2)});
+            if let Some(f) = fee {
+                v["FeeAmount"] = json!(f);
+            }
+            v
+        };
+        // A1 funds a sponsorship with 400 drops of fees and pays fee 10.
+        let t = vec![
+            create(h(0x5A), sp(Some("400"))),
+            modify(keylet::account_root_key(&A1), root(&A1, "1000"), root(&A1, "590")),
+        ];
+        assert!(run::<XRPNotCreated>(&s, &t, &txn("SponsorshipSet", "10"), "tesSUCCESS", 10).is_ok());
+        // The same without taking the 400 from A1: XRP created.
+        let t = vec![create(h(0x5A), sp(Some("400"))), modify(keylet::account_root_key(&A1), root(&A1, "1000"), root(&A1, "990"))];
+        let e = run::<XRPNotCreated>(&s, &t, &txn("SponsorshipSet", "10"), "tesSUCCESS", 10).unwrap_err();
+        assert_eq!(e, "XRP net change was positive: 390");
+        // Spending 100 of it: the before counts, the after counts (not deleted).
+        let t = vec![
+            modify(h(0x5A), sp(Some("400")), sp(Some("300"))),
+            modify(keylet::account_root_key(&A2), root(&A2, "0"), root(&A2, "90")),
+        ];
+        assert!(run::<XRPNotCreated>(&s, &t, &txn("Payment", "10"), "tesSUCCESS", 10).is_ok());
+        // A deleted sponsorship's after does not count; one without FeeAmount holds nothing.
+        let t = vec![
+            delete(h(0x5A), sp(Some("300")), sp(Some("300"))),
+            modify(keylet::account_root_key(&A1), root(&A1, "0"), root(&A1, "290")),
+            create(h(0x5B), sp(None)),
+        ];
+        assert!(run::<XRPNotCreated>(&s, &t, &txn("SponsorshipSet", "10"), "tesSUCCESS", 10).is_ok());
+    }
+
+    #[test]
+    fn xrp_not_created_fails_on_a_non_xrp_channel_field() {
+        let s = state_with(&[]);
+        let ch = json!({"LedgerEntryType": "PayChannel", "Amount": "1000", "Balance": "0"});
+        let mut bad = ch.clone();
+        bad["Balance"] = usd_amt("1");
+        let e = run::<XRPNotCreated>(&s, &[modify(h(0xC1), ch.clone(), bad.clone())], &txn("PaymentChannelClaim", "0"), "tesSUCCESS", 0)
+            .unwrap_err();
+        assert!(e.contains("Cannot return non-native STAmount as XRPAmount: PayChannel Balance"), "{e}");
+        // On the before side too, even when the channel is deleted.
+        let e = run::<XRPNotCreated>(&s, &[delete(h(0xC1), bad.clone(), ch)], &txn("PaymentChannelClaim", "0"), "tesSUCCESS", 0)
+            .unwrap_err();
+        assert!(e.contains("Cannot return non-native STAmount as XRPAmount"), "{e}");
+        let mut bad_amt = json!({"LedgerEntryType": "PayChannel", "Balance": "0"});
+        bad_amt["Amount"] = usd_amt("5");
+        let e = run::<XRPNotCreated>(&s, &[create(h(0xC2), bad_amt)], &txn("PaymentChannelCreate", "0"), "tesSUCCESS", 0).unwrap_err();
+        assert!(e.contains("PayChannel Amount"), "{e}");
+    }
+
+    fn usd_amt(v: &str) -> Value {
+        json!({"currency": "USD", "issuer": acct_hex(&A2), "value": v})
+    }
+
+    #[test]
     fn xrp_not_created_ignores_an_object_created_and_deleted_in_the_same_tx() {
         let s = state_with(&[]);
         let t = vec![(h(0xE3), None, Some(json!({"LedgerEntryType": "AccountRoot", "Balance": "99"})), true)];
@@ -1075,6 +1163,21 @@ mod tests {
             a[f] = v;
             let e = run::<AccountRootsDeletedClean>(&s, &[clean_del(&A1, a)], &adel(), "tesSUCCESS", 10).unwrap_err();
             assert!(e.starts_with("account deletion left behind a sponsorship field"), "{f}: {e}");
+        }
+    }
+
+    #[test]
+    fn deleted_clean_holds_a_soe_default_sponsorship_count_of_zero_absent() {
+        let s = state_with(&["fixCleanup3_2_0"]);
+        for f in ["SponsoredOwnerCount", "SponsoringOwnerCount", "SponsoringAccountCount"] {
+            for zero in [json!(0), json!("0")] {
+                let mut a = root(&A1, "0");
+                a[f] = zero;
+                assert!(run::<AccountRootsDeletedClean>(&s, &[clean_del(&A1, a)], &adel(), "tesSUCCESS", 10).is_ok(), "{f} 0");
+            }
+            let mut a = root(&A1, "0");
+            a[f] = json!(1);
+            assert!(run::<AccountRootsDeletedClean>(&s, &[clean_del(&A1, a)], &adel(), "tesSUCCESS", 10).is_err(), "{f} 1");
         }
     }
 
