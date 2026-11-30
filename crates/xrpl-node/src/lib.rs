@@ -16,6 +16,7 @@
 
 pub mod native_apply;
 pub mod meta_check;
+pub mod invariant_watch;
 pub mod native_meta;
 pub mod native_order;
 pub mod independence_days;

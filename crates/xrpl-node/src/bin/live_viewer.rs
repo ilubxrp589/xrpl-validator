@@ -1831,6 +1831,7 @@ async fn main() {
                     body.push_str(&xrpl_node::consensus::sig_verify::metrics_text());
                     body.push_str(&xrpl_node::amendment_guard::metrics_text());
                     body.push_str(&xrpl_node::native_meta::metrics_text());
+                    body.push_str(&xrpl_node::invariant_watch::metrics_text());
                     body.push_str(&xrpl_node::native_order::metrics_text());
                     body.push_str(&xrpl_node::peer_fetch::metrics_text());
                     body.push_str(&xrpl_node::own_validated::metrics_text());
@@ -1971,6 +1972,7 @@ async fn main() {
                     }
                     // Independence 2.7: our own transaction records, in shadow.
                     json["native_meta"] = xrpl_node::native_meta::json();
+                    json["invariants"] = xrpl_node::invariant_watch::json();
                     // Independence 3.3: our own order and passes.
                     json["native_order"] = xrpl_node::native_order::json();
                     // Independence 4.1: ledgers fetched from peers.
