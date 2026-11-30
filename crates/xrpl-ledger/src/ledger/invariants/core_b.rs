@@ -577,14 +577,40 @@ fn field_value<'v>(obj: &'v Value, field: &str, style: Option<Soe>) -> Option<&'
     }
 }
 
-/// Whether two present values of `field` are the same value, by type: an STNumber by value (two spellings of one
-/// number are one number), an Issue by asset, hex fields without regard to case.
+/// A UInt64 field's value: a JSON number as itself, a string as hex (decimal for a `kSmdBaseTen` field such as
+/// `MPTAmount`), as rippled's JSON spells them.
+fn uint64_of(v: &Value, base_ten: bool) -> Option<u64> {
+    match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) if base_ten => s.parse().ok(),
+        Value::String(s) => u64::from_str_radix(s, 16).ok(),
+        _ => None,
+    }
+}
+
+/// Whether two present values of `field` are the same value, by type, as rippled's `operator==` on the field
+/// compares them: an AccountID by its 20 bytes (decoded state spells it as an r-address, the engine as hex), a
+/// UInt64 as an integer (a JSON number or a hex string), an STNumber by value (two spellings of one number are
+/// one number), an Issue by asset, other hex fields without regard to case.
 fn same_value(field: &str, a: &Value, b: &Value) -> bool {
     if a == b {
         return true;
     }
-    let type_code = field_meta::by_name(field).map(|m| m.type_code);
+    let meta = field_meta::by_name(field);
+    let type_code = meta.map(|m| m.type_code);
     match type_code {
+        Some(8) => {
+            let id = |v: &Value| v.as_str().and_then(crate::tx::offer::decode20);
+            if let (Some(x), Some(y)) = (id(a), id(b)) {
+                return x == y;
+            }
+        }
+        Some(3) => {
+            let base_ten = meta.is_some_and(|m| m.meta & field_meta::SMD_BASE_TEN != 0);
+            if let (Some(x), Some(y)) = (uint64_of(a, base_ten), uint64_of(b, base_ten)) {
+                return x == y;
+            }
+        }
         Some(9) => {
             if let (Some(x), Some(y)) = (number_from_json(a), number_from_json(b)) {
                 return x == y;
@@ -598,11 +624,7 @@ fn same_value(field: &str, a: &Value, b: &Value) -> bool {
         _ => {}
     }
     match (a, b) {
-        (Value::String(x), Value::String(y)) => {
-            x.eq_ignore_ascii_case(y)
-                || (type_code == Some(3)
-                    && u64::from_str_radix(x, 16).ok().is_some_and(|p| u64::from_str_radix(y, 16).ok() == Some(p)))
-        }
+        (Value::String(x), Value::String(y)) => x.eq_ignore_ascii_case(y),
         (Value::Number(x), Value::String(y)) | (Value::String(y), Value::Number(x)) => x.to_string() == *y,
         _ => false,
     }
@@ -1253,6 +1275,11 @@ mod tests {
             run::<ValidClawback>(&off, &zero, &iou_clawback("0"), "tesSUCCESS", 10),
             "amount is invalid",
         );
+        both(
+            run::<ValidClawback>(&on, &zero, &iou_clawback("-10"), "tesSUCCESS", 10),
+            run::<ValidClawback>(&off, &zero, &iou_clawback("-10"), "tesSUCCESS", 10),
+            "amount is invalid",
+        );
         // An IOU clawback where only an MPToken changed: with MPTokensV2 it is judged (no line: wrong line).
         let only_mpt = [modified(h(9), mptoken(&HOLDER, 100), mptoken(&HOLDER, 90))];
         both(
@@ -1384,6 +1411,27 @@ mod tests {
         expect_err(run::<NoModifiedUnmodifiableFields>(&on, &touch, &account_set(), "tesSUCCESS", 10), "LedgerEntryType");
         // Created and deleted objects are not judged.
         assert!(run::<NoModifiedUnmodifiableFields>(&on, &[deleted(h(1), b)], &account_set(), "tesSUCCESS", 10).is_ok());
+    }
+
+    #[test]
+    fn unmodifiable_fields_compare_values_not_spellings() {
+        // The genesis account, as decoded state spells it and as the engine writes it.
+        const GENESIS_R: &str = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh";
+        const GENESIS_HEX: &str = "b5f762798a53d543a014caf8b297cff8f2f937e8";
+        let on = state_with(&["LendingProtocol"]);
+        let before = with(with(with(broker(), "Owner", json!(GENESIS_R)), "OwnerNode", json!(16)), "VaultNode", json!("A"));
+        let respelled = with(with(with(before.clone(), "Owner", json!(GENESIS_HEX)), "OwnerNode", json!("10")), "VaultNode", json!(10));
+        let r = run::<NoModifiedUnmodifiableFields>(&on, &[modified(h(1), before.clone(), respelled)], &account_set(), "tesSUCCESS", 10);
+        assert!(r.is_ok(), "{r:?}");
+        let loan_r = with(loan(0), "Borrower", json!(GENESIS_R));
+        let loan_hex = with(with(loan(0), "Borrower", json!(GENESIS_HEX.to_uppercase())), "LoanBrokerNode", json!(0));
+        let r = run::<NoModifiedUnmodifiableFields>(&on, &[modified(h(2), loan_r, loan_hex)], &account_set(), "tesSUCCESS", 10);
+        assert!(r.is_ok(), "{r:?}");
+        // Real changes under mixed spellings still fail.
+        for (f, x) in [("Owner", json!(a(&OTHER))), ("OwnerNode", json!("11")), ("VaultNode", json!(11))] {
+            let touch = [modified(h(1), before.clone(), with(before.clone(), f, x))];
+            expect_err(run::<NoModifiedUnmodifiableFields>(&on, &touch, &account_set(), "tesSUCCESS", 10), f);
+        }
     }
 
     fn loan(flags_: u32) -> Value {
