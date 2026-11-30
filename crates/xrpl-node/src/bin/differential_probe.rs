@@ -3611,7 +3611,8 @@ fn run() -> i32 {
                 use xrpl_ledger::ledger::tx_meta::NodeKind;
                 let ok = tc.result.starts_with("tes") || tc.result.starts_with("tec");
                 let ty = |n: &xrpl_ledger::ledger::tx_meta::NodeChange| n.after["LedgerEntryType"].as_str().unwrap_or("").to_string();
-                let target = tc.changes.iter_mut().filter(|n| ok && n.written && n.kind == NodeKind::Modified).find(|n| match kind {
+                // Offers are mostly created or consumed whole, so the offer canary also takes a created one.
+                let target = tc.changes.iter_mut().filter(|n| ok && n.written && (n.kind == NodeKind::Modified || (kind == "offer" && n.kind == NodeKind::Created))).find(|n| match kind {
                     "xrp" | "type" => ty(n) == "AccountRoot",
                     "offer" => ty(n) == "Offer",
                     "lptoken" => ty(n) == "AMM",
@@ -3635,8 +3636,10 @@ fn run() -> i32 {
                             expect = Some("NoBadOffers");
                         }
                         "lptoken" => {
+                            // A leading 9 multiplies it many times over (LP balances carry all 16 digits, so an
+                            // appended digit would round away and change nothing).
                             if let Some(v) = a["LPTokenBalance"]["value"].as_str().map(str::to_string) {
-                                a["LPTokenBalance"]["value"] = Value::String(format!("{v}1"));
+                                a["LPTokenBalance"]["value"] = Value::String(format!("9{v}"));
                             }
                             expect = Some("ValidAMM");
                         }
