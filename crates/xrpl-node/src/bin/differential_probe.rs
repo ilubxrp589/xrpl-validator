@@ -3443,6 +3443,10 @@ fn run() -> i32 {
     let mut per_tx: Vec<Value> = Vec::new();
     let mut any_diverge = false;
 
+    // DP_INVARIANTS=1: rippled's 32 invariant checks over every transaction, as the live writer runs them (watch).
+    let inv_on = std::env::var("DP_INVARIANTS").map(|v| v == "1").unwrap_or(false);
+    let (mut inv_checked, mut inv_failed) = (0u64, 0u64);
+
     for h in &order {
         let Some(txj) = txjson_map.get(h) else { continue };
         if batch_skip.contains(&h.to_uppercase()) {
@@ -3591,6 +3595,31 @@ fn run() -> i32 {
             }
         }
         fuzz_idx += 1;
+        if inv_on {
+            let mut txf_i = txf.clone();
+            if txf_i.fields.get("hash").is_none() {
+                txf_i.fields["hash"] = Value::String(h.to_uppercase());
+            }
+            let tc = xrpl_node::native_apply::native_apply_one_changes(&state, &txf_i, h, seq as u32);
+            let fee = xrpl_ledger::ledger::transactor::fee_charged(&txf_i, &xrpl_ledger::ledger::sandbox::Sandbox::new(&state));
+            let mut txv = txj.clone();
+            txv["hash"] = Value::String(h.to_uppercase());
+            let mut b = xrpl_node::invariant_watch::Batch::default();
+            xrpl_node::invariant_watch::check(&mut b, &state, seq as u32, &txv, &txf_i, &tc, fee);
+            inv_checked += b.txs_checked;
+            for r in &b.receipts {
+                inv_failed += 1;
+                eprintln!(
+                    "INVARIANT #{seq} {} {} {}: {}{} — {}",
+                    r["tx"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+                    r["type"].as_str().unwrap_or(""),
+                    r["result"].as_str().unwrap_or(""),
+                    r["check"].as_str().unwrap_or(""),
+                    if r["crashed"].as_bool().unwrap_or(false) { " CRASHED" } else { "" },
+                    r["why"].as_str().unwrap_or("")
+                );
+            }
+        }
         // Independence 2.6 (DX_META=<s2 store>): this transaction's metadata from our engine's own changes,
         // byte for byte against mainnet's; a Batch outer's own, and each inner mainnet filed under it.
         if let Some(key) = meta_key.as_ref() {
@@ -4197,6 +4226,9 @@ fn run() -> i32 {
         for w in &t.written {
             eprintln!("  {w}");
         }
+    }
+    if inv_on {
+        eprintln!("INVARIANTS SUMMARY: {inv_checked} txs checked by all 32 · {inv_failed} failures");
     }
     eprintln!("SUMMARY: {total_matched}/{total_attempted} attempted txs MATCH mainnet (native engine)");
     if let Some(key) = meta_key.as_ref() {
