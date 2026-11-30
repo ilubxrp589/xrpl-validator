@@ -14,6 +14,7 @@ pub mod directory;
 pub mod fees;
 pub mod field_meta;
 pub mod header;
+pub mod invariants;
 pub mod keylet;
 pub mod nftpage;
 pub mod objects;
