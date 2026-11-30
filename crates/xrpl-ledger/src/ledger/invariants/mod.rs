@@ -251,7 +251,8 @@ pub fn fold_into(overlay: &mut HashMap<Hash256, Option<Value>>, nodes: &[NodeCha
     }
 }
 
-/// Check one transaction: its changes (`nodes`, from the metadata builder), the state it applied on (`base`) and
+/// Check one transaction: its changes (`nodes`, from the metadata builder) and the keys it wrote back unchanged
+/// (`unchanged`, which the metadata leaves out but rippled's checks still visit), the state it applied on (`base`) and
 /// what earlier parts of the same application already changed (`overlay`, empty for a plain transaction; for a
 /// Batch inner, the outer's and the earlier inners' changes). The view a `finalize` reads is `base` + `overlay` +
 /// this transaction's own changes.
@@ -260,6 +261,7 @@ pub fn check_transaction(
     base: &LedgerState,
     overlay: &HashMap<Hash256, Option<Value>>,
     nodes: &[NodeChange],
+    unchanged: &[Hash256],
     tx: &TxFields,
     result: &str,
     fee_drops: u64,
@@ -270,7 +272,19 @@ pub fn check_transaction(
     fold_into(&mut after, nodes);
     let view = View::new(base, &after);
     let cx = Ctx { tx, result, fee_drops, ledger_seq, parent_close_time, view: &view };
-    run_all(&changes_of(nodes), &cx)
+    // Objects written back unchanged: rippled's table holds them as modified, so every check visits them, with
+    // before and after the same (VaultSet that only sets DomainID, VaultClawback burning shares of an empty vault).
+    let listed: std::collections::HashSet<&Hash256> = nodes.iter().map(|n| &n.key).collect();
+    let same: Vec<(Hash256, Value)> = unchanged
+        .iter()
+        .filter(|k| !listed.contains(k))
+        .filter_map(|k| view.read(k).map(|v| (*k, v)))
+        .collect();
+    let mut changes = changes_of(nodes);
+    changes.extend(same.iter().map(|(k, v)| Change { key: k, is_delete: false, before: Some(v), after: Some(v) }));
+    // rippled's table visits in key order.
+    changes.sort_by_key(|c| c.key.0);
+    run_all(&changes, &cx)
 }
 
 /// Small readers of engine JSON the checks share. An object's fields are named as rippled names them; amounts of

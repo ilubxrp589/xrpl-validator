@@ -71,7 +71,7 @@ pub fn check(
     let parent_close = Some(state.header.close_time);
     let mut overlay: HashMap<Hash256, Option<Value>> = HashMap::new();
     let hash = tx["hash"].as_str().unwrap_or("").to_uppercase();
-    let failures = invariants::check_transaction(state, &overlay, &tc.changes, txf, &tc.result, fee_drops, seq, parent_close);
+    let failures = invariants::check_transaction(state, &overlay, &tc.changes, &tc.unchanged, txf, &tc.result, fee_drops, seq, parent_close);
     batch.txs_checked += 1;
     note(batch, seq, &hash, &txf.tx_type, &tc.result, None, &failures);
     if tc.inners.is_empty() {
@@ -84,7 +84,7 @@ pub fn check(
     for inner in &tc.inners {
         let Some(itxf) = raws.get(&inner.id.to_uppercase()) else { continue };
         if inner.result.starts_with("tes") || inner.result.starts_with("tec") {
-            let f = invariants::check_transaction(state, &overlay, &inner.changes, itxf, &inner.result, 0, seq, parent_close);
+            let f = invariants::check_transaction(state, &overlay, &inner.changes, &inner.unchanged, itxf, &inner.result, 0, seq, parent_close);
             batch.txs_checked += 1;
             note(batch, seq, &inner.id.to_uppercase(), &itxf.tx_type, &inner.result, Some(&hash), &f);
         }
