@@ -231,6 +231,8 @@ pub fn changes_of(nodes: &[NodeChange]) -> Vec<Change<'_>> {
     nodes
         .iter()
         .filter(|n| n.written)
+        // Created and deleted inside the transaction: rippled's table erases the entry outright, so no check visits it.
+        .filter(|n| !(n.kind == NodeKind::Deleted && n.before.is_none()))
         .map(|n| Change {
             key: &n.key,
             is_delete: n.kind == NodeKind::Deleted,
