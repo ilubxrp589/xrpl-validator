@@ -960,6 +960,147 @@ mod tests {
         assert_eq!(run::<ValidAMM>(&state_with(V13), &[], &fee, "tesSUCCESS", 0), Ok(()));
     }
 
+    // ── The AMM account as the HIGH side of its pool line, and an MPT pool side ──
+
+    /// An AMM account that sorts ABOVE the issuer GW (0x22…), so it is the high side of the pool's trust line.
+    const AMM_HI: [u8; 20] = [0x44; 20];
+    const MPT_ID: &str = "0000000700000000000000000000000000000000000000AB";
+
+    fn hi_amm_obj(lpt: &str) -> Value {
+        let mut v = amm_obj(lpt);
+        v["Account"] = json!(h(&AMM_HI));
+        v["LPTokenBalance"]["issuer"] = json!(h(&AMM_HI));
+        v
+    }
+    fn hi_root(drops: &str) -> Value {
+        let mut v = root(drops);
+        v["Account"] = json!(h(&AMM_HI));
+        v
+    }
+    /// The pool's USD line with the AMM account high: the line's Balance is in the LOW side's (GW's) terms, so the
+    /// pool holding `held` USD is a Balance of `-held`.
+    fn hi_line(balance: &str) -> Value {
+        json!({
+            "LedgerEntryType": "RippleState", "Flags": 0x0101_0000u32,
+            "Balance": {"currency": "USD", "issuer": "0000000000000000000000000000000000000001", "value": balance},
+            "LowLimit": {"currency": "USD", "issuer": h(&GW), "value": "0"},
+            "HighLimit": {"currency": "USD", "issuer": h(&AMM_HI), "value": "0"},
+        })
+    }
+    fn hi_deposit(x0: &str, b0: &str, lpt0: &str, x1: &str, b1: &str, lpt1: &str) -> Vec<Touch> {
+        assert!(AMM_HI > GW);
+        vec![
+            modified(amm_key(), hi_amm_obj(lpt0), hi_amm_obj(lpt1)),
+            modified(keylet::account_root_key(&AMM_HI), hi_root(x0), hi_root(x1)),
+            modified(keylet::ripple_state_key(&AMM_HI, &GW, &usd20()), hi_line(b0), hi_line(b1)),
+        ]
+    }
+
+    #[test]
+    fn a_pool_line_with_the_amm_account_high_reads_its_negative_balance_as_the_pool() {
+        // 1,000,000 XRP and 1,000,000 USD held, the line's Balance -1000000: sqrt(1e12 * 1e6) = 1e9.
+        let st = state_with(V13);
+        for ty in ["AMMDeposit", "AMMWithdraw"] {
+            let t = amm_tx(ty);
+            let case = |lpt: &str| {
+                run::<ValidAMM>(&st, &hi_deposit("900000000000", "-900000", "900000000", "1000000000000", "-1000000", lpt), &t, "tesSUCCESS", 10)
+            };
+            assert_eq!(case("1000000000"), Ok(()), "{ty}");
+            assert_eq!(case("1000000000.009"), Ok(()), "{ty}: within the tolerance");
+            assert!(case("1000000000.011").unwrap_err().contains("against LPTokenBalance"), "{ty}: beyond it");
+            assert!(case("1000000001").is_err(), "{ty}");
+            // Read without the flip, the pool would be -1000000 USD: a negative side, which throws.
+            let wrong_way = hi_deposit("900000000000", "-900000", "900000000", "1000000000000", "1000000", "1000000000");
+            assert!(run::<ValidAMM>(&st, &wrong_way, &t, "tesSUCCESS", 10).unwrap_err().contains("exception"), "{ty}");
+        }
+        // A withdrawal emptying the pool: Balance 0 on the line.
+        let empty = hi_deposit("1000000000000", "-1000000", "1000000000", "0", "0", "0");
+        assert_eq!(run::<ValidAMM>(&st, &empty, &amm_tx("AMMWithdraw"), "tesSUCCESS", 10), Ok(()));
+        // Large330: the same verdicts.
+        let large = state_with(&["fixAMMv1_3", "SingleAssetVault"]);
+        let t = amm_tx("AMMDeposit");
+        let case = |lpt: &str| {
+            run::<ValidAMM>(&large, &hi_deposit("900000000000", "-900000", "900000000", "1000000000000", "-1000000", lpt), &t, "tesSUCCESS", 10)
+        };
+        assert_eq!(case("1000000000.009"), Ok(()));
+        assert!(case("1000000000.011").is_err());
+    }
+
+    fn mpt_tx(ty: &str) -> crate::ledger::transactor::TxFields {
+        tx(json!({
+            "TransactionType": ty, "Account": h(&LP), "Fee": "10", "Sequence": 5,
+            "Asset": {"currency": "XRP"}, "Asset2": {"mpt_issuance_id": MPT_ID},
+        }))
+    }
+    fn mpt_token(amount: Option<&str>) -> Value {
+        let mut v = json!({"LedgerEntryType": "MPToken", "Flags": 4, "Account": h(&AMM), "MPTokenIssuanceID": MPT_ID});
+        if let Some(a) = amount {
+            v["MPTAmount"] = json!(a);
+        }
+        v
+    }
+    fn mpt_key() -> Hash256 {
+        let id = <[u8; 24]>::try_from(hex::decode(MPT_ID).unwrap().as_slice()).unwrap();
+        keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &AMM)
+    }
+    fn mpt_pool(x0: &str, m0: Option<&str>, lpt0: &str, x1: &str, m1: Option<&str>, lpt1: &str) -> Vec<Touch> {
+        vec![
+            modified(amm_key(), amm_obj(lpt0), amm_obj(lpt1)),
+            modified(root_key(), root(x0), root(x1)),
+            modified(mpt_key(), mpt_token(m0), mpt_token(m1)),
+        ]
+    }
+
+    #[test]
+    fn an_mpt_pool_side_is_read_from_the_amm_accounts_mptoken() {
+        // 1,000,000 XRP and 1,000,000 MPT units: sqrt(1e12 * 1e6) = 1e9.
+        let st = state_with(V13);
+        for ty in ["AMMDeposit", "AMMWithdraw"] {
+            let t = mpt_tx(ty);
+            let case = |lpt: &str| {
+                run::<ValidAMM>(&st, &mpt_pool("900000000000", Some("900000"), "900000000", "1000000000000", Some("1000000"), lpt), &t, "tesSUCCESS", 10)
+            };
+            assert_eq!(case("1000000000"), Ok(()), "{ty}");
+            assert_eq!(case("1000000000.009"), Ok(()), "{ty}");
+            assert!(case("1000000000.011").is_err(), "{ty}");
+            assert!(case("1000000001").is_err(), "{ty}");
+        }
+        // An emptied MPToken (MPTAmount omitted at zero) beside a full XRP side: not a valid pool for either.
+        let half = mpt_pool("1000000000000", Some("1000000"), "1000000000", "1000000000000", None, "0");
+        assert!(run::<ValidAMM>(&st, &half, &mpt_tx("AMMWithdraw"), "tesSUCCESS", 10).is_err());
+        let empty = mpt_pool("1000000000000", Some("1000000"), "1000000000", "0", None, "0");
+        assert_eq!(run::<ValidAMM>(&st, &empty, &mpt_tx("AMMWithdraw"), "tesSUCCESS", 10), Ok(()));
+        // No MPToken at all reads as zero: a deposit leaving it so fails.
+        let no_token = vec![
+            modified(amm_key(), amm_obj("900000000"), amm_obj("1000000000")),
+            modified(root_key(), root("900000000000"), root("1000000000000")),
+        ];
+        assert!(run::<ValidAMM>(&st, &no_token, &mpt_tx("AMMDeposit"), "tesSUCCESS", 10).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_asset_field_is_rippleds_exception_and_fails_whatever_the_amendments() {
+        let touches = deposit("900000000000", "900000", "900000000", "1000000000000", "1000000", "1000000000");
+        let no_asset2 = tx(json!({
+            "TransactionType": "AMMDeposit", "Account": h(&LP), "Fee": "10", "Sequence": 5,
+            "Asset": {"currency": "XRP"},
+        }));
+        let garbled = tx(json!({
+            "TransactionType": "AMMWithdraw", "Account": h(&LP), "Fee": "10", "Sequence": 5,
+            "Asset": 5, "Asset2": {"currency": "USD", "issuer": h(&GW)},
+        }));
+        for st in [state_with(V13), state_with(&[])] {
+            for t in [&no_asset2, &garbled] {
+                let r = run::<ValidAMM>(&st, &touches, t, "tesSUCCESS", 10);
+                assert!(r.as_ref().unwrap_err().contains("exception") && r.as_ref().unwrap_err().contains("Asset"), "{r:?}");
+            }
+        }
+        // AMMCreate without a readable Amount2.
+        let create = tx(json!({"TransactionType": "AMMCreate", "Account": h(&LP), "Fee": "10", "Sequence": 5, "Amount": "10000000"}));
+        let made = vec![created(amm_key(), amm_obj("31622.77660168379")), created(root_key(), root("10000000"))];
+        assert!(run::<ValidAMM>(&state_with(&[]), &made, &create, "tesSUCCESS", 10).unwrap_err().contains("exception"));
+    }
+
     // ── NFToken pages ──
 
     fn a(n: u8) -> [u8; 20] {
