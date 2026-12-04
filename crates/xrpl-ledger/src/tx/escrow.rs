@@ -637,6 +637,11 @@ fn mpt_unlock_plan(
         // Amendments singleton, as fixCleanup3_3_0 does.
         if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) {
             ((want as u128 * 1_000_000_000u128) / locked as u128) as u64
+        } else if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+            // 3.5.0-rc1 STAmount.cpp:1670-1685: divRound with an MPT operand
+            // takes the Number path under fixCleanup3_5_0 (as under
+            // MPTokensV2) — the quotient at Upward, materialised at Upward.
+            crate::tx::mpt::mpt_divide_round_up_number(want, locked).unwrap_or(want)
         } else {
             // Finding 371 (campaign 18 6-12 / 6-14): divideRound's legacy
             // canonicalizeRound, not a ceiling — 73 @1.25% delivers 72, and
@@ -831,6 +836,28 @@ impl Transactor for EscrowFinishTransactor {
         // A Condition needs a Fulfillment and vice versa (EscrowFinish.cpp:74-80).
         if tx.fields.get("Condition").is_some() != tx.fields.get("Fulfillment").is_some() {
             return TxResult::Malformed;
+        }
+        TxResult::Success
+    }
+
+    /// fixCleanup3_5_0 (3.5.0-rc1 EscrowFinish.cpp:137-153,
+    /// `preflightSigValidated`): with both fields present, a pair that fails
+    /// `checkCondition` is temMALFORMED when the Condition itself does not
+    /// deserialize — only a parsed condition reaches doApply's
+    /// tecCRYPTOCONDITION_ERROR (:331). A condition that fails to parse
+    /// always fails the check, so the parse alone decides.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if basic != TxResult::Success {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules) {
+            if let (Some(c), Some(_)) = (tx.fields.get("Condition"), tx.fields.get("Fulfillment")) {
+                let parsed = c.as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| parse_preimage_condition(&b));
+                if parsed.is_none() {
+                    return TxResult::Malformed;
+                }
+            }
         }
         TxResult::Success
     }
@@ -2272,4 +2299,6 @@ mod tests {
         let (r, _) = run_tx(&state, &EscrowFinishTransactor, &finish(finisher));
         assert_eq!(r, TxResult::Success, "a preauthorized finisher may");
     }
+
+    mod cleanup350;
 }
