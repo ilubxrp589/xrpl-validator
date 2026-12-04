@@ -149,6 +149,17 @@ impl Transactor for AMMCreateTransactor {
             }
         }
         for leg in [&l1, &l2] {
+            // `isFrozen` (RippleStateHelpers.cpp:136-138) reads the issuer's
+            // lsfGlobalFreeze BEFORE its `issuer != account` branch: an issuer
+            // pooling its own globally frozen IOU is tecFROZEN too.
+            // `frozen_ter` passes the issuer outright, so test that here.
+            if !leg.xrp
+                && leg.issuer == tx.account
+                && ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer))
+                    .is_some_and(|r| r["Flags"].as_u64().unwrap_or(0) & 0x0040_0000 != 0)
+            {
+                return TxResult::Frozen;
+            }
             if let Some(t) = ox::frozen_ter(sandbox, leg, &tx.account) {
                 if t != TxResult::Success { return t; }
             }
@@ -2295,7 +2306,7 @@ fn withdraw_reserve_ok(sandbox: &Sandbox, account: &[u8; 20], leg: &crate::tx::o
     }
     let Some(root) = ox::json_at(sandbox, &keylet::account_root_key(account)) else { return true };
     let oc = root["OwnerCount"].as_u64().unwrap_or(0) as u128;
-    let reserve = if oc < 2 { 0 } else { ox::XRP_RESERVE_BASE + ox::XRP_RESERVE_INC * (oc + 1) };
+    let reserve = if oc < 2 { 0 } else { crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 };
     let balance: u128 = root["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     pre_fee_xrp.max(balance) >= reserve
 }

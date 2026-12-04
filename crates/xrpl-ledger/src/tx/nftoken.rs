@@ -480,6 +480,11 @@ impl Transactor for NFTokenBurnTransactor {
         // (the page and the issuer's BurnedNFTokens moved).
         if let Some(id) = tx.fields.get("NFTokenID").and_then(hash256_from) {
             let owner = tx.fields.get("Owner").and_then(decode_account_id).unwrap_or(tx.account);
+            // NFTokenBurn.cpp:34-35: the token must be the owner's FIRST —
+            // tecNO_ENTRY — and only then the burnable/issuer/minter checks.
+            if nftpage::locate_token(sandbox, &owner, &id).is_none() {
+                return TxResult::NoEntry;
+            }
             if owner != tx.account {
                 if nftpage::flags_of(&id) & nftpage::NFT_FLAG_BURNABLE == 0 {
                     return TxResult::NoPermission;

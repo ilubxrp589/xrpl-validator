@@ -273,5 +273,153 @@
     "LowLimit.value": "9000000000000000e80"
    }
   }
+ },
+ {
+  "base": "nft_c13_owner_burn_removes_the_token_and_its_sell_offer_AB3619057E42",
+  "label": "H1: the burn empties the max page while an earlier page holds two tokens (fixNFTokenPageLinks merge)",
+  "tx": {},
+  "pre": {
+   "2678DAB58CA04CE420ED1A3B09FA0BA8BA7B83E6FFFFFFFFFFFFFFFFFFFFFFFF": {
+    "PreviousPageMin": "2678DAB58CA04CE420ED1A3B09FA0BA8BA7B83E6FC6FD98A0000000100000003"
+   },
+   "FF43ED7370E3FCBE5321BDB97AF98CA9F73A03019A2219E8F99E53F849BE51A6": {
+    "OwnerCount": 18
+   }
+  }
+ },
+ {
+  "base": "c26b_ck2_checkcash_0_5xrp_writer_at_r_oc_1_v_exact_testnet_21249119",
+  "label": "H2: writer balance 1350000 < reserve(2); cash 0.2 XRP (liquid by rippled: 0.15)",
+  "tx": {
+   "Amount": "200000"
+  },
+  "pre": {
+   "7FEB9DF1A98A6F1D662FE0376B24AC2CC5248B5341CEACCFF751EC87853A9A5E": {
+    "Balance": "1350000"
+   }
+  }
+ },
+ {
+  "base": "c26b_ck2_checkcash_0_5xrp_writer_at_r_oc_1_v_exact_testnet_21249119",
+  "label": "H2b: writer balance 1350000 < reserve(2); DeliverMin 0.1 XRP (rippled delivers 0.15)",
+  "tx": {
+   "Amount": null,
+   "DeliverMin": "100000"
+  },
+  "pre": {
+   "7FEB9DF1A98A6F1D662FE0376B24AC2CC5248B5341CEACCFF751EC87853A9A5E": {
+    "Balance": "1350000"
+   }
+  }
+ },
+ {
+  "base": "c26b_re4_h2_finishes_1_rate_1_001234567_locked_testnet_21249341",
+  "label": "H3: the issuer deep-froze the destination's line",
+  "tx": {},
+  "pre": {
+   "D4A3F44EB608CF7138CD96DDACB6F596B4487AC0FF5A0058CDC692099A821464": {
+    "Flags": 37879808
+   }
+  }
+ },
+ {
+  "base": "c19_3_12_oo_doc1_same_provider_assetclass_ada_price_btc_re_added_9_testnet_20976403",
+  "label": "H4: the Oracle predates fixIncludeKeyletFields (no OracleDocumentID)",
+  "tx": {},
+  "pre": {
+   "E7A739AB76ADCB4B1683BE624E2AEB92DCD3062A8A9B0A5753BBF38BCE9FE786": {
+    "OracleDocumentID": null
+   }
+  }
+ },
+ {
+  "base": "nft_c13_issuer_burns_a_burnable_token_held_by_another_account_BE9E0306E1E1",
+  "label": "H5: the issuer burns a non-burnable token id the Owner does not hold",
+  "tx": {
+   "NFTokenID": "0008138806A9955D2B0D8EE2FD7D9DEE1F78A349FC6FD98ACC0CD727013F0E8F"
+  },
+  "pre": {}
+ },
+ {
+  "base": "c26b_re4_h2_finishes_1_rate_1_001234567_locked_testnet_21249341",
+  "label": "H6: a third party cancels the IOU escrow; the owner's line limit is below balance + amount",
+  "tx": {
+   "TransactionType": "EscrowCancel"
+  },
+  "pre": {
+   "891CD8FA2C6B4C26CF67E6DC2697969D1AB34C0041BA608C8D2E5D1CCE05799B": {
+    "CancelAfter": 844354410
+   }
+  }
+ },
+ {
+  "base": "c26b_re1_h1_escrows_1234_567890123456_rnd_to_h2_testnet_21249333",
+  "label": "H7: escrow 1e-13 RND against a ~1.8e5 balance (canAdd fails)",
+  "tx": {
+   "Amount": {
+    "currency": "RND",
+    "issuer": "rsewL7kc1rbfizLgMeZzVeN7Y5AGW19vmE",
+    "value": "0.0000000000001"
+   }
+  },
+  "pre": {}
+ },
+ {
+  "base": "c26b_re1_h1_escrows_1234_567890123456_rnd_to_h2_testnet_21249333",
+  "label": "H8: the issuer requires authorization; neither line is authorized",
+  "tx": {},
+  "pre": {
+   "69C1B8AB7D32E84D5DC84E888B30280623A7E42CC5F5A98689AA50508391EE30": {
+    "Flags": 3229876224
+   }
+  }
+ },
+ {
+  "base": "c22_i_creates_an_xrp_usd_amm_devnet_5531476",
+  "label": "H9: the issuer creating the pool has its own GlobalFreeze set",
+  "tx": {},
+  "pre": {
+   "779D1AB34D8301C63B6660D7728887CA5640D83F260CF8A436AF49ADB713B794": {
+    "Flags": 12582912
+   }
+  }
+ },
+ {
+  "base": "c17_1_1_m1_asks_37_301075_usd_for_18650537d_o1_testnet_20976472",
+  "label": "H10: the seller deep-froze its own side of the line it sells from",
+  "tx": {},
+  "pre": {
+   "5703CF5BA4CF9BE1ED48AD098345F6DDEDA0A765C7A142968A29C98A0C4A9580": {
+    "Flags": 37814272
+   }
+  }
+ },
+ {
+  "base": "c26b_re4_h2_finishes_1_rate_1_001234567_locked_testnet_21249341",
+  "label": "H3b: the issuer requires authorization; the destination's line is not authorized",
+  "tx": {},
+  "pre": {
+   "69C1B8AB7D32E84D5DC84E888B30280623A7E42CC5F5A98689AA50508391EE30": {
+    "Flags": 3229876224
+   }
+  }
+ },
+ {
+  "base": "c20_m_9_g_s1_pays_dst2_no_depositauth_2_xrp_s1_iss_kyc_testnet_20976558",
+  "label": "H11: 0.5 XRP to a missing account naming a credential that does not exist (destination tec first)",
+  "tx": {
+   "Destination": "rPqyUBUia8yhtG7jeH2TVPrQpSLdc7nxpU",
+   "Amount": "500000",
+   "CredentialIDs": [
+    "40D7B24654061FD6F325DAC5BA052804CA955FD15E4F20846BEE17AA388AFA2F"
+   ]
+  },
+  "pre": {}
+ },
+ {
+  "base": "c26b_ob18_ticketoffer_own_iou_at_r_oc_exact_testnet_21249039",
+  "label": "H12: the ledger's ReserveIncrement is 0.25 XRP (a passed reserve vote); the offer sits at the old 0.2 XRP edge",
+  "tx": {},
+  "pre": {}
  }
 ]

@@ -2653,11 +2653,30 @@ async fn run_peer_connection(
                         use xrpl_node::consensus::sig_verify::{self, SigOutcome};
                         let outcome = sig_verify::verify_validation_blob(&v.validation);
                         if outcome == SigOutcome::Invalid {
+                            // Who sent it decides whether it matters: a trusted validator's failing is worth a
+                            // look (always logged, and counted apart); anyone else's is ignored as before.
+                            use xrpl_node::own_validated::Signer;
                             let (_, fails, _) = sig_verify::VALIDATION_SIG.snapshot();
-                            if fails <= 3 || fails.is_multiple_of(500) {
+                            let f = sig_verify::describe_validation_failure(&v.validation);
+                            let signer = f.signing_key.as_deref().map(xrpl_node::own_validated::signer);
+                            let trusted = matches!(signer, Some(Signer::Trusted(_)));
+                            if trusted {
+                                sig_verify::VALIDATION_FAIL_TRUSTED
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if trusted || fails <= 2000 || fails.is_multiple_of(500) {
+                                let who = match &signer {
+                                    Some(Signer::Trusted(m)) => format!("TRUSTED validator {}", hex::encode_upper(m)),
+                                    Some(Signer::NotListed) => "not on the trusted list".to_string(),
+                                    Some(Signer::ListNotLoaded) => "trusted list not loaded yet".to_string(),
+                                    None => "no signing key in it".to_string(),
+                                };
+                                let key = f.signing_key.as_deref().map_or_else(|| "-".to_string(), hex::encode_upper);
+                                let seq = f.ledger_seq.map_or_else(|| "-".to_string(), |s| format!("#{s}"));
                                 eprintln!(
-                                    "[sig-verify] validation signature FAILED (fail #{fails}, {}B blob)",
-                                    v.validation.len()
+                                    "[sig-verify] validation signature FAILED (fail #{fails}, {}B blob) · {who} · key {key} · ledger {seq} · {} · via peer {peer_addr}",
+                                    v.validation.len(),
+                                    f.reason
                                 );
                             }
                         }

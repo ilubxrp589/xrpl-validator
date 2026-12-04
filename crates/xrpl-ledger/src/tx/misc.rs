@@ -293,10 +293,7 @@ impl Transactor for SignerListSetTransactor {
             // the reserve"); a tec here rolls the removal back with the rest.
             if let Some(a) = crate::tx::offer::json_at(sandbox, &acct_key) {
                 let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp
-                    < crate::tx::offer::XRP_RESERVE_BASE
-                        + crate::tx::offer::XRP_RESERVE_INC * (oc + 1)
-                {
+                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
                     return TxResult::InsufficientReserve;
                 }
             }

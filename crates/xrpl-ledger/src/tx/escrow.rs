@@ -267,10 +267,20 @@ impl Transactor for EscrowCreateTransactor {
                 // Frozen sender or destination is tecFROZEN (:233-238):
                 // the issuer's global freeze, or the ISSUER's side of that
                 // party's line. The destination needs no line — only a
-                // present-and-frozen one condemns. (requireAuth :225-230 and
-                // the canAdd precision test :252-254 are not modeled — no
-                // specimen, and neither state occurs on the corpora's
-                // tokens.)
+                // present-and-frozen one condemns. (The canAdd precision test,
+                // :252-256, follows the funds test below.)
+                //
+                // Before the freeze tests, Legacy `requireAuth` on the sender
+                // and then on the destination (:225-231): under the issuer's
+                // RequireAuth an existing line without the issuer-side auth bit
+                // is tecNO_AUTH and a missing one tecNO_LINE.
+                for who in [&tx.account, &dest_id] {
+                    if let Some(t) = ox::require_auth_ter(sandbox, &leg, who, false) {
+                        if t != TxResult::Success {
+                            return t;
+                        }
+                    }
+                }
                 let issuer_side = |who: &[u8; 20]| -> u64 {
                     if &leg.issuer > who { 0x0080_0000 } else { 0x0040_0000 }
                 };
@@ -297,6 +307,13 @@ impl Transactor for EscrowCreateTransactor {
                     || ox::me_cmp(bal, want) == std::cmp::Ordering::Less
                 {
                     return TxResult::InsufficientFunds;
+                }
+                // `canAdd(spendableAmount, amount)` (EscrowCreate.cpp:254-256,
+                // STAmount.cpp:487-498): an amount the holding cannot absorb
+                // back without losing more than 1e-4 of either is
+                // tecPRECISION_LOSS.
+                if !can_add_iou(bal, want) {
+                    return TxResult::PrecisionLoss;
                 }
             }
         }
@@ -908,6 +925,27 @@ impl Transactor for EscrowFinishTransactor {
                     }
                 }
             }
+            // `escrowFinishPreclaimHelper<Issue>` (EscrowFinish.cpp:141-160):
+            // unless the destination is the issuer, Legacy `requireAuth` on the
+            // destination (an existing but unauthorized line is tecNO_AUTH, a
+            // missing one under RequireAuth tecNO_LINE), then `isDeepFrozen` —
+            // either deep-freeze bit on the destination's line — is tecFROZEN.
+            if let Some((leg, _)) = escrow_iou(&escrow) {
+                const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
+                const LSF_HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
+                let dest_id = escrow.get("Destination").and_then(parse_account_id).unwrap_or(owner_id);
+                if dest_id != leg.issuer {
+                    if let Some(t) = crate::tx::offer::require_auth_ter(sandbox, &leg, &dest_id, false) {
+                        if t != TxResult::Success {
+                            return t;
+                        }
+                    }
+                    let line = crate::tx::offer::json_at(sandbox, &keylet::ripple_state_key(&dest_id, &leg.issuer, &leg.cur));
+                    if line.is_some_and(|l| l["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0) {
+                        return TxResult::Frozen;
+                    }
+                }
+            }
         }
 
         TxResult::Success
@@ -1374,6 +1412,30 @@ impl Transactor for EscrowCancelTransactor {
 
         TxResult::Success
     }
+}
+
+/// rippled `canAdd` for two issued amounts (STAmount.cpp:487-498), both
+/// positive here: `lhs = divide((a - b) + b, a) - 1`, `rhs = divide((b - a) + a, b) - 1`,
+/// and the sum fits when `|lhs| + |rhs| <= 1e-4`. Sums go through the ported
+/// STAmount addition (`stamount_signed_add`), the quotients through STAmount
+/// `divide` (`st_divide_legacy`), as rippled computes them.
+fn can_add_iou(a: (u128, i32), b: (u128, i32)) -> bool {
+    use crate::tx::offer::{me_cmp, st_divide_legacy, stamount_signed_add as add};
+    if a.0 == 0 || b.0 == 0 {
+        return true;
+    }
+    const ONE: (u128, i32) = (1_000_000_000_000_000, -15);
+    const MAX_LOSS: (u128, i32) = (1_000_000_000_000_000, -19);
+    let rel = |x: (u128, i32), y: (u128, i32)| -> (u128, i32) {
+        // |divide((x - y) + y, x) - 1|
+        let (n1, d) = add(false, x, true, y);
+        let (n2, s) = add(n1, d, false, y);
+        let q = if s.0 == 0 { (0, 0) } else { st_divide_legacy(s, x) };
+        let (_, r) = add(n2, q, true, ONE);
+        r
+    };
+    let (_, sum) = add(false, rel(a, b), false, rel(b, a));
+    me_cmp(sum, MAX_LOSS) != std::cmp::Ordering::Greater
 }
 
 // ===========================================================================
