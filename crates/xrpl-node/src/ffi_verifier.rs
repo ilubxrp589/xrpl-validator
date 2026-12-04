@@ -43,9 +43,10 @@ use crate::ffi_engine::{
 /// The longest the RPC catch-up path waits for the parent's Amendments object (one `ledger_entry`, one try).
 ///
 /// The read is the first thing the libxrpl leg of a ledger does; the apply, which on this path reads every
-/// object over RPC, comes after it, and under the native writer ws-sync gives the two together 3 s
+/// object over RPC, comes after it, and under the native writer ws-sync gave the two together 3 s
 /// (`tokio::time::timeout(Duration::from_secs(3), task)` around the verify task in ws_sync.rs) before the ledger
-/// goes uncompared. Half a second leaves the apply five sixths of that when the endpoint is silent. It is not
+/// went uncompared, until that compare moved beside the loop, on the snapshot (2026-12-04). Half a second left
+/// the apply five sixths of that when the endpoint is silent. It is not
 /// tight for a live endpoint: ws-sync counts a whole-ledger request at ~50 ms ("Saves ~50ms per ledger", the
 /// tx_blobs fetch) and retries its own per-key `ledger_entry` reads 50 ms apart, so this allows ten times that
 /// for one small object. A read that fails costs nothing but the wait: the last known set stays in force and the
