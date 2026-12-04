@@ -85,6 +85,18 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
         );
     }
 
+    // Before Quantum, a Dilithium key in ANY signature object refuses the transaction without verifying anything
+    // (rippled checkValidity → quantumGatesSignature, before checkSign). This covers multi-signers, the
+    // counterparty, the sponsor and batch signers, which the single-signature check below never reads.
+    #[cfg(feature = "pq")]
+    if quantum_gates_signature(&decoded) {
+        return (
+            ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into()),
+            tx_hash,
+            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+        );
+    }
+
     // Verify signature if both fields present
     if let (Some(pubkey_hex), Some(sig_hex)) = (signing_pub_key, txn_signature) {
         let pubkey = match hex::decode(pubkey_hex) {
@@ -184,6 +196,44 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
     };
 
     (ValidationResult::Valid, tx_hash, Some(fields))
+}
+
+/// rippled `quantumGatesSignature` (`src/libxrpl/tx/apply.cpp`, xrplf/quantum @d3b91dc310, commits 5c919aaa4a,
+/// 268a1a6ec6 and 681fa6b1b8 of 12-03): while Quantum is not enabled, whether any signature object of `tx` signs
+/// with a Dilithium (ML-DSA-44, 1312-byte) key. A signature object signs with its own `SigningPubKey` or through
+/// its `Signers`; the objects are the transaction itself, its `CounterpartySignature` and `SponsorSignature`, and
+/// each `BatchSigner`. Such a transaction is refused because the amendment is off, not because a signature is
+/// bad, so nothing here is cached: once Quantum is on the same blob is judged again (this mempool keeps no
+/// per-hash verdicts). `SponsorSignature` is not in the codec this engine builds with today, so such a
+/// transaction already fails to decode; it is read here for when it is.
+#[cfg(feature = "pq")]
+fn quantum_gates_signature(tx: &serde_json::Value) -> bool {
+    if crate::pq::quantum_enabled() {
+        return false;
+    }
+    fn has_dilithium_key(o: &serde_json::Value) -> bool {
+        o.get("SigningPubKey")
+            .and_then(|v| v.as_str())
+            .is_some_and(|h| h.len() == 2 * crate::pq::PUBLIC_KEY_LEN)
+    }
+    // The decoder writes an array member as {"Signer": {...}} / {"BatchSigner": {...}}.
+    fn member<'a>(o: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+        o.get(name).unwrap_or(o)
+    }
+    fn signs_with_dilithium(o: &serde_json::Value) -> bool {
+        has_dilithium_key(o)
+            || o.get("Signers")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.iter().any(|s| has_dilithium_key(member(s, "Signer"))))
+    }
+    signs_with_dilithium(tx)
+        || ["CounterpartySignature", "SponsorSignature"]
+            .iter()
+            .any(|f| tx.get(*f).is_some_and(signs_with_dilithium))
+        || tx
+            .get("BatchSigners")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|b| signs_with_dilithium(member(b, "BatchSigner"))))
 }
 
 /// Compute the transaction hash from a raw blob.

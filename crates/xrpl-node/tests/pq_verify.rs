@@ -392,3 +392,70 @@ fn dilithium_manifests_and_a_dilithium_signed_validator_list() {
     pq::force_quantum(None);
     println!("validator list: Dilithium publisher key + 10 Dilithium validator keys verify with Quantum on; refused before");
 }
+
+// ---- catch-up with XRPLF xrplf/quantum ee54310ad4..d3b91dc310 (12-03/04) ----------------------------------
+
+/// rippled `quantumGatesSignature` (5c919aaa4a, 268a1a6ec6, 681fa6b1b8): before Quantum a Dilithium key in ANY
+/// signature object refuses the transaction, without verifying anything; once Quantum is on the same blob is
+/// judged again. Real: a Payment multisigned by one Dilithium signer that XRPLF's xrpld applied and validated.
+/// Made here: the same Payment with a Dilithium counterparty, batch signer, or a multi-signer inside either,
+/// and the same objects with a secp256k1 key, which the gate must leave alone.
+#[test]
+fn quantum_gates_every_signature_object() {
+    let _g = serial();
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/pq_dilithium_catchup_2026-12-04.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(p).expect("catch-up vectors")).expect("json");
+    let gate = ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into());
+    let ms = &v["multisigned"][0];
+    let blob = hex::decode(ms["tx_blob"].as_str().unwrap()).unwrap();
+
+    // The real multisigned Payment: its hash is the one the ledger holds.
+    pq::force_quantum(Some(false));
+    let (r, h, _) = validate_transaction(&blob);
+    assert_eq!(hex::encode_upper(h.0), ms["hash"].as_str().unwrap());
+    assert_eq!(r, gate, "a Dilithium multi-signer before Quantum");
+    pq::force_quantum(Some(true));
+    // The mempool does not check multi-signatures for any key type (pre-existing); with Quantum on it passes.
+    assert_eq!(validate_transaction(&blob).0, ValidationResult::Valid, "judged again once Quantum is on");
+
+    // Made here, from the same Payment with no signer at all.
+    let mut base = xrpl_core::codec::decode_transaction_binary(&blob).expect("decode");
+    base.as_object_mut().unwrap().remove("Signers");
+    let dil = hex::encode_upper(&mldsa(41).pk);
+    let dil_sig = hex::encode_upper(vec![0xA5u8; pq::SIGNATURE_LEN]);
+    let secp = "02".to_owned() + &"11".repeat(32);
+    let signer = |key: &str| json!({"Account": "rU6JPyxc6JJfEVCvSrp7xdhPSCv1crZz6a", "SigningPubKey": key, "TxnSignature": dil_sig});
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("CounterpartySignature, own key", "CounterpartySignature", json!({"SigningPubKey": dil, "TxnSignature": dil_sig})),
+        ("CounterpartySignature, a multi-signer", "CounterpartySignature", json!({"SigningPubKey": "", "Signers": [{"Signer": signer(&dil)}]})),
+        ("BatchSigner, own key", "BatchSigners", json!([{"BatchSigner": signer(&dil)}])),
+        ("BatchSigner, a multi-signer", "BatchSigners", json!([{"BatchSigner": {"Account": "rU6JPyxc6JJfEVCvSrp7xdhPSCv1crZz6a", "SigningPubKey": "", "Signers": [{"Signer": signer(&dil)}]}}])),
+    ];
+    let mut n = 0;
+    for (label, field, object) in cases {
+        let with = |obj: &Value| {
+            let mut tx = base.clone();
+            tx.as_object_mut().unwrap().insert(field.into(), obj.clone());
+            xrpl_core::codec::encode_transaction_json(&tx, false).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
+        };
+        let dilithium = with(&object);
+        let secp_object: Value = serde_json::from_str(&object.to_string().replace(&dil, &secp)).unwrap();
+        let control = with(&secp_object);
+        pq::force_quantum(Some(false));
+        assert_eq!(validate_transaction(&dilithium).0, gate, "{label}: refused before Quantum");
+        assert_ne!(validate_transaction(&control).0, gate, "{label}: a secp256k1 key is not gated");
+        pq::force_quantum(Some(true));
+        assert_ne!(validate_transaction(&dilithium).0, gate, "{label}: not gated once Quantum is on");
+        n += 1;
+    }
+
+    // "Without verifying it" (5c919aaa4a): before Quantum a forged Dilithium transaction gets the gate's answer,
+    // not "signature verification failed".
+    pq::force_quantum(Some(false));
+    let forged: Vec<_> = vectors()["transactions"].as_array().unwrap().iter().filter(|t| t["expect"] == "invalid").cloned().collect();
+    for t in &forged {
+        assert_eq!(validate_transaction(&hex::decode(t["tx_blob"].as_str().unwrap()).unwrap()).0, gate, "{}", t["label"]);
+    }
+    pq::force_quantum(None);
+    println!("quantum gate: a real multisigned Payment (one Dilithium signer, validated by xrpld) refused before Quantum, passes after; {n} made objects (counterparty, batch signer, each own key and multi-signer) refused before Quantum, their secp256k1 twins not; {} forgeries refused before Quantum without verifying", forged.len());
+}
