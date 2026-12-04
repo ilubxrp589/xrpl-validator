@@ -817,9 +817,12 @@ pub async fn start_ws_sync(
                                     ffi_cmp.as_ref(),
                                 );
                                 // Phase B (2026-12-04): a compare started beside the loop for this ledger is judged
-                                // against this apply when it comes back.
+                                // against this apply when it comes back. Any other ledger goes uncompared, and a
+                                // result of ours that disagreed with the network's still makes a receipt.
                                 if late_compare == Some(process_seq) {
                                     shadow.keep_for_compare(process_seq, &sorted_txs);
+                                } else {
+                                    shadow.note_uncompared(process_seq);
                                 }
                                 match proposal {
                                     Some(p) => match p.refusal {

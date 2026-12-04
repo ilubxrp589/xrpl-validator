@@ -2030,10 +2030,45 @@ impl NativeShadow {
         true
     }
 
+    /// Phase B (2026-12-04): ledger `seq`'s proposal goes uncompared (no compare beside the loop was started for
+    /// it: the loop had a backlog, or the last compare still ran). Results of ours that disagreed with the
+    /// network's are known without one, and still make the `ter_only` receipt a clean compare would have written,
+    /// marked `uncompared`; until now such a ledger dropped them (auto_triage, the soak and shadow-scout read them).
+    pub fn note_uncompared(&mut self, seq: u32) {
+        if let Some(h) = self.held.as_ref().filter(|h| h.seq == seq) {
+            Self::receipt_uncompared(&mut self.log, seq, &h.ter_mm);
+        }
+    }
+
+    /// The `ter_only` receipt of a ledger whose overlay was never judged: no keys, and no no-op counts.
+    fn receipt_uncompared(log: &mut Option<std::fs::File>, seq: u32, ter_mm: &[String]) {
+        if ter_mm.is_empty() {
+            return;
+        }
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(
+                f,
+                "{}",
+                json!({
+                    "seq": seq,
+                    "ter_only": true,
+                    "uncompared": true,
+                    "missing": [],
+                    "extra": [],
+                    "byte_diff": [],
+                    "ter_mismatch": ter_mm,
+                    "noop_missing": 0,
+                    "noop_extra": 0,
+                })
+            );
+        }
+    }
+
     /// Phase B (2026-12-04): ledger `seq`'s compare has come back from beside the loop (None: it produced no
-    /// overlay). Judged against the apply [`keep_for_compare`](Self::keep_for_compare) kept, as `propose` judges an
-    /// overlay it is handed: the same receipts, canary and counters. An entry the apply did not write reads as the
-    /// ledger found it (`late.before`), which is what the mirror held for it then.
+    /// overlay, and the apply goes uncompared as in [`note_uncompared`](Self::note_uncompared)). Judged against
+    /// the apply [`keep_for_compare`](Self::keep_for_compare) kept, as `propose` judges an overlay it is handed:
+    /// the same receipts, canary and counters. An entry the apply did not write reads as the ledger found it
+    /// (`late.before`), which is what the mirror held for it then.
     pub fn compare_late(&mut self, seq: u32, late: Option<&LateOverlay>) {
         let Some(kept) = self.late.take() else { return };
         let real_tx = kept
@@ -2043,6 +2078,7 @@ impl NativeShadow {
         // As in propose, an empty overlay under real transactions is a ledger the FFI leg did not verify: nothing
         // to judge against, so the apply goes uncompared.
         let Some(late) = late.filter(|l| l.seq == seq && kept.seq == seq && !(l.overlay.is_empty() && real_tx)) else {
+            Self::receipt_uncompared(&mut self.log, kept.seq, &kept.ter_mm);
             return;
         };
         let ordered = apply_order(&kept.txs);
@@ -3017,6 +3053,43 @@ mod tests {
             assert_eq!(&reencoded(&sh, k), v, "the mirror was never planted");
         }
         assert_eq!(p.overlay, overlay, "nor the offered bytes");
+    }
+
+    /// 2026-12-04: a ledger no compare runs for (the loop behind, or the last compare still running) still
+    /// reports a result of ours the network's disagrees with: the `ter_only` receipt, marked `uncompared`. So does
+    /// a compare that comes back with nothing. A ledger whose results all agree reports nothing.
+    #[test]
+    fn a_ledger_left_uncompared_still_reports_a_result_that_disagreed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, trigger) = (dir.path().join("receipts.jsonl"), dir.path().join("native_shadow.canary"));
+        let (seq, parent, pct, drops, tx, state, overlay) = payment_ledger();
+        let (keys, deleted) = meta_of(&overlay);
+        let mut sh = shadow(state.clone(), seq - 1, &log, &trigger);
+        sh.propose(seq, &parent, pct, 10, drops, &[tx.clone()], &keys, &deleted, None).unwrap();
+        sh.note_uncompared(seq);
+        assert!(lines(&log).is_empty(), "every result agreed: {:?}", lines(&log));
+
+        let mut disagreed = tx;
+        disagreed["metaData"]["TransactionResult"] = json!("tecNO_PERMISSION");
+        let txs = [disagreed];
+        let mut sh = shadow(state.clone(), seq - 1, &log, &trigger);
+        let p = sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(p.refusal.is_some(), "a result that disagreed: the network's bytes are written");
+        sh.note_uncompared(seq);
+        let got = lines(&log);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["seq"], json!(seq));
+        assert_eq!(got[0]["ter_only"], json!(true));
+        assert_eq!(got[0]["uncompared"], json!(true));
+        assert_eq!(got[0]["ter_mismatch"].as_array().map(Vec::len), Some(1), "{got:?}");
+
+        let mut sh = shadow(state, seq - 1, &log, &trigger);
+        sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(sh.keep_for_compare(seq, &txs));
+        sh.compare_late(seq, None);
+        let got = lines(&log);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1], got[0], "the same receipt from a compare that came back with nothing");
     }
 
     /// What a key held before the ledger, in the mirror's own form: decoded and hexified as the hydrate stores
