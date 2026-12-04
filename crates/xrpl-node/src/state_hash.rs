@@ -286,6 +286,25 @@ impl FlatHasher {
     }
 }
 
+/// Writes the leaf cache of a hasher to a path (`FlatHasher::save`).
+type CacheWriter = fn(&FlatHasher, &Path) -> std::io::Result<()>;
+
+/// The one leaf-cache save in flight (2026-12-04): taken with `take`, given back when dropped, however the save
+/// ends (written, failed, or panicked).
+struct SaveSlot(Arc<AtomicBool>);
+
+impl SaveSlot {
+    fn take(saving: &Arc<AtomicBool>) -> Option<Self> {
+        (!saving.swap(true, Ordering::AcqRel)).then(|| Self(saving.clone()))
+    }
+}
+
+impl Drop for SaveSlot {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 // ---- StateHashComputer ----
 
 pub struct StateHashComputer {
@@ -297,8 +316,15 @@ pub struct StateHashComputer {
     pub consecutive_matches: Arc<AtomicU32>,
     /// Flat 256-bucket hasher — the hot path for hash computation.
     hasher: Arc<Mutex<Option<FlatHasher>>>,
+    /// Whether `hasher` is built (2026-12-04): what `current_hash` took the hasher's lock to ask, which a cache
+    /// save held for its whole write.
+    hasher_built: AtomicBool,
     /// Path for persisting the leaf cache to disk.
     cache_path: Mutex<Option<PathBuf>>,
+    /// A leaf-cache save is writing; one at a time (2026-12-04).
+    saving: Arc<AtomicBool>,
+    /// What writes the leaf cache: `FlatHasher::save`. A test puts a slow one here.
+    cache_writer: CacheWriter,
     // Legacy fields kept for API compat (unused in hot path)
     pub leaf_cache: Arc<Mutex<Vec<(Hash256, Hash256)>>>,
     pub dirty_branches: Arc<Mutex<u16>>,
@@ -330,7 +356,10 @@ impl StateHashComputer {
             entries_processed: Arc::new(AtomicU64::new(0)),
             consecutive_matches: Arc::new(AtomicU32::new(0)),
             hasher: Arc::new(Mutex::new(None)),
+            hasher_built: AtomicBool::new(false),
             cache_path: Mutex::new(None),
+            saving: Arc::new(AtomicBool::new(false)),
+            cache_writer: FlatHasher::save,
             leaf_cache: Arc::new(Mutex::new(Vec::new())),
             dirty_branches: Arc::new(Mutex::new(0xFFFF)),
             wallet_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -451,17 +480,50 @@ impl StateHashComputer {
         *self.cache_path.lock() = Some(path);
     }
 
-    /// Save the current cache to disk (call periodically or on shutdown).
+    /// Save the current cache to disk, on the caller's thread. The hasher's lock is held only while it is copied
+    /// (2026-12-04), and not while an auto-save writes: that one goes first. Nothing calls this since the shutdown
+    /// path stopped saving (2026-09-24, nothing reads the file).
     pub fn save_cache(&self) {
         let path = self.cache_path.lock().clone();
         if let Some(ref path) = path {
-            if let Some(ref h) = *self.hasher.lock() {
-                match h.save(path) {
+            let Some(_slot) = SaveSlot::take(&self.saving) else {
+                eprintln!("[state-hash] Cache save skipped: an auto-save is still writing");
+                return;
+            };
+            let copy = self.hasher.lock().clone();
+            if let Some(ref h) = copy {
+                match (self.cache_writer)(h, path) {
                     Ok(()) => eprintln!("[state-hash] Cache saved: {} entries to {}", h.total, path.display()),
                     Err(e) => eprintln!("[state-hash] Cache save failed: {e}"),
                 }
             }
         }
+    }
+
+    /// The auto-save, on its own thread (2026-12-04). It used to hold the hasher's lock for the whole write of
+    /// about 1.3 GB, and the ledger loop stood behind it twice over: own_hash's `current_hash`, which signing waits
+    /// on, and the next ledger's hash update (5-27 s after each save; 12-03 #108737157, 27 s). Now the lock is held
+    /// only while the hasher is copied, and the copy is written after it is released. One save at a time: while
+    /// one writes, the next is skipped. False: none started (no path set, or a save still writing).
+    fn spawn_cache_save(&self) -> bool {
+        let Some(path) = self.cache_path.lock().clone() else { return false };
+        let Some(slot) = SaveSlot::take(&self.saving) else {
+            eprintln!("[state-hash] Auto-save skipped: the last one is still writing");
+            return false;
+        };
+        let hasher = self.hasher.clone();
+        let write = self.cache_writer;
+        std::thread::spawn(move || {
+            let _slot = slot;
+            let copy = hasher.lock().clone();
+            if let Some(ref h) = copy {
+                match write(h, &path) {
+                    Ok(()) => eprintln!("[state-hash] Auto-saved cache: {} entries", h.total),
+                    Err(e) => eprintln!("[state-hash] Auto-save failed: {e}"),
+                }
+            }
+        });
+        true
     }
 
     /// Background SHAMap build (used by start_computation path).
@@ -613,20 +675,9 @@ impl StateHashComputer {
                 if n <= 5 || n % 100 == 0 {
                     eprintln!("[state-hash] MATCH #{n}! Our hash matches network for ledger #{ledger_seq}");
                 }
-                // Auto-save cache every 500 matches
+                // Auto-save cache every 500 matches, off the hasher's lock (spawn_cache_save, 2026-12-04)
                 if n % 500 == 0 && n > 0 {
-                    let hasher = self.hasher.clone();
-                    let path = self.cache_path.lock().clone();
-                    if let Some(path) = path {
-                        std::thread::spawn(move || {
-                            if let Some(ref h) = *hasher.lock() {
-                                match h.save(&path) {
-                                    Ok(()) => eprintln!("[state-hash] Auto-saved cache: {} entries", h.total),
-                                    Err(e) => eprintln!("[state-hash] Auto-save failed: {e}"),
-                                }
-                            }
-                        });
-                    }
+                    self.spawn_cache_save();
                 }
             } else {
                 self.consecutive_matches.store(0, Ordering::Release);
@@ -680,8 +731,9 @@ impl StateHashComputer {
     }
 
     pub fn current_hash(&self) -> Option<Hash256> {
-        let guard = self.hasher.lock();
-        if guard.is_some() {
+        // The built flag, not the hasher's lock (2026-12-04): the lock was only taken to ask whether the hasher is
+        // built, and a cache save held it for its whole write while own_hash, which signing waits on, asked here.
+        if self.hasher_built.load(Ordering::Acquire) {
             let hash_hex = &self.status.lock().computed_hash;
             if hash_hex.len() == 64 {
                 let mut bytes = [0u8; 32];
@@ -691,7 +743,6 @@ impl StateHashComputer {
             }
             return None;
         }
-        drop(guard);
         self.shamap.lock().as_ref().map(|m| m.root_hash())
     }
 
@@ -721,6 +772,7 @@ impl StateHashComputer {
                 Err(_) => {}
             }
         }
+        self.hasher_built.store(true, Ordering::Release);
     }
 
     pub fn update_and_hash(&self, db: &Arc<rocksdb::DB>, modified_keys: &[Hash256]) -> Option<Hash256> {
@@ -772,12 +824,17 @@ impl StateHashComputer {
         s.computed_hash = hash_hex;
         s.compute_time_secs = total - update_time;
         s.computing = false;
+        // Set with the hash in place and the hasher's lock still held, as a reader that took the lock saw it.
+        self.hasher_built.store(true, Ordering::Release);
         Some(root)
     }
 
     /// Invalidate — forces rebuild from RocksDB on next call.
     pub fn invalidate_tree(&self) {
-        *self.hasher.lock() = None;
+        let mut guard = self.hasher.lock();
+        *guard = None;
+        self.hasher_built.store(false, Ordering::Release);
+        drop(guard);
         *self.shamap.lock() = None;
         // Delete disk cache to prevent stale load on next restart
         if let Some(ref path) = *self.cache_path.lock() {
@@ -982,6 +1039,157 @@ mod tests {
         let h = Hash256([0x42; 32]);
         let entries = [(Hash256([0xAB; 32]), h)];
         assert_eq!(compute_subtree(&entries, 0), h);
+    }
+
+    /// A state.rocks of `n` objects whose keys spread over the buckets.
+    fn small_db(n: u64) -> (tempfile::TempDir, Arc<rocksdb::DB>) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = rocksdb::DB::open_default(dir.path().join("state.rocks")).unwrap();
+        for i in 0..n {
+            db.put(key(i).0, format!("object {i}")).unwrap();
+        }
+        (dir, Arc::new(db))
+    }
+
+    fn key(i: u64) -> Hash256 {
+        let mut k = [0u8; 32];
+        k[..8].copy_from_slice(&i.wrapping_mul(0x9E37_79B9_7F4A_7C15).to_be_bytes());
+        k[8..16].copy_from_slice(&i.to_be_bytes());
+        Hash256(k)
+    }
+
+    /// Wait up to 10 s for `done`.
+    fn within_10s(done: impl Fn() -> bool, what: &str) {
+        let t0 = std::time::Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    static A_IN: AtomicBool = AtomicBool::new(false);
+    static A_HOLD: AtomicBool = AtomicBool::new(true);
+    /// A writer that waits for the test to let it go: a 1.3 GB save as slow as needed.
+    fn slow_writer_a(h: &FlatHasher, p: &Path) -> std::io::Result<()> {
+        A_IN.store(true, Ordering::Release);
+        while A_HOLD.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.save(p)
+    }
+
+    /// 2026-12-04 (12-03 #108737157, 27 s): the 500th match starts the cache save, and while it writes, the hash
+    /// signing waits on (own_hash's `current_hash`) and the next ledger's hash update both go ahead. The lock is
+    /// free during the write, and the file holds the hasher as it stood when the save began.
+    #[test]
+    fn a_cache_save_in_progress_holds_up_neither_the_hash_nor_the_next_update() {
+        let (dir, db) = small_db(2_000);
+        let path = dir.path().join("leaf_cache.bin");
+        let mut hc = StateHashComputer::new();
+        hc.cache_writer = slow_writer_a;
+        hc.set_cache_path(path.clone());
+        let hc = Arc::new(hc);
+        let root = hc.update_and_hash(&db, &[]).unwrap();
+        hc.test_set_consecutive_matches(499);
+        assert!(hc.set_network_hash(&hex::encode(root.0), 108_737_156), "the 500th match");
+        within_10s(|| A_IN.load(Ordering::Acquire), "the save never reached its write");
+        assert!(hc.hasher.try_lock().is_some(), "the hasher's lock is free while the copy is written");
+
+        db.put(key(2_000).0, b"object 2000").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (hc2, db2) = (hc.clone(), db.clone());
+        std::thread::spawn(move || {
+            let now = hc2.current_hash();
+            let next = hc2.update_and_hash(&db2, &[key(2_000)]);
+            let _ = tx.send((now, next));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        A_HOLD.store(false, Ordering::Release);
+        let (now, next) = got.expect("the hash or the next update waited on the save");
+        assert_eq!(now, Some(root));
+        assert!(next.is_some_and(|r| r != root), "the next ledger's hash");
+        assert_eq!(hc.current_hash(), next);
+
+        within_10s(|| !hc.saving.load(Ordering::Acquire) && path.exists(), "the save never finished");
+        let mut saved = FlatHasher::load(&path).unwrap();
+        assert_eq!(saved.total, 2_000);
+        assert_eq!(saved.root_hash(), root, "the copy taken at the 500th match, not the update after it");
+    }
+
+    static B_IN: AtomicBool = AtomicBool::new(false);
+    static B_HOLD: AtomicBool = AtomicBool::new(true);
+    fn slow_writer_b(h: &FlatHasher, p: &Path) -> std::io::Result<()> {
+        B_IN.store(true, Ordering::Release);
+        while B_HOLD.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.save(p)
+    }
+
+    /// One save at a time: while one writes, the next auto-save and a direct save are both skipped (two writers
+    /// would share the temp file); once it ends, saves start again.
+    #[test]
+    fn one_cache_save_at_a_time() {
+        let (dir, db) = small_db(500);
+        let path = dir.path().join("leaf_cache.bin");
+        let mut hc = StateHashComputer::new();
+        hc.cache_writer = slow_writer_b;
+        hc.set_cache_path(path.clone());
+        let root = hc.update_and_hash(&db, &[]).unwrap();
+        assert!(hc.spawn_cache_save());
+        within_10s(|| B_IN.load(Ordering::Acquire), "the save never reached its write");
+        assert!(!hc.spawn_cache_save(), "a second while the first writes: skipped");
+        hc.test_set_consecutive_matches(999);
+        assert!(hc.set_network_hash(&hex::encode(root.0), 7), "the 1,000th match still counts");
+        hc.save_cache();
+        assert!(!path.exists(), "the direct save was skipped too");
+        B_HOLD.store(false, Ordering::Release);
+        within_10s(|| !hc.saving.load(Ordering::Acquire) && path.exists(), "the save never finished");
+        assert!(hc.spawn_cache_save(), "free again");
+        within_10s(|| !hc.saving.load(Ordering::Acquire), "the second save never finished");
+    }
+
+    /// The file is what it always was ("XRPLCACH", version 2, the count, then each key and leaf hash in bucket
+    /// order), written through a temp file and a rename, and it loads back to the same hasher.
+    #[test]
+    fn the_cache_file_round_trips() {
+        let (dir, db) = small_db(5_000);
+        let path = dir.path().join("leaf_cache.bin");
+        let hc = StateHashComputer::new();
+        hc.set_cache_path(path.clone());
+        let root = hc.update_and_hash(&db, &[]).unwrap();
+        hc.save_cache();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..8], b"XRPLCACH");
+        assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+        assert_eq!(u64::from_le_bytes(bytes[12..20].try_into().unwrap()), 5_000);
+        assert_eq!(bytes.len(), 20 + 5_000 * 64);
+        assert!(!path.with_extension("tmp").exists(), "the temp file was renamed into place");
+        let mut loaded = FlatHasher::load(&path).unwrap();
+        let ours = hc.hasher.lock().clone().unwrap();
+        assert_eq!(loaded.buckets, ours.buckets);
+        assert_eq!(loaded.root_hash(), root);
+    }
+
+    /// `current_hash` never waits on the hasher's lock, whoever holds it (an update, a copy for a save), and still
+    /// says whether the hasher is built.
+    #[test]
+    fn the_current_hash_never_waits_on_the_hashers_lock() {
+        let (_dir, db) = small_db(300);
+        let hc = Arc::new(StateHashComputer::new());
+        assert_eq!(hc.current_hash(), None, "nothing built");
+        let root = hc.update_and_hash(&db, &[]).unwrap();
+        let held = hc.hasher.lock();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hc2 = hc.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(hc2.current_hash());
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        assert_eq!(got.expect("current_hash waited on the hasher's lock"), Some(root));
+        hc.invalidate_tree();
+        assert_eq!(hc.current_hash(), None, "invalidated: not built");
     }
 
     #[test]
