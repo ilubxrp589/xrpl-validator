@@ -114,6 +114,8 @@ export interface ConsensusData {
 }
 
 export interface StateHashStatus {
+  /** The ledger the state hash was last computed for (the live edge). */
+  ledger_seq?: number;
   computed_hash: string;
   network_hash: string;
   consecutive_matches: number;
