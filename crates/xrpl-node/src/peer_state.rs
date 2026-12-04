@@ -374,6 +374,8 @@ pub struct StateTreeFetch {
     seen: Vec<(u64, u64)>,
     /// The nodes a reply holds before the peer stops taking positions ([`SOFT_MAX_REPLY_NODES`]).
     reply_cap: usize,
+    /// Positions in one request at most ([`MAX_IDS`]; `XRPL_COLD_STATE_IDS`, [`crate::fast_cold`]).
+    max_ids: usize,
     pub counts: Counts,
 }
 
@@ -391,6 +393,7 @@ impl StateTreeFetch {
             next_ticket: 1,
             seen: vec![(0, 0); LEAF_DEPTH as usize + 1],
             reply_cap: SOFT_MAX_REPLY_NODES,
+            max_ids: MAX_IDS,
             counts: Counts::default(),
         };
         if account_hash != [0; 32] {
@@ -417,6 +420,13 @@ impl StateTreeFetch {
     /// A peer that stops taking positions at another count than rippled's (tests).
     pub fn set_reply_cap(&mut self, nodes: usize) {
         self.reply_cap = nodes.max(1);
+    }
+
+    /// Positions in one request at most, up to rippled's soft cap ([`SOFT_MAX_REPLY_NODES`]: past it a request is
+    /// charged twice). The deep, sparse tail of a mainnet state brings one or two nodes a position, so at [`MAX_IDS`]
+    /// its replies held ~900 nodes; more positions fill them, for the same one charge.
+    pub fn set_max_ids(&mut self, n: usize) {
+        self.max_ids = n.clamp(1, SOFT_MAX_REPLY_NODES);
     }
 
     fn expect(&mut self, pos: NodeId, hash: [u8; 32]) {
@@ -489,7 +499,7 @@ impl StateTreeFetch {
         } else {
             let q = query_depth_for(depth);
             let n = (self.reply_cap as f64 * OVERASK / self.estimate(depth, q)).ceil() as usize;
-            (q, n.clamp(1, MAX_IDS))
+            (q, n.clamp(1, self.max_ids))
         };
         let set = if stubborn { &mut self.stubborn } else { &mut self.available };
         let mut ids = Vec::new();
@@ -1207,6 +1217,25 @@ pub(crate) mod tests {
         let b = f2.next_batch().unwrap();
         assert_eq!((b.ids[0].depth, b.query_depth), (4, 3), "the frontier sits at depth 4");
         assert!(b.ids.len() <= MAX_IDS);
+    }
+
+    #[test]
+    fn more_positions_a_request_fill_the_sparse_tail_in_fewer_requests() {
+        // 6000 leaves: past depth 3 nearly every position holds one leaf, as mainnet's tail does.
+        let l = leaves(6000);
+        let (tree, root) = state_tree(&l);
+        let mut a = StateTreeFetch::new(root);
+        let (got_a, req_a) = run(&mut a, &mut [Peer::new(&tree)], root);
+        let mut b = StateTreeFetch::new(root);
+        b.set_max_ids(SOFT_MAX_REPLY_NODES);
+        let (got_b, req_b) = run(&mut b, &mut [Peer::new(&tree)], root);
+        assert!(a.is_complete() && b.is_complete());
+        assert_eq!(sorted(got_a), sorted(got_b), "the same proven leaves");
+        assert_eq!(b.counts.nodes() as usize, tree.len(), "every node, once");
+        assert!(req_b * 2 <= req_a, "{req_b} requests at 8192 positions, {req_a} at 512");
+        let mut c = StateTreeFetch::new(root);
+        c.set_max_ids(1_000_000);
+        assert_eq!(c.max_ids, SOFT_MAX_REPLY_NODES, "never past rippled's soft cap");
     }
 
     #[test]

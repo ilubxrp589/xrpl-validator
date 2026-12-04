@@ -197,17 +197,26 @@ pub async fn rebuild_root(db: &Arc<rocksdb::DB>, hash_comp: &Arc<StateHashComput
     Ok((hex::encode(root.0), entries, t0.elapsed().as_secs_f64()))
 }
 
-/// The network's account hash for `seq`, three attempts two seconds apart.
-async fn account_hash_with_retries<N: Network>(net: &N, seq: u32) -> Option<String> {
-    for attempt in 0..3 {
+/// The network's account hash for `seq`: `tries` attempts `gap` apart (three, two seconds apart, unless
+/// `XRPL_RESUME_TRIES` says otherwise: [`crate::fast_resume`]). From peers a failed attempt keeps what it learned
+/// (the walk's hashes stay in the chain), so each new one starts where the last stopped; one slow peer, a header
+/// deadline missed, no longer ends a start that would have verified in exit 75 and a cold start.
+async fn account_hash_with_retries<N: Network>(net: &N, seq: u32, tries: u32, gap: Duration) -> Option<String> {
+    let tries = tries.max(1);
+    for attempt in 0..tries {
         if let Some(h) = net.account_hash(seq).await {
             return Some(h);
         }
-        if attempt < 2 {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        if attempt + 1 < tries {
+            tokio::time::sleep(gap).await;
         }
     }
     None
+}
+
+/// The account-hash attempts and their gap for this process.
+fn tries() -> (u32, Duration) {
+    (crate::fast_resume::resume_tries(), Duration::from_secs(2))
 }
 
 /// The rehearsal check (no ticket): the bookmark's rebuilt root against the network's account
@@ -216,7 +225,8 @@ pub async fn verify_state_at_bookmark<N: Network>(net: &N, db: &Arc<rocksdb::DB>
     let seq = read_bookmark(db).ok_or("state.rocks has no meta:last_seq bookmark")?;
     let gap = net.validated_seq().await.map(|v| v.saturating_sub(seq)).unwrap_or(0);
     let (root, entries, build_secs) = rebuild_root(db, hash_comp).await?;
-    check_root(seq, &root, account_hash_with_retries(net, seq).await.as_deref(), None)?;
+    let (n, pause) = tries();
+    check_root(seq, &root, account_hash_with_retries(net, seq, n, pause).await.as_deref(), None)?;
     Ok(Verified { seq, root, gap, entries, build_secs })
 }
 
@@ -243,7 +253,8 @@ pub async fn run_warm_resume<N: Network>(
     let wallets = tokio::task::spawn_blocking(move || whc.scan_wallet_count(wdb.as_ref()));
     let (root, entries, build_secs) = rebuild_root(db, hash_comp).await?;
     wallets.await.map_err(|e| format!("wallet-count scan task failed: {e}"))?;
-    let network_hash = account_hash_with_retries(net, seq).await;
+    let (n, pause) = tries();
+    let network_hash = account_hash_with_retries(net, seq, n, pause).await;
     check_root(seq, &root, network_hash.as_deref(), ticket.as_ref().map(|t| t.account_hash.as_str()))?;
     Ok(Verified { seq, root, gap, entries, build_secs })
 }
@@ -346,6 +357,35 @@ mod tests {
         async fn account_hash(&self, _seq: u32) -> Option<String> {
             self.hash.clone()
         }
+    }
+
+    /// Fails its first `fails` account-hash answers, then gives `hash`.
+    struct FlakyNet {
+        fails: u32,
+        asked: std::sync::atomic::AtomicU32,
+        hash: String,
+    }
+    impl Network for FlakyNet {
+        async fn validated_seq(&self) -> Option<u32> {
+            Some(510)
+        }
+        async fn account_hash(&self, _seq: u32) -> Option<String> {
+            let n = self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (n >= self.fails).then(|| self.hash.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn more_tries_outlast_a_run_of_failed_answers() {
+        let net = |fails| FlakyNet { fails, asked: Default::default(), hash: "AB".repeat(32) };
+        let gap = Duration::from_millis(1);
+        let n = net(4);
+        assert_eq!(account_hash_with_retries(&n, 500, 3, gap).await, None, "today's three tries: exit 75");
+        assert_eq!(n.asked.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let n = net(4);
+        assert_eq!(account_hash_with_retries(&n, 500, 10, gap).await, Some("AB".repeat(32)));
+        assert_eq!(n.asked.load(std::sync::atomic::Ordering::Relaxed), 5, "it stops at the first answer");
+        assert_eq!(account_hash_with_retries(&net(0), 500, 0, gap).await, Some("AB".repeat(32)), "0 tries is one");
     }
 
     /// A tiny state.rocks at ledger #500 and its true root (computed by an independent hasher).

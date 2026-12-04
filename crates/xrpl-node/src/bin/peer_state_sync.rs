@@ -2,7 +2,10 @@
 //!
 //!   peer_state_sync --out DIR [--ledger-hash H | --seq N] [--limit NODES] [--peers a:51235,b:51235]
 //!                   [--max-peers 12] [--gap-ms 1500] [--timeout-s 30] [--max-minutes M]
-//!                   [--witness URL | --witness none] [--fresh] [--no-recheck]
+//!                   [--witness URL | --witness none] [--fresh] [--no-recheck] [--peer-cache FILE]
+//!
+//! XRPL_FAST_COLD=1 (xrpl_node::fast_cold): 24 peers, 12 handshakes at once, 8,192 positions a state request; each
+//! peer is still asked at most once per --gap-ms. --peer-cache FILE (or XRPL_PEER_CACHE): dial last run's peers first.
 //!
 //! 1. Dials mainnet peers itself, with one node identity for the run: live_viewer's bootstrap peers (and --peers),
 //!    then the peers they name in TMEndpoints. Pings are answered (a peer drops a session that leaves its ping
@@ -55,7 +58,6 @@ use xrpl_node::peer_state::{self, Checkpoint, LeafFile, StateTreeFetch, SOFT_MAX
 /// live_viewer's bootstrap peers (`MAINNET_PEERS`).
 const BOOTSTRAP: &[&str] = &["s1.ripple.com:51235", "s2.ripple.com:51235"];
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
-const DIALS_AT_ONCE: usize = 4;
 /// A peer that failed, stalled or closed rests this long before it is dialed again.
 const COOLDOWN: Duration = Duration::from_secs(600);
 /// A header request unanswered this long goes to another peer (a peer without the ledger sends nothing).
@@ -128,6 +130,13 @@ struct Args {
     seq: Option<u32>,
     limit: Option<u64>,
     bootstrap: Vec<String>,
+    /// `--peer-cache FILE` (else `XRPL_PEER_CACHE`): addresses dialled after the bootstrap peers, and rewritten at the
+    /// end with the peers that answered (xrpl_node::peer_cache).
+    peer_cache: Option<PathBuf>,
+    /// Handshakes at once (`XRPL_COLD_DIALS`) and positions a state request (`XRPL_COLD_STATE_IDS`):
+    /// xrpl_node::fast_cold.
+    dials: usize,
+    state_ids: usize,
     max_peers: usize,
     gap: Duration,
     timeout: Duration,
@@ -149,6 +158,15 @@ fn parse_args() -> Result<Args, String> {
     if let Some(p) = arg("--peers") {
         bootstrap.extend(p.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from));
     }
+    let peer_cache = arg("--peer-cache").or_else(|| std::env::var("XRPL_PEER_CACHE").ok()).filter(|p| !p.is_empty()).map(PathBuf::from);
+    if let Some(c) = &peer_cache {
+        for a in xrpl_node::peer_cache::read(c) {
+            if !bootstrap.contains(&a) {
+                bootstrap.push(a);
+            }
+        }
+    }
+    let fast = xrpl_node::fast_cold::settings();
     let witness = match arg("--witness").as_deref() {
         Some("none") | Some("") => None,
         Some(u) => Some(u.to_string()),
@@ -167,7 +185,10 @@ fn parse_args() -> Result<Args, String> {
         seq: num("--seq")?.map(|s| s as u32),
         limit: num("--limit")?,
         bootstrap,
-        max_peers: num("--max-peers")?.unwrap_or(12).clamp(1, 64) as usize,
+        peer_cache,
+        dials: fast.dials,
+        state_ids: fast.state_ids,
+        max_peers: num("--max-peers")?.map_or(fast.max_peers, |m| m as usize).clamp(1, 64),
         gap: Duration::from_millis(num("--gap-ms")?.unwrap_or(1500)),
         timeout: Duration::from_secs(num("--timeout-s")?.unwrap_or(30).max(5)),
         max_run: num("--max-minutes")?.map(|m| Duration::from_secs(60 * m)),
@@ -424,7 +445,7 @@ impl Run {
     }
 
     fn dial_more(&mut self, now: Instant) {
-        while self.peers.len() + self.dialing.len() < self.args.max_peers && self.dialing.len() < DIALS_AT_ONCE {
+        while self.peers.len() + self.dialing.len() < self.args.max_peers && self.dialing.len() < self.args.dials {
             let Some(addr) = self.next_candidate(now) else { break };
             self.dialing.insert(addr.clone());
             self.t.dialed += 1;
@@ -605,6 +626,7 @@ impl Run {
             }
         };
         let mut fetch = StateTreeFetch::new(header.account_hash.0);
+        fetch.set_max_ids(self.args.state_ids);
         if let Some(r) = root {
             let o = fetch.offer([(NodeId::ROOT, r.as_slice())], &mut |_, _| {});
             eprintln!("[target] the state root came with the header: {}", if o.accepted == 1 { "proven" } else { "refused" });
@@ -962,6 +984,17 @@ impl Run {
         }
         let el = self.started.elapsed();
         let st = self.state_started.map(|t| t.elapsed());
+        if let Some(path) = &self.args.peer_cache {
+            // The peers that answered state requests, most nodes first, then the bootstrap list as it was.
+            let mut answered: Vec<(&String, &PeerStats)> = self.per_peer.iter().filter(|(_, p)| p.replies > 0).collect();
+            answered.sort_by(|a, b| b.1.nodes.cmp(&a.1.nodes).then(a.0.cmp(b.0)));
+            let mut addrs: Vec<String> = answered.into_iter().map(|(a, _)| a.clone()).collect();
+            addrs.extend(self.args.bootstrap.iter().cloned());
+            match xrpl_node::peer_cache::write(path, &addrs) {
+                Ok(k) => eprintln!("[peer-cache] {k} addresses -> {}", path.display()),
+                Err(e) => eprintln!("[peer-cache] not written ({e}): {}", path.display()),
+            }
+        }
         println!("==== PEER STATE SYNC SUMMARY ====");
         match (&self.header, self.target) {
             (Some(h), Some(hash)) => {
@@ -1157,9 +1190,13 @@ async fn main() {
         run.queue(b);
     }
     eprintln!(
-        "[start] out {} | max peers {} | gap {} ms | timeout {} s | limit {} | witness {}",
+        "[start] out {} | max peers {} | dials {} | state ids {} | peer cache {} ({} addresses to dial) | gap {} ms | timeout {} s | limit {} | witness {}",
         run.args.out.display(),
         run.args.max_peers,
+        run.args.dials,
+        run.args.state_ids,
+        run.args.peer_cache.as_ref().map_or("none".into(), |p| p.display().to_string()),
+        run.args.bootstrap.len(),
         run.args.gap.as_millis(),
         run.args.timeout.as_secs(),
         run.args.limit.map_or("none".into(), n),
@@ -1202,7 +1239,9 @@ async fn main() {
             );
             run.resumed_nodes = c.counts.nodes();
             run.last_nodes = c.counts.nodes();
-            run.fetch = Some(StateTreeFetch::resume(h.account_hash.0, &c.frontier, c.counts));
+            let mut f = StateTreeFetch::resume(h.account_hash.0, &c.frontier, c.counts);
+            f.set_max_ids(run.args.state_ids);
+            run.fetch = Some(f);
             run.leaves = Some(leaves);
             run.target = Some(hash);
             run.header = Some(h);

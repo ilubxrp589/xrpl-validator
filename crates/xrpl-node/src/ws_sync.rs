@@ -119,7 +119,8 @@ pub async fn start_ws_sync(
     // Only meaningful under Stage 3 — the awaited FFI overlay is what it
     // compares against; without Stage 3 it simply never fires.
     #[cfg(feature = "ffi")]
-    let mut native_shadow = crate::native_shadow::NativeShadow::maybe_new();
+    // Fast resume: the warm start may have started this shadow's mirror already (XRPL_EARLY_MIRROR).
+    let mut native_shadow = crate::native_shadow::take_early().or_else(crate::native_shadow::NativeShadow::maybe_new);
     // Stage 4 Phase B: the native writer (XRPL_NATIVE_WRITER=1, needs the
     // shadow). Our overlay becomes the authoritative source for state.rocks;
     // the FFI leg is a comparison only, so XRPL_FFI_STAGE3 is ignored. A

@@ -53,6 +53,12 @@ pub struct SourceStats {
     pub keyed_fallbacks: AtomicU64,
     /// Ledger hashes found by walking parent hashes back from a ledger the quorum named.
     pub chain_walks: AtomicU64,
+    /// Fast resume: skip lists read on such walks, each naming up to 256 hashes at once, and those that failed
+    /// (the walk then went on header by header).
+    pub chain_skips: AtomicU64,
+    pub chain_skip_failed: AtomicU64,
+    /// Fast resume: ledgers taken from a prefetch.
+    pub prefetched: AtomicU64,
     /// Times the loop held a ledger peers had not delivered.
     pub holds: AtomicU64,
     /// RPC calls refused in peer mode: each one is a code path still asking .39.
@@ -76,6 +82,9 @@ pub fn json() -> Value {
         "from_peers": s.from_peers.load(Ordering::Relaxed),
         "keyed_fallbacks": s.keyed_fallbacks.load(Ordering::Relaxed),
         "chain_walks": s.chain_walks.load(Ordering::Relaxed),
+        "chain_skips": s.chain_skips.load(Ordering::Relaxed),
+        "chain_skip_failed": s.chain_skip_failed.load(Ordering::Relaxed),
+        "prefetched": s.prefetched.load(Ordering::Relaxed),
         "holds": s.holds.load(Ordering::Relaxed),
         "rpc_refused": s.rpc_refused.load(Ordering::Relaxed),
     })
@@ -90,6 +99,9 @@ pub fn metrics_text() -> String {
         ("from_peers", &s.from_peers),
         ("keyed_fallbacks", &s.keyed_fallbacks),
         ("chain_walks", &s.chain_walks),
+        ("chain_skips", &s.chain_skips),
+        ("chain_skip_failed", &s.chain_skip_failed),
+        ("prefetched", &s.prefetched),
         ("holds", &s.holds),
         ("rpc_refused", &s.rpc_refused),
     ] {
