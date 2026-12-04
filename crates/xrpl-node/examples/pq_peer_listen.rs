@@ -7,7 +7,8 @@
 //!   cargo run -p xrpl-node --features pq --example pq_peer_listen -- \
 //!     --peer 127.0.0.1:15911 --network-id 24199 --secs 60 --out pq-peer-capture.json
 //! Exit 0 only when every ML-DSA-44 proposal and validation verified, each kind came from at least `--want-keys`
-//! distinct ML-DSA-44 keys, and a one-byte forgery of each kind was refused.
+//! distinct ML-DSA-44 keys, and a one-byte forgery of each kind was refused. `--want-pq-identity` also requires the
+//! peer's own node identity to be ML-DSA-44 (the handshake verified its ML-DSA session signature).
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -43,16 +44,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let secs: u64 = arg("--secs", "60").parse()?;
     let out = arg("--out", "pq-peer-capture.json");
     let want_keys: usize = arg("--want-keys", "3").parse()?;
+    // --want-pq-identity: also require the peer's own node identity (its Public-Key) to be ML-DSA-44.
+    let want_pq_identity = args.iter().any(|a| a == "--want-pq-identity");
 
     // This listener holds no ledger, so it cannot read Quantum from an Amendments object. Like rippled's
     // `[features] Quantum` (or XRPL_FEATURE_QUANTUM=1 here), it is told Quantum is on.
-    pq::force_quantum(Some(true));
+    // `--quantum off` shows the other side: before Quantum the handshake refuses an ML-DSA-44 peer identity.
+    pq::force_quantum(Some(arg("--quantum", "on") != "off"));
 
     // The node identity builds rustls configs: pick the process-wide provider first, as the engine does.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let identity = NodeIdentity::generate()?;
     let hs = outbound_handshake(&peer, &identity, network_id).await?;
-    println!("connected to {peer} (network {network_id}) through the engine's handshake; the peer's identity is {}", key_label(&hs.peer_public_key));
+    let peer_identity = hs.peer_public_key.clone();
+    println!("connected to {peer} (network {network_id}) through the engine's handshake; the peer's identity is {} ({} bytes)", key_label(&peer_identity), peer_identity.len());
     let mut framed = Framed::new(hs.stream, MessageCodec);
     framed.read_buffer_mut().extend_from_slice(&hs.remaining_bytes);
 
@@ -128,13 +133,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         counts.keys().filter(|(k, key, o)| *k == kind && key.starts_with("ML-DSA") && *o == "Valid").map(|(_, key, _)| key).collect::<HashSet<_>>().len()
     };
     let bad_pq = counts.iter().filter(|((_, key, o), _)| key.starts_with("ML-DSA") && *o != "Valid").map(|(_, n)| n).sum::<u64>();
-    let checks = [
+    let mut checks = vec![
         (bad_pq == 0, format!("every ML-DSA-44 proposal and validation verified ({bad_pq} did not)")),
         (pq_keys("proposal") >= want_keys, format!("proposals from {} ML-DSA-44 keys (want {want_keys})", pq_keys("proposal"))),
         (pq_keys("validation") >= want_keys, format!("validations from {} ML-DSA-44 keys (want {want_keys})", pq_keys("validation"))),
         (forged_proposal == Some(SigOutcome::Invalid), format!("a proposal with one signature byte flipped: {forged_proposal:?}")),
         (forged_validation == Some(SigOutcome::Invalid), format!("a validation with one signature byte flipped: {forged_validation:?}")),
     ];
+    if want_pq_identity {
+        checks.push((
+            pq::is_dilithium_key(&peer_identity),
+            format!("the peer's own identity is ML-DSA-44, and its session signature verified ({})", key_label(&peer_identity)),
+        ));
+    }
     let mut failed = 0;
     for (ok, what) in &checks {
         println!("  {} {what}", if *ok { "ok  " } else { "FAIL" });
@@ -143,6 +154,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record = json!({
         "what": "ML-DSA-44 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/quantum @ee54310ad4) on the private Dilithium network",
         "peer": peer, "network_id": network_id, "secs": secs,
+        "peer_identity": hex::encode_upper(&peer_identity),
         "counts": counts.iter().map(|((k, key, o), n)| json!({"kind": k, "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
         "proposals": proposals, "validations": validations, "failed_checks": failed,
     });

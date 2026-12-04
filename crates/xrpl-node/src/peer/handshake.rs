@@ -209,22 +209,7 @@ pub async fn outbound_handshake(
         NodeError::HandshakeFailed("invalid base64 in Session-Signature".to_string())
     })?;
 
-    let valid = if peer_public_key.len() == 33 {
-        if peer_public_key[0] == 0x02 || peer_public_key[0] == 0x03 {
-            xrpl_core::crypto::secp256k1::verify(&peer_public_key, &shared_value, &sig_bytes)
-                .unwrap_or(false)
-        } else if peer_public_key[0] == 0xED {
-            let mut prefixed = shared_value.to_vec();
-            let result = xrpl_core::crypto::ed25519::verify(&peer_public_key, &prefixed, &sig_bytes)
-                .unwrap_or(false);
-            prefixed.zeroize();
-            result
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    let valid = session_signature_valid(&peer_public_key, &shared_value, &sig_bytes)?;
 
     if valid {
         tracing::debug!("peer session signature verified");
@@ -279,6 +264,44 @@ pub async fn outbound_handshake(
         peer_ledger_seq,
         remaining_bytes: remaining,
     })
+}
+
+/// Whether `sig_bytes` is the peer's session signature over the TLS `shared_value`, under the node identity it
+/// sent in `Public-Key` (rippled `verifyHandshake`: `verifyDigest(publicKey, sharedValue, sig)`). With feature `pq`,
+/// an ML-DSA-44 identity is an error until Quantum is enabled, as rippled refuses it.
+fn session_signature_valid(peer_public_key: &[u8], shared_value: &[u8; 32], sig_bytes: &[u8]) -> Result<bool, NodeError> {
+    let valid = if peer_public_key.len() == 33 {
+        if peer_public_key[0] == 0x02 || peer_public_key[0] == 0x03 {
+            xrpl_core::crypto::secp256k1::verify(peer_public_key, shared_value, sig_bytes)
+                .unwrap_or(false)
+        } else if peer_public_key[0] == 0xED {
+            let mut prefixed = shared_value.to_vec();
+            let result = xrpl_core::crypto::ed25519::verify(peer_public_key, &prefixed, sig_bytes)
+                .unwrap_or(false);
+            prefixed.zeroize();
+            result
+        } else {
+            false
+        }
+    } else {
+        #[allow(unused_mut)]
+        let mut ok = false;
+        #[cfg(feature = "pq")]
+        if crate::pq::is_dilithium_key(peer_public_key) {
+            // rippled verifyHandshake: a Dilithium identity counts only once Quantum is enabled (Handshake.cpp:288-300,
+            // "Unsupported public key type" before), and its session signature is signDigest over the 32-byte shared
+            // value, checked with verifyDigest (Handshake.cpp:203-208, :316-321): ML-DSA-44 with the shared value as
+            // the message.
+            if !crate::pq::quantum_enabled() {
+                return Err(NodeError::HandshakeFailed(
+                    "ML-DSA-44 (dilithium) node identity before Quantum".to_string(),
+                ));
+            }
+            ok = crate::pq::verify_digest(peer_public_key, shared_value, sig_bytes);
+        }
+        ok
+    };
+    Ok(valid)
 }
 
 /// Compute the shared value from TLS finished messages.
@@ -412,6 +435,22 @@ fn decode_node_public_key(encoded: &str) -> Option<Vec<u8>> {
     let mut result = vec![0u8; leading];
     result.extend_from_slice(&n);
 
+    // A 1312-byte ML-DSA-44 node identity: rippled's xrplf/quantum branch writes it like any node key,
+    // 0x1C ‖ key ‖ SHA-256d checksum (Handshake.cpp:203, toBase58(TokenType::NodePublic, …)): 1799 characters
+    // starting `p`. A node first started with `[validator_key_type] dilithium` gets one (NodeIdentity.cpp:44-67).
+    #[cfg(feature = "pq")]
+    if result.len() == 1 + crate::pq::PUBLIC_KEY_LEN + 4 {
+        if result[0] != 0x1C {
+            return None;
+        }
+        let (payload, checksum) = result.split_at(result.len() - 4);
+        use sha2::{Digest as _, Sha256};
+        if &Sha256::digest(Sha256::digest(payload))[..4] != checksum {
+            return None;
+        }
+        return Some(payload[1..].to_vec());
+    }
+
     // result = 1 byte prefix (0x1C) + 33 bytes key + 4 bytes checksum
     if result.len() < 38 { return None; }
     if result[0] != 0x1C { return None; }
@@ -526,5 +565,74 @@ mod tests {
         let fake_key = [0x02; 33]; // compressed secp256k1 point
         let encoded = encode_node_public_key(&fake_key);
         assert!(encoded.starts_with('n'), "expected 'n' prefix, got: {encoded}");
+    }
+}
+
+/// Feature `pq`: ML-DSA-44 ("dilithium") node identities, as rippled's xrplf/quantum branch makes and checks them.
+#[cfg(all(test, feature = "pq"))]
+mod pq_identity_tests {
+    use super::*;
+    use ml_dsa::{ExpandedSigningKey, MlDsa44, B32};
+
+    fn mldsa(seed: u8) -> (ExpandedSigningKey<MlDsa44>, Vec<u8>) {
+        let mut xi = B32::default();
+        xi.copy_from_slice(&[seed; 32]);
+        let sk = ExpandedSigningKey::<MlDsa44>::from_seed(&xi);
+        let pk = sk.verifying_key().encode().to_vec();
+        (sk, pk)
+    }
+
+    #[test]
+    fn a_dilithium_node_key_round_trips_and_a_classic_one_is_unchanged() {
+        let (_, pk) = mldsa(3);
+        let b58 = encode_node_public_key(&pk);
+        assert_eq!((b58.len(), b58.chars().next()), (1799, Some('p')));
+        assert_eq!(decode_node_public_key(&b58), Some(pk));
+        // one character changed: the checksum refuses it
+        let mut bad = b58.into_bytes();
+        bad[900] = if bad[900] == b'a' { b'b' } else { b'a' };
+        assert_eq!(decode_node_public_key(std::str::from_utf8(&bad).unwrap()), None);
+        // a 33-byte secp256k1 identity decodes exactly as before
+        let (_, secp) = xrpl_core::crypto::secp256k1::derive_keypair(&[1u8; 16]).unwrap();
+        assert_eq!(decode_node_public_key(&encode_node_public_key(&secp)), Some(secp));
+    }
+
+    #[test]
+    fn real_xrpld_dilithium_node_keys_decode() {
+        // As xrpld prints them (server_info pubkey_validator: TokenType::NodePublic, the same encoding as Public-Key).
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/pq_dilithium_2026-12-04.json")).unwrap();
+        let keys = v["validators"].as_array().unwrap();
+        assert_eq!(keys.len(), 3);
+        for k in keys {
+            let want = hex::decode(k["public_key"].as_str().unwrap()).unwrap();
+            assert_eq!(decode_node_public_key(k["base58"].as_str().unwrap()), Some(want));
+        }
+    }
+
+    /// One test, because `pq::force_quantum` is process-wide.
+    #[test]
+    fn the_session_signature_of_a_dilithium_identity() {
+        let (sk, pk) = mldsa(4);
+        let shared = [0x5Au8; 32];
+        let sig = sk.sign_deterministic(&shared, &[]).unwrap().encode().to_vec();
+        crate::pq::force_quantum(Some(true));
+        assert!(session_signature_valid(&pk, &shared, &sig).unwrap());
+        let mut other = shared;
+        other[0] ^= 1;
+        assert!(!session_signature_valid(&pk, &other, &sig).unwrap(), "another TLS session's value");
+        let mut forged = sig.clone();
+        forged[500] ^= 1;
+        assert!(!session_signature_valid(&pk, &shared, &forged).unwrap(), "a forged signature");
+        // the shared value itself is the ML-DSA message, not a hash of it
+        let hashed = sk.sign_deterministic(&xrpl_core::crypto::signing::sha512_half(&shared), &[]).unwrap().encode().to_vec();
+        assert!(!session_signature_valid(&pk, &shared, &hashed).unwrap());
+        crate::pq::force_quantum(Some(false));
+        assert!(session_signature_valid(&pk, &shared, &sig).is_err(), "refused before Quantum, as rippled does");
+        crate::pq::force_quantum(None);
+        // secp256k1 identities are unaffected
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).unwrap();
+        let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
+        assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
     }
 }
