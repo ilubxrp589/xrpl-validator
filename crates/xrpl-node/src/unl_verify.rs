@@ -68,6 +68,13 @@ fn verify_key_sig(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         let digest = sha512_half(msg);
         return matches!(xrpl_core::crypto::secp256k1::verify(key, &digest, sig), Ok(true));
     }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_dilithium_key(key) {
+        // rippled Manifest::verify / ValidatorList::verify → verify(): ML-DSA over the raw message ('MAN\0' ‖
+        // fields, or the list blob), as Ed25519. Only once Quantum is enabled (ValidatorList.cpp:1130
+        // manifestKeysEnabled; before it the manifest or list is Invalid).
+        return crate::pq::quantum_enabled() && crate::pq::verify(key, msg, sig);
+    }
     false
 }
 

@@ -129,6 +129,26 @@ fn verify_proposal_inner(
     if node_pub_key.len() == 33 && node_pub_key[0] == 0xED {
         return SigOutcome::Unsupported; // rippled cannot digest-sign proposals with ed25519
     }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_dilithium_key(node_pub_key) {
+        // rippled RCLCxPeerPos::checkSign → verifyDigest: the 32-byte signing hash is the ML-DSA message.
+        // Before Quantum, rippled calls it malformed (PeerImp.cpp:1939-1948): here Unsupported, not a forgery.
+        if !crate::pq::quantum_enabled() {
+            return SigOutcome::Unsupported;
+        }
+        let (Ok(prev), Ok(set)) = (
+            <&[u8; 32]>::try_from(prev_ledger),
+            <&[u8; 32]>::try_from(tx_set_hash),
+        ) else {
+            return SigOutcome::Invalid;
+        };
+        let digest = proposal_signing_hash(propose_seq, close_time, prev, set);
+        return if crate::pq::verify_digest(node_pub_key, &digest, signature) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        };
+    }
     if !(node_pub_key.len() == 33 && (node_pub_key[0] == 0x02 || node_pub_key[0] == 0x03)) {
         return SigOutcome::Invalid;
     }
@@ -287,6 +307,21 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
         return match xrpl_core::crypto::secp256k1::verify(key, &digest, &split.signature) {
             Ok(true) => SigOutcome::Valid,
             _ => SigOutcome::Invalid,
+        };
+    }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_dilithium_key(key) {
+        // rippled STValidation::isValid → verifyDigest (STValidation.cpp:130): the 32-byte signing hash
+        // SHA-512Half('VAL\0' ‖ fields) is the ML-DSA message. Before Quantum, rippled drops it ("Dilithium key
+        // before featureQuantum", PeerImp.cpp:2532-2537): here Unsupported, not counted, not a forgery.
+        if !crate::pq::quantum_enabled() {
+            return SigOutcome::Unsupported;
+        }
+        let digest = sha512_half(&split.signing_preimage);
+        return if crate::pq::verify_digest(key, &digest, &split.signature) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
         };
     }
     SigOutcome::Invalid

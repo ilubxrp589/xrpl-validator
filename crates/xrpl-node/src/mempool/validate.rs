@@ -134,7 +134,22 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
                     xrpl_core::crypto::secp256k1::verify(&pubkey, &signing_hash, &signature)
                         .unwrap_or(false)
                 } else {
-                    false
+                    #[allow(unused_mut)]
+                    let mut ok = false;
+                    #[cfg(feature = "pq")]
+                    if crate::pq::is_dilithium_key(&pubkey) {
+                        // rippled STTx::checkSign → verify(): ML-DSA over the raw 'STX\0' ‖ fields, as Ed25519.
+                        // Before Quantum, rippled refuses the key itself (Transactor.cpp:127).
+                        if !crate::pq::quantum_enabled() {
+                            return (
+                                ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into()),
+                                tx_hash,
+                                Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+                            );
+                        }
+                        ok = crate::pq::verify(&pubkey, &prefixed, &signature);
+                    }
+                    ok
                 };
 
                 if !valid {

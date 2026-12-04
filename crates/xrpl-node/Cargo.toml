@@ -18,8 +18,15 @@ live-tests = []
 # Link against libxrpl via xrpl-ffi for authoritative tx application.
 # Requires ffi/build/libxrpl_shim.a to be built first (see ffi/README).
 ffi = ["dep:xrpl-ffi"]
+# TEST BRANCH pq/verify-dilithium: verify ML-DSA-44 ("dilithium", amendment Quantum) signatures on
+# proposals, validations, manifests, validator lists and transactions. Off by default: without it the
+# engine is unchanged. See src/pq.rs.
+pq = ["dep:ml-dsa"]
 
 [dependencies]
+# The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
+# XRPLF's xrpld; verification only, so no randomness or key handling is pulled in.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
 xrpl-core = { workspace = true }
 xrpl-ledger = { path = "../xrpl-ledger" }
 xrpl-ffi = { path = "../xrpl-ffi", optional = true }
@@ -72,6 +79,10 @@ prost-build = "0.13"
 serde_json = { workspace = true }
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 tempfile = "3"
+
+[[example]]
+name = "pq_peer_listen"
+required-features = ["pq"]
 
 [[bin]]
 name = "peer_state_sync"

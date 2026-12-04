@@ -21,6 +21,8 @@ pub mod native_order;
 pub mod independence_days;
 pub mod own_hash;
 pub mod own_validated;
+#[cfg(feature = "pq")]
+pub mod pq;
 pub mod ledger_source;
 pub mod peer_fetch;
 pub mod peer_ledgers;
