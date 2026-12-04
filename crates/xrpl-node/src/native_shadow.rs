@@ -370,6 +370,8 @@ struct Run {
     tally: Tally,
     /// The fees this walk burned: each applied transaction's charge, the Fee capped at what its payer held.
     burned: u64,
+    /// The invariant checks' findings on this walk, published only if the walk is kept.
+    inv: crate::invariant_watch::Batch,
 }
 
 #[derive(Default)]
@@ -1162,6 +1164,7 @@ impl NativeShadow {
         }
         update_skip_list(&mut self.state, &mut run.dirty, seq, &cx.parent_hash_hex);
         if keep {
+            crate::invariant_watch::publish(seq, std::mem::take(&mut run.inv));
             let t = &run.tally;
             st.txs_applied.fetch_add(t.txs_applied, Ordering::Relaxed);
             st.ter_matched.fetch_add(t.ter_matched, Ordering::Relaxed);
@@ -1213,7 +1216,13 @@ impl NativeShadow {
             crate::native_meta::record(seq, &tx_hash, tc, &|h| cx.positions.get(h).cloned());
         }
         // Task 3.4: what claiming the fee took, read before this transaction's writes land.
-        run.burned += xrpl_ledger::ledger::transactor::fee_charged(txf, &xrpl_ledger::ledger::sandbox::Sandbox::new(&self.state));
+        let fee_now = xrpl_ledger::ledger::transactor::fee_charged(txf, &xrpl_ledger::ledger::sandbox::Sandbox::new(&self.state));
+        run.burned += fee_now;
+        // rippled's invariant checks, watch mode: over the same changes the record is built from, on the state the
+        // transaction applied on (its writes have not landed yet).
+        if let Some(tc) = &tc {
+            crate::invariant_watch::check(&mut run.inv, &self.state, seq, tx, txf, tc, fee_now);
+        }
         // Threading stamps (PreviousTxnID/PreviousTxnLgrSeq) — the replay
         // applies them after every tx; first live ledger without them read
         // 175 byte-diffs at zero TER mismatches (#106628655).

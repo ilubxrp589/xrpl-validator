@@ -96,6 +96,9 @@ pub struct TxChanges {
     /// A Batch outer's applied inners, each with its own metadata's inputs (`changes` is then the outer's own:
     /// its fee and sequence). Empty for any other transaction.
     pub inners: Vec<InnerChanges>,
+    /// Keys the transactor wrote back unchanged: no metadata, but rippled's apply table still holds them, so its
+    /// invariant checks visit them (ApplyStateTable::visit). The invariant runner adds them back.
+    pub unchanged: Vec<Hash256>,
 }
 
 /// One applied Batch inner: its id, result, changes and delivered amount. Its metadata names the outer as
@@ -105,6 +108,8 @@ pub struct InnerChanges {
     pub result: String,
     pub changes: Vec<xrpl_ledger::ledger::tx_meta::NodeChange>,
     pub delivered: Option<Value>,
+    /// As [`TxChanges::unchanged`], for this inner.
+    pub unchanged: Vec<Hash256>,
 }
 
 /// [`native_apply_one`], plus what the transaction changed object by object, each with its content before
@@ -119,13 +124,15 @@ pub fn native_apply_one_changes(state: &LedgerState, tx: &TxFields, tx_hash_hex:
             let results = xrpl_ledger::tx::batch::inner_results();
             let ids = batch_inner_ids(&tx.fields);
             let (changes, inners) = batch_changes(state, tx_hash_hex, ledger_seq, &views, &ids, &results);
-            return TxChanges { result, mods: own.mods, changes, delivered: None, inners };
+            return TxChanges { result, mods: own.mods, changes, delivered: None, inners, unchanged: Vec::new() };
         }
     }
     let mut stamped = own.mods.clone();
     xrpl_ledger::ledger::threading::stamp_threading(&mut stamped, &|k| state.read_json(k), tx_hash_hex, ledger_seq);
     let changes = xrpl_ledger::ledger::tx_meta::node_changes(state, &stamped, &own);
-    TxChanges { result, mods: own.mods, changes, delivered, inners: Vec::new() }
+    let mut unchanged: Vec<Hash256> = own.unchanged.iter().copied().collect();
+    unchanged.sort_unstable_by_key(|h| h.0);
+    TxChanges { result, mods: own.mods, changes, delivered, inners: Vec::new(), unchanged }
 }
 
 /// A Batch's metadata inputs (rippled's applyBatchTransactions): the outer applied first, over the parent
@@ -242,9 +249,11 @@ fn batch_changes(
         }
         let mut st = own.clone();
         stamp_threading(&mut st, &before_of, id, ledger_seq);
+        let mut unchanged_keys: Vec<Hash256> = unchanged.iter().copied().collect();
+        unchanged_keys.sort_unstable_by_key(|h| h.0);
         let changes = node_changes_over(&before_of, &st, &SandboxChanges { mods: own, deleted_final, unchanged });
         lay(&mut overlay, &st);
-        inners.push(InnerChanges { id: id.clone(), result: result.clone(), changes, delivered: v.delivered.clone() });
+        inners.push(InnerChanges { id: id.clone(), result: result.clone(), changes, delivered: v.delivered.clone(), unchanged: unchanged_keys });
     }
     (outer, inners)
 }

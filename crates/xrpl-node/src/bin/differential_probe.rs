@@ -3443,6 +3443,14 @@ fn run() -> i32 {
     let mut per_tx: Vec<Value> = Vec::new();
     let mut any_diverge = false;
 
+    // DP_INVARIANTS=1: rippled's 32 invariant checks over every transaction, as the live writer runs them (watch).
+    let inv_on = std::env::var("DP_INVARIANTS").map(|v| v == "1").unwrap_or(false);
+    let (mut inv_checked, mut inv_failed) = (0u64, 0u64);
+    // DP_INVARIANT_PLANT=xrp|type|offer|lptoken|nftcount: corrupt each eligible transaction's result before the checks
+    // run, to prove the right check catches it (the canary for the checks themselves). Counts planted vs caught.
+    let plant = std::env::var("DP_INVARIANT_PLANT").ok();
+    let (mut planted, mut caught) = (0u64, 0u64);
+
     for h in &order {
         let Some(txj) = txjson_map.get(h) else { continue };
         if batch_skip.contains(&h.to_uppercase()) {
@@ -3591,6 +3599,86 @@ fn run() -> i32 {
             }
         }
         fuzz_idx += 1;
+        if inv_on {
+            let mut txf_i = txf.clone();
+            if txf_i.fields.get("hash").is_none() {
+                txf_i.fields["hash"] = Value::String(h.to_uppercase());
+            }
+            let mut tc = xrpl_node::native_apply::native_apply_one_changes(&state, &txf_i, h, seq as u32);
+            let fee = xrpl_ledger::ledger::transactor::fee_charged(&txf_i, &xrpl_ledger::ledger::sandbox::Sandbox::new(&state));
+            let mut expect: Option<&str> = None;
+            if let Some(kind) = plant.as_deref() {
+                use xrpl_ledger::ledger::tx_meta::NodeKind;
+                let ok = tc.result.starts_with("tes") || tc.result.starts_with("tec");
+                let ty = |n: &xrpl_ledger::ledger::tx_meta::NodeChange| n.after["LedgerEntryType"].as_str().unwrap_or("").to_string();
+                // Offers are mostly created or consumed whole, so the offer canary also takes a created one.
+                let target = tc.changes.iter_mut().filter(|n| ok && n.written && (n.kind == NodeKind::Modified || (kind == "offer" && n.kind == NodeKind::Created))).find(|n| match kind {
+                    "xrp" | "type" => ty(n) == "AccountRoot",
+                    "offer" => ty(n) == "Offer",
+                    "lptoken" => ty(n) == "AMM",
+                    "nftcount" => ty(n) == "AccountRoot" && txf_i.tx_type != "NFTokenMint" && txf_i.tx_type != "NFTokenBurn",
+                    _ => false,
+                });
+                if let Some(n) = target {
+                    let a = &mut n.after;
+                    match kind {
+                        "xrp" => {
+                            let b: i128 = a["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+                            a["Balance"] = Value::String((b + 1_000_000).to_string());
+                            expect = Some("XRPNotCreated");
+                        }
+                        "type" => {
+                            a["LedgerEntryType"] = Value::String("Offer".into());
+                            expect = Some("LedgerEntryTypesMatch");
+                        }
+                        "offer" => {
+                            a["TakerGets"] = Value::String("-1".into());
+                            expect = Some("NoBadOffers");
+                        }
+                        "lptoken" => {
+                            // A leading 9 multiplies it many times over (LP balances carry all 16 digits, so an
+                            // appended digit would round away and change nothing).
+                            if let Some(v) = a["LPTokenBalance"]["value"].as_str().map(str::to_string) {
+                                a["LPTokenBalance"]["value"] = Value::String(format!("9{v}"));
+                            }
+                            expect = Some("ValidAMM");
+                        }
+                        "nftcount" => {
+                            let m = a["MintedNFTokens"].as_u64().unwrap_or(0);
+                            a["MintedNFTokens"] = Value::from(m + 1);
+                            expect = Some("NFTokenCountTracking");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut txv = txj.clone();
+            txv["hash"] = Value::String(h.to_uppercase());
+            let mut b = xrpl_node::invariant_watch::Batch::default();
+            xrpl_node::invariant_watch::check(&mut b, &state, seq as u32, &txv, &txf_i, &tc, fee);
+            inv_checked += b.txs_checked;
+            if let Some(want) = expect {
+                planted += 1;
+                let hit = b.receipts.iter().any(|r| r["check"].as_str() == Some(want) && r["tx"].as_str().is_some_and(|t| t.eq_ignore_ascii_case(h)));
+                if hit {
+                    caught += 1;
+                } else {
+                    eprintln!("PLANT MISSED #{seq} {} {tx_type}: {want} did not fire", &h[..12.min(h.len())]);
+                }
+            }
+            for r in &b.receipts {
+                inv_failed += 1;
+                eprintln!(
+                    "INVARIANT #{seq} {} {} {}: {}{} — {}",
+                    r["tx"].as_str().unwrap_or("").chars().take(12).collect::<String>(),
+                    r["type"].as_str().unwrap_or(""),
+                    r["result"].as_str().unwrap_or(""),
+                    r["check"].as_str().unwrap_or(""),
+                    if r["crashed"].as_bool().unwrap_or(false) { " CRASHED" } else { "" },
+                    r["why"].as_str().unwrap_or("")
+                );
+            }
+        }
         // Independence 2.6 (DX_META=<s2 store>): this transaction's metadata from our engine's own changes,
         // byte for byte against mainnet's; a Batch outer's own, and each inner mainnet filed under it.
         if let Some(key) = meta_key.as_ref() {
@@ -4196,6 +4284,12 @@ fn run() -> i32 {
         );
         for w in &t.written {
             eprintln!("  {w}");
+        }
+    }
+    if inv_on {
+        eprintln!("INVARIANTS SUMMARY: {inv_checked} txs checked by all 32 · {inv_failed} failures");
+        if let Some(k) = plant.as_deref() {
+            eprintln!("PLANT SUMMARY {k}: {planted} planted · {caught} caught");
         }
     }
     eprintln!("SUMMARY: {total_matched}/{total_attempted} attempted txs MATCH mainnet (native engine)");
