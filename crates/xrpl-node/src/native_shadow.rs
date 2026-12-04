@@ -318,6 +318,8 @@ pub struct NativeShadow {
     burned: Option<(u32, u64)>,
     /// Independence 5.5: the last ledger committed, and why its bytes were not all ours (None: they were).
     own_state: Option<(u32, Option<String>)>,
+    /// Phase B (2026-12-04): the apply a compare running beside the loop will be judged against.
+    late: Option<LateApply>,
 }
 
 /// What the writer hands ws-sync for one ledger.
@@ -330,10 +332,54 @@ pub struct Proposal {
     pub refusal: Option<String>,
 }
 
-/// A proposal's pre-images, kept until ws-sync says whether the ledger landed.
+/// A proposal's pre-images, kept until ws-sync says whether the ledger landed. `dirty` and `ter_mm` are the
+/// apply's own, for a compare that comes back later ([`NativeShadow::keep_for_compare`]).
 struct Held {
     seq: u32,
     undo: HashMap<Hash256, Option<Vec<u8>>>,
+    dirty: HashSet<Hash256>,
+    ter_mm: Vec<String>,
+}
+
+/// Phase B (2026-12-04): what the overlay compare reads from one ledger's apply, kept until the FFI leg's overlay
+/// comes back from beside the ledger loop, by when the mirror has moved on.
+struct LateApply {
+    seq: u32,
+    txs: Vec<Value>,
+    dirty: HashSet<Hash256>,
+    undo: HashMap<Hash256, Option<Vec<u8>>>,
+    /// Each entry the apply wrote, as it left it (one it deleted is absent).
+    post: HashMap<Hash256, Vec<u8>>,
+    ter_mm: Vec<String>,
+}
+
+/// Phase B (2026-12-04): a libxrpl compare that ran beside the ledger loop, as it comes back: the FFI leg's
+/// overlay of ledger `seq`, and what each of its keys held before that ledger (`before`: state.rocks at the
+/// parent, in the mirror's own form). For an entry the apply did not write, that is what the mirror held when the
+/// ledger was proposed: under the writer each commit leaves the mirror equal to state.rocks.
+pub struct LateOverlay {
+    pub seq: u32,
+    pub overlay: LedgerOverlay,
+    pub before: LedgerOverlay,
+}
+
+/// The entries `keys` held in `snap` (the parent ledger's state.rocks), in the mirror's form: decoded and hexified
+/// as the hydrate and the reconcile store them, and absent where the hydrate would leave one out (it will not
+/// decode). Err: a read failed, and nothing can be judged against what was not read.
+pub fn entries_before<'a>(
+    snap: &crate::ffi_engine::OwnedSnapshot,
+    keys: impl Iterator<Item = &'a [u8; 32]>,
+) -> Result<LedgerOverlay, String> {
+    let mut out = LedgerOverlay::new();
+    for k in keys {
+        let held = snap.get(k).map_err(|e| format!("{}: {e}", hex::encode_upper(k)))?;
+        let form = held.and_then(|b| xrpl_core::codec::decode::decode_transaction_binary(&b).ok()).map(|mut jv| {
+            crate::native_apply::hexify_addresses(&mut jv);
+            serde_json::to_vec(&jv).unwrap_or_default()
+        });
+        out.insert(*k, form);
+    }
+    Ok(out)
 }
 
 /// One ledger applied to the mirror: what it touched, the pre-images, and the
@@ -562,6 +608,7 @@ impl NativeShadow {
             totals: [(0, 0), parent_total.map_or((0, 0), |t| (at_seq, t))],
             burned: None,
             own_state: None,
+            late: None,
         }
     }
 
@@ -627,6 +674,7 @@ impl NativeShadow {
             totals: [(0, 0); 2],
             burned: None,
             own_state: None,
+            late: None,
         })
     }
 
@@ -666,7 +714,22 @@ impl NativeShadow {
     /// Returns the planted key; None when disarmed or when this ledger wrote
     /// no suitable entry (the trigger stays for the next ledger).
     fn arm_canary(&mut self, dirty: &HashSet<Hash256>, ffi_overlay: &LedgerOverlay, seq: u32) -> Option<Hash256> {
-        if !self.canary.as_ref()?.exists() {
+        let state = &self.state;
+        let (k, bytes) = Self::canary_plant(self.canary.as_deref(), dirty, ffi_overlay, seq, |k| state.state_map.lookup(k))?;
+        note_map_op(self.state.state_map.insert(k, bytes));
+        Some(k)
+    }
+
+    /// The canary's choice, read through `now`: the mirror, or (Phase B, 2026-12-04) the entries a kept apply left
+    /// ([`compare_late`](Self::compare_late)). The key, and its entry with the drop added.
+    fn canary_plant<'m>(
+        trigger: Option<&std::path::Path>,
+        dirty: &HashSet<Hash256>,
+        ffi_overlay: &LedgerOverlay,
+        seq: u32,
+        now: impl Fn(&Hash256) -> Option<&'m [u8]>,
+    ) -> Option<(Hash256, Vec<u8>)> {
+        if !trigger?.exists() {
             return None;
         }
         let mut keys: Vec<Hash256> = dirty
@@ -677,7 +740,7 @@ impl NativeShadow {
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         for k in keys {
             let Some(Some(fb)) = ffi_overlay.get(&k.0) else { continue };
-            let Some(mut v) = self.state.state_map.lookup(&k).and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            let Some(mut v) = now(&k).and_then(|b| serde_json::from_slice::<Value>(b).ok())
             else {
                 continue;
             };
@@ -692,8 +755,7 @@ impl NativeShadow {
             let Some(drops) = v["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
             v["Balance"] = Value::String((drops + 1).to_string());
             let Ok(bytes) = serde_json::to_vec(&v) else { continue };
-            note_map_op(self.state.state_map.insert(k, bytes));
-            return Some(k);
+            return Some((k, bytes));
         }
         None
     }
@@ -1480,9 +1542,37 @@ impl NativeShadow {
         ffi_overlay: &LedgerOverlay,
         t0: std::time::Instant,
     ) {
+        let canary = self.arm_canary(&applied.dirty, ffi_overlay, seq);
+        let state = &self.state;
+        Self::report_compare(
+            seq,
+            ordered,
+            (&applied.dirty, &applied.undo, &applied.ter_mm),
+            ffi_overlay,
+            canary,
+            |k| state.state_map.lookup(k),
+            &mut self.log,
+            self.canary.as_deref(),
+        );
+        stats().apply_ms_last.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The compare itself, for [`compare_and_report`](Self::compare_and_report) and (Phase B, 2026-12-04)
+    /// [`compare_late`](Self::compare_late): `now` reads an entry as the apply left it (the mirror, or the entries a
+    /// kept apply left), `canary` names the key planted in it, `log` is the receipt log and `trigger` the canary's
+    /// trigger file.
+    #[allow(clippy::too_many_arguments)]
+    fn report_compare<'m>(
+        seq: u32,
+        ordered: &[&Value],
+        (dirty, undo, ter_mm): (&HashSet<Hash256>, &HashMap<Hash256, Option<Vec<u8>>>, &[String]),
+        ffi_overlay: &LedgerOverlay,
+        canary: Option<Hash256>,
+        now: impl Fn(&Hash256) -> Option<&'m [u8]>,
+        log: &mut Option<std::fs::File>,
+        trigger: Option<&std::path::Path>,
+    ) {
         let st = stats();
-        let (dirty, undo, ter_mm) = (&applied.dirty, &applied.undo, &applied.ter_mm);
-        let canary = self.arm_canary(dirty, ffi_overlay, seq);
 
         // ---- Compare native overlay vs FFI overlay (singletons excluded) ----
         let mut missing: Vec<String> = Vec::new(); // FFI wrote, we didn't
@@ -1505,10 +1595,7 @@ impl NativeShadow {
                 // count it and stay quiet. (2026-08-31 soak: 1-3 phantom
                 // AccountRoots per ledger, one proven absent from every tx's
                 // metadata in its ledger.)
-                let ours_bin = self
-                    .state
-                    .state_map
-                    .lookup(&kh)
+                let ours_bin = now(&kh)
                     .and_then(|jb| serde_json::from_slice::<Value>(jb).ok())
                     .and_then(|mut v| {
                         canon_for_encode(&mut v);
@@ -1528,7 +1615,7 @@ impl NativeShadow {
                 missing.push(format!("{}:{ty}", hex::encode_upper(k)));
                 continue;
             }
-            let ours = self.state.state_map.lookup(&kh).map(|b| b.to_vec());
+            let ours = now(&kh).map(|b| b.to_vec());
             match (ours, ffi_val) {
                 (None, None) => {}
                 (None, Some(_)) => byte_diff.push(format!("{}:deleted-vs-present", hex::encode_upper(k))),
@@ -1595,7 +1682,7 @@ impl NativeShadow {
                 // Our no-op twin: we wrote back exactly what was there
                 // (rippled elides unchanged writes from its overlay).
                 let pre = undo.get(k).and_then(|o| o.as_deref());
-                let post = self.state.state_map.lookup(k).map(|b| &b[..]);
+                let post = now(k);
                 if pre == post {
                     noop_extra += 1;
                     continue;
@@ -1629,7 +1716,7 @@ impl NativeShadow {
             // ter-miss counter noticed. Emit them, marked so the soak receipt
             // tally can filter them out (`ter_only`).
             if !ter_mm.is_empty() {
-                if let Some(f) = &mut self.log {
+                if let Some(f) = log.as_mut() {
                     let _ = writeln!(
                         f,
                         "{}",
@@ -1657,7 +1744,7 @@ impl NativeShadow {
                 noop_missing,
                 noop_extra
             );
-            if let Some(f) = &mut self.log {
+            if let Some(f) = log.as_mut() {
                 let _ = writeln!(
                     f,
                     "{}",
@@ -1682,19 +1769,18 @@ impl NativeShadow {
                 st.canary_detected.fetch_add(1, Ordering::Relaxed);
             }
             eprintln!("[native-shadow] #{seq} CANARY planted on {key}: detected={detected}");
-            let wrote = self.log.as_mut().is_some_and(|f| {
+            let wrote = log.as_mut().is_some_and(|f| {
                 writeln!(f, "{}", json!({ "seq": seq, "canary": { "key": key, "detected": detected, "diff": diff } }))
                     .is_ok()
             });
             // Disarm only once the line is down; a failed write leaves the
             // trigger armed and the next ledger plants again.
             if wrote {
-                if let Some(p) = &self.canary {
+                if let Some(p) = trigger {
                     let _ = std::fs::remove_file(p);
                 }
             }
         }
-        st.apply_ms_last.store(t0.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Put the mirror back on the canonical trajectory and advance it to `seq`.
@@ -1892,7 +1978,9 @@ impl NativeShadow {
     /// commit brings the mirror along. `meta_keys` is every object the
     /// metadata names (modified, created or deleted), `meta_deleted` the
     /// deleted ones; `ffi_overlay`, when the FFI leg verified this ledger,
-    /// keeps the overlay-vs-overlay compare (receipts, canary) running.
+    /// keeps the overlay-vs-overlay compare (receipts, canary) running. Since
+    /// 2026-12-04 ws-sync passes None and the compare runs beside its loop:
+    /// [`keep_for_compare`](Self::keep_for_compare), [`compare_late`](Self::compare_late).
     /// Every Some must be settled with [`commit`](Self::commit) or
     /// [`abort`](Self::abort) before the next call. `close_resolution` is
     /// ledger `seq`'s own close-time resolution (its header's).
@@ -1950,8 +2038,110 @@ impl NativeShadow {
             st.writer_refused.fetch_add(1, Ordering::Relaxed);
             self.writer_note(json!({ "seq": seq, "refused": why }));
         }
-        self.held = Some(Held { seq, undo: applied.undo });
+        self.held = Some(Held { seq, undo: applied.undo, dirty: applied.dirty, ter_mm: applied.ter_mm });
         Some(Proposal { overlay, refusal })
+    }
+
+    /// Phase B (2026-12-04): ws-sync runs ledger `seq`'s libxrpl compare beside its loop now, so the FFI leg's
+    /// overlay comes back ledgers after this proposal ([`compare_late`](Self::compare_late)), when the mirror has
+    /// moved on. Keep what the overlay compare reads from the apply: the transactions, the pre-images, each entry
+    /// written as the apply left it, and the results that disagreed. Call it after `propose`, before the commit or
+    /// abort; it replaces any apply kept before. False: no proposal for `seq` is held, and nothing is kept.
+    pub fn keep_for_compare(&mut self, seq: u32, txs: &[Value]) -> bool {
+        let Some(held) = self.held.as_ref().filter(|h| h.seq == seq) else {
+            self.late = None;
+            return false;
+        };
+        let post = held.dirty.iter().filter_map(|k| self.state.state_map.lookup(k).map(|b| (*k, b.to_vec()))).collect();
+        self.late = Some(LateApply {
+            seq,
+            txs: txs.to_vec(),
+            dirty: held.dirty.clone(),
+            undo: held.undo.clone(),
+            post,
+            ter_mm: held.ter_mm.clone(),
+        });
+        true
+    }
+
+    /// Phase B (2026-12-04): ledger `seq`'s proposal goes uncompared (no compare beside the loop was started for
+    /// it: the loop had a backlog, or the last compare still ran). Results of ours that disagreed with the
+    /// network's are known without one, and still make the `ter_only` receipt a clean compare would have written,
+    /// marked `uncompared`; until now such a ledger dropped them (auto_triage, the soak and shadow-scout read them).
+    pub fn note_uncompared(&mut self, seq: u32) {
+        if let Some(h) = self.held.as_ref().filter(|h| h.seq == seq) {
+            Self::receipt_uncompared(&mut self.log, seq, &h.ter_mm);
+        }
+    }
+
+    /// The `ter_only` receipt of a ledger whose overlay was never judged: no keys, and no no-op counts.
+    fn receipt_uncompared(log: &mut Option<std::fs::File>, seq: u32, ter_mm: &[String]) {
+        if ter_mm.is_empty() {
+            return;
+        }
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(
+                f,
+                "{}",
+                json!({
+                    "seq": seq,
+                    "ter_only": true,
+                    "uncompared": true,
+                    "missing": [],
+                    "extra": [],
+                    "byte_diff": [],
+                    "ter_mismatch": ter_mm,
+                    "noop_missing": 0,
+                    "noop_extra": 0,
+                })
+            );
+        }
+    }
+
+    /// Phase B (2026-12-04): ledger `seq`'s compare has come back from beside the loop (None: it produced no
+    /// overlay, and the apply goes uncompared as in [`note_uncompared`](Self::note_uncompared)). Judged against
+    /// the apply [`keep_for_compare`](Self::keep_for_compare) kept, as `propose` judges an overlay it is handed:
+    /// the same receipts, canary and counters. An entry the apply did not write reads as the ledger found it
+    /// (`late.before`), which is what the mirror held for it then.
+    pub fn compare_late(&mut self, seq: u32, late: Option<&LateOverlay>) {
+        let Some(kept) = self.late.take() else { return };
+        let real_tx = kept
+            .txs
+            .iter()
+            .any(|t| !PSEUDO_TX_TYPES.contains(&t["TransactionType"].as_str().unwrap_or("")));
+        // As in propose, an empty overlay under real transactions is a ledger the FFI leg did not verify: nothing
+        // to judge against, so the apply goes uncompared.
+        let Some(late) = late.filter(|l| l.seq == seq && kept.seq == seq && !(l.overlay.is_empty() && real_tx)) else {
+            Self::receipt_uncompared(&mut self.log, kept.seq, &kept.ter_mm);
+            return;
+        };
+        let ordered = apply_order(&kept.txs);
+        // The canary is planted in the kept entries, never in the mirror: nothing kept here is ever written.
+        let mut post = kept.post;
+        let canary = Self::canary_plant(self.canary.as_deref(), &kept.dirty, &late.overlay, seq, |k| {
+            post.get(k).map(Vec::as_slice)
+        });
+        let canary = canary.map(|(k, bytes)| {
+            post.insert(k, bytes);
+            k
+        });
+        let now = |k: &Hash256| {
+            if kept.dirty.contains(k) {
+                post.get(k).map(Vec::as_slice)
+            } else {
+                late.before.get(&k.0).and_then(|o| o.as_deref())
+            }
+        };
+        Self::report_compare(
+            seq,
+            &ordered,
+            (&kept.dirty, &kept.undo, &kept.ter_mm),
+            &late.overlay,
+            canary,
+            now,
+            &mut self.log,
+            self.canary.as_deref(),
+        );
     }
 
     /// Independence Step 4 (peer source): the system objects our apply of `seq` changed, as canonical bytes (None:
@@ -2550,6 +2740,7 @@ mod tests {
             totals: [(0, 0); 2],
             burned: None,
             own_state: None,
+            late: None,
         }
     }
 
@@ -2911,6 +3102,164 @@ mod tests {
         for (k, v) in &overlay {
             assert_eq!(&reencoded(&sh, k), v, "and the mirror healed");
         }
+    }
+
+    /// state.rocks as the parent ledger left it for `keys` (the network's bytes of `state`'s entries), and a
+    /// snapshot of it: what a compare beside the loop reads the entries before the ledger from.
+    fn parent_snapshot<'a>(
+        dir: &std::path::Path,
+        state: &LedgerState,
+        keys: impl Iterator<Item = &'a [u8; 32]>,
+    ) -> crate::ffi_engine::OwnedSnapshot {
+        let db = rocksdb::DB::open_default(dir.join("state.rocks")).unwrap();
+        for k in keys {
+            if let Some(jb) = state.state_map.lookup(&Hash256(*k)) {
+                db.put(k, encode_entry(jb).unwrap()).unwrap();
+            }
+        }
+        crate::ffi_engine::OwnedSnapshot::new(std::sync::Arc::new(db))
+    }
+
+    /// 2026-12-04: the compare beside the loop comes back ledgers after the proposal, with the mirror moved on.
+    /// It must write what the in-line compare writes for the same overlay: a byte the apply wrote differently
+    /// (judged against the kept entries), and two entries the apply did not write that the FFI leg re-wrote as
+    /// they were (a no-op) or deleted (missing), judged against what the ledger found. The mirror is changed
+    /// under both of those before the overlay arrives (a later ledger's doing): judged from it, both would read
+    /// the other way.
+    #[test]
+    fn a_compare_that_comes_back_late_writes_what_an_in_line_one_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let trigger = dir.path().join("native_shadow.canary");
+        let (seq, parent, pct, drops, tx, state, overlay) = payment_ledger();
+        let (keys, deleted) = meta_of(&overlay);
+        let txs = [tx];
+        let mut ffi = overlay.clone();
+        let wrote = *overlay.keys().min().unwrap();
+        ffi.get_mut(&wrote).unwrap().as_mut().unwrap()[20] ^= 1;
+        let bundle: Value =
+            serde_json::from_str(include_str!("../tests/vectors/deposit_c14_preauthorized_payment_473859FA8AF3.json"))
+                .unwrap();
+        let mut untouched: Vec<[u8; 32]> = bundle["pre"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| hex::decode(k).unwrap().try_into().unwrap())
+            .filter(|k| !overlay.contains_key(k) && !is_singleton_key(&Hash256(*k), seq))
+            .collect();
+        untouched.sort();
+        let (same, gone) = (untouched[0], untouched[1]);
+        ffi.insert(same, Some(encode_entry(state.state_map.lookup(&Hash256(same)).unwrap()).unwrap()));
+        ffi.insert(gone, None);
+
+        let in_line = dir.path().join("in_line.jsonl");
+        let mut sh = shadow(state.clone(), seq - 1, &in_line, &trigger);
+        sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, Some(&ffi)).unwrap();
+
+        let late = dir.path().join("late.jsonl");
+        let mut sh = shadow(state.clone(), seq - 1, &late, &trigger);
+        let p = sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(lines(&late).is_empty(), "no overlay at the proposal: nothing judged yet");
+        assert!(sh.keep_for_compare(seq, &txs));
+        sh.commit(seq, &p.overlay, true);
+        sh.state.state_map.delete(&Hash256(same)).unwrap();
+        sh.state.state_map.delete(&Hash256(gone)).unwrap();
+        let before = entries_before(&parent_snapshot(dir.path(), &state, ffi.keys()), ffi.keys()).unwrap();
+        sh.compare_late(seq, Some(&LateOverlay { seq, overlay: ffi, before }));
+
+        let (a, b) = (lines(&in_line), lines(&late));
+        assert_eq!(a.len(), 1, "one receipt in-line: {a:?}");
+        assert_eq!(a[0]["byte_diff"].as_array().unwrap().len(), 1, "{a:?}");
+        assert_eq!(a[0]["missing"].as_array().unwrap().len(), 1, "{a:?}");
+        assert_eq!(a[0]["noop_missing"], json!(1), "{a:?}");
+        assert_eq!(b, a, "late, the same receipt");
+        sh.compare_late(seq, None);
+        assert_eq!(lines(&late).len(), 1, "a kept apply is judged once");
+    }
+
+    /// 2026-12-04: beside the loop the canary is planted in the kept copy of the apply, never in the mirror, and
+    /// the late compare still flags it.
+    #[test]
+    fn a_late_compare_plants_the_canary_in_its_kept_copy_and_flags_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, trigger) = (dir.path().join("receipts.jsonl"), dir.path().join("native_shadow.canary"));
+        std::fs::write(&trigger, b"").unwrap();
+        let (seq, parent, pct, drops, tx, state, overlay) = payment_ledger();
+        let (keys, deleted) = meta_of(&overlay);
+        let txs = [tx];
+        let mut sh = shadow(state.clone(), seq - 1, &log, &trigger);
+        let p = sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(trigger.exists(), "no compare at the proposal: the trigger stays armed");
+        assert!(sh.keep_for_compare(seq, &txs));
+        let before = entries_before(&parent_snapshot(dir.path(), &state, overlay.keys()), overlay.keys()).unwrap();
+        sh.compare_late(seq, Some(&LateOverlay { seq, overlay: overlay.clone(), before }));
+        let got = lines(&log);
+        assert_eq!(got.len(), 1, "the canary's line alone: {got:?}");
+        assert_eq!(got[0]["seq"], json!(seq));
+        assert_eq!(got[0]["canary"]["detected"], json!(true), "the compare flags the plant: {got:?}");
+        assert!(!trigger.exists(), "the trigger is consumed");
+        for (k, v) in &overlay {
+            assert_eq!(&reencoded(&sh, k), v, "the mirror was never planted");
+        }
+        assert_eq!(p.overlay, overlay, "nor the offered bytes");
+    }
+
+    /// 2026-12-04: a ledger no compare runs for (the loop behind, or the last compare still running) still
+    /// reports a result of ours the network's disagrees with: the `ter_only` receipt, marked `uncompared`. So does
+    /// a compare that comes back with nothing. A ledger whose results all agree reports nothing.
+    #[test]
+    fn a_ledger_left_uncompared_still_reports_a_result_that_disagreed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, trigger) = (dir.path().join("receipts.jsonl"), dir.path().join("native_shadow.canary"));
+        let (seq, parent, pct, drops, tx, state, overlay) = payment_ledger();
+        let (keys, deleted) = meta_of(&overlay);
+        let mut sh = shadow(state.clone(), seq - 1, &log, &trigger);
+        sh.propose(seq, &parent, pct, 10, drops, &[tx.clone()], &keys, &deleted, None).unwrap();
+        sh.note_uncompared(seq);
+        assert!(lines(&log).is_empty(), "every result agreed: {:?}", lines(&log));
+
+        let mut disagreed = tx;
+        disagreed["metaData"]["TransactionResult"] = json!("tecNO_PERMISSION");
+        let txs = [disagreed];
+        let mut sh = shadow(state.clone(), seq - 1, &log, &trigger);
+        let p = sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(p.refusal.is_some(), "a result that disagreed: the network's bytes are written");
+        sh.note_uncompared(seq);
+        let got = lines(&log);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0]["seq"], json!(seq));
+        assert_eq!(got[0]["ter_only"], json!(true));
+        assert_eq!(got[0]["uncompared"], json!(true));
+        assert_eq!(got[0]["ter_mismatch"].as_array().map(Vec::len), Some(1), "{got:?}");
+
+        let mut sh = shadow(state, seq - 1, &log, &trigger);
+        sh.propose(seq, &parent, pct, 10, drops, &txs, &keys, &deleted, None).unwrap();
+        assert!(sh.keep_for_compare(seq, &txs));
+        sh.compare_late(seq, None);
+        let got = lines(&log);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[1], got[0], "the same receipt from a compare that came back with nothing");
+    }
+
+    /// What a key held before the ledger, in the mirror's own form: decoded and hexified as the hydrate stores
+    /// it; absent for a key the parent did not have, and for one that will not decode (the hydrate leaves those
+    /// out too).
+    #[test]
+    fn the_entries_before_a_ledger_are_read_in_the_mirrors_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, _, _, _, state, overlay) = payment_ledger();
+        let present = *overlay.keys().min().unwrap();
+        let (garbled, absent) = ([0xEE; 32], [0xDD; 32]);
+        let snap = parent_snapshot(dir.path(), &state, [present].iter());
+        drop(snap);
+        let db = rocksdb::DB::open_default(dir.path().join("state.rocks")).unwrap();
+        db.put(garbled, [0x73, 0x50]).unwrap(); // a blob field (SigningPubKey) of 80 bytes, and none of them
+
+        let snap = crate::ffi_engine::OwnedSnapshot::new(std::sync::Arc::new(db));
+        let before = entries_before(&snap, [present, garbled, absent].iter()).unwrap();
+        assert_eq!(before.len(), 3);
+        assert_eq!(before[&present].as_deref(), state.state_map.lookup(&Hash256(present)), "the mirror's form");
+        assert_eq!(before[&garbled], None);
+        assert_eq!(before[&absent], None);
     }
 
     #[test]

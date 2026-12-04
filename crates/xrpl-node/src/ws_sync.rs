@@ -180,6 +180,9 @@ pub async fn start_ws_sync(
     if let Some(ref verifier) = ffi_verifier {
         verifier.shared_stats().lock().stage3_enabled = stage3_cfg.enabled && !native_writer;
     }
+    // Phase B (2026-12-04): the one place the libxrpl compare runs beside the ledger loop, across reconnects.
+    #[cfg(feature = "ffi")]
+    let compare_slot = CompareSlot::<Option<crate::native_shadow::LateOverlay>>::new();
 
     // Watchdog hysteresis state: tracks the last time the watchdog forced a
     // WebSocket reconnect. Prevents reconnect-spam if rippled momentarily
@@ -458,8 +461,8 @@ pub async fn start_ws_sync(
                     // than that gaps the mirror and the drop/re-hydrate path
                     // handles it as before.
                     // The native writer's mirror follows what ws-sync writes, not
-                    // the FFI overlay, so under Phase B the FFI compare is
-                    // optional and keeps the plain 25.
+                    // the FFI overlay, so under Phase B the compare is optional;
+                    // since 2026-12-04 it runs beside the loop (below).
                     #[cfg(feature = "ffi")]
                     let ffi_catchup_budget: u32 =
                         ffi_catchup_budget(native_writer, native_shadow.as_ref().map_or(false, |s| s.is_active()));
@@ -473,8 +476,83 @@ pub async fn start_ws_sync(
                         let synced = last_synced.load(Ordering::Acquire);
                         synced > 0 && process_seq.saturating_sub(synced) <= 2
                     };
+                    // Phase B (2026-12-04): the ledger whose compare starts here, to keep its apply at the proposal.
                     #[cfg(feature = "ffi")]
-                    if meta_ok && !skip_shadow_for_catchup && (!peers || ffi_from_snapshot) {
+                    let mut late_compare: Option<u32> = None;
+                    #[cfg(feature = "ffi")]
+                    if native_writer {
+                        // Under the writer the compare decides nothing (the mirror follows what ws-sync writes), yet
+                        // it held this loop between a ledger's close and its signature: a clone of the whole state
+                        // hasher (0.68 s at 20.3M entries, and from peers never used), from .39 a ledger_entry read
+                        // of every changed object, then up to 3 s of the replay, and each replay that outran the 3 s
+                        // ran on beside the next ones (12-03 12:17 UTC: #108737144's ended after #150 was signed).
+                        // Now the loop waits on none of it: one compare at a time, beside the loop, only with nothing
+                        // behind it (compare_at_tip), its reads under their own limit. The overlay comes back ledgers
+                        // later and the mirror's compare (receipts, canary, counters) runs then, against the apply
+                        // kept at the proposal.
+                        if let Some((seq, done)) = compare_slot.take_done() {
+                            if let Err(why) = &done {
+                                eprintln!("[native-writer] FFI compare for #{seq}: {why} — not compared");
+                                if let Some(ref verifier) = ffi_verifier {
+                                    verifier.shared_stats().lock().compare_failed += 1;
+                                }
+                            }
+                            if let Some(shadow) = native_shadow.as_mut() {
+                                shadow.compare_late(seq, done.ok().flatten().as_ref());
+                            }
+                        }
+                        if meta_ok {
+                            if let Some(ref verifier) = ffi_verifier {
+                                let live_edge = watchdog_live_edge.load(Ordering::Acquire);
+                                let synced = last_synced.load(Ordering::Acquire);
+                                // The peers' pairs carry the pseudo-txs too, which libxrpl is not handed (below).
+                                let nothing = peer_ledger
+                                    .as_ref()
+                                    .is_some_and(|p| p.pairs.iter().all(|(tx, _)| is_pseudo_tx_blob(tx)));
+                                if !compare_at_tip(process_seq, closed_seq, live_edge, synced) {
+                                    verifier.shared_stats().lock().compare_skipped_behind += 1;
+                                } else if !nothing {
+                                    match compare_slot.try_begin(process_seq) {
+                                        None => verifier.shared_stats().lock().compare_skipped_busy += 1,
+                                        Some(slot) => {
+                                            // Taken now, before the ledger lands: the snapshot and the hasher are
+                                            // the parent's. From peers there is no root check (it reads .39), so
+                                            // no hasher to copy.
+                                            let mut keys: Vec<String> = Vec::new();
+                                            if !peers {
+                                                keys.extend(acc_modified.iter().cloned());
+                                                keys.extend(acc_deleted.iter().cloned());
+                                            }
+                                            let job = LateJob {
+                                                verifier: verifier.clone(),
+                                                seq: process_seq,
+                                                hdr: ledger_header.clone(),
+                                                blobs: peer_ledger.as_ref().map(|p| {
+                                                    p.pairs
+                                                        .iter()
+                                                        .filter(|(tx, _)| !is_pseudo_tx_blob(tx))
+                                                        .map(|(tx, _)| tx.clone())
+                                                        .collect()
+                                                }),
+                                                fetching: tx_blobs_handle,
+                                                expected: expected_from(&sorted_txs),
+                                                snap: crate::ffi_engine::OwnedSnapshot::new(db.clone()),
+                                                rpc: (!peers).then(|| rpc.clone()),
+                                                keys,
+                                                deleted: if peers { HashSet::new() } else { acc_deleted.clone() },
+                                                account_hash: account_hash.clone(),
+                                                hasher: if peers { None } else { hash_comp.snapshot_hasher() },
+                                                lockstep_shadow,
+                                            };
+                                            tokio::spawn(run_late_compare(job, slot));
+                                            verifier.shared_stats().lock().compare_started += 1;
+                                            late_compare = Some(process_seq);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if meta_ok && !skip_shadow_for_catchup && (!peers || ffi_from_snapshot) {
                         if let Some(ref verifier) = ffi_verifier {
                             // A: tx_blobs was started in parallel with metadata
                             // (when lag<=25 and ffi_verifier present). Just await
@@ -504,46 +582,7 @@ pub async fn start_ws_sync(
                                 // previous code re-fetched the same JSON via a
                                 // duplicate RPC (fetch_ledger_expected_outcomes),
                                 // costing ~50ms per ledger for no reason.
-                                let mut expected_outcomes: std::collections::HashMap<String, String> =
-                                    std::collections::HashMap::new();
-                                let mut expected_mutations: std::collections::HashMap<String, Vec<(String, u8)>> =
-                                    std::collections::HashMap::new();
-                                // Each Batch inner entry's ParentBatchID: the outer that
-                                // filed it, where several outers carry the same inner.
-                                let mut batch_parents: std::collections::HashMap<String, String> =
-                                    std::collections::HashMap::new();
-                                for tx in &sorted_txs {
-                                    let hash = match tx["hash"].as_str() {
-                                        Some(h) => h.to_uppercase(),
-                                        None => continue,
-                                    };
-                                    if let Some(result) = tx["metaData"]["TransactionResult"].as_str() {
-                                        expected_outcomes.insert(hash.clone(), result.to_string());
-                                    }
-                                    if let Some(parent) = tx["metaData"]["ParentBatchID"].as_str() {
-                                        batch_parents.insert(hash.clone(), parent.to_uppercase());
-                                    }
-                                    if let Some(nodes) = tx["metaData"]["AffectedNodes"].as_array() {
-                                        let mut entries: Vec<(String, u8)> = Vec::with_capacity(nodes.len());
-                                        for node in nodes.iter() {
-                                            let (kind_byte, inner) = if node.get("CreatedNode").is_some() {
-                                                (0u8, &node["CreatedNode"])
-                                            } else if node.get("ModifiedNode").is_some() {
-                                                (1u8, &node["ModifiedNode"])
-                                            } else if node.get("DeletedNode").is_some() {
-                                                (2u8, &node["DeletedNode"])
-                                            } else {
-                                                continue;
-                                            };
-                                            if let Some(idx) = inner["LedgerIndex"].as_str() {
-                                                entries.push((idx.to_uppercase(), kind_byte));
-                                            }
-                                        }
-                                        if !entries.is_empty() {
-                                            expected_mutations.insert(hash, entries);
-                                        }
-                                    }
-                                }
+                                let expected = expected_from(&sorted_txs);
                                 let synced = last_synced.load(Ordering::Acquire);
                                 let steady = synced > 0 && process_seq.saturating_sub(synced) <= 2;
                                 let shadow_ah = account_hash.clone();
@@ -565,176 +604,28 @@ pub async fn start_ws_sync(
                                 // budget by 5-15s and was the underlying cause of ws-sync drift.
                                 // buffer_unordered(16) caps concurrent in-flight requests at 16,
                                 // which rippled handles fine on its IO thread pool.
-                                let mut shadow_fetch_ok = true;
                                 // From peers the FFI leg still applies and compares every result and object; only
                                 // this extra root check, which reads .39's copy of each changed object, is left out.
-                                let proto_modified: Vec<(String, Option<String>)> = if peers {
-                                    shadow_fetch_ok = false;
-                                    Vec::new()
+                                let (proto_modified, shadow_fetch_ok) = if peers {
+                                    (Vec::new(), false)
                                 } else {
                                     let mut keys: Vec<String> = acc_modified.iter().cloned().collect();
                                     keys.extend(acc_deleted.iter().map(|k| k.clone()));
-                                    keys.retain(|k| k.len() == 64);
-
-                                    let seq_for_fetch = process_seq;
-                                    let fetched: Vec<(String, Option<Option<String>>)> =
-                                        futures_util::stream::iter(keys.into_iter())
-                                            .map(|key_hex| {
-                                                let rpc = rpc.clone();
-                                                async move {
-                                                    let mut classified: Option<Option<String>> = None;
-                                                    for attempt in 0..3u32 {
-                                                        match rpc.call("ledger_entry", serde_json::json!({
-                                                            "index": key_hex,
-                                                            "ledger_index": seq_for_fetch,
-                                                            "binary": true
-                                                        })).await {
-                                                            Ok(b) => {
-                                                                // Never classify from a non-validated view
-                                                                // (desynced upstream — 2026-08-26 halt).
-                                                                if b["result"]["validated"].as_bool() == Some(true) {
-                                                                    if let Some(s) = b["result"]["node_binary"].as_str() {
-                                                                        classified = Some(Some(s.to_string()));
-                                                                        break;
-                                                                    } else if b["result"]["error"].as_str() == Some("entryNotFound") {
-                                                                        classified = Some(None);
-                                                                        break;
-                                                                    }
-                                                                }
-                                                            }
-                                                            Err(_) => {}
-                                                        }
-                                                        if attempt < 2 {
-                                                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                                                        }
-                                                    }
-                                                    (key_hex, classified)
-                                                }
-                                            })
-                                            .buffer_unordered(16)
-                                            .collect()
-                                            .await;
-
-                                    let mut results = Vec::with_capacity(fetched.len());
-                                    for (key_hex, classified) in fetched {
-                                        match classified {
-                                            Some(c) => results.push((key_hex, c)),
-                                            None => {
-                                                if shadow_fetch_ok {
-                                                    eprintln!("[ffi-shadow] #{process_seq}: fetch failed for {} — skipping shadow check", &key_hex[..16]);
-                                                }
-                                                shadow_fetch_ok = false;
-                                            }
-                                        }
-                                    }
-                                    results
+                                    fetch_root_check_objects(&rpc, process_seq, keys).await
                                 };
                                 let deleted_keys: HashSet<String> = acc_deleted.clone();
                                 // Build shadow overlay from RPC canonical bytes
                                 // (same source as process_ledger uses for DB writes)
                                 let shadow_overlay = build_shadow_overlay(&proto_modified, &deleted_keys);
-                                let shadow_ok = shadow_fetch_ok;
-                                let task = if steady {
-                                    let snap = std::sync::Arc::new(
-                                        crate::ffi_engine::OwnedSnapshot::new(db.clone())
-                                    );
-                                    let expected = if expected_outcomes.is_empty() { None } else { Some(expected_outcomes) };
-                                    let expected_mut = if expected_mutations.is_empty() { None } else { Some(expected_mutations) };
-                                    let parents = if batch_parents.is_empty() { None } else { Some(batch_parents) };
-                                    tokio::task::spawn_blocking(move || {
-                                        let overlay = v.verify_ledger_with_snapshot(
-                                            seq, &tx_blobs,
-                                            hdr.parent_hash, hdr.parent_close_time, hdr.close_resolution, hdr.total_drops,
-                                            Some(snap.as_ref()),
-                                            expected.as_ref(),
-                                            expected_mut.as_ref(),
-                                            parents.as_ref(),
-                                        );
-                                        if shadow_ok && !shadow_ah.is_empty() && !shadow_overlay.is_empty() {
-                                            if let Some(hs) = hasher_snap {
-                                                let our_root = v.check_shadow_hash(hs, &shadow_overlay, &shadow_ah);
-                                                let matched = our_root
-                                                    .map(hex::encode_upper)
-                                                    .is_some_and(|h| h.eq_ignore_ascii_case(&shadow_ah));
-                                                if !matched {
-                                                    dump_overlay_diff(seq, &overlay, &shadow_overlay);
-                                                }
-                                                // VALAUDIT lockstep M1 (shadow-only): recompute the full
-                                                // ledger_hash from our state root + header, compare to network.
-                                                if lockstep_shadow {
-                                                    if let Some(our_acct) = our_root {
-                                                        let out = crate::lockstep::evaluate_ledger(
-                                                            seq, hdr.total_drops, &hdr.parent_hash, &hdr.transaction_hash,
-                                                            &our_acct, hdr.parent_close_time, hdr.close_time,
-                                                            hdr.close_resolution, hdr.close_flags, &hdr.ledger_hash,
-                                                        );
-                                                        lockstep_meter().record(out.matched);
-                                                        if !out.matched {
-                                                            eprintln!("[lockstep] #{seq} MISMATCH ours={} network={}",
-                                                                hex::encode(&out.our_ledger_hash[..8]), hex::encode(&hdr.ledger_hash[..8]));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        overlay
-                                    })
-                                } else {
-                                    let expected = if expected_outcomes.is_empty() { None } else { Some(expected_outcomes) };
-                                    let expected_mut = if expected_mutations.is_empty() { None } else { Some(expected_mutations) };
-                                    let parents = if batch_parents.is_empty() { None } else { Some(batch_parents) };
-                                    tokio::task::spawn_blocking(move || {
-                                        let overlay = v.verify_ledger(
-                                            seq, &tx_blobs,
-                                            hdr.parent_hash, hdr.parent_close_time, hdr.close_resolution, hdr.total_drops,
-                                            expected.as_ref(),
-                                            expected_mut.as_ref(),
-                                            parents.as_ref(),
-                                        );
-                                        if shadow_ok && !shadow_ah.is_empty() && !shadow_overlay.is_empty() {
-                                            if let Some(hs) = hasher_snap {
-                                                let our_root = v.check_shadow_hash(hs, &shadow_overlay, &shadow_ah);
-                                                let matched = our_root
-                                                    .map(hex::encode_upper)
-                                                    .is_some_and(|h| h.eq_ignore_ascii_case(&shadow_ah));
-                                                if !matched {
-                                                    dump_overlay_diff(seq, &overlay, &shadow_overlay);
-                                                }
-                                                // VALAUDIT lockstep M1 (shadow-only): recompute the full
-                                                // ledger_hash from our state root + header, compare to network.
-                                                if lockstep_shadow {
-                                                    if let Some(our_acct) = our_root {
-                                                        let out = crate::lockstep::evaluate_ledger(
-                                                            seq, hdr.total_drops, &hdr.parent_hash, &hdr.transaction_hash,
-                                                            &our_acct, hdr.parent_close_time, hdr.close_time,
-                                                            hdr.close_resolution, hdr.close_flags, &hdr.ledger_hash,
-                                                        );
-                                                        lockstep_meter().record(out.matched);
-                                                        if !out.matched {
-                                                            eprintln!("[lockstep] #{seq} MISMATCH ours={} network={}",
-                                                                hex::encode(&out.our_ledger_hash[..8]), hex::encode(&hdr.ledger_hash[..8]));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        overlay
-                                    })
-                                };
+                                let root = RootCheck { ok: shadow_fetch_ok, account_hash: shadow_ah, overlay: shadow_overlay, hasher: hasher_snap };
+                                let snap = steady.then(|| crate::ffi_engine::OwnedSnapshot::new(db.clone()));
+                                let task = tokio::task::spawn_blocking(move || {
+                                    ffi_replay(&v, seq, &tx_blobs, &hdr, snap.as_ref(), &expected, root, lockstep_shadow)
+                                });
                                 if stage3_cfg.enabled && !native_writer {
                                     match task.await {
                                         Ok(o) => ffi_overlay_opt = Some(o),
                                         Err(e) => eprintln!("[stage3] FFI verify task join failed for #{seq}: {e}"),
-                                    }
-                                } else if native_writer {
-                                    // Phase B: the FFI overlay is a comparison only, so a stalled
-                                    // libxrpl must not stall ws-sync. Past the deadline the task runs
-                                    // on detached (as it always did without Stage 3) and this ledger
-                                    // goes uncompared.
-                                    match tokio::time::timeout(std::time::Duration::from_secs(3), task).await {
-                                        Ok(Ok(o)) => ffi_overlay_opt = Some(o),
-                                        Ok(Err(e)) => eprintln!("[native-writer] FFI compare task join failed for #{seq}: {e}"),
-                                        Err(_) => eprintln!("[native-writer] FFI compare for #{seq} took over 3s — not compared"),
                                     }
                                 }
                                 if stage3_cfg.enabled && !native_writer {
@@ -915,7 +806,7 @@ pub async fn start_ws_sync(
                                 let meta_deleted: HashSet<[u8; 32]> = acc_deleted.iter().filter_map(key).collect();
                                 let mut meta_keys: HashSet<[u8; 32]> = acc_modified.iter().filter_map(key).collect();
                                 meta_keys.extend(meta_deleted.iter().copied());
-                                match shadow.propose(
+                                let proposal = shadow.propose(
                                     process_seq,
                                     &ledger_header.parent_hash,
                                     ledger_header.parent_close_time,
@@ -925,7 +816,16 @@ pub async fn start_ws_sync(
                                     &meta_keys,
                                     &meta_deleted,
                                     ffi_cmp.as_ref(),
-                                ) {
+                                );
+                                // Phase B (2026-12-04): a compare started beside the loop for this ledger is judged
+                                // against this apply when it comes back. Any other ledger goes uncompared, and a
+                                // result of ours that disagreed with the network's still makes a receipt.
+                                if late_compare == Some(process_seq) {
+                                    shadow.keep_for_compare(process_seq, &sorted_txs);
+                                } else {
+                                    shadow.note_uncompared(process_seq);
+                                }
+                                match proposal {
                                     Some(p) => match p.refusal {
                                         None => {
                                             wrote_native = true;
@@ -1345,6 +1245,259 @@ fn dump_overlay_diff(
     eprintln!("[ffi-shadow] wrote key diff to {}", path.display());
 }
 
+/// The network's word on each of a ledger's transactions, for the libxrpl leg to hold its own against: the
+/// result, the objects each touched (0 created, 1 modified, 2 deleted), and each Batch inner's ParentBatchID.
+/// None where there is none.
+#[cfg(feature = "ffi")]
+type Expected = (
+    Option<std::collections::HashMap<String, String>>,
+    Option<std::collections::HashMap<String, Vec<(String, u8)>>>,
+    Option<std::collections::HashMap<String, String>>,
+);
+
+#[cfg(feature = "ffi")]
+fn expected_from(sorted_txs: &[serde_json::Value]) -> Expected {
+    let mut expected_outcomes: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut expected_mutations: std::collections::HashMap<String, Vec<(String, u8)>> =
+        std::collections::HashMap::new();
+    // Each Batch inner entry's ParentBatchID: the outer that
+    // filed it, where several outers carry the same inner.
+    let mut batch_parents: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for tx in sorted_txs {
+        let hash = match tx["hash"].as_str() {
+            Some(h) => h.to_uppercase(),
+            None => continue,
+        };
+        if let Some(result) = tx["metaData"]["TransactionResult"].as_str() {
+            expected_outcomes.insert(hash.clone(), result.to_string());
+        }
+        if let Some(parent) = tx["metaData"]["ParentBatchID"].as_str() {
+            batch_parents.insert(hash.clone(), parent.to_uppercase());
+        }
+        if let Some(nodes) = tx["metaData"]["AffectedNodes"].as_array() {
+            let mut entries: Vec<(String, u8)> = Vec::with_capacity(nodes.len());
+            for node in nodes.iter() {
+                let (kind_byte, inner) = if node.get("CreatedNode").is_some() {
+                    (0u8, &node["CreatedNode"])
+                } else if node.get("ModifiedNode").is_some() {
+                    (1u8, &node["ModifiedNode"])
+                } else if node.get("DeletedNode").is_some() {
+                    (2u8, &node["DeletedNode"])
+                } else {
+                    continue;
+                };
+                if let Some(idx) = inner["LedgerIndex"].as_str() {
+                    entries.push((idx.to_uppercase(), kind_byte));
+                }
+            }
+            if !entries.is_empty() {
+                expected_mutations.insert(hash, entries);
+            }
+        }
+    }
+    (
+        if expected_outcomes.is_empty() { None } else { Some(expected_outcomes) },
+        if expected_mutations.is_empty() { None } else { Some(expected_mutations) },
+        if batch_parents.is_empty() { None } else { Some(batch_parents) },
+    )
+}
+
+/// The shadow root check's reads: each changed object's bytes at `seq` from the endpoint, `(key, Some(hex))`, or
+/// None where the ledger has no such entry. False when any could not be read: the check is then left out, never
+/// run on an incomplete overlay.
+#[cfg(feature = "ffi")]
+async fn fetch_root_check_objects(rpc: &RippledClient, seq: u32, mut keys: Vec<String>) -> (Vec<(String, Option<String>)>, bool) {
+    let mut shadow_fetch_ok = true;
+    keys.retain(|k| k.len() == 64);
+
+    let seq_for_fetch = seq;
+    let fetched: Vec<(String, Option<Option<String>>)> =
+        futures_util::stream::iter(keys.into_iter())
+            .map(|key_hex| {
+                let rpc = rpc.clone();
+                async move {
+                    let mut classified: Option<Option<String>> = None;
+                    for attempt in 0..3u32 {
+                        match rpc.call("ledger_entry", serde_json::json!({
+                            "index": key_hex,
+                            "ledger_index": seq_for_fetch,
+                            "binary": true
+                        })).await {
+                            Ok(b) => {
+                                // Never classify from a non-validated view
+                                // (desynced upstream — 2026-08-26 halt).
+                                if b["result"]["validated"].as_bool() == Some(true) {
+                                    if let Some(s) = b["result"]["node_binary"].as_str() {
+                                        classified = Some(Some(s.to_string()));
+                                        break;
+                                    } else if b["result"]["error"].as_str() == Some("entryNotFound") {
+                                        classified = Some(None);
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                        if attempt < 2 {
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                    (key_hex, classified)
+                }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+
+    let mut results = Vec::with_capacity(fetched.len());
+    for (key_hex, classified) in fetched {
+        match classified {
+            Some(c) => results.push((key_hex, c)),
+            None => {
+                if shadow_fetch_ok {
+                    eprintln!("[ffi-shadow] #{seq}: fetch failed for {} — skipping shadow check", &key_hex[..16]);
+                }
+                shadow_fetch_ok = false;
+            }
+        }
+    }
+    (results, shadow_fetch_ok)
+}
+
+/// What the shadow root check needs, taken before the ledger lands: whether every changed object was read
+/// (`ok`), the network's account hash, those objects as an overlay, and the hasher as it stood.
+#[cfg(feature = "ffi")]
+struct RootCheck {
+    ok: bool,
+    account_hash: String,
+    overlay: crate::ffi_engine::LedgerOverlay,
+    hasher: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// The libxrpl replay of ledger `seq` on `snap`, the pre-ledger state (None: every object over RPC), then the
+/// shadow root check and the lockstep shadow when their inputs are complete. Blocking.
+#[cfg(feature = "ffi")]
+#[allow(clippy::too_many_arguments)]
+fn ffi_replay(
+    v: &crate::ffi_verifier::FfiVerifier,
+    seq: u32,
+    tx_blobs: &[Vec<u8>],
+    hdr: &LedgerHeader,
+    snap: Option<&crate::ffi_engine::OwnedSnapshot>,
+    (expected, expected_mut, parents): &Expected,
+    root: RootCheck,
+    lockstep_shadow: bool,
+) -> crate::ffi_engine::LedgerOverlay {
+    let overlay = match snap {
+        Some(snap) => v.verify_ledger_with_snapshot(
+            seq, tx_blobs,
+            hdr.parent_hash, hdr.parent_close_time, hdr.close_resolution, hdr.total_drops,
+            Some(snap),
+            expected.as_ref(),
+            expected_mut.as_ref(),
+            parents.as_ref(),
+        ),
+        None => v.verify_ledger(
+            seq, tx_blobs,
+            hdr.parent_hash, hdr.parent_close_time, hdr.close_resolution, hdr.total_drops,
+            expected.as_ref(),
+            expected_mut.as_ref(),
+            parents.as_ref(),
+        ),
+    };
+    let RootCheck { ok: shadow_ok, account_hash: shadow_ah, overlay: shadow_overlay, hasher: hasher_snap } = root;
+    if shadow_ok && !shadow_ah.is_empty() && !shadow_overlay.is_empty() {
+        if let Some(hs) = hasher_snap {
+            let our_root = v.check_shadow_hash(hs, &shadow_overlay, &shadow_ah);
+            let matched = our_root
+                .map(hex::encode_upper)
+                .is_some_and(|h| h.eq_ignore_ascii_case(&shadow_ah));
+            if !matched {
+                dump_overlay_diff(seq, &overlay, &shadow_overlay);
+            }
+            // VALAUDIT lockstep M1 (shadow-only): recompute the full
+            // ledger_hash from our state root + header, compare to network.
+            if lockstep_shadow {
+                if let Some(our_acct) = our_root {
+                    let out = crate::lockstep::evaluate_ledger(
+                        seq, hdr.total_drops, &hdr.parent_hash, &hdr.transaction_hash,
+                        &our_acct, hdr.parent_close_time, hdr.close_time,
+                        hdr.close_resolution, hdr.close_flags, &hdr.ledger_hash,
+                    );
+                    lockstep_meter().record(out.matched);
+                    if !out.matched {
+                        eprintln!("[lockstep] #{seq} MISMATCH ours={} network={}",
+                            hex::encode(&out.our_ledger_hash[..8]), hex::encode(&hdr.ledger_hash[..8]));
+                    }
+                }
+            }
+        }
+    }
+    overlay
+}
+
+/// Phase B (2026-12-04): one libxrpl compare, handed over by the ledger loop. All of it was taken before the
+/// ledger landed: the snapshot and the hasher are the parent's.
+#[cfg(feature = "ffi")]
+struct LateJob {
+    verifier: FfiVerifierHandle,
+    seq: u32,
+    hdr: LedgerHeader,
+    /// From peers: the ledger's transactions, the pseudo-transactions left out.
+    blobs: Option<Vec<Vec<u8>>>,
+    /// From .39: their fetch, started beside the metadata's.
+    fetching: Option<tokio::task::JoinHandle<Vec<Vec<u8>>>>,
+    expected: Expected,
+    snap: crate::ffi_engine::OwnedSnapshot,
+    /// From .39 only, the shadow root check: the endpoint, the changed and deleted keys, the network's account
+    /// hash and the hasher. From peers there is none (it reads .39).
+    rpc: Option<RippledClient>,
+    keys: Vec<String>,
+    deleted: HashSet<String>,
+    account_hash: String,
+    hasher: Option<Box<dyn std::any::Any + Send>>,
+    lockstep_shadow: bool,
+}
+
+/// Phase B (2026-12-04): run `job` beside the ledger loop. The reads (the blobs from .39 and the root check's
+/// objects) answer to LATE_COMPARE_LIMIT; then the replay, and the entries its keys held before the ledger, for
+/// the mirror's compare. A ledger with nothing to replay comes back with no overlay, uncompared, as it was in-line.
+#[cfg(feature = "ffi")]
+async fn run_late_compare(job: LateJob, slot: SlotGuard<Option<crate::native_shadow::LateOverlay>>) {
+    let LateJob { verifier, seq, hdr, blobs, fetching, expected, snap, rpc, keys, deleted, account_hash, hasher, lockstep_shadow } = job;
+    let t0 = std::time::Instant::now();
+    let reads = async move {
+        let tx_blobs = match (blobs, fetching, rpc.as_ref()) {
+            (Some(b), _, _) => b,
+            (None, Some(h), _) => h.await.unwrap_or_default(),
+            (None, None, Some(rpc)) => fetch_ledger_tx_blobs(rpc, seq).await,
+            (None, None, None) => Vec::new(),
+        };
+        let (objects, ok) = match rpc.as_ref() {
+            Some(rpc) if !tx_blobs.is_empty() => fetch_root_check_objects(rpc, seq, keys).await,
+            _ => (Vec::new(), false),
+        };
+        let root = RootCheck { ok, account_hash, overlay: build_shadow_overlay(&objects, &deleted), hasher };
+        (tx_blobs, root)
+    };
+    compare_beside(seq, slot, LATE_COMPARE_LIMIT, reads, move |(tx_blobs, root): (Vec<Vec<u8>>, RootCheck)| {
+        if tx_blobs.is_empty() {
+            return Ok(None);
+        }
+        let overlay = ffi_replay(&verifier, seq, &tx_blobs, &hdr, Some(&snap), &expected, root, lockstep_shadow);
+        let before = crate::native_shadow::entries_before(&snap, overlay.keys())
+            .map_err(|e| format!("its pre-ledger entries could not be read ({e})"))?;
+        let stats = verifier.shared_stats();
+        let mut s = stats.lock();
+        s.compare_last_seq = seq;
+        s.compare_last_ms = t0.elapsed().as_millis() as u64;
+        Ok(Some(crate::native_shadow::LateOverlay { seq, overlay, before }))
+    })
+    .await;
+}
+
 /// Ledger header fields needed by FFI apply.
 #[derive(Debug, Clone, Default)]
 pub struct LedgerHeader {
@@ -1439,8 +1592,125 @@ async fn fetch_ledger_metadata(
 #[cfg_attr(not(feature = "ffi"), allow(dead_code))]
 fn ffi_catchup_budget(native_writer: bool, shadow_active: bool) -> u32 {
     // Under the native writer (Phase B) the compare decides nothing: the mirror follows what ws-sync writes. Its
-    // 3 s wait sits inside the ledger loop, so past the edge it only holds the loop back (2026-11-18).
-    if native_writer { 2 } else if shadow_active { 200 } else { 25 }
+    // 3 s wait sat inside the ledger loop, so past the edge it only held the loop back (2026-11-18). Since
+    // 2026-12-04 it runs beside the loop, and only with nothing behind it (compare_at_tip).
+    if native_writer { 0 } else if shadow_active { 200 } else { 25 }
+}
+
+/// Phase B (2026-12-04): whether ledger `seq` gets the libxrpl compare at all: only with nothing behind it. Not
+/// with a backlog in this batch (`closed`, the newest ledger the batch runs to), and not once a newer ledger is
+/// known validated (`live_edge`: .39's, or from peers our own quorum's; 0 while unknown): catching up wants every
+/// core, and a compare taken mid-burst only lengthens the burst. And only once the parent has landed (`synced`):
+/// the replay reads the pre-ledger state from a snapshot of state.rocks, and the late judge reads from that same
+/// snapshot what the mirror held, so it must be the parent's exactly.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+fn compare_at_tip(seq: u32, closed: u32, live_edge: u32, synced: u32) -> bool {
+    closed <= seq && live_edge <= seq && synced.checked_add(1) == Some(seq)
+}
+
+/// Phase B (2026-12-04): how long a compare beside the loop may take. Its reads stop there (a stalled endpoint
+/// costs that compare, nothing more); the replay cannot be stopped, and keeps the slot until it ends.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+const LATE_COMPARE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Phase B (2026-12-04): the one place a libxrpl compare runs beside the ledger loop. A ledger whose compare
+/// would start while the last one still runs, or while its result waits for the loop, goes uncompared. The slot
+/// frees only when the loop takes that result (`take_done`), so a compare is always judged before the next one's
+/// apply is kept.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+struct CompareSlot<T>(parking_lot::Mutex<SlotState<T>>);
+
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+enum SlotState<T> {
+    Free,
+    Running,
+    Done(u32, Result<T, String>),
+}
+
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+impl<T> CompareSlot<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(parking_lot::Mutex::new(SlotState::Free)))
+    }
+
+    /// The slot, for ledger `seq`'s compare; None while another runs or its result waits.
+    fn try_begin(self: &Arc<Self>, seq: u32) -> Option<SlotGuard<T>> {
+        let mut state = self.0.lock();
+        if !matches!(*state, SlotState::Free) {
+            return None;
+        }
+        *state = SlotState::Running;
+        Some(SlotGuard { slot: Some(Arc::clone(self)), seq })
+    }
+
+    /// The compare that has ended: its ledger and result. The slot is free again.
+    fn take_done(&self) -> Option<(u32, Result<T, String>)> {
+        let mut state = self.0.lock();
+        match std::mem::replace(&mut *state, SlotState::Free) {
+            SlotState::Done(seq, result) => Some((seq, result)),
+            running_or_free => {
+                *state = running_or_free;
+                None
+            }
+        }
+    }
+}
+
+/// A running compare's hold on the slot. `finish` posts its result. Dropped without one (its replay panicked,
+/// its task is gone), it posts why, so a compare that has ended never keeps the slot.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+struct SlotGuard<T> {
+    slot: Option<Arc<CompareSlot<T>>>,
+    seq: u32,
+}
+
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+impl<T> SlotGuard<T> {
+    fn finish(mut self, result: Result<T, String>) {
+        if let Some(slot) = self.slot.take() {
+            *slot.0.lock() = SlotState::Done(self.seq, result);
+        }
+    }
+}
+
+impl<T> Drop for SlotGuard<T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            let why = if std::thread::panicking() { "its replay panicked" } else { "it ended with no result" };
+            *slot.0.lock() = SlotState::Done(self.seq, Err(why.to_string()));
+        }
+    }
+}
+
+/// Phase B (2026-12-04): one compare, run beside the ledger loop (which spawns this and waits on none of it) on
+/// the slot `slot` holds. `reads`, its fetches, can be stopped: they answer to `limit`, and past it the compare
+/// ends there. `replay` runs on the blocking pool holding the slot, which it keeps until it really ends (a libxrpl
+/// replay cannot be stopped); it is waited on only for what is left of `limit`, to say so.
+#[cfg_attr(not(feature = "ffi"), allow(dead_code))]
+async fn compare_beside<R, T>(
+    seq: u32,
+    slot: SlotGuard<T>,
+    limit: std::time::Duration,
+    reads: impl std::future::Future<Output = R>,
+    replay: impl FnOnce(R) -> Result<T, String> + Send + 'static,
+) where
+    R: Send + 'static,
+    T: Send + 'static,
+{
+    let t0 = std::time::Instant::now();
+    let Ok(read) = tokio::time::timeout(limit, reads).await else {
+        slot.finish(Err(format!("its reads took over {limit:?}")));
+        return;
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let result = replay(read);
+        slot.finish(result);
+    });
+    match tokio::time::timeout(limit.saturating_sub(t0.elapsed()), task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("[native-writer] FFI compare for #{seq}: the replay failed ({e})"),
+        Err(_) => eprintln!("[native-writer] FFI compare for #{seq} still running after {limit:?} — the next waits until it ends"),
+    }
 }
 
 /// Whether the tx-set gate reads this ledger's `(tx, meta)` pairs. Our own transaction tree (and so our own hash,
@@ -2378,14 +2648,144 @@ mod undo_tests {
     /// 2026-11-18, #108412660 on: mainnet closed ledgers of 450-1,200 transactions, libxrpl's compare ran past its
     /// 3 s wait on each, and the loop sat 25-42 ledgers behind for as long as the bursts lasted, because the
     /// compare was only left out more than 25 behind. Under the native writer the compare decides nothing, so it
-    /// runs at the edge only.
+    /// runs at the edge only (2 behind at most then; since 2026-12-04, beside the loop, with nothing behind it).
     #[test]
     fn under_the_native_writer_the_ffi_compare_runs_only_at_the_edge() {
-        assert_eq!(ffi_catchup_budget(true, true), 2);
-        assert_eq!(ffi_catchup_budget(true, false), 2);
+        assert_eq!(ffi_catchup_budget(true, true), 0);
+        assert_eq!(ffi_catchup_budget(true, false), 0);
         // Without the writer the mirror follows the FFI overlay: unchanged.
         assert_eq!(ffi_catchup_budget(false, true), 200);
         assert_eq!(ffi_catchup_budget(false, false), 25);
+    }
+
+    /// 2026-12-04: the compare runs beside the loop, and only with nothing behind it. 12-03 12:17 UTC the loop ran
+    /// the batch #108737155-158 while the network had validated up to #108737169 (11 behind after #158): none of
+    /// the four starts one now, where the three newest each held the loop 3 s then. At the tip again it does.
+    #[test]
+    fn the_compare_runs_only_with_nothing_behind_it() {
+        let s = 108_737_158;
+        assert!(compare_at_tip(s, s, s, s - 1), "at the tip, the parent landed");
+        assert!(compare_at_tip(s, s, 0, s - 1), "the network's edge not known yet: the batch alone decides");
+        assert!(!compare_at_tip(s - 3, s, s, s - 4), "a backlog in the batch");
+        assert!(!compare_at_tip(s, s, s + 1, s - 1), "a newer ledger already validated");
+        assert!(!compare_at_tip(s, s, s, s - 2), "the parent not landed: the snapshot would not be the parent's");
+        assert!(!compare_at_tip(s, s, s, s), "this ledger already landed");
+        assert!(!compare_at_tip(s, s, s, 0), "nothing landed yet");
+        for seq in s - 3..=s {
+            assert!(!compare_at_tip(seq, s, s + 11, seq - 1), "#{seq}: the 12-03 batch");
+        }
+        assert!(compare_at_tip(s + 13, s + 13, s + 13, s + 12), "caught up");
+    }
+
+    /// One compare at a time: the slot stays taken until the loop takes its result, and a ledger that finds it
+    /// taken goes uncompared.
+    #[test]
+    fn one_compare_at_a_time_and_taking_its_result_frees_the_slot() {
+        let slot = CompareSlot::<u32>::new();
+        let running = slot.try_begin(10).expect("free at first");
+        assert!(slot.try_begin(11).is_none(), "#10 runs: #11 goes uncompared");
+        assert!(slot.take_done().is_none(), "nothing has ended");
+        running.finish(Ok(7));
+        assert!(slot.try_begin(12).is_none(), "#10 ended, its result not yet taken: #12 goes uncompared");
+        assert!(matches!(slot.take_done(), Some((10, Ok(7)))));
+        assert!(slot.take_done().is_none(), "a result is taken once");
+        assert!(slot.try_begin(13).is_some(), "free again");
+    }
+
+    /// An error, or a hold dropped with no result (its task gone), frees the slot with the reason.
+    #[test]
+    fn a_compare_that_fails_or_vanishes_frees_the_slot() {
+        let slot = CompareSlot::<u32>::new();
+        slot.try_begin(20).unwrap().finish(Err("its reads took over 60s".into()));
+        assert!(matches!(slot.take_done(), Some((20, Err(e))) if e.contains("60s")));
+        drop(slot.try_begin(21).unwrap());
+        assert!(matches!(slot.take_done(), Some((21, Err(e))) if e == "it ended with no result"));
+        assert!(slot.try_begin(22).is_some());
+    }
+
+    /// The compare decides nothing under the writer, so it must hold nothing up. A replay of 10 s (12-03: libxrpl
+    /// outran its 3 s on most ledgers of 450 transactions or more) is handed over, and the loop's next steps (the
+    /// look at the slot, the skip, for three more ledgers) take no time. The slot stays taken until the replay
+    /// really ends, and its result is there when it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ten_second_compare_does_not_delay_the_next_ledger() {
+        let slot = CompareSlot::<u32>::new();
+        let t0 = std::time::Instant::now();
+        let running = slot.try_begin(1).unwrap();
+        tokio::spawn(compare_beside(1, running, std::time::Duration::from_secs(60), async { 7u32 }, |r| {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            Ok(r)
+        }));
+        for seq in 2..=4 {
+            assert!(slot.take_done().is_none());
+            assert!(slot.try_begin(seq).is_none(), "#{seq} goes uncompared");
+        }
+        let held = t0.elapsed();
+        assert!(held < std::time::Duration::from_millis(250), "the loop waited {held:?}");
+        let done = loop {
+            if let Some(d) = slot.take_done() {
+                break d;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(40), "the compare never came back");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(t0.elapsed() >= std::time::Duration::from_secs(10), "the slot was free before the replay ended");
+        assert!(matches!(done, (1, Ok(7))));
+        assert!(slot.try_begin(5).is_some());
+    }
+
+    /// Reads that never answer (a stalled endpoint) end the compare at its limit, freeing the slot; the replay is
+    /// never started.
+    #[tokio::test]
+    async fn stalled_reads_end_the_compare_at_its_limit() {
+        let slot = CompareSlot::<u32>::new();
+        let t0 = std::time::Instant::now();
+        let running = slot.try_begin(1).unwrap();
+        let limit = std::time::Duration::from_millis(200);
+        compare_beside(1, running, limit, std::future::pending::<u32>(), |_| -> Result<u32, String> {
+            panic!("no replay without its reads")
+        })
+        .await;
+        assert!(t0.elapsed() >= limit);
+        assert!(matches!(slot.take_done(), Some((1, Err(e))) if e.starts_with("its reads took over")));
+    }
+
+    /// A replay past the limit cannot be stopped: the compare stops waiting on it, and the slot stays taken until
+    /// it ends, with its result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replay_past_the_limit_keeps_the_slot_until_it_ends() {
+        let slot = CompareSlot::<u32>::new();
+        let t0 = std::time::Instant::now();
+        let running = slot.try_begin(1).unwrap();
+        compare_beside(1, running, std::time::Duration::from_millis(200), async { 3u32 }, |r| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            Ok(r)
+        })
+        .await;
+        assert!(t0.elapsed() < std::time::Duration::from_millis(900), "stopped waiting at the limit");
+        assert!(slot.take_done().is_none(), "the replay still runs");
+        assert!(slot.try_begin(2).is_none(), "and holds the slot");
+        let done = loop {
+            if let Some(d) = slot.take_done() {
+                break d;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the replay never ended");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(matches!(done, (1, Ok(3))));
+    }
+
+    /// A replay that panics (libxrpl throwing) frees the slot, saying so.
+    #[tokio::test]
+    async fn a_replay_that_panics_frees_the_slot() {
+        let slot = CompareSlot::<u32>::new();
+        let running = slot.try_begin(1).unwrap();
+        compare_beside(1, running, std::time::Duration::from_secs(5), async { 1u32 }, |_| -> Result<u32, String> {
+            panic!("libxrpl threw")
+        })
+        .await;
+        assert!(matches!(slot.take_done(), Some((1, Err(e))) if e == "its replay panicked"));
+        assert!(slot.try_begin(2).is_some());
     }
 
     /// The same episode: every ledger processed more than 25 behind (#108412801-808, 835-848, 875-877, 904-909)
