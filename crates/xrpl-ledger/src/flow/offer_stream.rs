@@ -47,13 +47,20 @@ pub struct BookTip {
     entry: Option<OfferEntry>,
     quality: Option<Quality>,
     valid: bool,
+    /// The quality of the first entry [`Self::step`] landed on: the stream's
+    /// `rawTipQuality_` (3.5.0 OfferStream.h:89-92, OfferStream.cpp:269-270;
+    /// 7307ec804), "the raw book tip, which is also what strand ranking
+    /// reads". The stream is `BookTip::step`'s only caller, and rippled sets it
+    /// right after the first `tip_.step()` that returns true, before the step
+    /// counter and every test of the entry. Read only under fixCleanup3_5_0.
+    first_quality: Option<Quality>,
 }
 
 impl BookTip {
     /// `BookTip(view, book)`.
     pub fn new(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> BookTip {
         let base = book_base(input, output, domain);
-        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false }
+        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false, first_quality: None }
     }
 
     pub fn dir(&self) -> Option<Hash256> {
@@ -113,6 +120,9 @@ impl BookTip {
                 self.entry = read_offer(ps.sandbox(), &index);
                 self.quality = Some(Quality(page_quality(&first_page)));
                 self.valid = true;
+                if self.first_quality.is_none() {
+                    self.first_quality = self.quality;
+                }
                 // Next query starts before this directory: the quality
                 // immediately before the next quality (`--m_book`).
                 self.book = first_page;
@@ -507,6 +517,13 @@ impl FlowOfferStream {
         self.perm_rm_offer(key);
     }
 
+    /// `rawTipQuality()` (3.5.0 OfferStream.h:157-161): "Quality of the first
+    /// directory entry stepped over, usable offer or not. Unset until step()
+    /// is called or if the book is empty."
+    pub fn raw_tip_quality(&self) -> Option<Quality> {
+        self.tip.first_quality
+    }
+
     /// `FlowOfferStream::permRmOffer`: recorded, not deleted here — the
     /// flow deletes the set once it is done, "even if the strand fails"
     /// (StrandFlow.h).
@@ -521,24 +538,7 @@ impl FlowOfferStream {
     /// opened — "original_funds"). `accountFundsHelper`: an IOU's issuer is
     /// self-funded for the offer's own amount; XRP is `xrpLiquid`.
     fn funds(&self, ps: &PaymentSandbox, offer: &Offer, original: bool) -> EitherAmount {
-        match offer.amount_out {
-            EitherAmount::Xrp(_) => {
-                if original {
-                    // The flow's opening view: xrpLiquid over the base view
-                    // with no owner-count adjustment recorded.
-                    EitherAmount::Xrp(xrp_liquid_original(ps, &offer.owner))
-                } else {
-                    EitherAmount::Xrp(xrp_liquid(ps, &offer.owner, 0))
-                }
-            }
-            EitherAmount::Iou(amt) => {
-                if original {
-                    EitherAmount::Iou(account_funds_iou_original(ps, &offer.owner, &offer.asset_out, amt))
-                } else {
-                    EitherAmount::Iou(account_funds_iou(ps, &offer.owner, &offer.asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
-                }
-            }
-        }
+        offer_owner_funds(ps, &offer.owner, &offer.asset_out, offer.amount_out, original)
     }
 
     /// `TOfferStreamBase::step` — "Modifying the order or logic of these
@@ -645,6 +645,36 @@ impl FlowOfferStream {
     }
 }
 
+/// `accountFundsHelper(view, owner, takerGets, asset, ZeroIfFrozen,
+/// ZeroIfUnauthorized)`: what an offer's owner has to deliver its TakerGets
+/// (`amount_out`, the IOU issuer's own default), read through the live view
+/// (`original` false: the stream's `ownerFunds_`) or through the `afView`, the
+/// view as the innermost layer opened (`original` true: the stream's
+/// `cancelView_`). It is also 3.5.0's `offerOwnerFunds` (OfferStream.cpp:152-185,
+/// 4f1af6369), which flow() reads over its base view and over its own:
+/// `flow_strands` calls it with the flow's layer innermost, so the `afView` is
+/// the flow's base view there (see `is_removal_caused_by_prior_passes`).
+pub(crate) fn offer_owner_funds(ps: &PaymentSandbox, owner: &[u8; 20], asset_out: &Asset, amount_out: EitherAmount, original: bool) -> EitherAmount {
+    match amount_out {
+        EitherAmount::Xrp(_) => {
+            if original {
+                // The flow's opening view: xrpLiquid over the base view
+                // with no owner-count adjustment recorded.
+                EitherAmount::Xrp(xrp_liquid_original(ps, owner))
+            } else {
+                EitherAmount::Xrp(xrp_liquid(ps, owner, 0))
+            }
+        }
+        EitherAmount::Iou(amt) => {
+            if original {
+                EitherAmount::Iou(account_funds_iou_original(ps, owner, asset_out, amt))
+            } else {
+                EitherAmount::Iou(account_funds_iou(ps, owner, asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
+            }
+        }
+    }
+}
+
 /// The two `original_funds` reads: `accountFundsHelper(cancelView_, …)`.
 /// The cancelView is the strand's `afView`: the entries as the flow's view
 /// holds them when the strand opened (`af_json`), and — because it is a
@@ -668,6 +698,16 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     let Some(line) = ps.af_json(&keylet::ripple_state_key(owner, &issuer, &asset.currency)) else { return IouAmount::ZERO };
     let bit: u64 = if issuer > *owner { 0x0080_0000 } else { 0x0040_0000 };
     if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {
+        return IouAmount::ZERO;
+    }
+    // `isDeepFrozen` on the afView (3.4.1 TokenHelpers.cpp:285-291,
+    // RippleStateHelpers.cpp:150-173): either side's deep-freeze bit
+    // (lsfLowDeepFreeze, lsfHighDeepFreeze) and getLineIfUsable gives no line,
+    // as the live read (`account_holds_iou`) has it. Without this, an offer
+    // whose owner's TakerGets line is deep-frozen read zero live and its
+    // balance here, so the stream took it as "became unfunded" and only
+    // stepped over it, where rippled finds it unfunded and removes it for good.
+    if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
         return IouAmount::ZERO;
     }
     let (neg, bal) = signed_value(&line["Balance"]);

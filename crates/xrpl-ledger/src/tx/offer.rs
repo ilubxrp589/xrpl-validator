@@ -10052,6 +10052,20 @@ impl Transactor for OfferCreateTransactor {
         let mut port_after_in: Option<Me> = None;
         let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) } };
         let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
+        // flowCross's first test (3.4.1 OfferCreate.cpp:388-409): a taker
+        // whose `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive is
+        // {tecUNFUNDED_OFFER, takerAmount} — before the gross-up and before any
+        // strand is built — and applyGuts returns that tec (:773, :794-798):
+        // the fee only, also under tfFillOrKill / tfImmediateOrCancel and also
+        // when the strand would be refused. The engine's own `available()`
+        // test above answers the same for every funds reading but one: it
+        // prices the reserve on OwnerCount alone, where `xrpLiquid` prices it
+        // on `OwnerCounts::count()` (owner − sponsored + sponsoring, Sponsor
+        // fields; not live on mainnet). The port used to ignore flow_cross's
+        // tecUNFUNDED_OFFER and go on to kill or rest the offer.
+        if crate::flow::payment_flow::port_enabled() && crate::flow::offer_cross::taker_unfunded(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0)) {
+            return TxResult::UnfundedOffer;
+        }
         // G1: flowCross grosses TakerGets up by the issuer's transfer rate —
         // and throws, tecINTERNAL, when that is past the IOU range — BEFORE
         // flow() builds a strand (3.4.1 OfferCreate.cpp:411-414, :577-581), so
@@ -10069,6 +10083,11 @@ impl Transactor for OfferCreateTransactor {
             // the fee kept.
             if r.ter == TxResult::TecInternal {
                 return TxResult::TecInternal;
+            }
+            // flowCross's tecUNFUNDED_OFFER (taker_unfunded above already
+            // answered it; kept so the two cannot drift apart).
+            if r.ter == TxResult::UnfundedOffer {
+                return TxResult::UnfundedOffer;
             }
             for k in &r.removed {
                 if !stale.contains(k) {
