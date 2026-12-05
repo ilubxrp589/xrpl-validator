@@ -164,6 +164,16 @@ pub fn throws_before_flow(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: A
     in_start_balance.signum() > 0 && cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, flags & 0x0001_0000 != 0).is_none()
 }
 
+/// flowCross's first test (3.4.1 OfferCreate.cpp:388-409): the taker's
+/// `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive —
+/// `{tecUNFUNDED_OFFER, takerAmount}`, before the gross-up and before `flow()`
+/// builds a strand. For a caller that may not run [`flow_cross`] (a refused
+/// strand) and must answer it first.
+pub fn taker_unfunded(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount) -> bool {
+    let ps = PaymentSandbox::new(sandbox);
+    account_funds(&ps, account, &asset_in, taker_in).signum() <= 0
+}
+
 /// `CreateOffer::flowCross(psb, psbCancel, takerAmount, domainID)`.
 /// `taker_in` is TakerGets, `taker_out` is TakerPays.
 #[allow(clippy::too_many_arguments)]
