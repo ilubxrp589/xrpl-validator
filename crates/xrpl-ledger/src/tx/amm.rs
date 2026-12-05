@@ -3357,6 +3357,15 @@ impl Transactor for AMMBidTransactor {
         if lp_tokens.0 == 0 {
             return TxResult::AmmInvalidTokens;
         }
+        // ── fixCleanup3_5_0, P8 (AMMBid.cpp:139-150; 9660c6069) ── "An account not authorized for both pool assets
+        // may not spend its LPTokens": `checkLPTokenAuthorization(view, account, lpTokensBalance.issue())` — the
+        // pool's LPToken, `lp_leg` (its currency and the AMM account).
+        if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+            let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &lp_leg.cur, &lp_leg.issuer);
+            if ter != TxResult::Success {
+                return ter;
+            }
+        }
         let bid_of = |f: &str| -> Option<crate::tx::offer::Me> {
             tx.fields.get(f).map(|v| ox::signed_value(v).1)
         };

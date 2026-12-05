@@ -9662,6 +9662,20 @@ impl Transactor for OfferCreateTransactor {
                         return TxResult::NoAuth;
                     }
                 }
+                // ── fixCleanup3_5_0, P8 (OfferCreate.cpp:351-367; 9660c6069) ──
+                // "can't acquire an LPToken without authorization for the AMM's
+                // assets": an issuer with sfAMMID, and the taker must pass
+                // `checkLPTokenAuthorization`. rippled answers terNO_LINE /
+                // terNO_AUTH under tapRETRY and the tec otherwise; the passes
+                // retry a preclaim tec under tapRETRY all the same
+                // (`ledger::close::apply_in_passes`), so the tec is returned here,
+                // as for the RequireAuth refusals above.
+                if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) && iss.get("AMMID").is_some() {
+                    let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &pays.cur, &pays.issuer);
+                    if ter != TxResult::Success {
+                        return ter;
+                    }
+                }
                 // Finding 381 (campaign 17 7-14 / 8b-6): checkAcceptAsset's
                 // last test — a line deep-frozen by EITHER side refuses the
                 // asset, tecFROZEN (OfferCreate.cpp:349-356).

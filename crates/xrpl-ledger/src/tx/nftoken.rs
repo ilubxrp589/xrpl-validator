@@ -668,6 +668,13 @@ fn token_offer_create_preclaim(
                 return r;
             }
         }
+        // `checkTrustlineAuthorized` returns early for the issuer itself; past that, its fixCleanup3_5_0 tail.
+        if acct != leg.issuer {
+            let r = nft_lp_token_authorized(sandbox, &acct, &leg);
+            if r != TxResult::Success {
+                return r;
+            }
+        }
     }
     TxResult::Success
 }
@@ -958,7 +965,17 @@ fn nft_trustline_authorized(sandbox: &Sandbox, id: &[u8; 20], amount: &serde_jso
             return TxResult::NoAuth;
         }
     }
-    TxResult::Success
+    nft_lp_token_authorized(sandbox, id, &leg)
+}
+
+/// ── fixCleanup3_5_0, P8 (NFTokenHelpers.cpp:1054-1063; 9660c6069) ── the tail of `nft::checkTrustlineAuthorized`:
+/// an NFT priced in an AMM's LPToken may be paid or received only by an account authorized for both pool assets
+/// (`checkLPTokenAuthorization`). Reached after the issuer's own early success, as in rippled.
+fn nft_lp_token_authorized(sandbox: &Sandbox, id: &[u8; 20], leg: &crate::tx::offer::Leg) -> TxResult {
+    if !crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+        return TxResult::Success;
+    }
+    crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, id, &leg.cur, &leg.issuer)
 }
 
 /// `nft::checkTrustlineDeepFrozen` (NFTokenHelpers.cpp:1049-1096; DeepFreeze, live): the IOU's issuer must exist
