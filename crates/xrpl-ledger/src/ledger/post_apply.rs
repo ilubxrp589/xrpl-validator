@@ -558,7 +558,53 @@ mod tests {
     /// rippled's result is tecINVARIANT_FAILED, alice's fee and sequence only, X's offer standing.
     #[test]
     fn g3_a_holder_only_account_under_global_freeze_fails_the_crossing_when_enforcing() {
-        let mut state = new_state(&["DeepFreeze"]);
+        let state = g3_state(&["DeepFreeze"]);
+        let (r, x_offer_left, _, fails, _) = g3_cross(&state, Mode::Watch);
+        assert_eq!(r, (TxResult::Success, true), "the crossing itself is allowed: X issues nothing");
+        assert!(!x_offer_left, "X's offer was taken");
+        assert_eq!(fails.iter().map(|f| f.check).collect::<Vec<_>>(), vec!["TransfersNotFrozen"], "{fails:?}");
+
+        let (r, x_offer_left, alice, _, log) = g3_cross(&state, Mode::Enforce);
+        assert_eq!(r, (TxResult::InvariantFailed, true), "{log:?}");
+        assert!(x_offer_left, "reset: X's offer stands");
+        assert_eq!(alice, (FUNDS - 10, 2), "alice's fee and sequence only");
+        assert_eq!(log[0].failures.iter().map(|f| f.check).collect::<Vec<_>>(), vec!["TransfersNotFrozen"]);
+    }
+
+    /// G3 under fixCleanup3_5_0 (rippled 3.5.0 FreezeInvariant.cpp:221-226, :267-273): X is a holder on every line
+    /// of its group, so its own freeze flags are not judged and the crossing applies, enforced or not.
+    #[test]
+    fn g3_with_fix_cleanup_3_5_0_the_crossing_applies_when_enforcing() {
+        assert_eq!(feature_id("fixCleanup3_5_0"), am::FIX_CLEANUP_3_5_0);
+        let state = g3_state(&["DeepFreeze", "fixCleanup3_5_0"]);
+        let (r, x_offer_left, alice, fails, log) = g3_cross(&state, Mode::Enforce);
+        assert_eq!(r, (TxResult::Success, true), "{log:?}");
+        assert!(!x_offer_left);
+        assert_eq!(alice.1, 2);
+        assert!(fails.is_empty(), "{fails:?}");
+        assert_eq!(log.len(), 1);
+        assert!(log[0].failures.is_empty());
+    }
+
+    type G3Run = ((TxResult, bool), bool, (u64, u64), Vec<invariants::Failure>, Vec<Enforced>);
+
+    /// Alice's OfferCreate crossing X's offer, in `mode`; what it returned, whether X's offer is left, Alice's
+    /// balance and sequence, the checks that fail on the result, and the enforced log.
+    fn g3_cross(state: &LedgerState, mode: Mode) -> G3Run {
+        let cross = tx(ALICE, "OfferCreate", json!({"TakerPays": usd_of(&GW2, "10"), "TakerGets": usd_of(&GW, "10")}));
+        let x_offer_key = keylet::offer_key(&X, 1);
+        with_mode(mode, || {
+            let mut sb = Sandbox::new(state);
+            let r = apply_on_sandbox(&cross, &mut sb);
+            let watch = invariants::check_sandbox(&sb, &HashMap::new(), &cross, r.0.code_str(), 10);
+            (r, sb.exists(&x_offer_key), balance_seq(&sb, &ALICE), watch, take_enforced())
+        })
+    }
+
+    /// X holds GW's USD (none yet) and GW2's USD (100), offers 10 of GW2's for 10 of GW's, and has lsfGlobalFreeze
+    /// on its own root; alice holds 100 of GW's USD and a line to GW2.
+    fn g3_state(amendments: &[&str]) -> LedgerState {
+        let mut state = new_state(amendments);
         for id in [ALICE, X, GW, GW2] {
             account(&mut state, &id, FUNDS);
         }
@@ -575,27 +621,7 @@ mod tests {
         let mut x: Value = serde_json::from_slice(&state.read_json(&x_root).unwrap()).unwrap();
         x["Flags"] = json!(LSF_GLOBAL_FREEZE);
         put(&mut state, x_root, &x);
-
-        let cross = tx(ALICE, "OfferCreate", json!({"TakerPays": usd_of(&GW2, "10"), "TakerGets": usd_of(&GW, "10")}));
-        let x_offer_key = keylet::offer_key(&X, 1);
-        let run = |mode| {
-            with_mode(mode, || {
-                let mut sb = Sandbox::new(&state);
-                let r = apply_on_sandbox(&cross, &mut sb);
-                let watch = invariants::check_sandbox(&sb, &HashMap::new(), &cross, r.0.code_str(), 10);
-                (r, sb.exists(&x_offer_key), balance_seq(&sb, &ALICE), watch, take_enforced())
-            })
-        };
-        let (r, x_offer_left, _, fails, _) = run(Mode::Watch);
-        assert_eq!(r, (TxResult::Success, true), "the crossing itself is allowed: X issues nothing");
-        assert!(!x_offer_left, "X's offer was taken");
-        assert_eq!(fails.iter().map(|f| f.check).collect::<Vec<_>>(), vec!["TransfersNotFrozen"], "{fails:?}");
-
-        let (r, x_offer_left, alice, _, log) = run(Mode::Enforce);
-        assert_eq!(r, (TxResult::InvariantFailed, true), "{log:?}");
-        assert!(x_offer_left, "reset: X's offer stands");
-        assert_eq!(alice, (FUNDS - 10, 2), "alice's fee and sequence only");
-        assert_eq!(log[0].failures.iter().map(|f| f.check).collect::<Vec<_>>(), vec!["TransfersNotFrozen"]);
+        state
     }
 
     /// The pass rule for the invariant step's codes: they follow the original result's `canApply`.
