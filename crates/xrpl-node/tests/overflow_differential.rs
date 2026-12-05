@@ -260,10 +260,24 @@ impl World {
     /// A resting offer, placed by libxrpl.
     fn offer(&mut self, owner: &[u8; 20], pays: Value, gets: Value) {
         let tx = self.tx(owner, json!({"TransactionType": "OfferCreate", "TakerPays": pays, "TakerGets": gets, "Flags": 0}));
+        self.commit(owner, tx);
+    }
+
+    /// Rewrite one object of the pre-state (a crafted change no transaction
+    /// makes in one step: a line drained or frozen after its offer was placed).
+    fn edit(&mut self, key: Key, f: impl FnOnce(&mut Value)) {
+        let mut v = decode(&self.pre[&key]);
+        f(&mut v);
+        self.pre.insert(key, encode(&v));
+    }
+
+    /// Any transaction `account` submits, applied by libxrpl and committed.
+    fn commit(&mut self, account: &[u8; 20], tx: Value) {
+        let owner = account;
         let (ter, muts, log) = lib_apply(&self.pre, &tx);
         if ter != "tesSUCCESS" {
             let lines: Vec<String> = self.pre.iter().map(|(k, b)| format!("{} {}", hex::encode_upper(k), decode(b))).collect();
-            panic!("placing an offer of {} ({}): {ter} {log}\npre-state:\n{}", addr(owner), tx, lines.join("\n"));
+            panic!("applying a transaction of {} ({}): {ter} {log}\npre-state:\n{}", addr(owner), tx, lines.join("\n"));
         }
         for (k, (kind, b)) in muts {
             if kind == 2 {
@@ -530,6 +544,272 @@ fn overflow_scenarios_against_libxrpl() {
             Ok(class) => println!("DIFF {class} {name} fix350={fix} {lib_ter}"),
             Err(lines) => {
                 println!("DIFF DIFFER {name} fix350={fix} ours {our_ter} / libxrpl {lib_ter}");
+                for l in &lines {
+                    println!("    {l}");
+                }
+                if !log.is_empty() {
+                    println!("    libxrpl log: {}", log.chars().take(600).collect::<String>());
+                }
+                failed.push(*name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
+
+// ---- p350/payengine: P6, P7 and the mainnet-today fixes beside them ---------
+//
+// The same method for rippled 3.5.0's fixCleanup3_5_0 arms P6 (7307ec804: a
+// multi-strand flow ranks its strands again when the ranked tip is unusable)
+// and P7 (4f1af6369, 0641a6607: a failed crossing keeps offers that look
+// unfunded only because of its earlier passes), and the three ungated fixes
+// found beside them (finishFlow's removable offers on success, a deep-frozen
+// owner found unfunded; OfferCreate's tecUNFUNDED_OFFER is a unit test only:
+// its trigger needs the Sponsor fields). Run as `--test overflow_differential
+// payengine`; the same OVERFLOW_DIFF_FIX350 / OVERFLOW_DIFF_LIBXRPL switches.
+
+const MAKER5: [u8; 20] = [0x17; 20];
+const LSF_REQUIRE_AUTH: u64 = 0x0004_0000;
+const LSF_DEFAULT_RIPPLE: u64 = 0x0080_0000;
+const LSF_HIGH_AUTH: u64 = 0x0008_0000;
+const LSF_LOW_FREEZE: u64 = 0x0040_0000;
+const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
+const TF_IOC: u64 = 0x0002_0000;
+const TF_FOK: u64 = 0x0004_0000;
+
+fn cur20(code: &str) -> [u8; 20] {
+    let mut c = [0u8; 20];
+    c[12..15].copy_from_slice(code.as_bytes());
+    c
+}
+
+fn line_key(holder: &[u8; 20], issuer: &[u8; 20], code: &str) -> Key {
+    keylet::ripple_state_key(holder, issuer, &cur20(code)).0
+}
+
+/// Set a holder's balance on an existing line (holders sort below issuers).
+fn set_held(w: &mut World, holder: &[u8; 20], issuer: &[u8; 20], code: &str, held: &str) {
+    w.edit(line_key(holder, issuer, code), |v| v["Balance"]["value"] = json!(held));
+}
+
+fn or_flags(w: &mut World, key: Key, flags: u64) {
+    w.edit(key, |v| {
+        let f = v["Flags"].as_u64().unwrap_or(0);
+        v["Flags"] = json!(f | flags);
+    });
+}
+
+fn bridged_paths() -> Value {
+    json!([[{"currency": "EUR", "issuer": addr(&EGW)}], [{"currency": "XRP"}, {"currency": "EUR", "issuer": addr(&EGW)}]])
+}
+
+/// P6: USD→EUR's tip (maker1, 10 for 10) is unusable — maker1 holds no EUR, or
+/// (`require_auth`) may not receive USD; maker2 asks 20 for 10 behind it; the
+/// XRP bridge asks 1.5 (maker3, maker4). Before fixCleanup3_5_0 the direct
+/// strand, ranked by the raw tip, fills at 2; under it the pass is retried and
+/// the bridge fills.
+fn stale_tip_world(fix: bool, require_auth: bool, amm: bool) -> World {
+    let mut w = World::new(fix);
+    let issuer_flags = if amm { Some(LSF_DEFAULT_RIPPLE) } else { None };
+    for id in [GW, EGW] {
+        w.account(&id, None);
+        if let Some(f) = issuer_flags {
+            or_flags(&mut w, keylet::account_root_key(&id).0, f);
+        }
+    }
+    for id in [ALICE, BOB, MAKER1, MAKER2, MAKER3, MAKER4] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&ALICE, &EGW, "EUR", "0", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    for m in [MAKER1, MAKER2, MAKER3] {
+        w.line(&m, &GW, "USD", "0", "1000", 0);
+    }
+    for m in [MAKER1, MAKER2, MAKER4] {
+        w.line(&m, &EGW, "EUR", "10", "1000", 0);
+    }
+    if amm {
+        // A USD/EUR pool at 1.05 USD per EUR: worse than the ranked tip (1),
+        // better than maker2 (2).
+        w.account(&MAKER5, None);
+        w.line(&MAKER5, &GW, "USD", "1050", "10000", 0);
+        w.line(&MAKER5, &EGW, "EUR", "1000", "10000", 0);
+        let mut tx = w.tx(&MAKER5, json!({"TransactionType": "AMMCreate", "Amount": usd("1050"), "Amount2": eur("1000"), "TradingFee": 0}));
+        tx["Fee"] = json!("200000");
+        w.commit(&MAKER5, tx);
+    }
+    w.offer(&MAKER1, usd("10"), eur("10"));
+    w.offer(&MAKER2, usd("20"), eur("10"));
+    w.offer(&MAKER3, usd("15"), json!("15000000"));
+    w.offer(&MAKER4, json!("15000000"), eur("10"));
+    if require_auth {
+        or_flags(&mut w, keylet::account_root_key(&GW).0, LSF_REQUIRE_AUTH);
+        for h in [ALICE, MAKER2, MAKER3] {
+            or_flags(&mut w, line_key(&h, &GW, "USD"), LSF_HIGH_AUTH);
+        }
+    } else {
+        set_held(&mut w, &MAKER1, &EGW, "EUR", "0");
+    }
+    w
+}
+
+fn p6_stale_tip_payment(fix: bool) -> (World, Value) {
+    let mut w = stale_tip_world(fix, false, false);
+    let tx = payment(&mut w, eur("10"), usd("30"), bridged_paths(), 0);
+    (w, tx)
+}
+
+fn p6_unauthorized_tip_payment(fix: bool) -> (World, Value) {
+    let mut w = stale_tip_world(fix, true, false);
+    let tx = payment(&mut w, eur("10"), usd("30"), bridged_paths(), 0);
+    (w, tx)
+}
+
+/// Control: one strand is never ranked.
+fn p6_single_strand(fix: bool) -> (World, Value) {
+    let mut w = stale_tip_world(fix, false, false);
+    let tx = payment(&mut w, eur("10"), usd("30"), eur_path(), 0);
+    (w, tx)
+}
+
+fn p6_stale_tip_cross(fix: bool) -> (World, Value) {
+    let mut w = stale_tip_world(fix, false, false);
+    let tx = offer_create(&mut w, eur("10"), usd("30"), 0);
+    (w, tx)
+}
+
+/// The stale tip with a pool on the direct book (`tryAMM(rawTipQuality)`).
+fn p6_stale_tip_amm(fix: bool) -> (World, Value) {
+    let mut w = stale_tip_world(fix, false, true);
+    let tx = payment(&mut w, eur("10"), usd("30"), bridged_paths(), TF_PARTIAL);
+    (w, tx)
+}
+
+/// P7: one EUR/USD book — maker1 10 for 10, maker2 12 for 10, maker1 again 15
+/// for 10, maker3 20 for 10; each maker holds 10 EUR. Pass 1 drains maker1;
+/// pass 2 finds maker1's second offer unfunded. A tfFillOrKill crossing for 40
+/// EUR gets 30 and is killed: before fixCleanup3_5_0 the kill removes maker1's
+/// (funded) second offer, under it the offer stays.
+fn drained_world(fix: bool, expired_second: bool) -> World {
+    let mut w = World::new(fix);
+    for id in [GW, EGW, ALICE, BOB, MAKER1, MAKER2, MAKER3] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&ALICE, &EGW, "EUR", "0", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    for m in [MAKER1, MAKER2, MAKER3] {
+        w.line(&m, &GW, "USD", "0", "1000", 0);
+        w.line(&m, &EGW, "EUR", "10", "1000", 0);
+    }
+    w.offer(&MAKER1, usd("10"), eur("10"));
+    w.offer(&MAKER2, usd("12"), eur("10"));
+    w.offer(&MAKER1, usd("15"), eur("10"));
+    w.offer(&MAKER3, usd("20"), eur("10"));
+    if expired_second {
+        w.edit(keylet::offer_key(&MAKER1, 2).0, |v| v["Expiration"] = json!(PCT - 100));
+    }
+    w
+}
+
+fn p7_fok_cross_drained(fix: bool) -> (World, Value) {
+    let mut w = drained_world(fix, false);
+    let tx = offer_create(&mut w, eur("40"), usd("100"), TF_FOK);
+    (w, tx)
+}
+
+fn p7_fok_cross_expired(fix: bool) -> (World, Value) {
+    let mut w = drained_world(fix, true);
+    let tx = offer_create(&mut w, eur("40"), usd("100"), TF_FOK);
+    (w, tx)
+}
+
+/// Control: a Payment does not read removableOffers.
+fn p7_payment_drained(fix: bool) -> (World, Value) {
+    let mut w = drained_world(fix, false);
+    let tx = payment(&mut w, eur("40"), usd("100"), eur_path(), 0);
+    (w, tx)
+}
+
+/// finishFlow (mainnet today): a tfImmediateOrCancel buy whose successful flow
+/// removed maker1's unfunded tip and filled maker2's dust, rounding back to
+/// the offer's own amounts: killed, and maker1's offer stays.
+fn ioc_dust_after_unfunded(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    for id in [GW, EGW, ALICE, MAKER1, MAKER2] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "0", "1000", 0);
+    w.line(&ALICE, &EGW, "EUR", "100", "1000", 0);
+    w.line(&MAKER1, &GW, "USD", "1", "1000", 0);
+    w.line(&MAKER1, &EGW, "EUR", "0", "1000", 0);
+    w.line(&MAKER2, &GW, "USD", "10", "1000", 0);
+    w.line(&MAKER2, &EGW, "EUR", "0", "1000", 0);
+    w.offer(&MAKER1, eur("0.5"), usd("1"));
+    w.offer(&MAKER2, eur("1e-20"), usd("1e-20"));
+    set_held(&mut w, &MAKER1, &GW, "USD", "0");
+    let tx = offer_create(&mut w, usd("1000"), eur("1000"), TF_IOC);
+    (w, tx)
+}
+
+/// Mainnet today: maker1 froze and deep-froze its own side of the EUR line it
+/// sells on; a crossing that finds nothing else removes its offer.
+fn deep_frozen_owner(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    for id in [GW, EGW, ALICE, MAKER1] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&ALICE, &EGW, "EUR", "0", "1000", 0);
+    w.line(&MAKER1, &GW, "USD", "0", "1000", 0);
+    w.line(&MAKER1, &EGW, "EUR", "10", "1000", 0);
+    w.offer(&MAKER1, usd("10"), eur("10"));
+    or_flags(&mut w, line_key(&MAKER1, &EGW, "EUR"), LSF_LOW_FREEZE | LSF_LOW_DEEP_FREEZE);
+    let tx = offer_create(&mut w, eur("10"), usd("10"), 0);
+    (w, tx)
+}
+
+#[test]
+fn payengine_scenarios_against_libxrpl() {
+    std::env::set_var("XRPL_FLOW_ENGINE", "port");
+    let version = xrpl_ffi::libxrpl_version();
+    println!("DIFF libxrpl {version}");
+    if let Ok(want) = std::env::var("OVERFLOW_DIFF_LIBXRPL") {
+        assert!(version.contains(&want), "linked against libxrpl {version}, expected {want}");
+    }
+    let fix = std::env::var("OVERFLOW_DIFF_FIX350").is_ok_and(|v| v == "1");
+    let scenarios: &[(&str, Scenario)] = &[
+        ("p6_stale_tip_payment", p6_stale_tip_payment),
+        ("p6_unauthorized_tip_payment", p6_unauthorized_tip_payment),
+        ("p6_single_strand", p6_single_strand),
+        ("p6_stale_tip_cross", p6_stale_tip_cross),
+        ("p6_stale_tip_amm", p6_stale_tip_amm),
+        ("p7_fok_cross_drained", p7_fok_cross_drained),
+        ("p7_fok_cross_expired", p7_fok_cross_expired),
+        ("p7_payment_drained", p7_payment_drained),
+        ("ioc_dust_after_unfunded", ioc_dust_after_unfunded),
+        ("deep_frozen_owner", deep_frozen_owner),
+    ];
+    let mut failed = Vec::new();
+    for (name, build) in scenarios {
+        let (w, tx) = build(fix);
+        let (lib_ter, lib, log) = lib_apply(&w.pre, &tx);
+        let (our_ter, ours) = our_apply(&w.pre, &tx);
+        let verdict = if lib_ter != our_ter { Err(vec![format!("result: ours {our_ter} / libxrpl {lib_ter}")]) } else { compare(&w.pre, &lib, &ours) };
+        // What libxrpl wrote, in short: which offers went and how much each side moved.
+        let summary: Vec<String> = lib
+            .iter()
+            .filter_map(|(k, (kind, b))| {
+                let v = if *kind == 2 { decode(&w.pre[k]) } else { decode(b) };
+                let t = v["LedgerEntryType"].as_str().unwrap_or("?").to_string();
+                (t == "Offer" || t == "RippleState").then(|| format!("{}{}:{}", ["+", "~", "-"][*kind as usize], t, &hex::encode_upper(k)[..8]))
+            })
+            .collect();
+        match verdict {
+            Ok(class) => println!("DIFF {class} {name} fix350={fix} {lib_ter} [{}]", summary.join(" ")),
+            Err(lines) => {
+                println!("DIFF DIFFER {name} fix350={fix} ours {our_ter} / libxrpl {lib_ter} [{}]", summary.join(" "));
                 for l in &lines {
                     println!("    {l}");
                 }
