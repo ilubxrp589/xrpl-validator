@@ -223,6 +223,13 @@ pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<
 /// checks a transaction it does not apply), failing only where the original was applied. rippled 3.5.0's record
 /// bound (`native_apply::bound_record`, Transactor.cpp:1802-1828) also runs after `canApply` and sets the flag the
 /// same way: its tecOVERSIZE is claimed, and its tefTOO_BIG fails, only where the original was applied.
+///
+/// Only the post-canApply step's tefINVARIANT_FAILED / tefTOO_BIG may wait. Every other tef fails in every pass
+/// (apply.cpp:302 `applyTransaction`: `isTefFailure` → Fail, at 3.4.1 and 3.5.0), the same code from preclaim
+/// included: AccountDelete's preclaim refuses a 1,001st deletable directory entry with tefTOO_BIG
+/// (AccountDelete.cpp:345-346 at 3.4.1, :346-347 at 3.5.0). `native_apply`'s staged applies report such a tef
+/// with `from_do_apply` set (`native_apply::pass_flag`), and leave it unset only for the post-canApply step's own
+/// tef after an original that waits.
 pub fn classify(code: &str, certain_retry: bool, from_do_apply: bool) -> ApplyOutcome {
     match &code[..3.min(code.len())] {
         "tes" => ApplyOutcome::Success,
@@ -468,6 +475,13 @@ mod tests {
         assert_eq!(classify("tecKILLED", true, true), ApplyOutcome::Success, "doApply's tecKILLED is always claimed");
         assert_eq!(classify("tecEXPIRED", true, false), ApplyOutcome::Retry, "the same code from preclaim waits");
         assert_eq!(classify("tefPAST_SEQ", true, false), ApplyOutcome::Fail);
+        // The post-canApply step's tefTOO_BIG (the record bound) after an original that waits: it waits too, then
+        // fails. Any other tefTOO_BIG (AccountDelete's preclaim cap) comes with the flag set and fails at once.
+        assert_eq!(classify("tefTOO_BIG", true, false), ApplyOutcome::Retry, "the bound's, after a tec that waits");
+        assert_eq!(classify("tefTOO_BIG", false, false), ApplyOutcome::Fail);
+        assert_eq!(classify("tefTOO_BIG", true, true), ApplyOutcome::Fail, "AccountDelete's, or the bound's after a tes");
+        assert_eq!(classify("tefINVARIANT_FAILED", true, false), ApplyOutcome::Retry);
+        assert_eq!(classify("tefINVARIANT_FAILED", true, true), ApplyOutcome::Fail);
         assert_eq!(classify("temMALFORMED", false, false), ApplyOutcome::Fail);
         assert_eq!(classify("", false, false), ApplyOutcome::Fail);
     }

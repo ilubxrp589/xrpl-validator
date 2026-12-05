@@ -93,7 +93,7 @@ fn filed(tx: &TxFields, r: TxResult, mut sb: Sandbox) -> Applied {
     use xrpl_ledger::ledger::post_apply;
     let (out, reset) = post_apply::enforce_invariants(tx, &mut sb, &HashMap::new(), r, None);
     if reset {
-        REACHED_DO_APPLY.with(|d| d.set(post_apply::claimed_under_retry(r.code_str(), d.get())));
+        reset_after_can_apply(post_apply::claimed_under_retry(r.code_str(), REACHED_DO_APPLY.with(|d| d.get())));
     } else if out == TxResult::InvariantFailed {
         REACHED_DO_APPLY.with(|d| d.set(false));
     }
@@ -134,7 +134,7 @@ fn filed_batch(tx: &TxFields, state: &LedgerState, sb: Sandbox) -> Applied {
         invariants::note_enforced(e);
     }
     xrpl_ledger::tx::batch::discard_inners();
-    REACHED_DO_APPLY.with(|d| d.set(true));
+    reset_after_can_apply(true);
     drop(sb);
     with_changes(out.code_str().to_string(), own)
 }
@@ -201,15 +201,16 @@ fn apply_bounded(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256
 /// The first application's REACHED_DO_APPLY is replaced by whether rippled would claim the tecOVERSIZE under
 /// tapRETRY (`post_apply::claimed_under_retry`): always after a tesSUCCESS (the bound is checked after
 /// `canApply`); after a claimed tec, exactly when that tec was claimed under tapRETRY (doApply's
-/// tecOVERSIZE/tecKILLED/tecINCOMPLETE/tecEXPIRED, `close::ALWAYS_CLAIMED`). So `native_order::classify` keeps
-/// rippled's pass decisions, for the tefINVARIANT_FAILED and tefTOO_BIG outcomes too.
+/// tecOVERSIZE/tecKILLED/tecINCOMPLETE/tecEXPIRED, `close::ALWAYS_CLAIMED`), and AFTER_CAN_APPLY is set
+/// ([`reset_after_can_apply`]). So `native_order::classify` keeps rippled's pass decisions, for the
+/// tefINVARIANT_FAILED and tefTOO_BIG outcomes too ([`pass_flag`]).
 fn bound_record(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32, tc: TxChanges) -> TxChanges {
     use xrpl_ledger::ledger::invariants::{self, Enforced, Mode};
     use xrpl_ledger::ledger::post_apply;
     if tx.tx_type == "Batch" || !files_record(&tc.result) || !record_len(&tc).is_some_and(|n| n > MAX_VL_LENGTH) {
         return tc;
     }
-    REACHED_DO_APPLY.with(|r| r.set(post_apply::claimed_under_retry(&tc.result, r.get())));
+    reset_after_can_apply(post_apply::claimed_under_retry(&tc.result, REACHED_DO_APPLY.with(|r| r.get())));
     // resetToFeeClaim(tecOVERSIZE, fee) on a fresh view: a lone transaction's entry is the empty sandbox. `fee` is
     // what the payer could pay of the Fee, as `reset` caps it.
     let entry = HashMap::new();
@@ -506,23 +507,56 @@ thread_local! {
     /// Set when the transactor's doApply ran (independence 3.2): a tec from doApply and the same tec from
     /// preclaim fare differently under tapRETRY.
     static REACHED_DO_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set when the result is the post-canApply step's own ([`reset_after_can_apply`]): the invariant step's reset
+    /// ([`filed`], [`filed_batch`]) or 3.5.0's record bound ([`bound_record`]). REACHED_DO_APPLY then says whether
+    /// rippled claims the ORIGINAL result under tapRETRY.
+    static AFTER_CAN_APPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`native_apply_one`], plus whether its result came from the transactor's doApply (rather than preflight,
-/// preclaim or the common checks): rippled claims doApply's tecOVERSIZE / tecKILLED / tecINCOMPLETE /
-/// tecEXPIRED even while a retry is certain, and the same codes from preclaim wait (ledger::close).
+/// The post-canApply step replaced the result: mark it so, with whether rippled claims the original result under
+/// tapRETRY (`post_apply::claimed_under_retry`), for [`pass_flag`].
+fn reset_after_can_apply(claimed_under_retry: bool) {
+    AFTER_CAN_APPLY.with(|a| a.set(true));
+    REACHED_DO_APPLY.with(|d| d.set(claimed_under_retry));
+}
+
+/// Start a staged apply: neither flag set.
+fn begin_staged() {
+    REACHED_DO_APPLY.with(|r| r.set(false));
+    AFTER_CAN_APPLY.with(|a| a.set(false));
+}
+
+/// The flag a staged apply reports beside `code`, `native_order::classify`'s `from_do_apply`:
+/// - a tec: whether doApply returned it (rippled claims doApply's tecOVERSIZE / tecKILLED / tecINCOMPLETE /
+///   tecEXPIRED even while a retry is certain; the same codes from preclaim wait, ledger::close), or for the
+///   post-canApply step's tecINVARIANT_FAILED / tecOVERSIZE whether the original was claimed under tapRETRY;
+/// - the post-canApply step's tefINVARIANT_FAILED / tefTOO_BIG: whether the original was claimed under tapRETRY.
+///   Unset, rippled never got past `canApply` with the original in that pass, so `classify` lets it wait;
+/// - any other tef: set. rippled fails a tef in every pass (apply.cpp:302 `applyTransaction`: `isTefFailure` →
+///   Fail, at 3.4.1 and 3.5.0), and a tef from preflight, preclaim or a transactor comes from the transaction
+///   itself, whatever the pass: AccountDelete's preclaim tefTOO_BIG past 1,000 directory entries
+///   (AccountDelete.cpp:345-346 at 3.4.1) fails in the first pass, never waits as the record bound's does.
+fn pass_flag(code: &str) -> bool {
+    let reached = REACHED_DO_APPLY.with(|r| r.get());
+    reached || (code.starts_with("tef") && !AFTER_CAN_APPLY.with(|a| a.get()))
+}
+
+/// [`native_apply_one`], plus its pass flag ([`pass_flag`]: chiefly whether the result came from the
+/// transactor's doApply, rather than preflight, preclaim or the common checks).
 pub fn native_apply_one_staged(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>, bool) {
-    REACHED_DO_APPLY.with(|r| r.set(false));
+    begin_staged();
     let (code, mods) = apply_bounded(state, tx);
-    (code, mods, REACHED_DO_APPLY.with(|r| r.get()))
+    let flag = pass_flag(&code);
+    (code, mods, flag)
 }
 
-/// [`native_apply_one_changes`], plus whether its result came from doApply, as [`native_apply_one_staged`]
-/// reports it (the writer's own order and passes with the records on, task 3.3).
+/// [`native_apply_one_changes`], plus its pass flag, as [`native_apply_one_staged`] reports it (the writer's own
+/// order and passes with the records on, task 3.3).
 pub fn native_apply_one_changes_staged(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32) -> (TxChanges, bool) {
-    REACHED_DO_APPLY.with(|r| r.set(false));
+    begin_staged();
     let tc = native_apply_one_changes(state, tx, tx_hash_hex, ledger_seq);
-    (tc, REACHED_DO_APPLY.with(|r| r.get()))
+    let flag = pass_flag(&tc.result);
+    (tc, flag)
 }
 
 fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
@@ -1003,6 +1037,110 @@ mod oversize_tests {
             assert_eq!(crate::native_order::classify(&out.result, true, fda), expect, "{code}");
             assert_eq!(crate::native_order::classify(&out.result, false, fda), ApplyOutcome::Success, "{code}");
         }
+    }
+
+    /// The bound's tefTOO_BIG through the staged applies themselves: a Payment to an account that does not exist,
+    /// for less than the reserve, is a claimed tec (tecNO_DST_INSUF_XRP) that waits under tapRETRY; its fee claim's
+    /// record (Alice's root alone) is over the bound, so it is tefTOO_BIG that waits too, and fails in the last
+    /// pass. rippled never reaches the bound in a pass where the tec is not applied (Transactor.cpp:1802-1828 at
+    /// 3.5.0 run after `canApply`).
+    #[test]
+    fn the_bounds_tef_too_big_after_a_waiting_tec_waits_through_the_staged_applies() {
+        let s = state((500_000, 450_000), 16);
+        let mut tx = payment();
+        let carol = [0x0C; 20];
+        tx.fields["Destination"] = json!(hex::encode_upper(carol));
+        tx.fields["Amount"] = json!("1000");
+        let (code, mods, flag) = native_apply_one_staged(&s, &tx);
+        let (tc, flag_rec) = native_apply_one_changes_staged(&s, &tx, &"C1".repeat(32), 200);
+        assert_eq!((code.as_str(), flag), (tc.result.as_str(), flag_rec), "with and without the record");
+        assert_eq!(code, "tefTOO_BIG");
+        assert!(mods.is_empty() && tc.changes.is_empty(), "nothing applied");
+        assert!(!flag, "the original tec is not claimed under tapRETRY");
+        assert_eq!(crate::native_order::classify(&code, true, flag), ApplyOutcome::Retry);
+        assert_eq!(crate::native_order::classify(&code, false, flag), ApplyOutcome::Fail);
+    }
+}
+
+/// AccountDelete's preclaim tefTOO_BIG (a 1,001st deletable owner-directory entry, AccountDelete.cpp:345-346 at
+/// 3.4.1, :346-347 at 3.5.0) is not the record bound's: it fails in every pass, the first included (apply.cpp
+/// `applyTransaction` fails any tef), and applies nothing: no fee, no sequence, no record.
+#[cfg(test)]
+mod account_delete_pass_tests {
+    use super::*;
+    use xrpl_ledger::ledger::close::ApplyOutcome;
+    use xrpl_ledger::ledger::header::LedgerHeader;
+
+    const ALICE: [u8; 20] = [0x01; 20];
+    const BOB: [u8; 20] = [0x02; 20];
+
+    /// Ledger #1001 on #1000: alice holds `n` tickets, 32 to an owner-directory page.
+    fn state(n: usize) -> LedgerState {
+        let mut st = LedgerState::new_unverified(LedgerHeader {
+            sequence: 1000,
+            total_coins: 100_000_000_000_000_000,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 10,
+            close_time: 10,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        let mut put = |k: Hash256, v: Value| st.state_map.insert(k, v.to_string().into_bytes()).expect("insert");
+        put(keylet::account_root_key(&ALICE), json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(ALICE),
+            "Balance": "1000000000000", "Sequence": 1, "OwnerCount": n, "TicketCount": n, "Flags": 0}));
+        put(keylet::account_root_key(&BOB), json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(BOB),
+            "Balance": "1000000000", "Sequence": 1, "OwnerCount": 0, "Flags": 0}));
+        let root = keylet::owner_dir_key(&ALICE);
+        let keys: Vec<Hash256> = (0..n).map(|i| keylet::ticket_key(&ALICE, 10 + i as u32)).collect();
+        for (i, k) in keys.iter().enumerate() {
+            put(*k, json!({"LedgerEntryType": "Ticket", "Account": hex::encode(ALICE), "TicketSequence": 10 + i,
+                           "OwnerNode": format!("{:x}", i / 32), "Flags": 0}));
+        }
+        let pages = n.div_ceil(32);
+        for p in 0..pages {
+            let idx: Vec<String> = keys.iter().skip(p * 32).take(32).map(|k| hex::encode_upper(k.0)).collect();
+            let at = if p == 0 { root } else { keylet::dir_page_key(&root, p as u64) };
+            put(at, json!({"LedgerEntryType": "DirectoryNode", "Owner": hex::encode(ALICE), "RootIndex": hex::encode_upper(root.0),
+                           "Indexes": idx, "IndexNext": format!("{:x}", (p + 1) % pages),
+                           "IndexPrevious": format!("{:x}", (p + pages - 1) % pages), "Flags": 0}));
+        }
+        st
+    }
+
+    fn delete() -> TxFields {
+        TxFields {
+            account: ALICE,
+            tx_type: "AccountDelete".to_string(),
+            fee: 200_000,
+            sequence: 1,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields: json!({"TransactionType": "AccountDelete", "Account": hex::encode_upper(ALICE), "Destination": hex::encode_upper(BOB),
+                           "Fee": "200000", "Sequence": 1, "Flags": 0, "hash": "AD".repeat(32)}),
+            inner_batch: false,
+        }
+    }
+
+    #[test]
+    fn a_preclaim_tef_too_big_fails_in_every_pass() {
+        let s = state(1001);
+        let (code, mods, flag) = native_apply_one_staged(&s, &delete());
+        let (tc, flag_rec) = native_apply_one_changes_staged(&s, &delete(), &"AD".repeat(32), 1001);
+        assert_eq!((code.as_str(), flag), (tc.result.as_str(), flag_rec), "with and without the record");
+        assert_eq!(code, "tefTOO_BIG");
+        assert!(mods.is_empty() && tc.changes.is_empty() && tc.delivered.is_none(), "no fee, no sequence, no record");
+        assert!(flag, "a preclaim tef is reported as failing in every pass");
+        for certain_retry in [true, false] {
+            assert_eq!(crate::native_order::classify(&code, certain_retry, flag), ApplyOutcome::Fail, "certain_retry {certain_retry}");
+        }
+        // 1,000 entries: deleted in the first pass.
+        let s = state(1000);
+        let (code, mods, flag) = native_apply_one_staged(&s, &delete());
+        assert_eq!(code, "tesSUCCESS");
+        assert!(matches!(mods.get(&keylet::account_root_key(&ALICE)), Some(SandboxEntry::Deleted)));
+        assert_eq!(crate::native_order::classify(&code, true, flag), ApplyOutcome::Success);
     }
 }
 
