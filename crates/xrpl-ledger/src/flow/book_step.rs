@@ -558,6 +558,10 @@ impl BookStep {
 /// `FlowError` each call site's `?` carries out of `forEachOffer` and the
 /// pass, before the offer is consumed; `flow_strand` then fails the strand,
 /// as StrandFlow.h's `catch (FlowException const&)` does.
+///
+/// An IOU total past the range is `std::overflow_error` in 3.4.1, which
+/// `checked_step_add` throws — the `FlowError` then only carries the
+/// unwinding to the strand boundary, and the flow ends tecINTERNAL.
 fn sum(col: &[EitherAmount], xrp: bool) -> Result<EitherAmount, FlowError> {
     if col.is_empty() {
         return Ok(EitherAmount::zero(xrp));
@@ -600,17 +604,31 @@ pub fn limit_step_out(offer: &Offer, mut ofr_amt: StepAmounts, mut stp_amt: Step
     (ofr_amt, stp_amt, owner_gives)
 }
 
-/// `composed_quality(lhs, rhs)`: `mulRound(lhs.rate, rhs.rate, up)` encoded.
+/// `composed_quality(lhs, rhs)`: `mulRound(lhs.rate, rhs.rate, up)` encoded
+/// (3.4.1 Quality.cpp `composed_quality`). A product past the IOU range
+/// throws `std::overflow_error` in rippled, uncaught before 3.5.0: the flow
+/// ends tecINTERNAL ([`super::exception`]; `rhs` is the placeholder the
+/// unwinding carries). It used to be swallowed here and `rhs` used as if it
+/// were the composition. See [`try_composed_quality`] for the catching callers.
 pub fn composed_quality(lhs: Quality, rhs: Quality) -> Quality {
+    try_composed_quality(lhs, rhs).unwrap_or_else(|e| {
+        super::exception::throw_st(e);
+        rhs
+    })
+}
+
+/// [`composed_quality`] without the throw: what the product's STAmount threw.
+/// A zero operand (no tip ever has quality 0: a rate-0 offer files at the book
+/// base, which BookTip never returns) keeps the old answer, `rhs`.
+pub fn try_composed_quality(lhs: Quality, rhs: Quality) -> Result<Quality, super::st_amount::StError> {
     let l = super::st_amount::rate_amount(lhs.0);
     let r = super::st_amount::rate_amount(rhs.0);
-    match super::st_amount::mul_round(&l, &r, false, true) {
-        Ok(p) if p.mantissa != 0 => {
-            let stored_exponent = (p.exponent + 100) as u64;
-            Quality((stored_exponent << 56) | p.mantissa)
-        }
-        _ => rhs,
+    let p = super::st_amount::mul_round(&l, &r, false, true)?;
+    if p.mantissa == 0 {
+        return Ok(rhs);
     }
+    let stored_exponent = (p.exponent + 100) as u64;
+    Ok(Quality((stored_exponent << 56) | p.mantissa))
 }
 
 impl Step for BookStep {

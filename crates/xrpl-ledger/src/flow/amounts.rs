@@ -28,10 +28,15 @@ pub struct IouAmount {
 impl IouAmount {
     pub const ZERO: IouAmount = IouAmount { negative: false, mantissa: 0, exponent: 0 };
 
-    /// `IOUAmount(Number)`: normalise, then `IOUAmount` clamps — below
-    /// kMinOffset is zero; above kMaxOffset rippled throws (unreachable from
-    /// in-range operands; mapped to zero here and logged nowhere, as the
-    /// engine's `stamount_signed_add` already does).
+    /// `IOUAmount(Number)` (IOUAmount.cpp:58-68): normalise, then clamp —
+    /// below kMinOffset is zero; above kMaxOffset rippled throws
+    /// `std::overflow_error("value overflow")`. Inside a flow that throw is
+    /// [`super::exception::throw_overflow`] (the flow ends tecINTERNAL, 3.4.1
+    /// RippleCalc.cpp:95-103 / OfferCreate.cpp:577-581), with zero as the
+    /// placeholder the unwinding code carries; [`IouAmount::try_from_number`]
+    /// is the same without the throw. Two in-range operands DO reach it: 6e95 +
+    /// 6e95 (rippled FlowMPT_test testStepInputSumOverflow), or a near-max
+    /// amount grossed up by a transfer rate (`mulRatio`, `multiply`).
     ///
     /// `IOUAmount::fromNumber` (IOUAmount.cpp:28-37) is `normalizeToRange`
     /// to sixteen digits under the thread's rounding mode — ToNearest
@@ -39,20 +44,36 @@ impl IouAmount {
     /// Number already has sixteen and `iou_parts` hands its fields back; at
     /// Large330 this is the one rounding of a nineteen-digit result.
     pub fn from_number(n: Number) -> IouAmount {
-        let Ok((negative, mantissa, exponent)) = n.iou_parts(Rounding::ToNearest) else {
-            return IouAmount::ZERO;
-        };
-        if mantissa == 0 || !(K_MIN_OFFSET..=K_MAX_OFFSET).contains(&exponent) {
-            return IouAmount::ZERO;
-        }
-        IouAmount { negative, mantissa, exponent }
+        IouAmount::try_from_number(n).unwrap_or_else(|| {
+            super::exception::throw_overflow();
+            IouAmount::ZERO
+        })
     }
 
-    /// The engine's unsigned `Me` pair with a sign, normalised.
+    /// [`IouAmount::from_number`] without the throw: None where rippled's
+    /// `IOUAmount(Number)` throws.
+    pub fn try_from_number(n: Number) -> Option<IouAmount> {
+        let (negative, mantissa, exponent) = n.iou_parts(Rounding::ToNearest).ok()?;
+        if exponent > K_MAX_OFFSET && mantissa != 0 {
+            return None;
+        }
+        if mantissa == 0 || exponent < K_MIN_OFFSET {
+            return Some(IouAmount::ZERO);
+        }
+        Some(IouAmount { negative, mantissa, exponent })
+    }
+
+    /// The engine's unsigned `Me` pair with a sign, normalised: `IOUAmount(
+    /// mantissa, exponent)`, whose `normalize()` throws past the range like
+    /// [`IouAmount::from_number`] (a `Number` past its own range is an
+    /// overflow too).
     pub fn from_me(negative: bool, m: Me) -> IouAmount {
         match Number::from_parts(negative, m.0, m.1, Rounding::ToNearest) {
             Ok(n) => IouAmount::from_number(n),
-            Err(_) => IouAmount::ZERO,
+            Err(_) => {
+                super::exception::throw_overflow();
+                IouAmount::ZERO
+            }
         }
     }
 
@@ -116,18 +137,25 @@ impl IouAmount {
         }
     }
 
-    /// `IOUAmount::operator+=` — a `Number` addition at ToNearest.
+    /// `IOUAmount::operator+=` (IOUAmount.cpp:70-84) — a `Number` addition at
+    /// ToNearest; a sum past kMaxOffset throws `std::overflow_error` (see
+    /// [`IouAmount::from_number`]).
     pub fn add(self, other: IouAmount) -> IouAmount {
+        self.checked_add(other).unwrap_or_else(|| {
+            super::exception::throw_overflow();
+            IouAmount::ZERO
+        })
+    }
+
+    /// [`IouAmount::add`] without the throw: None where rippled's sum throws.
+    pub fn checked_add(self, other: IouAmount) -> Option<IouAmount> {
         if other.is_zero() {
-            return self;
+            return Some(self);
         }
         if self.is_zero() {
-            return other;
+            return Some(other);
         }
-        match self.number().add(other.number(), Rounding::ToNearest) {
-            Ok(n) => IouAmount::from_number(n),
-            Err(_) => IouAmount::ZERO,
-        }
+        IouAmount::try_from_number(self.number().add(other.number(), Rounding::ToNearest).ok()?)
     }
 
     pub fn sub(self, other: IouAmount) -> IouAmount {
@@ -223,18 +251,27 @@ impl EitherAmount {
     /// int64 drops (`checkedAdd`, MathUtilities.h): None when the exact sum
     /// is outside that range. The engine holds drops in i128, where such a
     /// sum does not wrap at all, so the bound is checked explicitly: without
-    /// it the engine carried on where rippled now stops. An IOU adds through
-    /// `Number`, unchanged by 3.4.1 (rippled's throws past the IOU range; see
-    /// `IouAmount::from_number` for the engine's side). MPT has no variant
+    /// it the engine carried on where rippled now stops. MPT has no variant
     /// here (MPT strands are not ported), so rippled's MPT arm has nothing to
     /// mirror.
+    ///
+    /// An IOU adds through `Number`. A sum past the IOU range throws
+    /// `std::overflow_error` (3.4.1 Steps.h:525-529, `lhs + rhs`): it is
+    /// thrown here ([`super::exception`]) and None carries the unwinding to
+    /// the caller's boundary; the flow then ends tecINTERNAL.
     pub fn checked_step_add(self, other: EitherAmount) -> Option<EitherAmount> {
         match (self, other) {
             (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => a
                 .checked_add(b)
                 .filter(|s| (i64::MIN as i128..=i64::MAX as i128).contains(s))
                 .map(EitherAmount::Xrp),
-            (EitherAmount::Iou(a), EitherAmount::Iou(b)) => Some(EitherAmount::Iou(a.add(b))),
+            (EitherAmount::Iou(a), EitherAmount::Iou(b)) => match a.checked_add(b) {
+                Some(s) => Some(EitherAmount::Iou(s)),
+                None => {
+                    super::exception::throw_overflow();
+                    None
+                }
+            },
             _ => panic!("EitherAmount: mixed XRP/IOU addition"),
         }
     }
