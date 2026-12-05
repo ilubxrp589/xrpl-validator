@@ -1212,6 +1212,93 @@ mod tests {
         assert!(sandbox.exists(&check_key));
     }
 
+    /// CheckCash cashes an IOU check through `flow()` (CheckCash.cpp:567-586 at 3.4.1) and answers what the strand's
+    /// own checks answer, on mainnet today (commit aa4490a builds that strand first; the direct route used to claim
+    /// tecPATH_DRY for both of these). The fixtures are gw's USD with alice writing bob a check for 10 of her 100.
+    mod strand_checks {
+        use super::*;
+        use crate::tx::lptoken_auth::tests::{blank, cur, line, root, ALICE, BOB, GW};
+        use serde_json::{json, Value};
+
+        const LSF_DEFAULT_RIPPLE: u64 = 0x0080_0000;
+        const LSF_LOW_FREEZE: u64 = 0x0040_0000;
+        const LSF_HIGH_FREEZE: u64 = 0x0080_0000;
+        /// gw sorts above alice and bob: its side of their lines is the high side.
+        const LSF_HIGH_NO_RIPPLE: u64 = 0x0020_0000;
+
+        fn tx(account: [u8; 20], tx_type: &str, fields: Value) -> TxFields {
+            TxFields { account, tx_type: tx_type.into(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None, fields, inner_batch: false }
+        }
+
+        fn usd(v: &str) -> Value {
+            json!({"currency": hex::encode_upper(cur("USD")), "issuer": hex::encode(GW), "value": v})
+        }
+
+        /// The whole pipeline on `st`, kept when it applied.
+        fn apply(st: &mut LedgerState, t: &TxFields) -> (TxResult, bool) {
+            let mut sb = Sandbox::new(st);
+            let r = crate::tx::dispatch::apply_on_sandbox(t, &mut sb);
+            crate::ledger::sandbox::apply_modifications(st, sb.into_modifications()).unwrap();
+            r
+        }
+
+        /// gw (`gw_flags`) issues USD; alice holds 100 on a line flagged `alice_line`, bob holds none on one flagged
+        /// `bob_line`; alice writes bob a check for 10 USD; then `after` is set on bob's line; bob cashes it for 10.
+        /// The result, whether it applied, whether the check is still there, and bob's balance after.
+        fn cash(gw_flags: u64, alice_line: u64, bob_line: u64, after: u64) -> (TxResult, bool, bool, Value) {
+            let mut st = blank(&[]);
+            root(&mut st, &GW, gw_flags, json!({}));
+            root(&mut st, &ALICE, 0, json!({}));
+            root(&mut st, &BOB, 0, json!({}));
+            line(&mut st, &ALICE, &GW, cur("USD"), "100", alice_line);
+            line(&mut st, &BOB, &GW, cur("USD"), "0", bob_line);
+            let create = tx(ALICE, "CheckCreate", json!({"Destination": hex::encode(BOB), "SendMax": usd("10")}));
+            assert_eq!(apply(&mut st, &create), (TxResult::Success, true));
+            let lk = keylet::ripple_state_key(&BOB, &GW, &cur("USD"));
+            if after != 0 {
+                let mut l: Value = serde_json::from_slice(&Sandbox::new(&st).read(&lk).unwrap()).unwrap();
+                l["Flags"] = json!(l["Flags"].as_u64().unwrap() | after);
+                st.state_map.insert(lk, serde_json::to_vec(&l).unwrap()).unwrap();
+            }
+            let check_id = keylet::check_key(&ALICE, 1);
+            let cash = tx(BOB, "CheckCash", json!({"CheckID": hex::encode_upper(check_id.0), "Amount": usd("10")}));
+            let (r, applied) = apply(&mut st, &cash);
+            let sb = Sandbox::new(&st);
+            let bob_line: Value = serde_json::from_slice(&sb.read(&lk).unwrap()).unwrap();
+            (r, applied, sb.exists(&check_id), bob_line["Balance"]["value"].clone())
+        }
+
+        /// (a) StepChecks.h:70-92 at 3.4.1 and 3.5.0 (checkNoRipple, DirectStepI::check's second step): gw, without
+        /// lsfDefaultRipple, has NoRipple on its side of both alice's and bob's lines, so the default path through
+        /// it is refused: terNO_RIPPLE, nothing applied, the check stays. NoRipple on one of the two lines only is
+        /// no obstacle.
+        #[test]
+        fn an_issuer_with_no_ripple_on_both_lines_is_ter_no_ripple() {
+            let (r, applied, check, _) = cash(0, LSF_HIGH_NO_RIPPLE, LSF_HIGH_NO_RIPPLE, 0);
+            assert_eq!((r, applied, check), (TxResult::NoRipple, false, true));
+            assert_eq!(r.code_str(), "terNO_RIPPLE");
+            let (r, applied, check, bob) = cash(0, LSF_HIGH_NO_RIPPLE, 0, 0);
+            assert_eq!((r, applied, check), (TxResult::Success, true, false));
+            assert_eq!(bob, json!("10"));
+        }
+
+        /// (b) StepChecks.h:36-41 at 3.4.1 and 3.5.0 (checkFreeze of the gw → bob step): bob froze his own side of
+        /// his USD line after the check was written; the strand is refused, terNO_LINE, nothing applied. gw's freeze
+        /// of bob's line is CheckCash::preclaim's own tecFROZEN instead (isFrozen reads the issuer's side), the fee
+        /// claimed; no freeze, the check is cashed.
+        #[test]
+        fn a_casher_that_froze_its_own_side_is_ter_no_line() {
+            let (r, applied, check, bob) = cash(LSF_DEFAULT_RIPPLE, 0, 0, LSF_LOW_FREEZE);
+            assert_eq!((r, applied, check), (TxResult::TerNoLine, false, true));
+            assert_eq!(r.code_str(), "terNO_LINE");
+            assert_eq!(bob, json!("0"));
+            let (r, applied, check, _) = cash(LSF_DEFAULT_RIPPLE, 0, 0, LSF_HIGH_FREEZE);
+            assert_eq!((r, applied, check), (TxResult::Frozen, true, true));
+            let (r, applied, check, bob) = cash(LSF_DEFAULT_RIPPLE, 0, 0, 0);
+            assert_eq!((r, applied, check, bob), (TxResult::Success, true, false, json!("10")));
+        }
+    }
+
     #[test]
     fn check_cancel_wrong_party() {
         let sender = [0x01u8; 20];
