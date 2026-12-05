@@ -78,14 +78,16 @@ pub fn record(
 
 /// No record longer than the transaction tree's VL prefix can carry is ever filed (rippled 3.5.0: a longer one
 /// becomes a tecOVERSIZE fee claim, ApplyStateTable.cpp:261-273 and Transactor.cpp:1802-1828; 3.4.1: the
-/// ledger fails to build). `native_apply::bound_record` makes a transaction's own record fit; a Batch inner's
-/// is not bounded yet (rippled bounds each inner in applyBatchTransactions, apply.cpp:214-232), so one that
-/// does not fit is refused here: the tree is then incomplete and nothing is built from a record rippled would
-/// not file. `tx_tree::vl_prefix` would otherwise clamp its length and hash a wrong tree.
+/// ledger fails to build). `native_apply::bound_record` makes a transaction's own record fit, and
+/// `tx::batch::bound_inner_record` each Batch inner's (rippled bounds each inner in applyBatchTransactions,
+/// apply.cpp:214-232). A record that still does not fit (the bound was not measured: no record builder
+/// installed, or a record that does not encode there) is refused here: the tree is then incomplete and nothing is
+/// built from a record rippled would not file. `tx_tree::vl_prefix` would otherwise clamp its length and hash a
+/// wrong tree.
 fn fileable(rec: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     match rec {
         Ok(b) if b.len() > crate::native_apply::MAX_VL_LENGTH => {
-            Err(format!("record of {} bytes is over the {}-byte bound (a Batch inner's tecOVERSIZE is not ported)", b.len(), crate::native_apply::MAX_VL_LENGTH))
+            Err(format!("record of {} bytes is over the {}-byte bound and was not reset to a fee claim", b.len(), crate::native_apply::MAX_VL_LENGTH))
         }
         other => other,
     }

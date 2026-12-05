@@ -220,7 +220,9 @@ pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<
 /// which the ORIGINAL result decided; for them `from_do_apply` carries whether rippled claims that original under
 /// tapRETRY (`post_apply::claimed_under_retry`, set by native_apply). tecINVARIANT_FAILED is then claimed in the
 /// same passes as the original, and tefINVARIANT_FAILED waits where the original would have waited (rippled never
-/// checks a transaction it does not apply), failing only where the original was applied.
+/// checks a transaction it does not apply), failing only where the original was applied. rippled 3.5.0's record
+/// bound (`native_apply::bound_record`, Transactor.cpp:1802-1828) also runs after `canApply` and sets the flag the
+/// same way: its tecOVERSIZE is claimed, and its tefTOO_BIG fails, only where the original was applied.
 pub fn classify(code: &str, certain_retry: bool, from_do_apply: bool) -> ApplyOutcome {
     match &code[..3.min(code.len())] {
         "tes" => ApplyOutcome::Success,
@@ -229,7 +231,7 @@ pub fn classify(code: &str, certain_retry: bool, from_do_apply: bool) -> ApplyOu
             ApplyOutcome::Retry
         }
         "tec" => ApplyOutcome::Success,
-        "tef" if certain_retry && !from_do_apply && code == "tefINVARIANT_FAILED" => ApplyOutcome::Retry,
+        "tef" if certain_retry && !from_do_apply && (code == "tefINVARIANT_FAILED" || code == "tefTOO_BIG") => ApplyOutcome::Retry,
         _ => ApplyOutcome::Fail,
     }
 }

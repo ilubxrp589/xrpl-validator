@@ -162,36 +162,54 @@ fn apply_bounded(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256
 ///   `Serializer::kMaxValueOfLengthFor3ByteHeader` (918,744 bytes, [`MAX_VL_LENGTH`]): nothing is written, and
 ///   the outcome says `metaDataTooLarge`.
 /// - `Transactor::operator()` (src/libxrpl/tx/Transactor.cpp:1802-1828) then makes it a `tecOVERSIZE` fee claim
-///   with `resetToFeeClaim` (:1485-1500): `reset` discards every change and charges the fee and consumes the
-///   sequence or ticket again on a fresh view (:1399-1483, ours [`apply_common`]), with no
-///   processPersistentChanges; the protocol invariants run again (ours only watch, invariant_watch); the fee is
-///   destroyed again. Its record is built like any claim's: no DeliveredAmount, the same TransactionIndex (the
-///   first apply wrote nothing, so `to.txCount()` did not move).
+///   with `resetToFeeClaim` (:1485-1500, ours `post_apply::claim_and_recheck`): `reset` discards every change and
+///   charges the fee and consumes the sequence or ticket again on a fresh view (:1399-1483, ours [`apply_common`]),
+///   with no processPersistentChanges; the protocol invariants run again on the claim (`ProtocolOnly`: enforced
+///   under `XRPL_INVARIANTS=enforce`, where a failure is `tefINVARIANT_FAILED` and nothing applies; otherwise
+///   invariant_watch watches the record); the fee is destroyed again. Its record is built like any claim's: no
+///   DeliveredAmount, the same TransactionIndex (the first apply wrote nothing, so `to.txCount()` did not move).
 /// - If even the fee claim's record is too long: `tefTOO_BIG`, nothing applied.
 ///
 /// Only a transaction that would have been applied gets here (rippled builds the record after `canApply`).
 /// The length is the exact encoded record's, the bytes the transaction tree files: [`record_len`]. A Batch
 /// outer's own record is its fee and sequence only; each inner is bounded on its own inside
-/// `applyBatchTransactions` (apply.cpp:214-232), which our Batch transactor does not do yet: an inner's record
-/// over the bound is refused at the records (native_meta::record) instead of being filed wrong.
+/// `applyBatchTransactions` (apply.cpp:214-232), ours `tx::batch::bound_inner_record`, measured by
+/// [`inner_record_len`].
 ///
 /// The first application's REACHED_DO_APPLY is replaced by whether rippled would claim the tecOVERSIZE under
-/// tapRETRY: always after a tesSUCCESS (the bound is checked after `canApply`); after a claimed tec, exactly
-/// when that tec was claimed under tapRETRY (doApply's tecOVERSIZE/tecKILLED/tecINCOMPLETE/tecEXPIRED, `close::
-/// ALWAYS_CLAIMED`). So `native_order::classify` keeps rippled's pass decisions.
+/// tapRETRY (`post_apply::claimed_under_retry`): always after a tesSUCCESS (the bound is checked after
+/// `canApply`); after a claimed tec, exactly when that tec was claimed under tapRETRY (doApply's
+/// tecOVERSIZE/tecKILLED/tecINCOMPLETE/tecEXPIRED, `close::ALWAYS_CLAIMED`). So `native_order::classify` keeps
+/// rippled's pass decisions, for the tefINVARIANT_FAILED and tefTOO_BIG outcomes too.
 fn bound_record(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32, tc: TxChanges) -> TxChanges {
+    use xrpl_ledger::ledger::invariants::{self, Enforced, Mode};
+    use xrpl_ledger::ledger::post_apply;
     if tx.tx_type == "Batch" || !files_record(&tc.result) || !record_len(&tc).is_some_and(|n| n > MAX_VL_LENGTH) {
         return tc;
     }
-    let claimed_under_retry = tc.result.starts_with("tes")
-        || (REACHED_DO_APPLY.with(|r| r.get()) && xrpl_ledger::ledger::close::ALWAYS_CLAIMED.contains(&tc.result.as_str()));
-    REACHED_DO_APPLY.with(|r| r.set(claimed_under_retry));
+    REACHED_DO_APPLY.with(|r| r.set(post_apply::claimed_under_retry(&tc.result, r.get())));
+    // resetToFeeClaim(tecOVERSIZE, fee) on a fresh view: a lone transaction's entry is the empty sandbox. `fee` is
+    // what the payer could pay of the Fee, as `reset` caps it.
+    let entry = HashMap::new();
     let mut sb = Sandbox::new(state);
-    // Transactor::reset: no account to charge is tefINTERNAL (Transactor.cpp:1403-1408).
-    if !apply_common(tx, &mut sb).is_success() {
-        return not_applied("tefINTERNAL");
+    let fee = post_apply::fee_of(tx, &sb, &entry);
+    let mut claim_failures = Vec::new();
+    let r = post_apply::claim_and_recheck(tx, &mut sb, &entry, TxResult::Oversize, fee, &mut claim_failures);
+    if invariants::mode() == Mode::Enforce {
+        invariants::note_enforced(Enforced {
+            inner: None,
+            result: TxResult::Oversize.code_str().to_string(),
+            failures: Vec::new(),
+            outcome: r.code_str().to_string(),
+            claim_failures,
+        });
     }
-    let claim = changes_of(state, tx, tx_hash_hex, ledger_seq, "tecOVERSIZE".to_string(), sb.into_changes());
+    // Transactor::reset: no account to charge is tefINTERNAL (Transactor.cpp:1403-1408); the claim failing its
+    // ProtocolOnly re-check is tefINVARIANT_FAILED (:1496-1497). Either way nothing applies.
+    if r != TxResult::Oversize {
+        return not_applied(r.code_str());
+    }
+    let claim = changes_of(state, tx, tx_hash_hex, ledger_seq, r.code_str().to_string(), sb.into_changes());
     if record_len(&claim).is_some_and(|n| n > MAX_VL_LENGTH) {
         // Transactor.cpp:1819-1825: the fee claim's record does not fit either: nothing is charged or applied.
         return not_applied("tefTOO_BIG");
@@ -726,6 +744,11 @@ mod oversize_tests {
 
     /// Ledger #200 is being built on #199, which holds Alice's and Bob's roots with blobs of the lengths given.
     fn state(alice: (usize, usize), bob: usize) -> LedgerState {
+        state_with(100_000_000_000, alice, bob)
+    }
+
+    /// [`state`] with Alice holding `alice_balance` drops.
+    fn state_with(alice_balance: u64, alice: (usize, usize), bob: usize) -> LedgerState {
         let mut state = LedgerState::new_unverified(LedgerHeader {
             sequence: 199,
             total_coins: 0,
@@ -737,7 +760,7 @@ mod oversize_tests {
             close_time_resolution: 10,
             close_flags: 0,
         });
-        for (account, v) in [(ALICE, root(ALICE, 100_000_000_000, 7, alice.0, alice.1)), (BOB, root(BOB, 50_000_000, 1, bob, 0))] {
+        for (account, v) in [(ALICE, root(ALICE, alice_balance, 7, alice.0, alice.1)), (BOB, root(BOB, 50_000_000, 1, bob, 0))] {
             state.state_map.insert(keylet::account_root_key(&account), v.to_string().into_bytes()).expect("insert");
         }
         state
@@ -877,6 +900,76 @@ mod oversize_tests {
         assert_eq!(tc.result, "tefTOO_BIG");
         assert!(tc.mods.is_empty() && tc.changes.is_empty());
         assert_eq!(crate::native_order::classify(&tc.result, false, from_do_apply), ApplyOutcome::Fail);
+        assert_eq!(crate::native_order::classify(&tc.result, true, from_do_apply), ApplyOutcome::Fail, "a tesSUCCESS was applied");
+        // After a tec that waits under tapRETRY, rippled never reaches the bound in that pass: tefTOO_BIG waits too,
+        // and fails in the last pass (Transactor.cpp:1802-1828 runs after canApply).
+        let tx = payment();
+        let (_, own) = apply_core(&s, &tx);
+        REACHED_DO_APPLY.with(|r| r.set(true));
+        let tc = changes_of(&s, &tx, &"C1".repeat(32), 200, "tecPATH_DRY".to_string(), own);
+        let out = bound_record(&s, &tx, &"C1".repeat(32), 200, tc);
+        assert_eq!(out.result, "tefTOO_BIG");
+        let fda = REACHED_DO_APPLY.with(|r| r.get());
+        assert!(!fda, "tecPATH_DRY is not claimed under tapRETRY");
+        assert_eq!(crate::native_order::classify(&out.result, true, fda), ApplyOutcome::Retry);
+        assert_eq!(crate::native_order::classify(&out.result, false, fda), ApplyOutcome::Fail);
+    }
+
+    /// Under `XRPL_INVARIANTS=enforce` the fee claim the bound resets to is checked again (`resetToFeeClaim`'s
+    /// ProtocolOnly pass, Transactor.cpp:1496-1497, through `post_apply::claim_and_recheck`): a claim that fails is
+    /// tefINVARIANT_FAILED, nothing applied, and the log says the result checked was tecOVERSIZE. Alice's own
+    /// balance is past the XRP supply, so the claim fails XRPBalanceChecks; the first apply is taken in watch mode,
+    /// as if its own Full check had passed. A claim that passes is logged and filed.
+    #[test]
+    fn enforcing_rechecks_the_bounds_fee_claim() {
+        use xrpl_ledger::ledger::invariants::{take_enforced, with_mode, Mode};
+        let tx = payment();
+        let unbounded = |s: &LedgerState| {
+            let (code, own) = with_mode(Mode::Watch, || apply_core(s, &tx));
+            assert_eq!(code, "tesSUCCESS");
+            let tc = changes_of(s, &tx, &"C1".repeat(32), 200, code, own);
+            assert!(record_len(&tc).is_some_and(|n| n > MAX_VL_LENGTH));
+            tc
+        };
+        let bounded = |s: &LedgerState, m: Mode, original: &str, reached: bool| {
+            let mut tc = unbounded(s);
+            tc.result = original.to_string();
+            with_mode(m, || {
+                let _ = take_enforced();
+                REACHED_DO_APPLY.with(|r| r.set(reached));
+                let out = bound_record(s, &tx, &"C1".repeat(32), 200, tc);
+                (out, take_enforced(), REACHED_DO_APPLY.with(|r| r.get()))
+            })
+        };
+        let past_supply = state_with(100_000_000_000_000_000 + 1_000_000_000, (300_000, 0), 700_000);
+
+        let (out, log, fda) = bounded(&past_supply, Mode::Enforce, "tesSUCCESS", true);
+        assert_eq!(out.result, "tefINVARIANT_FAILED");
+        assert!(out.mods.is_empty() && out.changes.is_empty(), "nothing applies");
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].inner, log[0].result.as_str(), log[0].outcome.as_str()), (None, "tecOVERSIZE", "tefINVARIANT_FAILED"));
+        assert!(log[0].failures.is_empty());
+        assert!(log[0].claim_failures.iter().any(|f| f.check == "XRPBalanceChecks"), "{:?}", log[0].claim_failures.iter().map(|f| f.check).collect::<Vec<_>>());
+        assert_eq!(crate::native_order::classify(&out.result, true, fda), ApplyOutcome::Fail, "the tesSUCCESS was applied");
+        // A tec that waits under tapRETRY: the claim is never checked in that pass.
+        let (out, _, fda) = bounded(&past_supply, Mode::Enforce, "tecPATH_DRY", true);
+        assert_eq!(out.result, "tefINVARIANT_FAILED");
+        assert_eq!(crate::native_order::classify(&out.result, true, fda), ApplyOutcome::Retry);
+        assert_eq!(crate::native_order::classify(&out.result, false, fda), ApplyOutcome::Fail);
+
+        // Watch mode does not enforce: the same claim is filed (invariant_watch reports it beside the record).
+        let (out, log, _) = bounded(&past_supply, Mode::Watch, "tesSUCCESS", true);
+        assert_eq!(out.result, "tecOVERSIZE");
+        assert!(log.is_empty());
+
+        // A claim that passes: filed, and logged as checked.
+        let s = state((300_000, 0), 700_000);
+        let (out, log, _) = bounded(&s, Mode::Enforce, "tesSUCCESS", true);
+        assert_eq!(out.result, "tecOVERSIZE");
+        assert_eq!(out.mods.len(), 1);
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].result.as_str(), log[0].outcome.as_str()), ("tecOVERSIZE", "tecOVERSIZE"));
+        assert!(log[0].claim_failures.is_empty());
     }
 
     /// A claimed tec is bounded only when rippled would have applied it, so the pass decision stays rippled's: a
