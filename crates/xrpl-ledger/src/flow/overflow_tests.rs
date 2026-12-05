@@ -641,3 +641,26 @@ fn a_tick_size_on_an_unrepresentable_price() {
         }
     }
 }
+
+// ---- G5: resting an offer whose own price is not representable -------------
+
+/// Alice offers 9e95 USD for 1e-11 EUR (getRate 0) and crosses nothing (not
+/// passive: the zero threshold admits no offer). rippled rests it at
+/// `keylet::quality(book, 0)`, the book base, ExchangeRate 0 (3.4.1
+/// OfferCreate.cpp:945-961); the engine wrote the offer without a
+/// BookDirectory and no page. Both rule states, both engines.
+#[test]
+fn an_unrepresentable_price_rests_at_the_book_base() {
+    for (fix, extra) in [(false, &[][..]), (true, &[][..]), (false, &[am::SINGLE_ASSET_VAULT][..])] {
+        let state = crossing_state(fix, None, 0, extra);
+        let mut sb = Sandbox::new(&state);
+        let (r, _) = crate::tx::dispatch::apply_on_sandbox(&offer_create(ALICE, eur("1e-11"), usd("9e95"), 0), &mut sb);
+        assert_eq!(r, TxResult::Success);
+        let offer: Value = serde_json::from_slice(&sb.read(&keylet::offer_key(&ALICE, 1)).unwrap()).unwrap();
+        let dir = keylet::book_dir_key(&keylet::book_base(&cur(b"EUR"), &cur(b"USD"), &EGW, &GW), 0);
+        assert_eq!(offer["BookDirectory"], json!(hex::encode_upper(dir.0)), "fix={fix} extra={extra:?}");
+        let page: Value = serde_json::from_slice(&sb.read(&dir).unwrap()).unwrap();
+        assert_eq!(page["ExchangeRate"], json!("0000000000000000"));
+        assert!(sb.exists(&keylet::offer_key(&BOB, 2)), "nothing crossed");
+    }
+}

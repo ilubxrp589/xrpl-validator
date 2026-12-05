@@ -10498,9 +10498,15 @@ impl Transactor for OfferCreateTransactor {
         // book page undeleted when a same-ledger cancel followed (D63363BB).
         // Finding 240: the filed rate is rippled's `divide`, which does not
         // shrink a native mantissa — see keylet::rate_encode_native.
-        if let Some(q) =
-            keylet::rate_encode_native(tp0.0, tp0.1, pays_leg.xrp, tg0.0, tg0.1, gets_leg.xrp)
+        //
+        // An own price that is not representable is getRate's 0 (STAmount.cpp:
+        // 422-443) and the offer still rests, at `keylet::quality(book, 0)` —
+        // the book base itself, ExchangeRate 0 (3.4.1 OfferCreate.cpp:945-961;
+        // only MPTokensV2 refuses to place it, :873-885). It used to be written
+        // with no BookDirectory and no page (found by the libxrpl 3.4.1
+        // overflow differential, scenario nonpassive_zero).
         {
+            let q = keylet::rate_encode_native(tp0.0, tp0.1, pays_leg.xrp, tg0.0, tg0.1, gets_leg.xrp).unwrap_or(0);
             let base = match &domain {
                 Some(d) => keylet::book_base_domain(&pays_leg.cur, &gets_leg.cur, &pays_leg.issuer, &gets_leg.issuer, d),
                 None => keylet::book_base(&pays_leg.cur, &gets_leg.cur, &pays_leg.issuer, &gets_leg.issuer),
