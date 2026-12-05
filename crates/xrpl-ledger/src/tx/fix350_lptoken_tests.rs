@@ -280,7 +280,7 @@ fn p8_the_owner_is_judged_on_the_afview() {
     ps.push();
     ps.view().delete(keylet::ripple_state_key(&ALICE, &GW2, &cur("EUR")));
     let live = crate::tx::lptoken_auth::check_pool_authorization(ps.sandbox(), &ALICE, &pool_assets);
-    let af = crate::tx::lptoken_auth::check_pool_authorization(&ps.af_sandbox(), &ALICE, &pool_assets);
+    let af = crate::tx::lptoken_auth::check_pool_authorization(ps.af_sandbox(), &ALICE, &pool_assets);
     assert_eq!((live, af), (TxResult::NoLine, TxResult::Success));
 }
 

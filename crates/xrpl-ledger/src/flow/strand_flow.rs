@@ -298,7 +298,7 @@ pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: 
     }
     // `baseView.read(keylet::offer(offerKey))`.
     let base = ps.af_sandbox();
-    let Some(offer) = super::view::read_offer(&base, offer_key) else { return false };
+    let Some(offer) = super::view::read_offer(base, offer_key) else { return false };
     // `hasExpired(baseView, Expiration)`: the parent close time at or past
     // it, the test the offer stream applies (`exp <= expire`).
     if offer.expiration.is_some_and(|exp| exp <= ps.sandbox().base().header.close_time as u64) {
@@ -321,7 +321,7 @@ pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: 
         Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::check_lp_token_authorization(v, &offer.owner, &asset.currency, &issuer).is_success(),
         _ => true,
     };
-    let lost_auth = |asset: &super::steps::Asset| authorized(&base, asset) && !authorized(ps.sandbox(), asset);
+    let lost_auth = |asset: &super::steps::Asset| authorized(base, asset) && !authorized(ps.sandbox(), asset);
     lost_auth(&offer.asset_out) || lost_auth(&offer.asset_in)
 }
 

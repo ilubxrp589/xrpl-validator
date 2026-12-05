@@ -492,7 +492,7 @@ impl FlowOfferStream {
         let authorized = |side: &LpTokenSide| match side {
             Err(_) => false,
             Ok(None) => true,
-            Ok(Some(pool)) => crate::tx::lptoken_auth::check_pool_authorization(&af, owner, pool).is_success(),
+            Ok(Some(pool)) => crate::tx::lptoken_auth::check_pool_authorization(af, owner, pool).is_success(),
         };
         authorized(lp_in) && authorized(lp_out)
     }
@@ -719,7 +719,7 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     // (or missing) issuer pays for the afView copy.
     if crate::ledger::amendments::fix_frozen_lp_token_transfer(ps.sandbox())
         && issuer_root.as_ref().is_none_or(|r| r.get("AMMID").is_some())
-        && super::view::lp_token_line_unusable(&ps.af_sandbox(), owner, &issuer)
+        && super::view::lp_token_line_unusable(ps.af_sandbox(), owner, &issuer)
     {
         return IouAmount::ZERO;
     }
