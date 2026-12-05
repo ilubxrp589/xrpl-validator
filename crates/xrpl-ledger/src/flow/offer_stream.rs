@@ -346,8 +346,10 @@ fn ceil_out_product(product: Result<StAmount, super::st_amount::StError>, amt_in
     match product {
         Ok(p) => un_st(p),
         Err(super::st_amount::StError::OutOfRange) if amt_in.is_xrp() && super::exception::fix_cleanup_3_5_0() => amt_in,
-        Err(_) => {
-            super::exception::throw();
+        Err(e) => {
+            // Typed: an IOU overflow here is the `std::overflow_error` 3.5.0's
+            // forEachOffer catch looks for (BookStep.cpp:1031-1046).
+            super::exception::throw_st(e);
             amt_in
         }
     }
@@ -356,8 +358,8 @@ fn ceil_out_product(product: Result<StAmount, super::st_amount::StError>, amt_in
 /// `ceilInImpl`'s quotient (Quality.cpp:60-73): `limit / rate` in the OUT
 /// asset. Never caught, under either rule: a throw leaves the flow.
 fn ceil_in_quotient(quotient: Result<StAmount, super::st_amount::StError>, amt_out: EitherAmount) -> EitherAmount {
-    quotient.map(un_st).unwrap_or_else(|_| {
-        super::exception::throw();
+    quotient.map(un_st).unwrap_or_else(|e| {
+        super::exception::throw_st(e);
         amt_out
     })
 }

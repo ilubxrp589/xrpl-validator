@@ -152,7 +152,12 @@ impl AmmLiquidity {
 
     /// `AMMLiquidity::getOffer(view, clobQuality)`.
     pub fn get_offer(&self, sb: &Sandbox, clob_quality: Option<Quality>) -> Option<AmmOffer> {
-        let r = self.get_offer_inner(sb, clob_quality);
+        // AMMLiquidity.cpp:183-226 (3.4.1): the offer is generated inside a
+        // `try` whose `catch (std::overflow_error)` / `catch (std::exception)`
+        // answer "no offer"; an IOU amount past the range (`IouAmount`'s
+        // throw) must not end the flow from here.
+        let (r, thrown) = super::exception::catching(|| self.get_offer_inner(sb, clob_quality));
+        let r = if thrown.is_some() { None } else { r };
         if std::env::var("XRPL_FLOW_TRACE").is_ok() {
             eprintln!("FLOW   amm getOffer clob={:?} multi={} iters={} -> {}", clob_quality.map(|q| format!("{:x}", q.0)), self.ctx.borrow().multi_path(), self.ctx.borrow().cur_iters(), r.as_ref().map(|o| format!("in={} out={} q={:x}", o.amount_in, o.amount_out, o.quality.0)).unwrap_or_else(|| "none".into()));
         }

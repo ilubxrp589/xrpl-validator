@@ -18,8 +18,22 @@ pub struct Quality(pub u64);
 
 impl Quality {
     /// `Quality::rate()`: the encoded rate as a Number (in per out).
+    ///
+    /// rippled's is `amountFromQuality` (3.4.1 STAmount.cpp:895-904), an
+    /// IOU-shaped STAmount whose canonicalisation throws `std::overflow_error`
+    /// past kMaxOffset. No offer or strand quality gets there (getRate's
+    /// exponent is at most 80), but a passive OfferCreate whose own price is
+    /// not representable crosses with `++Quality(0)`, which wraps to
+    /// `0xFFFF…FFFF` (exponent 155) before fixCleanup3_5_0 (OfferCreate.cpp
+    /// :513-519). `limitOut`'s `outFromAvgQ` reads that rate when the one
+    /// strand's quality function is sloped (an AMM), and the flow ends
+    /// tecINTERNAL: thrown here ([`super::exception`]), zero the placeholder.
     pub fn rate(self) -> Number {
         let (m, e) = crate::tx::offer::rate_me(self.0);
+        if let Err(err) = super::st_amount::StAmount::construct(false, false, m, e, Rounding::ToNearest) {
+            super::exception::throw_st(err);
+            return Number::ZERO;
+        }
         Number::from_parts(false, m, e, Rounding::ToNearest).unwrap_or(Number::ZERO)
     }
 }

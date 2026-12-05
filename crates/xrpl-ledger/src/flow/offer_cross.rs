@@ -73,39 +73,114 @@ fn quality(out: EitherAmount, input: EitherAmount) -> Option<Quality> {
     keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
 }
 
-/// `CreateOffer::flowCross(psb, psbCancel, takerAmount, domainID)`.
-/// `taker_in` is TakerGets, `taker_out` is TakerPays.
+/// `Quality::rate() == beast::kZero`: `amountFromQuality` of a value whose
+/// mantissa bits are zero (getRate's 0, "not representable").
+fn rate_is_zero(q: Quality) -> bool {
+    q.0 & 0x00FF_FFFF_FFFF_FFFF == 0
+}
+
+/// What flowCross computes between the funds check and `flow()`: the
+/// gateway's transfer rate on what the taker gives, `sendMax` (before the
+/// clamp to the balance) and the crossing's limit quality. None when it
+/// throws — the exception reaches flowCross's `catch` and the crossing is
+/// `{tecINTERNAL, takerAmount}` (3.4.1 OfferCreate.cpp:577-581).
+///
+/// - G1 (mainnet today; 3.4.1 :411-414, 3.5.0 :445-452 and :475-476 without
+///   the amendment): `multiplyRound(takerAmount.in, gatewayXferRate, …,
+///   true)` of an IOU TakerGets near the top of the range (9e95 at a 0.2%
+///   fee) is past kMaxOffset and throws. It used to fall back to the ungrossed
+///   TakerGets and keep crossing.
+/// - P4 (fixCleanup3_5_0, 3.5.0 :453-506, commit 2e915e047): that overflow is
+///   caught — sendMax is the starting balance (the taker can't send more
+///   anyway), and the threshold is the taker's own price composed with the fee
+///   rate, as BookStep composes an offer's, or the taker's own price when that
+///   composition overflows too or the own price is not representable.
+/// - The threshold is `Quality{out, in}` = getRate, which is 0 for a ratio the
+///   STAmount range can't hold (3.4.1 STAmount.cpp:422-443) — the best quality
+///   there is, which admits no offer. It used to be refused as Malformed.
+/// - P5 (3.5.0 :513-519): tfPassive's `++threshold` on that zero wraps to
+///   0xFFFF…FFFF, the worst quality, which admits every offer (3.4.1
+///   Quality.cpp:22-27: `--value_`, an assert only). Under fixCleanup3_5_0 a
+///   zero threshold is not incremented.
 #[allow(clippy::too_many_arguments)]
-pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, asset_out: Asset, taker_out: EitherAmount, flags: u64, domain: Option<Hash256>) -> CrossResult {
-    let mut ps = PaymentSandbox::new(sandbox);
-    let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
-    if in_start_balance.signum() <= 0 {
-        return CrossResult { ter: TxResult::UnfundedOffer, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
-    }
+pub(crate) fn cross_prelude(ps: &PaymentSandbox, fix350: bool, account: &[u8; 20], asset_in: &Asset, taker_in: EitherAmount, taker_out: EitherAmount, in_start_balance: EitherAmount, tf_passive: bool) -> Option<(u32, EitherAmount, Quality)> {
     // The gateway's transfer rate on what the taker gives, unless the
     // taker is its issuer.
     let mut gateway_rate = QUALITY_ONE;
     let mut send_max = taker_in;
+    // "the threshold is computed from the grossed-up input" (3.5.0 :436-438).
+    let mut threshold_in = send_max;
+    // Set when the grossed-up input is not representable (P4).
+    let mut fee_adjusted_threshold: Option<Quality> = None;
     if let (EitherAmount::Iou(_), Some(iss)) = (taker_in, asset_in.issuer) {
         if *account != iss {
             gateway_rate = transfer_rate(ps.sandbox(), &iss);
             if gateway_rate != QUALITY_ONE {
                 // `multiplyRound(takerAmount.in, rate, issue, true)`.
                 let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
-                send_max = mul_round(&st(taker_in), &rate_st, false, true).map(un_st).unwrap_or(taker_in);
+                match mul_round(&st(taker_in), &rate_st, false, true) {
+                    Ok(v) => {
+                        send_max = un_st(v);
+                        threshold_in = send_max;
+                    }
+                    // `catch (std::overflow_error const&)` — 3.5.0 :453; the
+                    // legacy rethrow at :475-476 (G1).
+                    Err(e) => {
+                        if !fix350 || e != super::st_amount::StError::Overflow {
+                            return None;
+                        }
+                        send_max = in_start_balance;
+                        // :488-503: `composedQuality(feeQ, ownQuality)`, feeQ =
+                        // `getRate(STAmount(QUALITY_ONE), STAmount(rate))`.
+                        fee_adjusted_threshold = quality(taker_out, taker_in).and_then(|own| {
+                            let fee_q = quality(EitherAmount::Xrp(QUALITY_ONE as i128), EitherAmount::Xrp(gateway_rate as i128))?;
+                            super::book_step::try_composed_quality(fee_q, own).ok()
+                        });
+                    }
+                }
             }
         }
     }
-    let Some(mut threshold) = quality(taker_out, send_max) else {
-        return CrossResult { ter: TxResult::Malformed, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
-    };
+    // :508-510.
+    let mut threshold = fee_adjusted_threshold.unwrap_or_else(|| quality(taker_out, threshold_in).unwrap_or(Quality(0)));
+    if tf_passive && !(fix350 && rate_is_zero(threshold)) {
+        // `++threshold`: one notch better (a smaller encoded value) — and
+        // from zero, around to the worst.
+        threshold = Quality(threshold.0.wrapping_sub(1));
+    }
+    Some((gateway_rate, send_max, threshold))
+}
+
+/// For a caller that does not run the flow because the strand builder would
+/// refuse it (`tx::offer`'s NoRipple / freeze refusals): whether flowCross
+/// would already have ended tecINTERNAL before `flow()` (G1) — rippled grosses
+/// sendMax up before it builds a strand. A taker with no funds is
+/// tecUNFUNDED_OFFER first, not this.
+#[allow(clippy::too_many_arguments)]
+pub fn throws_before_flow(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, taker_out: EitherAmount, flags: u64) -> bool {
+    let ps = PaymentSandbox::new(sandbox);
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
+    let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
+    in_start_balance.signum() > 0 && cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, flags & 0x0001_0000 != 0).is_none()
+}
+
+/// `CreateOffer::flowCross(psb, psbCancel, takerAmount, domainID)`.
+/// `taker_in` is TakerGets, `taker_out` is TakerPays.
+#[allow(clippy::too_many_arguments)]
+pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, asset_out: Asset, taker_out: EitherAmount, flags: u64, domain: Option<Hash256>) -> CrossResult {
+    let mut ps = PaymentSandbox::new(sandbox);
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
+    let unchanged = |ter: TxResult| CrossResult { ter, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
+    let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
+    if in_start_balance.signum() <= 0 {
+        return unchanged(TxResult::UnfundedOffer);
+    }
     let tf_passive = flags & 0x0001_0000 != 0;
     let tf_sell = flags & 0x0008_0000 != 0;
     let tf_fill_or_kill = flags & 0x0004_0000 != 0;
-    if tf_passive {
-        // `++threshold`: one notch better (a smaller encoded value).
-        threshold = Quality(threshold.0.saturating_sub(1));
-    }
+    let Some((gateway_rate, mut send_max, threshold)) = cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, tf_passive) else {
+        return unchanged(TxResult::TecInternal);
+    };
     if send_max.gt(&in_start_balance) {
         send_max = in_start_balance;
     }
@@ -130,7 +205,7 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     // The flow threw: `catch (std::exception)` → `{tecINTERNAL, takerAmount}`
     // (3.4.1 OfferCreate.cpp:577-581), before any removal below.
     if result.ter == TxResult::TecInternal {
-        return CrossResult { ter: TxResult::TecInternal, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
+        return unchanged(TxResult::TecInternal);
     }
     // `for toRemove in result.removableOffers: offerDelete(psb, …)` — on
     // success the flow already deleted them in its view; on failure they
@@ -143,35 +218,53 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     let mut after_in = taker_in;
     let mut after_out = taker_out;
     if result.ter == TxResult::Success {
-        let taker_in_balance = account_funds(&ps, account, &asset_in, taker_in);
-        if taker_in_balance.signum() <= 0 {
-            after_in = EitherAmount::zero(taker_in.is_xrp());
-            after_out = EitherAmount::zero(taker_out.is_xrp());
-        } else {
-            // `STAmount const rate{Quality{takerAmount.out, takerAmount.in}.rate()}`
-            let q = quality(taker_out, taker_in).unwrap_or(Quality(0));
-            let rate = super::st_amount::rate_amount(q.0);
-            if tf_sell {
-                let mut non_gateway_in = result.input;
-                if gateway_rate != QUALITY_ONE {
-                    // `divideRound(actualAmountIn, gatewayXferRate, issue, true)`
-                    let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
-                    non_gateway_in = super::st_amount::div_round(&st(result.input), &rate_st, result.input.is_xrp(), true).map(un_st).unwrap_or(result.input);
-                }
-                after_in = after_in.sub(non_gateway_in);
-                if after_in.signum() < 0 {
-                    after_in = EitherAmount::zero(taker_in.is_xrp());
-                }
-                // fixReducedOffersV1: `divRoundStrict(afterCross.in, rate, out issue, false)`.
-                after_out = div_round_strict(&st(after_in), &rate, taker_out.is_xrp(), false).map(un_st).unwrap_or(after_out);
+        // Still inside flowCross's `try` (3.4.1 OfferCreate.cpp:497-573): an
+        // STAmount operation that throws here — an own price that is not
+        // representable gives rate 0, and a sell's `divRoundStrict` by it is
+        // "division by zero"; a near-max amount re-scaled past the range — is
+        // `{tecINTERNAL, takerAmount}` too (:577-581). It used to keep the
+        // amounts it had.
+        let ((ai, ao), thrown) = super::exception::catching(|| {
+            let (mut after_in, mut after_out) = (after_in, after_out);
+            let taker_in_balance = account_funds(&ps, account, &asset_in, taker_in);
+            if taker_in_balance.signum() <= 0 {
+                after_in = EitherAmount::zero(taker_in.is_xrp());
+                after_out = EitherAmount::zero(taker_out.is_xrp());
             } else {
-                after_out = after_out.sub(result.out);
-                if after_out.signum() < 0 {
-                    after_out = EitherAmount::zero(taker_out.is_xrp());
+                // `STAmount const rate{Quality{takerAmount.out, takerAmount.in}.rate()}`
+                let q = quality(taker_out, taker_in).unwrap_or(Quality(0));
+                let rate = super::st_amount::rate_amount(q.0);
+                let threw = |e: super::st_amount::StError, keep: EitherAmount| {
+                    super::exception::throw_st(e);
+                    keep
+                };
+                if tf_sell {
+                    let mut non_gateway_in = result.input;
+                    if gateway_rate != QUALITY_ONE {
+                        // `divideRound(actualAmountIn, gatewayXferRate, issue, true)`
+                        let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
+                        non_gateway_in = super::st_amount::div_round(&st(result.input), &rate_st, result.input.is_xrp(), true).map(un_st).unwrap_or_else(|e| threw(e, result.input));
+                    }
+                    after_in = after_in.sub(non_gateway_in);
+                    if after_in.signum() < 0 {
+                        after_in = EitherAmount::zero(taker_in.is_xrp());
+                    }
+                    // fixReducedOffersV1: `divRoundStrict(afterCross.in, rate, out issue, false)`.
+                    after_out = div_round_strict(&st(after_in), &rate, taker_out.is_xrp(), false).map(un_st).unwrap_or_else(|e| threw(e, after_out));
+                } else {
+                    after_out = after_out.sub(result.out);
+                    if after_out.signum() < 0 {
+                        after_out = EitherAmount::zero(taker_out.is_xrp());
+                    }
+                    after_in = mul_round(&st(after_out), &rate, taker_in.is_xrp(), true).map(un_st).unwrap_or_else(|e| threw(e, after_in));
                 }
-                after_in = mul_round(&st(after_out), &rate, taker_in.is_xrp(), true).map(un_st).unwrap_or(after_in);
             }
+            (after_in, after_out)
+        });
+        if thrown.is_some() {
+            return unchanged(TxResult::TecInternal);
         }
+        (after_in, after_out) = (ai, ao);
     }
     CrossResult { ter: result.ter, after_in, after_out, actual_in: result.input, actual_out: result.out, removed }
 }

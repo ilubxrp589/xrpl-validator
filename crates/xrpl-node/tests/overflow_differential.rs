@@ -1,0 +1,544 @@
+//! IOU overflow in the payment engine and OfferCreate's crossing (port-3.5.0 worker "overflow": G1, G2, P1-P5)
+//! against libxrpl through the shim: the same crafted pre-state, the same transaction, both legs, compared result
+//! and objects.
+//!
+//! The pre-state is built by libxrpl itself: accounts, trust lines, FeeSettings and mainnet's Amendments object
+//! (taken from the pinned mainnet vector `payment_with_credentials_into_a_deposit_auth_destination_107093959`) are
+//! written by hand; every resting offer is then placed by an OfferCreate libxrpl applies, so the offers and their
+//! directories are exactly what libxrpl writes. The scenario's transaction runs unsigned under `tapDRY_RUN` (as
+//! the 3.4.1 differential's mutants do) on libxrpl and on our engine (`native_apply_one`,
+//! `XRPL_FLOW_ENGINE=port`, as the live validator runs).
+//!
+//! - `OVERFLOW_DIFF_FIX350=1`: fixCleanup3_5_0 joins the Amendments object (both legs). Meaningful only against a
+//!   libxrpl that knows it (3.5.0); 3.4.1 ignores an unknown amendment.
+//! - `OVERFLOW_DIFF_LIBXRPL=<version>`: the libxrpl version the binary must be linked against (checked first).
+//!
+//! One `DIFF` line per scenario: AGREE (same result, same objects, same bytes), NOOP[side:key:type] (as AGREE but
+//! for objects one side wrote back unchanged — rippled drops such a Modify from the metadata and leaves the bytes
+//! as they were, ApplyStateTable.cpp:155) or a difference, with what differs. Needs `--features ffi`.
+//!
+//! On .220 (2026-12-04), in a p350 worker tree with `ffi/vendor/rippled -> ~/ffi-build/rippled-VER` and
+//! `ffi/build -> ~/xrpl-build/p350/ffi350/shim/VER` (ffi350's shims):
+//! `OVERFLOW_DIFF_LIBXRPL=VER [OVERFLOW_DIFF_FIX350=1] cargo test -p xrpl-node --features ffi --test
+//! overflow_differential -- --nocapture`. Result at p350/overflow: all 12 scenarios AGREE with 3.4.1 and with
+//! 3.5.0 (fixCleanup3_5_0 off); with it on, 10 AGREE and 2 NOOP (gross_up_offer, tip_quality: libxrpl writes the
+//! destination's AccountRoot back unchanged).
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use xrpl_core::types::Hash256;
+use xrpl_ffi::{MutationKind, SleProvider};
+use xrpl_ledger::ledger::header::LedgerHeader;
+use xrpl_ledger::ledger::keylet;
+use xrpl_ledger::ledger::sandbox::SandboxEntry;
+use xrpl_ledger::ledger::state::LedgerState;
+use xrpl_ledger::shamap::hash::{sha512_half, sha512_half_prefixed, HASH_PREFIX_TRANSACTION_ID};
+use xrpl_node::native_apply::{build_txfields, canon_for_encode, hexify_addresses, native_apply_one};
+
+type Key = [u8; 32];
+type Pre = BTreeMap<Key, Vec<u8>>;
+/// key → (0 created / 1 modified / 2 deleted, object bytes)
+type MutMap = BTreeMap<Key, (u8, Vec<u8>)>;
+
+const TAP_DRY_RUN: u32 = 0x1000;
+const SEQ: u32 = 108_000_000;
+const PCT: u32 = 818_000_000;
+const TOTAL_COINS: u64 = 99_986_000_000_000_000;
+const PARENT_HASH: Key = [0x5A; 32];
+const ZERO_TXID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+const GW: [u8; 20] = [0xA0; 20];
+const EGW: [u8; 20] = [0xA1; 20];
+const ALICE: [u8; 20] = [0x11; 20];
+const BOB: [u8; 20] = [0x12; 20];
+const MAKER1: [u8; 20] = [0x13; 20];
+const MAKER2: [u8; 20] = [0x14; 20];
+const MAKER3: [u8; 20] = [0x15; 20];
+const MAKER4: [u8; 20] = [0x16; 20];
+const MAX: &str = "9999999999999999e80";
+const TF_PASSIVE: u64 = 0x0001_0000;
+const TF_PARTIAL: u64 = 0x0002_0000;
+const TF_SELL: u64 = 0x0008_0000;
+const NO_RIPPLE_HIGH: u64 = 0x0020_0000;
+
+fn small(i: u8) -> [u8; 20] {
+    [0x20 + i; 20]
+}
+
+fn addr(id: &[u8; 20]) -> String {
+    xrpl_core::AccountId::from_bytes(*id).to_address()
+}
+
+fn encode(jv: &Value) -> Vec<u8> {
+    let mut jv = jv.clone();
+    canon_for_encode(&mut jv);
+    xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap_or_else(|e| panic!("encode {jv}: {e:?}"))
+}
+
+fn decode(bytes: &[u8]) -> Value {
+    xrpl_core::codec::decode::decode_transaction_binary(bytes).unwrap_or(Value::Null)
+}
+
+fn usd(v: &str) -> Value {
+    json!({"currency": "USD", "issuer": addr(&GW), "value": v})
+}
+
+fn eur(v: &str) -> Value {
+    json!({"currency": "EUR", "issuer": addr(&EGW), "value": v})
+}
+
+struct Provider<'a> {
+    pre: &'a Pre,
+    misses: RefCell<BTreeSet<Key>>,
+}
+
+impl SleProvider for Provider<'_> {
+    fn read(&self, key: &Key) -> Option<&[u8]> {
+        let hit = self.pre.get(key).map(|v| v.as_slice());
+        if hit.is_none() {
+            self.misses.borrow_mut().insert(*key);
+        }
+        hit
+    }
+    fn succ(&self, key: &Key, last: Option<&Key>) -> Option<Key> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let (k, _) = self.pre.range((Excluded(*key), Unbounded)).next()?;
+        last.is_none_or(|l| k < l).then_some(*k)
+    }
+}
+
+/// The transaction's bytes and id (unsigned: empty SigningPubKey).
+fn tx_bytes(tx: &Value) -> (Vec<u8>, String) {
+    let bytes = encode(tx);
+    let id = hex::encode_upper(sha512_half_prefixed(&HASH_PREFIX_TRANSACTION_ID, &bytes).0);
+    (bytes, id)
+}
+
+fn amendments_of(pre: &Pre) -> Vec<Key> {
+    let jv = decode(pre.get(&keylet::amendments_key().0).expect("Amendments"));
+    jv["Amendments"].as_array().unwrap().iter().filter_map(Value::as_str).map(|s| <[u8; 32]>::try_from(hex::decode(s).unwrap().as_slice()).unwrap()).collect()
+}
+
+fn lib_apply(pre: &Pre, tx: &Value) -> (String, MutMap, String) {
+    let (ter, muts, log, misses) = lib_apply_misses(pre, tx);
+    let log = if misses.is_empty() { log } else { format!("{log} [libxrpl read, absent: {}]", misses.iter().map(hex::encode_upper).collect::<Vec<_>>().join(" ")) };
+    (ter, muts, log)
+}
+
+fn lib_apply_misses(pre: &Pre, tx: &Value) -> (String, MutMap, String, Vec<Key>) {
+    let (bytes, _) = tx_bytes(tx);
+    let info = xrpl_ffi::LedgerInfo {
+        seq: SEQ,
+        parent_close_time: PCT,
+        close_time_resolution: 10,
+        total_drops: TOTAL_COINS,
+        parent_hash: PARENT_HASH,
+        base_fee_drops: 10,
+        reserve_drops: 1_000_000,
+        increment_drops: 200_000,
+    };
+    let provider = Provider { pre, misses: RefCell::new(BTreeSet::new()) };
+    let out = xrpl_ffi::apply_with_mutations(&bytes, &amendments_of(pre), &info, &provider, TAP_DRY_RUN, 0).expect("the shim returned no result");
+    let muts = out
+        .mutations
+        .iter()
+        .map(|m| match m.kind {
+            MutationKind::Created => (m.key, (0, m.data.clone())),
+            MutationKind::Modified => (m.key, (1, m.data.clone())),
+            MutationKind::Deleted => (m.key, (2, Vec::new())),
+        })
+        .collect();
+    (out.ter_name, muts, out.last_fatal, provider.misses.into_inner().into_iter().collect())
+}
+
+fn our_apply(pre: &Pre, tx: &Value) -> (String, MutMap) {
+    let header = LedgerHeader {
+        sequence: SEQ - 1,
+        total_coins: TOTAL_COINS,
+        parent_hash: Hash256(PARENT_HASH),
+        transaction_hash: Hash256([0; 32]),
+        account_hash: Hash256([0; 32]),
+        parent_close_time: PCT,
+        close_time: PCT,
+        close_time_resolution: 10,
+        close_flags: 0,
+    };
+    let mut state = LedgerState::new_unverified(header);
+    for (k, bytes) in pre {
+        let mut jv = decode(bytes);
+        hexify_addresses(&mut jv);
+        state.state_map.insert(Hash256(*k), serde_json::to_vec(&jv).unwrap()).unwrap();
+    }
+    let (_, id) = tx_bytes(tx);
+    let mut txj = tx.clone();
+    txj["hash"] = Value::String(id.clone());
+    let txf = build_txfields(&txj).expect("build_txfields");
+    let (ter, mut mods) = native_apply_one(&state, &txf);
+    xrpl_ledger::ledger::threading::stamp_threading(&mut mods, &|k| state.state_map.lookup(k).map(|b| b.to_vec()), &id, SEQ);
+    let enc = |b: &[u8]| serde_json::from_slice::<Value>(b).map(|jv| encode(&jv)).unwrap_or_default();
+    let muts = mods
+        .iter()
+        .map(|(k, e)| match e {
+            SandboxEntry::Created(b) => (k.0, (0, enc(b))),
+            SandboxEntry::Modified(b) => (k.0, (1, enc(b))),
+            SandboxEntry::Deleted => (k.0, (2, Vec::new())),
+        })
+        .collect();
+    (ter, muts)
+}
+
+/// A crafted ledger, written as libxrpl would read it.
+struct World {
+    pre: Pre,
+    seqs: BTreeMap<[u8; 20], u32>,
+}
+
+impl World {
+    fn new(fix350: bool) -> World {
+        let mut pre = Pre::new();
+        // mainnet's enabled amendments, from a pinned mainnet bundle's pre-state.
+        let vector: Value = serde_json::from_str(include_str!("vectors/payment_with_credentials_into_a_deposit_auth_destination_107093959.json")).unwrap();
+        let key = keylet::amendments_key().0;
+        let mut am = decode(&hex::decode(vector["pre"][hex::encode_upper(key)].as_str().unwrap()).unwrap());
+        if fix350 {
+            let id = hex::encode_upper(sha512_half(b"fixCleanup3_5_0").0);
+            am["Amendments"].as_array_mut().unwrap().push(Value::String(id));
+        }
+        pre.insert(key, encode(&am));
+        pre.insert(
+            keylet::fee_settings_key().0,
+            encode(&json!({"LedgerEntryType": "FeeSettings", "Flags": 0, "BaseFeeDrops": "10", "ReserveBaseDrops": "1000000", "ReserveIncrementDrops": "200000"})),
+        );
+        World { pre, seqs: BTreeMap::new() }
+    }
+
+    fn account(&mut self, id: &[u8; 20], transfer_rate: Option<u32>) {
+        let mut a = json!({
+            "LedgerEntryType": "AccountRoot", "Account": addr(id), "Balance": "10000000000", "Flags": 0,
+            "OwnerCount": 0, "Sequence": 1, "PreviousTxnID": ZERO_TXID, "PreviousTxnLgrSeq": 1,
+        });
+        if let Some(r) = transfer_rate {
+            a["TransferRate"] = json!(r);
+        }
+        self.pre.insert(keylet::account_root_key(id).0, encode(&a));
+        self.seqs.insert(*id, 1);
+    }
+
+    /// `holder`'s line to `issuer`, holding `held` under `limit`.
+    fn line(&mut self, holder: &[u8; 20], issuer: &[u8; 20], code: &str, held: &str, limit: &str, extra_flags: u64) {
+        let mut c = [0u8; 20];
+        c[12..15].copy_from_slice(code.as_bytes());
+        let low = holder < issuer;
+        let (lo, hi) = if low { (holder, issuer) } else { (issuer, holder) };
+        let balance = if low || held == "0" { held.to_string() } else { format!("-{held}") };
+        let reserve: u64 = if low { 0x0001_0000 } else { 0x0002_0000 };
+        let v = json!({
+            "LedgerEntryType": "RippleState", "Flags": reserve | extra_flags,
+            "Balance": {"currency": code, "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": balance},
+            "LowLimit": {"currency": code, "issuer": addr(lo), "value": if low { limit } else { "0" }},
+            "HighLimit": {"currency": code, "issuer": addr(hi), "value": if low { "0" } else { limit }},
+            "LowNode": "0", "HighNode": "0", "PreviousTxnID": ZERO_TXID, "PreviousTxnLgrSeq": 1,
+        });
+        self.pre.insert(keylet::ripple_state_key(holder, issuer, &c).0, encode(&v));
+        // The holder's reserve for the line.
+        let k = keylet::account_root_key(holder).0;
+        let mut a = decode(&self.pre[&k]);
+        a["OwnerCount"] = json!(a["OwnerCount"].as_u64().unwrap() + 1);
+        self.pre.insert(k, encode(&a));
+    }
+
+    fn tx(&mut self, account: &[u8; 20], fields: Value) -> Value {
+        let seq = self.seqs[account];
+        let mut tx = fields;
+        tx["Account"] = json!(addr(account));
+        tx["Fee"] = json!("10");
+        tx["Sequence"] = json!(seq);
+        tx["SigningPubKey"] = json!("");
+        tx
+    }
+
+    /// A resting offer, placed by libxrpl.
+    fn offer(&mut self, owner: &[u8; 20], pays: Value, gets: Value) {
+        let tx = self.tx(owner, json!({"TransactionType": "OfferCreate", "TakerPays": pays, "TakerGets": gets, "Flags": 0}));
+        let (ter, muts, log) = lib_apply(&self.pre, &tx);
+        if ter != "tesSUCCESS" {
+            let lines: Vec<String> = self.pre.iter().map(|(k, b)| format!("{} {}", hex::encode_upper(k), decode(b))).collect();
+            panic!("placing an offer of {} ({}): {ter} {log}\npre-state:\n{}", addr(owner), tx, lines.join("\n"));
+        }
+        for (k, (kind, b)) in muts {
+            if kind == 2 {
+                self.pre.remove(&k);
+            } else {
+                self.pre.insert(k, b);
+            }
+        }
+        *self.seqs.get_mut(owner).unwrap() += 1;
+    }
+}
+
+fn strip_threading(b: &[u8]) -> Value {
+    let mut v = decode(b);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("PreviousTxnID");
+        o.remove("PreviousTxnLgrSeq");
+    }
+    v
+}
+
+/// AGREE / NOOP (naming the objects one side wrote back unchanged), or what differs.
+fn compare(pre: &Pre, lib: &MutMap, ours: &MutMap) -> Result<String, Vec<String>> {
+    let unchanged = |k: &Key, kind: u8, b: &[u8]| kind == 1 && pre.get(k).is_some_and(|p| strip_threading(p) == strip_threading(b));
+    let mut diffs = Vec::new();
+    let mut noop = Vec::new();
+    let keys: BTreeSet<&Key> = lib.keys().chain(ours.keys()).collect();
+    for k in keys {
+        let kh = hex::encode_upper(k);
+        match (ours.get(k), lib.get(k)) {
+            (Some((ok, ob)), Some((lk, lb))) => {
+                if ok != lk {
+                    diffs.push(format!("{kh}: ours kind {ok} / libxrpl kind {lk}"));
+                } else if ob != lb {
+                    diffs.push(format!("{kh}: ours {} / libxrpl {}", decode(ob), decode(lb)));
+                }
+            }
+            (Some((ok, ob)), None) if unchanged(k, *ok, ob) => noop.push(format!("ours:{}:{}", &kh[..12], decode(ob)["LedgerEntryType"].as_str().unwrap_or("?"))),
+            (None, Some((lk, lb))) if unchanged(k, *lk, lb) => noop.push(format!("libxrpl:{}:{}", &kh[..12], decode(lb)["LedgerEntryType"].as_str().unwrap_or("?"))),
+            (Some((ok, ob)), None) => diffs.push(format!("{kh}: only ours (kind {ok}) {}", decode(ob))),
+            (None, Some((lk, lb))) => diffs.push(format!("{kh}: only libxrpl (kind {lk}) {}", decode(lb))),
+            (None, None) => {}
+        }
+    }
+    if diffs.is_empty() {
+        Ok(if noop.is_empty() { "AGREE".to_string() } else { format!("NOOP[{}]", noop.join(" ")) })
+    } else {
+        Err(diffs)
+    }
+}
+
+// ---- the scenarios ------------------------------------------------------
+
+type Scenario = fn(bool) -> (World, Value);
+
+fn payment(w: &mut World, amount: Value, send_max: Value, paths: Value, flags: u64) -> Value {
+    w.tx(&ALICE, json!({"TransactionType": "Payment", "Destination": addr(&BOB), "Amount": amount, "SendMax": send_max, "Paths": paths, "Flags": flags}))
+}
+
+fn eur_path() -> Value {
+    json!([[{"currency": "EUR", "issuer": addr(&EGW)}]])
+}
+
+/// P1 / G2: rippled FlowMPT_test testStepInputSumOverflow (IOU): the BookStep's input sum past the range.
+fn step_input_sum(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    for id in [GW, EGW, MAKER1, MAKER2, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    for i in 0..8 {
+        w.account(&small(i), None);
+    }
+    for m in [MAKER1, MAKER2] {
+        w.line(&m, &GW, "USD", "0", MAX, 0);
+        w.line(&m, &EGW, "EUR", "100", "1000", 0);
+    }
+    w.line(&ALICE, &GW, "USD", MAX, MAX, 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    for i in 0..8 {
+        w.line(&small(i), &GW, "USD", "0", MAX, 0);
+        w.line(&small(i), &EGW, "EUR", "5", "1000", 0);
+    }
+    w.offer(&MAKER1, usd("6e95"), eur("100"));
+    w.offer(&MAKER2, usd("6e95"), eur("100"));
+    for i in 0..8 {
+        w.offer(&small(i), usd("3e94"), eur("5"));
+    }
+    let tx = payment(&mut w, eur("1000"), usd(MAX), eur_path(), TF_PARTIAL);
+    (w, tx)
+}
+
+/// G2: an offer owner's trust line past the range when the offer is consumed.
+fn owner_balance(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    for id in [GW, EGW, MAKER1, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    w.line(&MAKER1, &GW, "USD", "9e95", MAX, 0);
+    w.line(&MAKER1, &EGW, "EUR", "10", "1000", 0);
+    w.line(&ALICE, &GW, "USD", "9e95", MAX, 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    w.offer(&MAKER1, usd("9e95"), eur("10"));
+    let tx = payment(&mut w, eur("10"), usd("9e95"), eur_path(), 0);
+    (w, tx)
+}
+
+/// P3 / G2: the tip offer's gross-up by the in issuer's 50% fee is past the range.
+fn gross_up_offer(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    w.account(&GW, Some(1_500_000_000));
+    for id in [EGW, MAKER1, MAKER2, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    w.line(&MAKER1, &GW, "USD", "0", MAX, 0);
+    w.line(&MAKER1, &EGW, "EUR", "9e95", MAX, 0);
+    w.line(&MAKER2, &GW, "USD", "0", "1000", 0);
+    w.line(&MAKER2, &EGW, "EUR", "5", "1000", 0);
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    w.offer(&MAKER1, usd("9e95"), eur("9e95"));
+    w.offer(&MAKER2, usd("10"), eur("5"));
+    let tx = payment(&mut w, eur("5"), usd("100"), eur_path(), 0);
+    (w, tx)
+}
+
+/// P2 / G2: two strands ranked; one book's tip quality composed with the fee is past the range.
+fn tip_quality(fix: bool) -> (World, Value) {
+    let mut w = World::new(fix);
+    w.account(&GW, Some(1_500_000_000));
+    for id in [EGW, MAKER1, MAKER3, MAKER4, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    w.line(&MAKER1, &GW, "USD", "0", MAX, 0);
+    w.line(&MAKER1, &EGW, "EUR", "10", "1000", 0);
+    w.line(&MAKER3, &GW, "USD", "0", "1000", 0);
+    w.line(&MAKER4, &EGW, "EUR", "10", "1000", 0);
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    w.offer(&MAKER1, usd("9e95"), eur("1"));
+    w.offer(&MAKER3, usd("10"), json!("10000000"));
+    w.offer(&MAKER4, json!("10000000"), eur("10"));
+    let paths = json!([[{"currency": "EUR", "issuer": addr(&EGW)}], [{"currency": "XRP"}, {"currency": "EUR", "issuer": addr(&EGW)}]]);
+    let tx = payment(&mut w, eur("1"), usd("100"), paths, 0);
+    (w, tx)
+}
+
+/// The crossings' world: USD's issuer charges `rate`; alice holds 100 USD (her line's flags `alice_flags`) and
+/// has an EUR line; bob offers 10 XRP for 10 USD and 10 EUR for 10 USD.
+fn crossing_world(fix: bool, rate: Option<u32>, alice_flags: u64) -> World {
+    let mut w = World::new(fix);
+    w.account(&GW, rate);
+    for id in [EGW, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "100", MAX, alice_flags);
+    w.line(&ALICE, &EGW, "EUR", "0", "1000", 0);
+    w.line(&BOB, &GW, "USD", "0", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "10", "1000", 0);
+    w.offer(&BOB, usd("10"), json!("10000000"));
+    w.offer(&BOB, usd("10"), eur("10"));
+    w
+}
+
+fn offer_create(w: &mut World, pays: Value, gets: Value, flags: u64) -> Value {
+    w.tx(&ALICE, json!({"TransactionType": "OfferCreate", "TakerPays": pays, "TakerGets": gets, "Flags": flags}))
+}
+
+/// G1 / P4: alice sells up to 9.999e95 USD for 1000 drops; the gross-up by the 0.2% fee is past the range.
+fn gross_up_cross(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, Some(1_002_000_000), 0);
+    let tx = offer_create(&mut w, json!("1000"), usd(MAX), 0);
+    (w, tx)
+}
+
+/// G1 / P4 with the strand refused (issuer-side NoRipple on alice's USD line).
+fn gross_up_cross_refused(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, Some(1_002_000_000), NO_RIPPLE_HIGH);
+    let tx = offer_create(&mut w, json!("1000"), usd(MAX), 0);
+    (w, tx)
+}
+
+/// G1 / P4, the own price at one drop: the fee-adjusted threshold overflows too.
+fn gross_up_cross_one_drop(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, Some(1_002_000_000), 0);
+    let tx = offer_create(&mut w, json!("1"), usd(MAX), 0);
+    (w, tx)
+}
+
+/// P5: passive, 9e95 USD for 1e-11 EUR (own price not representable, no fee).
+fn passive_zero(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, None, 0);
+    let tx = offer_create(&mut w, eur("1e-11"), usd("9e95"), TF_PASSIVE);
+    (w, tx)
+}
+
+/// The same, not passive: the zero threshold admits nothing (was answered Malformed by the engine's crossing).
+fn nonpassive_zero(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, None, 0);
+    let tx = offer_create(&mut w, eur("1e-11"), usd("9e95"), 0);
+    (w, tx)
+}
+
+/// P5 + tfSell: the crossing goes ahead (before fixCleanup3_5_0) and afterCross divides by the own rate, zero.
+fn passive_zero_sell(fix: bool) -> (World, Value) {
+    let mut w = crossing_world(fix, None, 0);
+    let tx = offer_create(&mut w, eur("1e-11"), usd("9e95"), TF_PASSIVE | TF_SELL);
+    (w, tx)
+}
+
+/// G4: USD's issuer has TickSize 5 and alice's price (9e95 USD for 1e-11 EUR) is not representable: a sell is
+/// "rounded to zero" (fee only), a buy divides by the zero rate (tefEXCEPTION).
+fn tick_size_world(fix: bool) -> World {
+    let mut w = crossing_world(fix, None, 0);
+    let k = keylet::account_root_key(&GW).0;
+    let mut a = decode(&w.pre[&k]);
+    a["TickSize"] = json!(5);
+    w.pre.insert(k, encode(&a));
+    w
+}
+
+fn tick_size_sell(fix: bool) -> (World, Value) {
+    let mut w = tick_size_world(fix);
+    let tx = offer_create(&mut w, eur("1e-11"), usd("9e95"), TF_SELL);
+    (w, tx)
+}
+
+fn tick_size_buy(fix: bool) -> (World, Value) {
+    let mut w = tick_size_world(fix);
+    let tx = offer_create(&mut w, eur("1e-11"), usd("9e95"), 0);
+    (w, tx)
+}
+
+#[test]
+fn overflow_scenarios_against_libxrpl() {
+    // The live validator's engine.
+    std::env::set_var("XRPL_FLOW_ENGINE", "port");
+    let version = xrpl_ffi::libxrpl_version();
+    println!("DIFF libxrpl {version}");
+    if let Ok(want) = std::env::var("OVERFLOW_DIFF_LIBXRPL") {
+        assert!(version.contains(&want), "linked against libxrpl {version}, expected {want}");
+    }
+    let fix = std::env::var("OVERFLOW_DIFF_FIX350").is_ok_and(|v| v == "1");
+    let scenarios: &[(&str, Scenario)] = &[
+        ("step_input_sum", step_input_sum),
+        ("owner_balance", owner_balance),
+        ("gross_up_offer", gross_up_offer),
+        ("tip_quality", tip_quality),
+        ("gross_up_cross", gross_up_cross),
+        ("gross_up_cross_refused", gross_up_cross_refused),
+        ("gross_up_cross_one_drop", gross_up_cross_one_drop),
+        ("passive_zero", passive_zero),
+        ("nonpassive_zero", nonpassive_zero),
+        ("passive_zero_sell", passive_zero_sell),
+        ("tick_size_sell", tick_size_sell),
+        ("tick_size_buy", tick_size_buy),
+    ];
+    let mut failed = Vec::new();
+    for (name, build) in scenarios {
+        let (w, tx) = build(fix);
+        let (lib_ter, lib, log) = lib_apply(&w.pre, &tx);
+        let (our_ter, ours) = our_apply(&w.pre, &tx);
+        let verdict = if lib_ter != our_ter { Err(vec![format!("result: ours {our_ter} / libxrpl {lib_ter}")]) } else { compare(&w.pre, &lib, &ours) };
+        match verdict {
+            Ok(class) => println!("DIFF {class} {name} fix350={fix} {lib_ter}"),
+            Err(lines) => {
+                println!("DIFF DIFFER {name} fix350={fix} ours {our_ter} / libxrpl {lib_ter}");
+                for l in &lines {
+                    println!("    {l}");
+                }
+                if !log.is_empty() {
+                    println!("    libxrpl log: {}", log.chars().take(600).collect::<String>());
+                }
+                failed.push(*name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
