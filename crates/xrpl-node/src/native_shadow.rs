@@ -1276,6 +1276,8 @@ impl NativeShadow {
         let tx_hash = tx["hash"].as_str().unwrap_or("").to_string();
         if let Some(tc) = &tc {
             crate::native_meta::record(seq, &tx_hash, tc, &|h| cx.positions.get(h).cloned());
+            // The 5,200-entry cap's count, for any transaction that comes near it (invariant_watch::TABLE_SIZE_LOG_MIN).
+            crate::invariant_watch::note_table_size(&mut run.inv, seq, tx, txf, tc);
         }
         // Task 3.4: what claiming the fee took, read before this transaction's writes land.
         let fee_now = xrpl_ledger::ledger::transactor::fee_charged(txf, &xrpl_ledger::ledger::sandbox::Sandbox::new(&self.state));
@@ -1287,6 +1289,10 @@ impl NativeShadow {
             crate::invariant_watch::note_enforced(&mut run.inv, seq, tx, txf);
         } else if let Some(tc) = &tc {
             crate::invariant_watch::check(&mut run.inv, &self.state, seq, tx, txf, tc, fee_now);
+        } else if xrpl_ledger::ledger::invariants::sandbox_shadow_on() {
+            // Records off: no record check, but watch mode's sandbox check ran inside the apply; report it.
+            let log = xrpl_ledger::ledger::invariants::take_shadow();
+            crate::invariant_watch::shadow_only(&mut run.inv, seq, tx, txf, log);
         }
         // Threading stamps (PreviousTxnID/PreviousTxnLgrSeq) — the replay
         // applies them after every tx; first live ledger without them read

@@ -166,8 +166,17 @@ pub fn fee_of(tx: &TxFields, sb: &Sandbox, entry: &Snapshot) -> u64 {
 /// - `inner`: a Batch inner's position, for the log ([`invariants::take_enforced`]).
 ///
 /// Returns the result and whether the checks failed (the transaction was reset, or nothing applies).
+///
+/// [`Mode::Watch`] with the sandbox shadow on (`invariants::sandbox_shadow_on`): the same check runs on the same
+/// sandbox, log-only (`invariants::note_shadow`), and the result stands whatever it finds.
 pub fn enforce_invariants(tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot, result: TxResult, inner: Option<usize>) -> (TxResult, bool) {
-    if invariants::mode() != Mode::Enforce || !result.is_claimed() || result == TxResult::Unsupported {
+    if !result.is_claimed() || result == TxResult::Unsupported {
+        return (result, false);
+    }
+    if invariants::mode() != Mode::Enforce {
+        if invariants::sandbox_shadow_on() {
+            shadow_check(tx, sb, entry, result, inner);
+        }
         return (result, false);
     }
     let fee = fee_of(tx, sb, entry);
@@ -187,6 +196,43 @@ pub fn enforce_invariants(tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot, res
     log.outcome = outcome.code_str().to_string();
     invariants::note_enforced(log);
     (outcome, true)
+}
+
+/// Watch mode's log-only copy of the enforce-mode check (`check_sandbox` with the fee the payer could pay):
+/// one shadow entry for `inner` (None: the transaction itself) whose outcome is its result. A Batch inner or a lone
+/// transaction that a record bound then resets calls it again on the claim, replacing its entry
+/// ([`replace_shadow`]).
+pub fn shadow_check(tx: &TxFields, sb: &Sandbox, entry: &Snapshot, result: TxResult, inner: Option<usize>) {
+    let fee = fee_of(tx, sb, entry);
+    let failures = invariants::check_sandbox(sb, entry, tx, result.code_str(), fee);
+    invariants::note_shadow(Enforced {
+        inner,
+        result: result.code_str().to_string(),
+        failures,
+        outcome: result.code_str().to_string(),
+        claim_failures: Vec::new(),
+    });
+}
+
+/// [`shadow_check`] for a transaction already in the shadow log that a post-apply step reset to a fee claim (a
+/// record over 3.5.0's bound): its entry is checked again on the claim, which is what its record files.
+pub fn replace_shadow(tx: &TxFields, sb: &Sandbox, entry: &Snapshot, result: TxResult, inner: Option<usize>) {
+    if !invariants::sandbox_shadow_on() {
+        return;
+    }
+    drop_shadow(inner);
+    if result.is_claimed() {
+        shadow_check(tx, sb, entry, result, inner);
+    }
+}
+
+/// Forget `inner`'s shadow entry (None: the transaction itself): a post-apply step left it with nothing applied
+/// (tefTOO_BIG, a reset with no account to charge), so rippled checks nothing and no record is filed.
+pub fn drop_shadow(inner: Option<usize>) {
+    let kept: Vec<Enforced> = invariants::take_shadow().into_iter().filter(|e| e.inner != inner).collect();
+    for e in kept {
+        invariants::note_shadow(e);
+    }
 }
 
 /// 3.5.0's `resetToFeeClaim(result, fee)` (Transactor.cpp:1485-1500; 3.4.1 inline at :1646-1659): reset to a fee

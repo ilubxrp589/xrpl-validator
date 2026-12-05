@@ -799,8 +799,11 @@ fn bound_inner_record(
         });
     }
     if r != TxResult::Oversize {
+        crate::ledger::post_apply::drop_shadow(Some(position));
         return Some(r);
     }
+    // Watch mode's log-only check (post_apply::shadow_check) follows the reset: the inner's record is the claim's.
+    crate::ledger::post_apply::replace_shadow(f, sandbox, &before, r, Some(position));
     // ctx_.apply(result) again: the claim's own record.
     let mut claim_views = BatchViews { outer: views.outer.clone(), inners: views.inners[..views.inners.len() - 1].to_vec() };
     claim_views.inners.push(inner_view(sandbox, before.clone(), None).1);
@@ -810,6 +813,7 @@ fn bound_inner_record(
     }
     if over(&claim_views, &claim_results, sandbox) {
         sandbox.restore_snapshot(before);
+        crate::ledger::post_apply::drop_shadow(Some(position));
         return Some(TxResult::TefTooBig);
     }
     Some(r)

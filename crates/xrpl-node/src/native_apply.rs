@@ -110,6 +110,9 @@ fn filed_batch(tx: &TxFields, state: &LedgerState, sb: Sandbox) -> Applied {
     use xrpl_ledger::ledger::invariants::{self, Mode};
     use xrpl_ledger::ledger::post_apply;
     if invariants::mode() != Mode::Enforce {
+        if invariants::sandbox_shadow_on() {
+            shadow_batch_outer(tx, state, &sb);
+        }
         return with_changes(TxResult::Success.code_str().to_string(), sb);
     }
     let Some(outer) = xrpl_ledger::tx::batch::outer_changes() else {
@@ -134,6 +137,25 @@ fn filed_batch(tx: &TxFields, state: &LedgerState, sb: Sandbox) -> Applied {
     REACHED_DO_APPLY.with(|d| d.set(true));
     drop(sb);
     with_changes(out.code_str().to_string(), own)
+}
+
+/// Watch mode's log-only sandbox check of a Batch outer (`invariants::sandbox_shadow_on`), as [`filed_batch`]
+/// enforces it: on the outer's own changes, its entry ahead of the inners' (rippled's order).
+fn shadow_batch_outer(tx: &TxFields, state: &LedgerState, sb: &Sandbox) {
+    use xrpl_ledger::ledger::{invariants, post_apply};
+    let inner_log = invariants::take_shadow();
+    match xrpl_ledger::tx::batch::outer_changes() {
+        Some(outer) => {
+            let mut own = Sandbox::new(state);
+            own.restore_snapshot(outer);
+            post_apply::shadow_check(tx, &own, &HashMap::new(), TxResult::Success, None);
+        }
+        None => post_apply::shadow_check(tx, sb, &HashMap::new(), TxResult::Success, None),
+    }
+    let outer_log = invariants::take_shadow();
+    for e in outer_log.into_iter().chain(inner_log) {
+        invariants::note_shadow(e);
+    }
 }
 
 pub fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>) {
@@ -207,11 +229,15 @@ fn bound_record(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_se
     // Transactor::reset: no account to charge is tefINTERNAL (Transactor.cpp:1403-1408); the claim failing its
     // ProtocolOnly re-check is tefINVARIANT_FAILED (:1496-1497). Either way nothing applies.
     if r != TxResult::Oversize {
+        post_apply::drop_shadow(None);
         return not_applied(r.code_str());
     }
+    // Watch mode's log-only check (post_apply::shadow_check) follows the reset: the record filed is the claim's.
+    post_apply::replace_shadow(tx, &sb, &entry, r, None);
     let claim = changes_of(state, tx, tx_hash_hex, ledger_seq, r.code_str().to_string(), sb.into_changes());
     if record_len(&claim).is_some_and(|n| n > MAX_VL_LENGTH) {
         // Transactor.cpp:1819-1825: the fee claim's record does not fit either: nothing is charged or applied.
+        post_apply::drop_shadow(None);
         return not_applied("tefTOO_BIG");
     }
     claim
@@ -2032,6 +2058,70 @@ mod postapply_tests {
 
     fn at_bob(tc: &TxChanges) -> Option<Value> {
         at(&tc.mods, BOB)
+    }
+
+    /// Watch mode with the sandbox shadow on: the apply runs the enforce-mode check log-only (the result stands),
+    /// and invariant_watch::check compares it with the record check. Bob's balance past the supply fails
+    /// XRPBalanceChecks in both: one record receipt, one sandbox receipt, no disagreement. With the shadow off, the
+    /// record check alone.
+    #[test]
+    fn watch_mode_runs_the_sandbox_check_beside_the_record_check() {
+        use xrpl_ledger::ledger::invariants::{take_shadow, with_sandbox_shadow};
+        let s = state((FUNDS, 0), (INITIAL_XRP - 10, 0));
+        let tx = payment(BOB, 1_000_000);
+        let txv = json!({"hash": "C1".repeat(32), "TransactionType": "Payment"});
+        let run = |shadow: bool| {
+            with_mode(Mode::Watch, || {
+                with_sandbox_shadow(shadow, || {
+                    let (tc, _) = native_apply_one_changes_staged(&s, &tx, &"C1".repeat(32), 200);
+                    let mut batch = crate::invariant_watch::Batch::default();
+                    crate::invariant_watch::check(&mut batch, &s, 200, &txv, &tx, &tc, FEE);
+                    let left = take_shadow();
+                    (tc, batch, left)
+                })
+            })
+        };
+        let (tc, batch, left) = run(true);
+        assert_eq!(tc.result, "tesSUCCESS", "watch mode changes no result");
+        assert!(at_bob(&tc).is_some());
+        assert!(left.is_empty(), "check took the shadow log");
+        assert_eq!((batch.txs_checked, batch.sandbox_checked), (1, 1));
+        let by = |src: Option<&str>| -> Vec<String> {
+            batch.receipts.iter().filter(|r| r["source"].as_str() == src).map(|r| r["check"].as_str().unwrap_or("").to_string()).collect()
+        };
+        assert!(by(None).contains(&"XRPBalanceChecks".to_string()), "{:?}", batch.receipts);
+        assert_eq!(by(Some("sandbox")), by(None), "the two checks find the same");
+        assert!(by(Some("disagree")).is_empty(), "{:?}", batch.receipts);
+        let (_, batch, _) = run(false);
+        assert_eq!(batch.sandbox_checked, 0);
+        assert!(batch.receipts.iter().all(|r| r.get("source").is_none()));
+    }
+
+    /// The same for a Batch: the outer on its own changes, then each inner, each compared with its record check.
+    /// The first inner pays bob past the supply (both checks fail it, its result stands in watch mode); no
+    /// disagreement.
+    #[test]
+    fn watch_mode_compares_a_batch_outer_and_each_inner() {
+        use xrpl_ledger::ledger::invariants::with_sandbox_shadow;
+        let s = state((FUNDS, 0), (INITIAL_XRP - 10, 0));
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment([0x0D; 20], 20_000_000, 9)]);
+        let mut txv = tx.fields.clone();
+        txv["hash"] = json!("B0".repeat(32));
+        let (tc, batch) = with_mode(Mode::Watch, || {
+            with_sandbox_shadow(true, || {
+                let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+                let mut b = crate::invariant_watch::Batch::default();
+                crate::invariant_watch::check(&mut b, &s, 200, &txv, &tx, &tc, 1000);
+                (tc, b)
+            })
+        });
+        let results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(results, vec!["tesSUCCESS", "tesSUCCESS"]);
+        assert_eq!((batch.txs_checked, batch.sandbox_checked), (3, 3));
+        let disagree: Vec<&Value> = batch.receipts.iter().filter(|r| r["source"] == "disagree").collect();
+        assert!(disagree.is_empty(), "{disagree:?}");
+        let sandbox: Vec<&str> = batch.receipts.iter().filter(|r| r["source"] == "sandbox").filter_map(|r| r["check"].as_str()).collect();
+        assert!(sandbox.contains(&"XRPBalanceChecks"), "{:?}", batch.receipts);
     }
 
     /// rippled 3.5.0 bounds each Batch inner's record on its own (the inner's own operator(),

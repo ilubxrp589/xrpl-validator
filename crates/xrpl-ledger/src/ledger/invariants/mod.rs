@@ -83,6 +83,49 @@ thread_local! {
     /// What enforcing did since [`enforced_begin`]: one entry per transaction checked (a Batch outer and each
     /// inner it applied), failures or not.
     static ENFORCED: RefCell<Vec<Enforced>> = const { RefCell::new(Vec::new()) };
+    /// Watch mode's log-only sandbox checks since [`enforced_begin`] ([`sandbox_shadow_on`]): the enforce-mode check
+    /// run beside the record check, one entry per transaction checked, its `outcome` always its `result`.
+    static SHADOW: RefCell<Vec<Enforced>> = const { RefCell::new(Vec::new()) };
+    /// A test's switch for the shadow on this thread, ahead of the environment.
+    static SHADOW_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Whether watch mode also runs the enforce-mode check ([`check_sandbox`], on the apply's own sandbox, inside
+/// `post_apply::enforce_invariants`) log-only, beside the record check: [`Mode::Watch`] and `XRPL_INVARIANTS_SANDBOX`
+/// not `0`/`off` (on by default). It never changes a result; xrpl-node's invariant_watch compares the two checks, so
+/// a watch soak covers the code enforce mode would run (`check_sandbox`, `table_changes`) before enforce is switched
+/// on.
+pub fn sandbox_shadow_on() -> bool {
+    if mode() != Mode::Watch {
+        return false;
+    }
+    if let Some(on) = SHADOW_OVERRIDE.with(Cell::get) {
+        return on;
+    }
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| !matches!(std::env::var("XRPL_INVARIANTS_SANDBOX").ok().as_deref().map(str::trim), Some("0") | Some("off")))
+}
+
+/// Run `f` with this thread's sandbox shadow switched `on` (tests).
+pub fn with_sandbox_shadow<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHADOW_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(SHADOW_OVERRIDE.with(|c| c.replace(Some(on))));
+    f()
+}
+
+/// The shadow checks since [`enforced_begin`], taken.
+pub fn take_shadow() -> Vec<Enforced> {
+    SHADOW.with(|e| std::mem::take(&mut *e.borrow_mut()))
+}
+
+/// Add one shadow entry (the post-apply step in watch mode; a Batch outer puts its entries back in rippled's order).
+pub fn note_shadow(e: Enforced) {
+    SHADOW.with(|l| l.borrow_mut().push(e));
 }
 
 /// The process's mode, from `XRPL_INVARIANTS` (read once), unless a test set one for this thread.
@@ -121,9 +164,10 @@ pub struct Enforced {
     pub claim_failures: Vec<Failure>,
 }
 
-/// Start a new log of enforced checks (the start of one top-level application).
+/// Start a new log of enforced checks, and of watch mode's shadow checks (the start of one top-level application).
 pub fn enforced_begin() {
     ENFORCED.with(|e| e.borrow_mut().clear());
+    SHADOW.with(|e| e.borrow_mut().clear());
 }
 
 /// The enforced checks since [`enforced_begin`], taken.
