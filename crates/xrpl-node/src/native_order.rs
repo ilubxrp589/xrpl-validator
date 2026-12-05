@@ -204,12 +204,21 @@ pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<
 /// How BuildLedger's applyTransactions takes one attempt's result: tes applies; ter waits; a tec waits while a
 /// retry is certain, unless doApply returned one of the codes rippled always claims; tef, tem, tel and
 /// anything else fail.
+///
+/// The invariant step's codes (`XRPL_INVARIANTS=enforce`, `ledger::post_apply`) come after rippled's `canApply`,
+/// which the ORIGINAL result decided; for them `from_do_apply` carries whether rippled claims that original under
+/// tapRETRY (`post_apply::claimed_under_retry`, set by native_apply). tecINVARIANT_FAILED is then claimed in the
+/// same passes as the original, and tefINVARIANT_FAILED waits where the original would have waited (rippled never
+/// checks a transaction it does not apply), failing only where the original was applied.
 pub fn classify(code: &str, certain_retry: bool, from_do_apply: bool) -> ApplyOutcome {
     match &code[..3.min(code.len())] {
         "tes" => ApplyOutcome::Success,
         "ter" => ApplyOutcome::Retry,
-        "tec" if certain_retry && !(from_do_apply && ALWAYS_CLAIMED.contains(&code)) => ApplyOutcome::Retry,
+        "tec" if certain_retry && !(from_do_apply && (ALWAYS_CLAIMED.contains(&code) || code == "tecINVARIANT_FAILED")) => {
+            ApplyOutcome::Retry
+        }
         "tec" => ApplyOutcome::Success,
+        "tef" if certain_retry && !from_do_apply && code == "tefINVARIANT_FAILED" => ApplyOutcome::Retry,
         _ => ApplyOutcome::Fail,
     }
 }

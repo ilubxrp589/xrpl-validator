@@ -170,13 +170,36 @@ pub fn is_supported(tx_type: &str) -> bool {
 /// `applyBatchTransactions` folds by.
 ///
 /// Mirrors `xrpl_node::native_apply::native_apply_one`, which runs the
-/// same pipeline on a fresh sandbox over a `LedgerState`.
+/// same pipeline on a fresh sandbox over a `LedgerState`, including the steps
+/// of `Transactor::operator()` after doApply (`ledger::post_apply`): the
+/// 5,200-entry cap and, under `XRPL_INVARIANTS=enforce`, the invariant checks,
+/// each over this transaction's own table (what it wrote since entry). A Batch
+/// inner is one transaction to rippled (its own `operator()` inside
+/// `applyBatchTransactions`), so each inner is capped and checked on its own.
 pub fn apply_on_sandbox(tx: &TxFields, sb: &mut Sandbox) -> (TxResult, bool) {
+    apply_on_sandbox_at(tx, sb, None)
+}
+
+/// [`apply_on_sandbox`] for a Batch inner at `inner` (its position, for the enforced-check log).
+pub fn apply_on_sandbox_at(tx: &TxFields, sb: &mut Sandbox, inner: Option<usize>) -> (TxResult, bool) {
+    // The checks run under the transaction's rules too (CurrentTransactionRulesGuard spans operator()).
+    let _number_scale = crate::ledger::amendments::number_scale_guard(sb);
+    let entry = sb.snapshot();
+    let (r, applied) = pipeline(tx, sb, &entry);
+    if !applied {
+        return (r, applied);
+    }
+    let (r, _) = crate::ledger::post_apply::enforce_invariants(tx, sb, &entry, r, inner);
+    (r, r.is_claimed())
+}
+
+/// The pipeline itself, up to the result `canApply` sees (the cap included).
+fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_apply::Snapshot) -> (TxResult, bool) {
     // Number's mantissa scale for this transaction, from the ledger's
     // amendments (rippled's CurrentTransactionRulesGuard). A Batch inner
     // arrives here under its outer's guard and takes the same scale again.
     let _number_scale = crate::ledger::amendments::number_scale_guard(sb);
-    let entry = sb.snapshot();
+    let entry = entry_snap.clone();
     let Some(transactor) = get_transactor(&tx.tx_type) else {
         // An unsupported type is applied as its common changes only.
         let common = apply_common(tx, sb);
@@ -192,6 +215,10 @@ pub fn apply_on_sandbox(tx: &TxFields, sb: &mut Sandbox) -> (TxResult, bool) {
             return (pf, false);
         }
         let applied = transactor.do_apply(tx, sb);
+        if crate::ledger::post_apply::over_cap(sb, &entry) {
+            let r = crate::ledger::post_apply::oversize_claim(tx, sb, &entry);
+            return (r, r.is_claimed());
+        }
         if applied.is_success() {
             return (TxResult::Success, true);
         }
@@ -254,6 +281,12 @@ pub fn apply_on_sandbox(tx: &TxFields, sb: &mut Sandbox) -> (TxResult, bool) {
         stamp_account_txn_id(tx, sb, txn_id_armed);
     }
     let applied = transactor.do_apply(tx, sb);
+    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1733-1734 at 3.5.0), on the sandbox as doApply
+    // left it, whatever it returned (ledger::post_apply).
+    if crate::ledger::post_apply::over_cap(sb, &entry) {
+        let r = crate::ledger::post_apply::oversize_claim(tx, sb, &entry);
+        return (r, r.is_claimed());
+    }
     if applied.is_success() {
         if !early {
             stamp_account_txn_id(tx, sb, txn_id_armed);

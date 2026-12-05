@@ -2,13 +2,19 @@
 //! rules rippled tests after every transaction it applies. Each one looks at every ledger object the transaction
 //! created, changed or deleted (`visit`, rippled's `visitEntry`), then gives its verdict once (`finalize`).
 //!
-//! Here they WATCH: [`check_transaction`] returns the checks that failed and nothing else changes. rippled turns a
-//! failure into tecINVARIANT_FAILED (a retry that keeps only the fee); that step comes later, after a long clean run.
-//! A failure here means our engine left a state rippled's own code would refuse: an engine bug to drill, the same
-//! weight as a receipt.
+//! Three modes ([`mode`], `XRPL_INVARIANTS`):
+//! - `watch` (the default): [`check_transaction`] returns the checks that failed and nothing else changes. A failure
+//!   means our engine left a state rippled's own code would refuse: an engine bug to drill, the same weight as a
+//!   receipt.
+//! - `enforce`: rippled's own behaviour (`Transactor::operator()`, `ledger::post_apply`): a failure turns the
+//!   result into tecINVARIANT_FAILED and resets the transaction to a fee claim; a fee claim that fails too is
+//!   tefINVARIANT_FAILED, nothing applied.
+//! - `0` / `off`: no checks.
 //!
-//! rippled's per-transactor hooks (`Transactor::visitInvariantEntry` / `finalizeInvariants`) are empty for every
-//! type but XChainBridge, which mainnet hasn't enabled, so these 32 are the whole set.
+//! rippled's per-transactor hooks (`Transactor::visitInvariantEntry` / `finalizeInvariants`, the "Full" scope of
+//! `Transactor::checkInvariants`) return true for every type in 3.4.1 (every `finalizeInvariants` under
+//! src/libxrpl/tx/transactors/ is `return true`), so these 32 are the whole set, and the reset's "ProtocolOnly"
+//! re-check runs the same 32.
 //!
 //! The checks are grouped by the rippled source file they port, one file per group:
 //! - `core_a`, `core_b`: InvariantCheck.cpp
@@ -18,13 +24,15 @@
 //! - `mpt_sponsor`: MPTInvariant.cpp, SponsorshipInvariant.cpp
 //! - `vault_loan`: VaultInvariant.cpp, LoanBrokerInvariant.cpp, LoanInvariant.cpp
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 use xrpl_core::types::Hash256;
 
-use super::sandbox::Sandbox;
+use super::sandbox::{Sandbox, SandboxEntry, AUX_KEY};
 use super::state::LedgerState;
 use super::transactor::TxFields;
 use super::tx_meta::{NodeChange, NodeKind};
@@ -37,6 +45,96 @@ pub mod mpt_sponsor;
 pub mod vault_loan;
 #[cfg(test)]
 pub mod testkit;
+
+/// What the checks do with a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// No checks run.
+    Off,
+    /// The checks run and report; results and state are as if they had passed. Today's behaviour.
+    Watch,
+    /// rippled's behaviour: a failure is tecINVARIANT_FAILED and a fee claim (`ledger::post_apply`).
+    Enforce,
+}
+
+impl Mode {
+    /// `XRPL_INVARIANTS`: `0` or `off` is [`Mode::Off`], `enforce` is [`Mode::Enforce`], anything else (unset,
+    /// `1`, `watch`) is [`Mode::Watch`]. Until `enforce` existed every value but `0` meant watch.
+    pub fn parse(v: Option<&str>) -> Mode {
+        match v.map(str::trim) {
+            Some("0") | Some("off") => Mode::Off,
+            Some("enforce") => Mode::Enforce,
+            _ => Mode::Watch,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Watch => "watch",
+            Mode::Enforce => "enforce",
+        }
+    }
+}
+
+thread_local! {
+    /// A test's mode for this thread ([`with_mode`]), ahead of the environment.
+    static MODE_OVERRIDE: Cell<Option<Mode>> = const { Cell::new(None) };
+    /// What enforcing did since [`enforced_begin`]: one entry per transaction checked (a Batch outer and each
+    /// inner it applied), failures or not.
+    static ENFORCED: RefCell<Vec<Enforced>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The process's mode, from `XRPL_INVARIANTS` (read once), unless a test set one for this thread.
+pub fn mode() -> Mode {
+    if let Some(m) = MODE_OVERRIDE.with(Cell::get) {
+        return m;
+    }
+    static ENV: OnceLock<Mode> = OnceLock::new();
+    *ENV.get_or_init(|| Mode::parse(std::env::var("XRPL_INVARIANTS").ok().as_deref()))
+}
+
+/// Run `f` with this thread's mode set to `m` (tests: the environment is process-wide and read once).
+pub fn with_mode<R>(m: Mode, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Mode>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MODE_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(MODE_OVERRIDE.with(|c| c.replace(Some(m))));
+    f()
+}
+
+/// One transaction the enforcing step checked ([`Mode::Enforce`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enforced {
+    /// The Batch inner's position in RawTransactions; None for the transaction itself.
+    pub inner: Option<usize>,
+    /// The result the transaction came to before the checks.
+    pub result: String,
+    /// What failed on it (empty: it passed and kept its result).
+    pub failures: Vec<Failure>,
+    /// The result after enforcing: `result`, tecINVARIANT_FAILED, tefINVARIANT_FAILED, or the reset's own failure.
+    pub outcome: String,
+    /// What failed on the fee claim it was reset to (rippled's ProtocolOnly re-check).
+    pub claim_failures: Vec<Failure>,
+}
+
+/// Start a new log of enforced checks (the start of one top-level application).
+pub fn enforced_begin() {
+    ENFORCED.with(|e| e.borrow_mut().clear());
+}
+
+/// The enforced checks since [`enforced_begin`], taken.
+pub fn take_enforced() -> Vec<Enforced> {
+    ENFORCED.with(|e| std::mem::take(&mut *e.borrow_mut()))
+}
+
+/// Add one entry to the log (the post-apply step; a Batch outer puts its entries back in rippled's order).
+pub fn note_enforced(e: Enforced) {
+    ENFORCED.with(|l| l.borrow_mut().push(e));
+}
 
 /// One object the transaction touched, as rippled's `visitEntry(isDelete, before, after)` sees it.
 #[derive(Debug, Clone, Copy)]
@@ -285,6 +383,114 @@ pub fn check_transaction(
     // rippled's table visits in key order.
     changes.sort_by_key(|c| c.key.0);
     run_all(&changes, &cx)
+}
+
+/// Check one transaction straight from the sandbox it was applied in, as rippled's runner sees it: before the
+/// metadata is built, so unthreaded, over the keys its apply table holds as inserted, modified (written back
+/// unchanged included) or erased ([`table_changes`]). `entry` is what the sandbox held when the transaction
+/// started: empty for a lone transaction; for a Batch inner, the outer's and the earlier inners' changes (rippled's
+/// inner runs on its own view over the batch view). `fee_drops` is what the transaction burned. The ledger being
+/// built is the base's next.
+pub fn check_sandbox(sb: &Sandbox, entry: &HashMap<Hash256, SandboxEntry>, tx: &TxFields, result: &str, fee_drops: u64) -> Vec<Failure> {
+    let base = sb.base();
+    let (nodes, unchanged) = table_changes(sb, entry);
+    let overlay: HashMap<Hash256, Option<Value>> = entry
+        .iter()
+        .filter(|(k, _)| **k != AUX_KEY)
+        .map(|(k, e)| {
+            let v = match e {
+                SandboxEntry::Created(b) | SandboxEntry::Modified(b) => serde_json::from_slice(b).ok(),
+                SandboxEntry::Deleted => None,
+            };
+            (*k, v)
+        })
+        .collect();
+    check_transaction(
+        base,
+        &overlay,
+        &nodes,
+        &unchanged,
+        tx,
+        result,
+        fee_drops,
+        base.header.sequence.saturating_add(1),
+        Some(base.header.close_time),
+    )
+}
+
+/// The keys written since `entry`: rippled's `ApplyStateTable` items whose action is insert, modify or erase
+/// (ApplyStateTable.cpp `visit`), as unthreaded changes, and the ones among them written back unchanged (a
+/// modify the metadata leaves out). A key created and erased again since `entry` is not there (`erase` of an
+/// inserted item drops it, ApplyStateTable.cpp:410-412). Known gap, shared with the Batch inner records: a key an
+/// earlier inner already wrote, written back with the same bytes, leaves no trace in the snapshots.
+pub fn table_changes(sb: &Sandbox, entry: &HashMap<Hash256, SandboxEntry>) -> (Vec<NodeChange>, Vec<Hash256>) {
+    let base = sb.base();
+    let now = sb.modifications();
+    let bytes = |m: &HashMap<Hash256, SandboxEntry>, k: &Hash256| -> Option<Vec<u8>> {
+        match m.get(k) {
+            Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => Some(b.clone()),
+            Some(SandboxEntry::Deleted) => None,
+            None => base.read_json(k),
+        }
+    };
+    let parse = |b: &[u8]| serde_json::from_slice::<Value>(b).ok();
+    let mut keys: Vec<Hash256> = written_keys(entry, now);
+    keys.sort_unstable_by_key(|h| h.0);
+    let mut nodes = Vec::with_capacity(keys.len());
+    let mut unchanged = Vec::new();
+    for k in keys {
+        let before = bytes(entry, &k);
+        let after = match now.get(&k) {
+            Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => Some(b.clone()),
+            Some(SandboxEntry::Deleted) | None => None,
+        };
+        let (kind, after) = match (&before, after) {
+            (None, None) => continue,
+            (None, Some(a)) => (NodeKind::Created, a),
+            (Some(b), None) => (NodeKind::Deleted, sb.deleted_content(&k).map_or_else(|| b.clone(), <[u8]>::to_vec)),
+            (Some(b), Some(a)) => {
+                if super::threading::semantically_equal(b, &a) {
+                    unchanged.push(k);
+                    continue;
+                }
+                (NodeKind::Modified, a)
+            }
+        };
+        let Some(after) = parse(&after) else { continue };
+        let before = before.as_deref().and_then(parse);
+        nodes.push(NodeChange { key: k, kind, before, after, written: true, thread_from: None });
+    }
+    (nodes, unchanged)
+}
+
+/// rippled's `ApplyStateTable::size()` (ApplyStateTable.cpp:61-77, 3.4.1): the items whose action is erase, insert
+/// or modify, not the ones only read (`peek` caches, `read` adds nothing). Ours: the keys whose sandbox entry
+/// changed since `entry` (a write of any bytes over a key `entry` does not hold counts, as `update` of a peeked
+/// item makes it a modify). `AUX_KEY` is the sandbox's own bookkeeping, never a ledger object.
+pub fn table_size(entry: &HashMap<Hash256, SandboxEntry>, now: &HashMap<Hash256, SandboxEntry>) -> usize {
+    if entry.is_empty() {
+        return now.len() - usize::from(now.contains_key(&AUX_KEY));
+    }
+    written_keys(entry, now).len()
+}
+
+/// The keys whose sandbox entry differs between `entry` and `now` (`AUX_KEY` aside), in key order: what a
+/// transaction that moved the sandbox from one to the other wrote ([`table_size`]).
+pub fn written_keys(entry: &HashMap<Hash256, SandboxEntry>, now: &HashMap<Hash256, SandboxEntry>) -> Vec<Hash256> {
+    let same = |a: Option<&SandboxEntry>, b: Option<&SandboxEntry>| match (a, b) {
+        (None, None) | (Some(SandboxEntry::Deleted), Some(SandboxEntry::Deleted)) => true,
+        (Some(SandboxEntry::Created(x)), Some(SandboxEntry::Created(y)))
+        | (Some(SandboxEntry::Modified(x)), Some(SandboxEntry::Modified(y))) => x == y,
+        _ => false,
+    };
+    let mut keys: Vec<Hash256> = now
+        .keys()
+        .chain(entry.keys().filter(|k| !now.contains_key(k)))
+        .filter(|k| **k != AUX_KEY && !same(entry.get(k), now.get(k)))
+        .copied()
+        .collect();
+    keys.sort_unstable_by_key(|h| h.0);
+    keys
 }
 
 /// Small readers of engine JSON the checks share. An object's fields are named as rippled names them; amounts of

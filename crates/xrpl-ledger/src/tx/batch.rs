@@ -10,7 +10,7 @@
 use crate::ledger::sandbox::{Sandbox, SandboxEntry, AUX_KEY};
 use crate::ledger::threading::InnerTouch;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
-use crate::tx::dispatch::{apply_on_sandbox, is_pseudo};
+use crate::tx::dispatch::{apply_on_sandbox_at, is_pseudo};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +93,24 @@ pub struct InnerView {
 /// The views of the last Batch `do_apply` on this thread, drained on read (cleared with the thread state).
 pub fn take_views() -> Option<BatchViews> {
     VIEWS.with(|v| v.borrow_mut().take())
+}
+
+/// The outer's own changes in the last Batch `do_apply` on this thread (the sandbox when the inners started:
+/// fee, sequence or ticket, AccountTxnID), left in place. What rippled's outer `ApplyContext` holds: its inners
+/// apply afterwards, each in its own (apply.cpp `applyTransaction` → `applyBatchTransactions`).
+pub fn outer_changes() -> Option<HashMap<Hash256, SandboxEntry>> {
+    VIEWS.with(|v| v.borrow().as_ref().map(|v| v.outer.clone()))
+}
+
+/// Forget the last Batch's inners on this thread (results, touched sets, views, and their enforced-check log):
+/// the outer was reset to a fee claim after them (the 5,200 cap, or an invariant failure on the outer's own
+/// changes), so in rippled they never ran.
+pub fn discard_inners() {
+    thread_state_reset();
+    let kept: Vec<_> = crate::ledger::invariants::take_enforced().into_iter().filter(|e| e.inner.is_none()).collect();
+    for e in kept {
+        crate::ledger::invariants::note_enforced(e);
+    }
 }
 
 /// The per-inner results of the last `do_apply` on this thread, in
@@ -543,7 +561,7 @@ impl Transactor for BatchTransactor {
         // objects with the INNER's transaction id, so the caller needs to
         // know which inner touched what (`take_inner_touched`).
         let mut touched: Vec<Vec<InnerTouch>> = Vec::new();
-        for inner in inner_jsons(&tx.fields) {
+        for (position, inner) in inner_jsons(&tx.fields).into_iter().enumerate() {
             // rippled gives every inner its own `perTxBatchView` over the
             // batch view, and the deferred-credits table lives IN that view —
             // so each inner starts with an empty one. Our inners share this
@@ -583,23 +601,13 @@ impl Transactor for BatchTransactor {
             let before = sandbox.snapshot();
             sandbox.erased_begin();
             let _ = crate::tx::take_delivered();
-            let (r, _applied) = apply_on_sandbox(&f, sandbox);
+            // Each inner is its own transaction to rippled: the 5,200 cap and the invariant step run on its own
+            // table (dispatch::apply_on_sandbox_at, ledger::post_apply).
+            let (r, _applied) = apply_on_sandbox_at(&f, sandbox, Some(position));
             let delivered = crate::tx::take_delivered().filter(|_| r.is_success());
-            // Decoded, as every other reader (finding 395): state_replay keeps
-            // its leaves binary behind a `leaf_decoder`.
-            let base = |k: &Hash256| sandbox.base().read_json(k);
-            let after = sandbox.snapshot();
-            let recreated = sandbox.recreated();
-            let t = touched_keys(&before, &after, &base);
-            let deleted_final = t
-                .iter()
-                .filter_map(|x| match x {
-                    InnerTouch::Deleted(k, _) => sandbox.deleted_content(k).map(|b| (*k, b.to_vec())),
-                    _ => None,
-                })
-                .collect();
+            let (t, view) = inner_view(sandbox, before, delivered);
             touched.push(t);
-            views.inners.push(InnerView { before, after, deleted_final, delivered, recreated });
+            views.inners.push(view);
             // An AllOrNothing revert clears `results`, so the inner that sank
             // the batch is otherwise invisible to every caller.
             if std::env::var("DX_BATCH").is_ok() {
@@ -626,6 +634,25 @@ impl Transactor for BatchTransactor {
         VIEWS.with(|v| *v.borrow_mut() = Some(views));
         TxResult::Success
     }
+}
+
+/// One inner's touched keys and view, from the sandbox as it now is over `before` (what it held when the inner
+/// started).
+fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, delivered: Option<Value>) -> (Vec<InnerTouch>, InnerView) {
+    // Decoded, as every other reader (finding 395): state_replay keeps
+    // its leaves binary behind a `leaf_decoder`.
+    let base = |k: &Hash256| sandbox.base().read_json(k);
+    let after = sandbox.snapshot();
+    let recreated = sandbox.recreated();
+    let t = touched_keys(&before, &after, &base);
+    let deleted_final = t
+        .iter()
+        .filter_map(|x| match x {
+            InnerTouch::Deleted(k, _) => sandbox.deleted_content(k).map(|b| (*k, b.to_vec())),
+            _ => None,
+        })
+        .collect();
+    (t, InnerView { before, after, deleted_final, delivered, recreated })
 }
 
 #[cfg(test)]
@@ -1397,5 +1424,50 @@ mod tests {
         let (_sb, _r, inners) = run(&o, &state);
         assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"]);
         assert_eq!(take_inner_results(), Vec::<String>::new(), "already drained by run()'s call");
+    }
+
+    /// Each inner is its own transaction to rippled (apply.cpp:214-232: "each inner tx is individually capped at
+    /// kOversizeMetaDataCap"): an inner whose own table is over the cap is a tecOVERSIZE claim (its sequence,
+    /// its fee being 0); tfIndependent goes on, tfAllOrNothing discards the batch.
+    #[test]
+    fn each_inner_is_capped_on_its_own_table() {
+        let state = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1)]);
+        let o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 2, 2_000_000, 7)], None);
+        // An inner Payment writes two entries (both roots).
+        let (sb, r, inners) = crate::ledger::post_apply::with_cap(1, || run(&o, &state));
+        assert_eq!(r, "tesSUCCESS");
+        assert_eq!(inners, vec!["tecOVERSIZE", "tecOVERSIZE"]);
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000, 8), "the outer's fee, every sequence consumed");
+        assert_eq!(balance_seq(&sb, 2), (20_000_000, 1), "nobody paid");
+        let (_, _, inners) = crate::ledger::post_apply::with_cap(2, || run(&o, &state));
+        assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"], "two entries are not over a cap of two");
+        let all = outer(TF_ALL_OR_NOTHING, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 2, 2_000_000, 7)], None);
+        let (sb, _, inners) = crate::ledger::post_apply::with_cap(1, || run(&all, &state));
+        assert!(inners.is_empty(), "discarded");
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000, 6), "the outer alone");
+    }
+
+    /// Each inner's invariant checks (XRPL_INVARIANTS=enforce) run on its own changes, inside its own
+    /// operator(): a failing inner is a tecINVARIANT_FAILED claim (its sequence only), logged at its position.
+    #[test]
+    fn an_inner_failing_an_invariant_is_reset_on_its_own_when_enforcing() {
+        use crate::ledger::invariants::{take_enforced, with_mode, Mode};
+        const INITIAL_XRP: u64 = 100_000_000_000_000_000;
+        let state = state_with_accounts(&[(1, 50_000_000, 5), (2, INITIAL_XRP - 10, 1), (3, 20_000_000, 1)]);
+        let o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 3, 2_000_000, 7)], None);
+        let (sb, _, inners) = with_mode(Mode::Watch, || run(&o, &state));
+        assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"]);
+        assert_eq!(balance_seq(&sb, 2).0, INITIAL_XRP - 10 + 1_000_000, "watch: applied as it is");
+        let (sb, log) = with_mode(Mode::Enforce, || {
+            let (sb, _, inners) = run(&o, &state);
+            assert_eq!(inners, vec!["tecINVARIANT_FAILED", "tesSUCCESS"]);
+            (sb, take_enforced())
+        });
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000 - 2_000_000, 8));
+        assert_eq!(balance_seq(&sb, 2), (INITIAL_XRP - 10, 1), "the failing inner's payment is undone");
+        assert_eq!(balance_seq(&sb, 3), (22_000_000, 1));
+        let at: Vec<(Option<usize>, &str)> = log.iter().map(|e| (e.inner, e.outcome.as_str())).collect();
+        assert_eq!(at, vec![(Some(0), "tecINVARIANT_FAILED"), (Some(1), "tesSUCCESS")]);
+        assert_eq!(log[0].failures[0].check, "XRPBalanceChecks");
     }
 }
