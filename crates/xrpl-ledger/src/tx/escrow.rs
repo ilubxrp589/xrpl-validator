@@ -170,6 +170,16 @@ impl Transactor for EscrowCreateTransactor {
         if !has_finish_after && !has_condition {
             return TxResult::Malformed;
         }
+        // The Condition must deserialize (EscrowCreate.cpp:165-176 at 3.4.1,
+        // :192-204 at 3.5.0; ungated): `Condition::deserialize` failing — any
+        // type but PREIMAGE-SHA-256, bad DER, an empty blob — is temMALFORMED,
+        // the last preflight check. Without it such an escrow was created and
+        // could then never be finished.
+        if let Some(c) = tx.fields.get("Condition") {
+            if c.as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| parse_preimage_condition(&b)).is_none() {
+                return TxResult::Malformed;
+            }
+        }
 
         TxResult::Success
     }
@@ -713,34 +723,52 @@ fn escrow_dir_teardown(
 /// (prefix, threshold, RSA, ed25519) is unsupported by rippled too.
 ///
 /// DER as rippled parses it: a preamble byte (class bits, constructed bit,
-/// tag < 31) and a length (short, or long-form with a byte count).
+/// tag < 31) and a length (short, or long-form with a byte count; a long-form
+/// length that comes to 0 is refused — [`der_preamble`]).
 ///   condition   = A0 <len> 80 20 <32-byte fingerprint> 81 <n> <cost>, at
 ///                 most 128 bytes, cost at most 128, nothing trailing;
 ///   fulfillment = A0 <len> 80 <n> <preimage>, at most 256 bytes, the outer
 ///                 length exactly the buffer, the preimage at most 128 bytes.
 /// A fulfillment satisfies a condition when sha256(preimage) is the
 /// fingerprint and the preimage's length is the cost.
+///
+/// `der::parsePreamble` (include/xrpl/conditions/detail/utils.h:85-140, the
+/// same at 3.4.1 and 3.5.0), its checks in its order. Each failure is an
+/// error code there (all of them fail the parse) and None here.
 fn der_preamble(s: &mut &[u8]) -> Option<(u8, u8, usize)> {
     if s.len() < 2 {
-        return None;
+        return None; // ShortPreamble
     }
     let ty = s[0] & 0xE0;
     let tag = s[0] & 0x1F;
     if tag == 0x1F {
-        return None; // long tag form: unsupported
+        return None; // LongTag: unsupported
     }
     let mut len = s[1] as usize;
     *s = &s[2..];
     if len & 0x80 != 0 {
+        // Long form: the low seven bits count the length's bytes.
         let cnt = len & 0x7F;
-        if cnt == 0 || cnt > 8 || cnt > s.len() {
-            return None;
+        if cnt == 0 {
+            return None; // MalformedEncoding
+        }
+        if cnt > 8 {
+            return None; // LargeSize: more bytes than sizeof(std::size_t)
+        }
+        if cnt > s.len() {
+            return None; // ShortPreamble
         }
         len = 0;
         for &b in &s[..cnt] {
             len = (len << 8) | b as usize;
         }
         *s = &s[cnt..];
+        if len == 0 {
+            // MalformedEncoding (utils.h:121-125): a long-form length of 0, as
+            // in the fulfillment A0 03 80 81 00 (an empty preimage spelled with
+            // a one-byte long-form length). The short form A0 02 80 00 parses.
+            return None;
+        }
     }
     Some((ty, tag, len))
 }
@@ -1747,6 +1775,51 @@ mod tests {
         assert_eq!(EscrowCreateTransactor.preflight(&tx), TxResult::BadExpiration);
     }
 
+    /// EscrowCreate's last preflight check (EscrowCreate.cpp:165-176 at 3.4.1):
+    /// a Condition that `Condition::deserialize` refuses is temMALFORMED. A
+    /// PREIMAGE-SHA-256 condition passes; an unsupported type, a shifted or
+    /// trailing-garbage encoding, an empty blob and a long-form zero length do not.
+    #[test]
+    fn escrow_create_condition_must_deserialize() {
+        use sha2::{Digest, Sha256};
+        let fp: [u8; 32] = Sha256::digest(b"").into();
+        let mut good = vec![0xA0, 0x25, 0x80, 0x20];
+        good.extend_from_slice(&fp);
+        good.extend_from_slice(&[0x81, 0x01, 0x00]);
+        let create = |cond: &[u8], finish_after: bool| {
+            let mut fields = serde_json::json!({
+                "Destination": hex::encode([0x02u8; 20]), "Amount": "25000000", "CancelAfter": 1000,
+                "Condition": hex::encode_upper(cond),
+            });
+            if finish_after {
+                fields["FinishAfter"] = serde_json::json!(500);
+            }
+            TxFields {
+                account: [0x01u8; 20], tx_type: "EscrowCreate".to_string(), fee: 12, sequence: 1,
+                last_ledger_seq: None, ticket_seq: None, fields, inner_batch: false,
+            }
+        };
+        assert_eq!(EscrowCreateTransactor.preflight(&create(&good, false)), TxResult::Success);
+        let mut ed25519 = good.clone();
+        ed25519[0] = 0xA4;
+        let mut trailing = good.clone();
+        trailing.push(0);
+        let mut cost_long_zero = good[..36].to_vec();
+        cost_long_zero.extend_from_slice(&[0x81, 0x81, 0x00]);
+        cost_long_zero[1] = (cost_long_zero.len() - 2) as u8;
+        for (name, c) in [
+            ("ed25519", ed25519),
+            ("shifted", good[1..].to_vec()),
+            ("trailing", trailing),
+            ("empty", Vec::new()),
+            ("cost long-form 0", cost_long_zero),
+        ] {
+            for finish_after in [false, true] {
+                assert_eq!(EscrowCreateTransactor.preflight(&create(&c, finish_after)), TxResult::Malformed, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn escrow_create_insufficient_balance() {
         let alice = [0x01u8; 20];
@@ -2310,6 +2383,55 @@ mod tests {
         let mut fbig = vec![0xA0, 0x81, 0x83, 0x80, 0x81, 0x81];
         fbig.extend_from_slice(&big);
         assert!(parse_preimage_fulfillment(&fbig).is_none());
+    }
+
+    /// `parsePreamble` (utils.h:85-140) refuses a long-form length that comes
+    /// to 0 (MalformedEncoding, :121-125), at every level: the empty preimage
+    /// spelled A0 03 80 81 00 is no fulfillment, though A0 02 80 00 is. Other
+    /// long forms with leading zero bytes still parse (rippled does not ask for
+    /// minimal DER), as do the other preamble refusals.
+    #[test]
+    fn a_long_form_length_of_zero_is_malformed() {
+        use sha2::{Digest, Sha256};
+        let fp: [u8; 32] = Sha256::digest(b"").into();
+        let cond = |fp_len: &[u8], cost: &[u8]| {
+            let mut inner = vec![0x80];
+            inner.extend_from_slice(fp_len);
+            inner.extend_from_slice(&fp);
+            inner.push(0x81);
+            inner.extend_from_slice(cost);
+            let mut c = vec![0xA0, inner.len() as u8];
+            c.extend_from_slice(&inner);
+            c
+        };
+        let empty_cond = cond(&[0x20], &[0x01, 0x00]);
+        assert_eq!(parse_preimage_condition(&empty_cond), Some((fp, 0)));
+        // The fulfillment: the preimage's length in long form, 0.
+        let long_zero = [0xA0, 0x03, 0x80, 0x81, 0x00];
+        assert!(parse_preimage_fulfillment(&long_zero).is_none());
+        assert!(!check_condition(&long_zero, &empty_cond));
+        assert!(parse_preimage_fulfillment(&[0xA0, 0x04, 0x80, 0x82, 0x00, 0x00]).is_none(), "two zero bytes");
+        assert!(check_condition(&[0xA0, 0x02, 0x80, 0x00], &empty_cond), "the short form parses");
+        // The outer length in long form, 0 (and the buffer otherwise consistent).
+        assert!(parse_preimage_fulfillment(&[0xA0, 0x81, 0x00]).is_none());
+        // A long-form length that is not zero parses, leading zero bytes and all.
+        let long_two = [0xA0, 0x84, 0x00, 0x00, 0x00, 0x02, 0x80, 0x00];
+        assert_eq!(parse_preimage_fulfillment(&long_two), Some(Vec::new()));
+        assert_eq!(parse_preimage_fulfillment(&[0xA0, 0x04, 0x80, 0x82, 0x00, 0x01, 0x61]), None, "outer length 4 over a 5-byte remainder");
+        assert_eq!(parse_preimage_fulfillment(&[0xA0, 0x05, 0x80, 0x82, 0x00, 0x01, 0x61]), Some(b"a".to_vec()));
+        // In a condition: the fingerprint's length (0 is also not 32) and the cost's.
+        assert_eq!(parse_preimage_condition(&cond(&[0x81, 0x20], &[0x01, 0x00])), Some((fp, 0)), "long-form 32 parses");
+        assert!(parse_preimage_condition(&cond(&[0x81, 0x00], &[0x01, 0x00])).is_none());
+        assert!(parse_preimage_condition(&cond(&[0x20], &[0x81, 0x00])).is_none(), "cost length 0 in long form");
+        assert_eq!(parse_preimage_condition(&cond(&[0x20], &[0x81, 0x01, 0x00])), Some((fp, 0)), "cost length 1 in long form");
+        // The other preamble refusals: a long form counting 0 bytes, more than 8, more than are left.
+        assert!(parse_preimage_fulfillment(&[0xA0, 0x80, 0x80, 0x00]).is_none());
+        let mut nine = vec![0xA0, 0x89];
+        nine.extend_from_slice(&[0; 8]);
+        nine.extend_from_slice(&[0x02, 0x80, 0x00]);
+        assert!(parse_preimage_fulfillment(&nine).is_none());
+        assert!(parse_preimage_fulfillment(&[0xA0, 0x82, 0x00]).is_none());
+        assert!(parse_preimage_fulfillment(&[0xA0]).is_none(), "a one-byte preamble");
     }
 
     /// Finding 356: an EscrowFinish into a destination under lsfDepositAuth

@@ -184,6 +184,31 @@ fn a_fulfillment_that_does_not_deserialize_is_malformed_under_fixcleanup350() {
     assert!(check_condition(&fv[1..fs - 1], &cb2));
 }
 
+/// A fulfillment whose preimage length is a long-form 0 (A0 03 80 81 00) does
+/// not deserialize (`parsePreamble`, utils.h:121-125): on mainnet today the
+/// escrow stays and the fee is claimed, tecCRYPTOCONDITION_ERROR
+/// (EscrowFinish.cpp doApply); with fixCleanup3_5_0, N1's temMALFORMED. The
+/// condition is the empty preimage's, which the short-form fulfillment
+/// A0 02 80 00 does meet.
+#[test]
+fn a_fulfillment_with_a_long_form_zero_length_does_not_finish() {
+    let long_zero = vec![0xA0, 0x03, 0x80, 0x81, 0x00];
+    let tx = finish(&condition(), &long_zero);
+    let escrow = keylet::escrow_key(&ALICE, 1);
+    for fix in [false, true] {
+        let state = escrow_state(fix);
+        let mut sb = Sandbox::new(&state);
+        let out = crate::tx::dispatch::apply_on_sandbox(&tx, &mut sb);
+        let want = if fix { (TxResult::Malformed, false) } else { (TxResult::CryptoConditionError, true) };
+        assert_eq!(out, want, "fix {fix}");
+        assert!(sb.exists(&escrow), "fix {fix}: the escrow stays");
+        let carol: serde_json::Value = serde_json::from_slice(&sb.read(&keylet::account_root_key(&CAROL)).unwrap()).unwrap();
+        assert_eq!(carol["Balance"], serde_json::json!("10000000"), "fix {fix}: nothing paid out");
+    }
+    let tx = finish(&condition(), &fulfillment());
+    assert_eq!(apply(&escrow_state(false), &tx).0, TxResult::Success, "the short form finishes");
+}
+
 /// 73 units escrowed at a 1.25% fee. The legacy divRound's
 /// canonicalizeRound delivers 72 (finding 371); Number's quotient,
 /// 72.0987…, rounded up delivers 73 — no fee. fixCleanup3_4_0's floor
