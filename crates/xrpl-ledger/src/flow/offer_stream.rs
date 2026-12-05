@@ -644,6 +644,16 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {
         return IouAmount::ZERO;
     }
+    // `isDeepFrozen` on the afView (3.4.1 TokenHelpers.cpp:285-291,
+    // RippleStateHelpers.cpp:150-173): either side's deep-freeze bit
+    // (lsfLowDeepFreeze, lsfHighDeepFreeze) and getLineIfUsable gives no line,
+    // as the live read (`account_holds_iou`) has it. Without this, an offer
+    // whose owner's TakerGets line is deep-frozen read zero live and its
+    // balance here, so the stream took it as "became unfunded" and only
+    // stepped over it, where rippled finds it unfunded and removes it for good.
+    if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
+        return IouAmount::ZERO;
+    }
     let (neg, bal) = signed_value(&line["Balance"]);
     let party_low = *owner < issuer;
     let holder_neg = if party_low { neg && bal.0 > 0 } else { !neg && bal.0 > 0 };
