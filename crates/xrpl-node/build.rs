@@ -1,5 +1,9 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let proto_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    // The package directory as cargo passes it to THIS run, not `env!` (the path the build script was compiled in):
+    // cargo hashes path packages relative to the workspace, so checkouts sharing one target dir reuse one compiled
+    // build script, and an `env!` path would read another checkout's proto and write its stale protocol.rs here.
+    let manifest_dir = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
+    let proto_dir = manifest_dir
         .parent()
         .unwrap()
         .parent()
@@ -7,7 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .join("proto");
 
     prost_build::Config::new()
-        .out_dir("src/peer/")
+        .out_dir(manifest_dir.join("src/peer"))
         .compile_protos(&[proto_dir.join("xrpl.proto")], &[&proto_dir])?;
 
     println!("cargo:rerun-if-changed=../../proto/xrpl.proto");
