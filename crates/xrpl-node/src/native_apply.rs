@@ -469,7 +469,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
     }
     let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
-    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1733-1734 at 3.5.0; ungated): counted on the
+    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0; ungated): counted on the
     // sandbox as doApply left it, whatever it returned, and a fee claim in every pass (post_apply). A Batch's
     // own table is its fee and sequence: its inners are capped one by one inside it.
     let own_table = if tx.tx_type == "Batch" { xrpl_ledger::tx::batch::outer_changes() } else { None };

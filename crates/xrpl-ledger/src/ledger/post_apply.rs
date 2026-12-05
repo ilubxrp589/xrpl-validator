@@ -3,9 +3,9 @@
 //! :1726-1776, the same steps with the reset folded into `resetToFeeClaim`, :1485-1500):
 //!
 //! 1. The 5,200-entry cap ([`over_cap`], [`oversize_claim`]). `if (ctx_.size() > kOversizeMetaDataCap) result =
-//!    tecOVERSIZE;` (3.4.1 :1604-1605, 3.5.0 :1733-1734; `kOversizeMetaDataCap = 5200`, Protocol.h:52 in 3.4.1,
+//!    tecOVERSIZE;` (3.4.1 :1604-1605, 3.5.0 :1732-1733; `kOversizeMetaDataCap = 5200`, Protocol.h:52 in 3.4.1,
 //!    :56 in 3.5.0). Ungated: mainnet today. It replaces WHATEVER `apply()` returned (tes, a tec, even a
-//!    tef/ter from doApply), then `processPersistentChanges(tecOVERSIZE)` (:1614-1621 → :1428-1538) resets to a
+//!    tef/ter from doApply), then `processPersistentChanges(tecOVERSIZE)` (:1614-1621 → :1430-1538) resets to a
 //!    fee claim and erases again the offers the discarded view had removed unfunded. The claim is applied in every
 //!    pass: `canApply` comes back as `isTecClaim(tecOVERSIZE)`.
 //! 2. The invariant checks ([`enforce_invariants`], [`Mode::Enforce`] only). `checkInvariants(result, fee,
@@ -110,7 +110,7 @@ fn same_amount(a: Option<&Value>, b: Option<&Value>) -> bool {
     }
 }
 
-/// The cap's claim: `processPersistentChanges(tecOVERSIZE, fee)` (Transactor.cpp:1428-1538 at 3.4.1).
+/// The cap's claim: `processPersistentChanges(tecOVERSIZE, fee)` (Transactor.cpp:1430-1538 at 3.4.1).
 /// - Harvest the unfunded offer removals from the view as `apply()` left it ([`unfunded_offer_removals`]).
 /// - `reset(fee)` (:1295-1376): discard everything since `entry`, charge the fee (capped at what the payer
 ///   holds) and consume the sequence or ticket again ([`apply_common`]). No AccountTxnID: reset does not set it.
@@ -397,7 +397,7 @@ mod tests {
         state
     }
 
-    /// processPersistentChanges(tecOVERSIZE) (Transactor.cpp:1428-1538 at 3.4.1): the offers the discarded view
+    /// processPersistentChanges(tecOVERSIZE) (Transactor.cpp:1430-1538 at 3.4.1): the offers the discarded view
     /// erased with their TakerPays as the ledger had it (unfunded removals) are erased again after the reset; an
     /// offer consumed before its erase comes back, and so does everything else.
     #[test]

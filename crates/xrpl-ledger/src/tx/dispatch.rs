@@ -199,14 +199,15 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
     // amendments (rippled's CurrentTransactionRulesGuard). A Batch inner
     // arrives here under its outer's guard and takes the same scale again.
     let _number_scale = crate::ledger::amendments::number_scale_guard(sb);
-    let entry = entry_snap.clone();
+    // Cloned only where a failure restores it.
+    let entry = entry_snap;
     let Some(transactor) = get_transactor(&tx.tx_type) else {
         // An unsupported type is applied as its common changes only.
         let common = apply_common(tx, sb);
         if common.is_success() {
             return (TxResult::Unsupported, true);
         }
-        sb.restore_snapshot(entry);
+        sb.restore_snapshot(entry.clone());
         return (common, false);
     };
     if is_pseudo(&tx.tx_type) {
@@ -215,14 +216,14 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
             return (pf, false);
         }
         let applied = transactor.do_apply(tx, sb);
-        if crate::ledger::post_apply::over_cap(sb, &entry) {
-            let r = crate::ledger::post_apply::oversize_claim(tx, sb, &entry);
+        if crate::ledger::post_apply::over_cap(sb, entry) {
+            let r = crate::ledger::post_apply::oversize_claim(tx, sb, entry);
             return (r, r.is_claimed());
         }
         if applied.is_success() {
             return (TxResult::Success, true);
         }
-        sb.restore_snapshot(entry);
+        sb.restore_snapshot(entry.clone());
         return (applied, false);
     }
     let preflight = transactor.preflight_in(tx, sb);
@@ -232,7 +233,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
             if common.is_success() {
                 return (preflight, true);
             }
-            sb.restore_snapshot(entry);
+            sb.restore_snapshot(entry.clone());
             return (common, false);
         }
         return (preflight, false);
@@ -266,12 +267,12 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         if common.is_success() {
             return (preclaim, true);
         }
-        sb.restore_snapshot(entry);
+        sb.restore_snapshot(entry.clone());
         return (common, false);
     }
     let common = apply_common(tx, sb);
     if !common.is_success() {
-        sb.restore_snapshot(entry);
+        sb.restore_snapshot(entry.clone());
         return (common, false);
     }
     let post_common = sb.snapshot();
@@ -281,10 +282,10 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         stamp_account_txn_id(tx, sb, txn_id_armed);
     }
     let applied = transactor.do_apply(tx, sb);
-    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1733-1734 at 3.5.0), on the sandbox as doApply
+    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0), on the sandbox as doApply
     // left it, whatever it returned (ledger::post_apply).
-    if crate::ledger::post_apply::over_cap(sb, &entry) {
-        let r = crate::ledger::post_apply::oversize_claim(tx, sb, &entry);
+    if crate::ledger::post_apply::over_cap(sb, entry) {
+        let r = crate::ledger::post_apply::oversize_claim(tx, sb, entry);
         return (r, r.is_claimed());
     }
     if applied.is_success() {
@@ -300,7 +301,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         }
         (applied, true)
     } else {
-        sb.restore_snapshot(entry);
+        sb.restore_snapshot(entry.clone());
         (applied, false)
     }
 }
