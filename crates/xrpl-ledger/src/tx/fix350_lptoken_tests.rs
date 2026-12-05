@@ -411,6 +411,37 @@ fn p8_cashing_an_lptoken_check_needs_the_casher_authorized() {
     }
 }
 
+/// The strand's order (toStrand checks each DirectStep as it adds it; DirectStepI::check, DirectStep.cpp:825-924
+/// at 3.5.0): hop 2 (the AMM to bob) is judged for its freeze before its LPToken check. bob has set GlobalFreeze
+/// and holds no EUR line: rippled refuses the hop for the freeze, terNO_LINE, not applied, with or without the
+/// fix; under it, a bob who is not frozen is refused by the LPToken check instead (tecNO_LINE, claimed).
+#[test]
+fn p8_a_check_cash_hop_is_judged_for_its_freeze_before_its_lptoken_check() {
+    const LSF_GLOBAL_FREEZE: u64 = 0x0040_0000;
+    for fix in [false, true] {
+        for frozen in [true, false] {
+            let mut st = pool(&rules(fix, &[]), false);
+            if frozen {
+                root(&mut st, &BOB, LSF_GLOBAL_FREEZE, json!({}));
+            }
+            line(&mut st, &BOB, &AMM_ACCT, lpt(), "0", 0);
+            let create = tx(ALICE, "CheckCreate", 1, json!({"Destination": hex::encode(BOB), "SendMax": lpt_amount("100")}));
+            assert_eq!(apply(&mut st, &create), (TxResult::Success, true));
+            let check_id = keylet::check_key(&ALICE, 1);
+            let cash = tx(BOB, "CheckCash", 1, json!({"CheckID": hex::encode_upper(check_id.0), "Amount": lpt_amount("100")}));
+            let r = apply(&mut st, &cash);
+            let want = match (frozen, fix) {
+                (true, _) => (TxResult::TerNoLine, false),
+                (false, true) => (TxResult::NoLine, true),
+                (false, false) => (TxResult::Success, true),
+            };
+            assert_eq!(r, want, "frozen {frozen} fix {fix}");
+            let sb = Sandbox::new(&st);
+            assert_eq!(sb.exists(&check_id), want.0 != TxResult::Success, "frozen {frozen} fix {fix}: the check");
+        }
+    }
+}
+
 // ─── P8: NFTs (NFTokenHelpers.cpp:1054-1063) ───
 
 fn nft_mint(sb: &mut Sandbox, who: [u8; 20], seq: u32) -> String {

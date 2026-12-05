@@ -589,24 +589,38 @@ impl Transactor for CheckCashTransactor {
                     inner_batch: false,
                 };
                 let mut delivered = None;
-                // ── fixCleanup3_5_0, P8 (DirectStep.cpp:906-922; 9660c6069) ── rippled cashes an IOU check with
-                // `flow()` (CheckCash.cpp:567-586) and returns its result as it stands; the default path's
-                // DirectSteps — writer → issuer, then issuer → casher, a party that IS the issuer making it one
-                // step — each ask `checkLPTokenAuthorization` of the hop's holder, so an LPToken check reaches
-                // nobody unauthorized for both pool assets (LPTokenTransfer_test.cpp testRequireAuthPayment:
-                // tecNO_AUTH). The direct route below models that flow, so the two checks run here, in strand
-                // order, ahead of it. (Each hop's freeze checks precede its own in rippled; the route below
-                // judges those, so a check failing both ways answers this code where rippled answers the freeze.)
-                if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
-                    let hops = [(creator, leg.issuer), (leg.issuer, casher)];
-                    for (src, dst) in hops.into_iter().filter(|(s, d)| s != d) {
-                        let from_amm = ox::json_at(sandbox, &keylet::account_root_key(&src)).is_some_and(|r| r.get("AMMID").is_some());
-                        let (holder, lpt_issuer) = if from_amm { (dst, src) } else { (src, dst) };
-                        let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &holder, &leg.cur, &lpt_issuer);
-                        if ter != TxResult::Success {
-                            // Whatever the code, the transaction's own changes (the line, the lifted limit) go.
-                            return ter;
-                        }
+                // rippled cashes an IOU check with `flow()` (CheckCash.cpp:567-586) and returns its result as it
+                // stands, so a strand `flow()` cannot build is the result: toStrands over the default path, writer →
+                // issuer, then issuer → casher (one step when a party IS the issuer), with CheckCash's inputs (owner
+                // pays the transfer fee, SendMax the check's). The direct route below models the flow itself, not
+                // its strand checks, so the strand is built here first, as `flow()` builds it. That keeps rippled's
+                // order: toStrand checks each step as it adds it (DirectStepI::check, DirectStep.cpp:825-924 at
+                // 3.5.0), hop 1 entirely before hop 2, and within a hop the freeze (two-step strands only), NoRipple
+                // and loop checks, then fixCleanup3_5_0's LPToken authorization (P8, DirectStep.cpp:906-922;
+                // 9660c6069: an LPToken check reaches nobody unauthorized for both pool assets,
+                // LPTokenTransfer_test.cpp testRequireAuthPayment: tecNO_AUTH), then the line, auth and capacity
+                // checks. Mainnet today (3.4.1 StepChecks.h checkFreeze): a casher whose own account has GlobalFreeze
+                // is terNO_LINE, not applied (the route answered tecPATH_DRY, fee claimed). Read-only: building a
+                // strand writes nothing. Whatever the code, the transaction's own changes (the line, the lifted
+                // limit) go.
+                {
+                    use crate::flow::{amm, pay_steps, payment_sandbox::PaymentSandbox, steps};
+                    let issue = steps::Asset { currency: leg.cur, issuer: Some(leg.issuer) };
+                    let amm_ctx: amm::SharedAmmContext = std::rc::Rc::new(std::cell::RefCell::new(amm::AmmContext::new(creator, false)));
+                    let inputs = pay_steps::StrandInputs {
+                        src: creator,
+                        dst: casher,
+                        deliver: issue,
+                        limit_quality: None,
+                        send_max_issue: Some(issue),
+                        owner_pays_transfer_fee: true,
+                        offer_crossing: steps::OfferCrossing::No,
+                        amm_ctx: &amm_ctx,
+                        domain: None,
+                    };
+                    let ps = PaymentSandbox::new(&mut *sandbox);
+                    if let Err(ter) = pay_steps::to_strands(&ps, &inputs, &[], true) {
+                        return ter;
                     }
                 }
                 let r = crate::tx::payment::PaymentTransactor
