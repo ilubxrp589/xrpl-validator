@@ -106,7 +106,7 @@ fn filed(tx: &TxFields, r: TxResult, mut sb: Sandbox) -> Applied {
 /// Our Batch applies its inners inside the outer's sandbox, so the outer is checked on the sandbox it held when
 /// the inners started (`batch::outer_changes`). A failure there resets the outer to a fee claim, and the inners
 /// never ran: their records and log entries go.
-fn filed_batch(tx: &TxFields, state: &LedgerState, mut sb: Sandbox) -> Applied {
+fn filed_batch(tx: &TxFields, state: &LedgerState, sb: Sandbox) -> Applied {
     use xrpl_ledger::ledger::invariants::{self, Mode};
     use xrpl_ledger::ledger::post_apply;
     if invariants::mode() != Mode::Enforce {
