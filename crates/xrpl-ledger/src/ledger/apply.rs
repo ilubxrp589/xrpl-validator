@@ -72,7 +72,8 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
         let before: Option<Vec<u8>> = match snapshot.get(&key) {
             Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => Some(b.clone()),
             Some(SandboxEntry::Deleted) => None,
-            None => sandbox.base().state_map.lookup(&key).map(|b| b.to_vec()),
+            // Decoded (`read_base`): under state_replay's binary leaves a raw lookup parsed as no type at all.
+            None => sandbox.read_base(&key),
         };
         let before_type = before.as_deref().and_then(entry_type);
         let keep = match (&entry, before_type.as_deref()) {
@@ -497,5 +498,42 @@ mod tests {
 
         assert_eq!(new_state.header.sequence, 101);
         assert_eq!(new_state.header.parent_hash, state.ledger_hash());
+    }
+
+    /// tecEXPIRED keeps the erasure of an expired Credential / NFTokenOffer and the owner's OwnerCount move,
+    /// judged on the object's type in its "before" image. A key the snapshot does not hold is read from the
+    /// base DECODED: on state_replay's binary leaves (0x00 ‖ JSON here) the raw lookup parsed as no type, and
+    /// the erasure was rolled back with the rest of do_apply's writes.
+    #[test]
+    fn settle_expired_reads_binary_base_leaves_decoded() {
+        fn decode(_: &Hash256, d: &[u8]) -> Option<Vec<u8>> {
+            d.get(1..).map(<[u8]>::to_vec)
+        }
+        let alice = [0x01u8; 20];
+        let mut json_state = make_state();
+        add_account(&mut json_state, &alice, 50_000_000, 1);
+        let cred = Hash256([0xCC; 32]);
+        let c = serde_json::json!({"LedgerEntryType": "Credential", "Subject": hex::encode(alice), "Flags": 0});
+        json_state.state_map.insert(cred, serde_json::to_vec(&c).unwrap()).unwrap();
+        let mut bin_state = make_state();
+        for k in json_state.state_map.keys_with_prefix(&[]) {
+            let mut leaf = vec![0u8];
+            leaf.extend(json_state.state_map.lookup(&k).unwrap());
+            bin_state.state_map.insert(k, leaf).unwrap();
+        }
+        bin_state.leaf_decoder = Some(decode);
+        let root = keylet::account_root_key(&alice);
+        for (name, state) in [("json", &json_state), ("binary", &bin_state)] {
+            let mut sb = Sandbox::new(state);
+            let snap = sb.snapshot();
+            sb.delete(cred);
+            let mut a: serde_json::Value = serde_json::from_slice(&sb.read(&root).unwrap()).unwrap();
+            a["OwnerCount"] = serde_json::json!(1);
+            sb.write(root, serde_json::to_vec(&a).unwrap());
+            settle_expired(&mut sb, snap);
+            assert!(!sb.exists(&cred), "{name}: the expired credential's erasure stands");
+            let a: serde_json::Value = serde_json::from_slice(&sb.read(&root).unwrap()).unwrap();
+            assert_eq!(a["OwnerCount"], serde_json::json!(1), "{name}: an OwnerCount-only move stands");
+        }
     }
 }
