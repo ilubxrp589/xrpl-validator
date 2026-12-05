@@ -332,7 +332,7 @@ impl BookStep {
                 return Ok(false);
             }
             let (ofr_in_rate, ofr_out_rate) = offer.adjust_rates(this.ofr_in_rate(&offer.owner, tr_in), this.ofr_out_rate(&offer.owner, tr_out));
-            // The `try` of 3.5.0 BookStep.cpp:892-1046 (3.4.1 :789-866), up to
+            // The `try` of 3.5.0 BookStep.cpp:892-1046 (3.4.1 :788-866), up to
             // the callback: the transfer-rate gross-ups and the funds clamp.
             let ((ofr_amt, stp_amt, owner_gives), thrown) = super::exception::catching(|| {
                 let mut ofr_amt = StepAmounts { input: offer.amount_in, output: offer.amount_out };
@@ -703,7 +703,7 @@ impl Step for BookStep {
         let dir = self.debt_direction(sb, StrandDirection::Forward);
         let Some((q, offer_type)) = self.tip(sb) else { return (None, dir) };
         let waive = offer_type == OfferType::Amm;
-        // P2: 3.5.0 BookStep.cpp:611-612 (`adjustedTipQuality`).
+        // P2: 3.5.0 BookStep.cpp:616-618 (`adjustedTipQuality`).
         (self.adjusted_tip_quality(sb, q, prev_step_dir, waive, offer_type, self.amm_multi_path()), dir)
     }
 
@@ -724,7 +724,7 @@ impl Step for BookStep {
                 }
                 // `adjustQualityWithFees(qOne, …, WaiveTransferFee::Yes, AMM)`
                 let q_one = Quality(crate::ledger::keylet::rate_encode_native(1, 0, false, 1, 0, false).unwrap_or(0));
-                // P2: 3.5.0 BookStep.cpp:630-634 — no quality, no function.
+                // P2: 3.5.0 BookStep.cpp:635-639 — no quality, no function.
                 let Some(q) = self.adjusted_tip_quality(sb, q_one, prev_step_dir, true, OfferType::Amm, self.amm_multi_path()) else { return (None, dir) };
                 if std::env::var("XRPL_FLOW_TRACE").is_ok() {
                     eprintln!("FLOW   qf book {}: prev_dir={:?} q_one={:x} q={:x} amm_fn m={:?} b={:?}", self.log_string().split(':').next().unwrap_or(""), prev_step_dir, q_one.0, q.0, res.m_parts(), res.b_parts());
@@ -740,7 +740,7 @@ impl Step for BookStep {
             }
             None => {
                 let Some(q) = lob_quality else { return (None, dir) };
-                // P2: 3.5.0 BookStep.cpp:642-650.
+                // P2: 3.5.0 BookStep.cpp:647-656.
                 let Some(q) = self.adjusted_tip_quality(sb, q, prev_step_dir, false, OfferType::Clob, self.amm_multi_path()) else { return (None, dir) };
                 (QualityFunction::clob_like(q).ok(), dir)
             }

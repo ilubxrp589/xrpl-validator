@@ -9798,6 +9798,19 @@ impl Transactor for OfferCreateTransactor {
         owner_count_epoch_start();
 
         let tick = tick_size_for(sandbox, &pays_leg, &gets_leg);
+        // An own price that is not representable (getRate 0: TakerPays /
+        // TakerGets past the STAmount range either way) under a tick size:
+        // 3.4.1 skips the rounding only with MPTokensV2 (OfferCreate.cpp:721-
+        // 726, "would make divide() below throw (tefEXCEPTION)"), so
+        // `Quality{gets, pays}.round(tick).rate()` is zero (round maps 0 to 0,
+        // Quality.cpp:134-163). A sell multiplies TakerGets by it — zero,
+        // "Offer rounded to zero", fee only (:733-748); a buy
+        // divides TakerPays by it — "division by zero" thrown out of doApply,
+        // tefEXCEPTION, nothing applied (STAmount.cpp:1229-1230,
+        // applySteps.cpp:488). apply_tick_size would leave both untouched.
+        if tick < 16 && rate_of_me_native(tp0, pays_leg.xrp, tg0, gets_leg.xrp).is_none() {
+            return if sell { TxResult::Success } else { TxResult::TefException };
+        }
         let (tp0, tg0) = apply_tick_size(tp0, tg0, sell, tick, pays_leg.xrp, gets_leg.xrp);
         if tp0.0 == 0 || tg0.0 == 0 {
             return TxResult::Success; // rounded to nothing: fee-only
