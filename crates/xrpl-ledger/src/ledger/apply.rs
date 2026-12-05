@@ -162,7 +162,8 @@ pub fn apply_transaction_set(
         };
 
         // Phase 1: Preflight (no state; the ledger's rules only)
-        let preflight = transactor.preflight_in(tx, &Sandbox::new(&new_state));
+        // fixCleanup3_5_0's common preflight1 checks join the type's own here (ledger::preflight).
+        let preflight = super::preflight::run_preflight(&*transactor, tx, &Sandbox::new(&new_state));
         if !preflight.is_success() {
             if preflight.is_claimed() {
                 // Claimed preflight failure (e.g. Unsupported IOU) — deduct fee

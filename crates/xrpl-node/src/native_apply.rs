@@ -320,7 +320,8 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         }
         return (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
     }
-    let preflight = transactor.preflight_in(tx, &Sandbox::new(state));
+    // fixCleanup3_5_0's common preflight1 checks join the type's own here (ledger::preflight).
+    let preflight = xrpl_ledger::ledger::preflight::run_preflight(&*transactor, tx, &Sandbox::new(state));
     if !preflight.is_success() {
         if preflight.is_claimed() {
             let mut sb = Sandbox::new(state);

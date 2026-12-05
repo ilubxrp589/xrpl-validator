@@ -198,7 +198,8 @@ pub fn apply_on_sandbox(tx: &TxFields, sb: &mut Sandbox) -> (TxResult, bool) {
         sb.restore_snapshot(entry);
         return (applied, false);
     }
-    let preflight = transactor.preflight_in(tx, sb);
+    // fixCleanup3_5_0's common preflight1 checks join the type's own here (ledger::preflight).
+    let preflight = crate::ledger::preflight::run_preflight(&*transactor, tx, sb);
     if !preflight.is_success() {
         if preflight.is_claimed() {
             let common = apply_common(tx, sb);
