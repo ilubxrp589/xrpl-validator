@@ -1870,7 +1870,7 @@ fn paths_canonical(paths: &[serde_json::Value]) -> bool {
             && zero_or_absent(el, "account")
             && zero_or_absent(el, "issuer")
     };
-    paths.iter().all(|path| path.as_array().is_none_or(|els| !els.iter().any(is_none)))
+    paths.iter().all(|path| path.as_array().is_none_or(|els| !els.iter().any(|el| is_none(el))))
 }
 
 impl Transactor for PaymentTransactor {
