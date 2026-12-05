@@ -359,6 +359,12 @@ impl<'a> Sandbox<'a> {
     pub fn base(&self) -> &LedgerState {
         self.base
     }
+
+    /// [`Self::base`] for as long as the ledger lives, not the sandbox (a view built over the same base and kept
+    /// beside this sandbox, `PaymentSandbox::af_sandbox`).
+    pub fn base_ref(&self) -> &'a LedgerState {
+        self.base
+    }
 }
 
 /// Apply sandbox modifications to a LedgerState's SHAMap.

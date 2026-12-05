@@ -253,9 +253,12 @@ impl DeferredCredits {
 
 /// One nesting level: the sandbox entries as they stood when the layer
 /// opened (the `afView` and the rollback), and the layer's own table.
-struct Layer {
+struct Layer<'a> {
     snapshot: HashMap<Hash256, SandboxEntry>,
     tab: DeferredCredits,
+    /// The `afView` as a [`Sandbox`] ([`PaymentSandbox::af_sandbox`]), built
+    /// at its first use: `snapshot` does not change while the layer is open.
+    af: std::cell::OnceCell<Sandbox<'a>>,
 }
 
 /// rippled `PaymentSandbox`, as a stack of layers over one `Sandbox`.
@@ -263,7 +266,7 @@ pub struct PaymentSandbox<'a, 'b> {
     sandbox: &'b mut Sandbox<'a>,
     /// The outermost table (rippled's root PaymentSandbox, `ps_ == nullptr`).
     root_tab: DeferredCredits,
-    layers: Vec<Layer>,
+    layers: Vec<Layer<'a>>,
 }
 
 impl<'a, 'b> PaymentSandbox<'a, 'b> {
@@ -275,7 +278,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// `PaymentSandbox(PaymentSandbox* base)`: open a nested view.
     pub fn push(&mut self) {
         let snapshot = self.sandbox.snapshot();
-        self.layers.push(Layer { snapshot, tab: DeferredCredits::default() });
+        self.layers.push(Layer { snapshot, tab: DeferredCredits::default(), af: std::cell::OnceCell::new() });
     }
 
     /// `child.apply(parent)`: keep the writes, fold the table into the
@@ -352,15 +355,25 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// innermost layer's opening snapshot (or under the live view outside any
     /// layer) — the entries [`Self::af_read`] answers, for a check that runs a
     /// whole helper over the `cancelView` (fixCleanup3_5_0's LPToken
-    /// authorization, OfferStream.cpp:327). It copies the snapshot: callers
-    /// build it only where rippled reads the cancelView that way.
-    pub fn af_sandbox(&self) -> Sandbox<'_> {
-        let mut af = Sandbox::new(self.sandbox.base());
-        af.restore_snapshot(match self.layers.last() {
-            Some(layer) => layer.snapshot.clone(),
-            None => self.sandbox.snapshot(),
-        });
-        af
+    /// authorization, OfferStream.cpp:327; fixFrozenLPTokenTransfer's
+    /// original-funds read of an LPToken offer, mainnet today).
+    ///
+    /// Built once per layer (rippled's afView is one view per strand,
+    /// StrandFlow.h:133): the layer's snapshot is fixed while it is open, so the
+    /// copy answers every read the same however often it is asked for. It used
+    /// to be rebuilt on every call, a clone of the whole snapshot per LPToken
+    /// offer the stream read: quadratic in a crossing over a book of them. Outside
+    /// any layer the afView is the live view itself, which reads the same as a
+    /// copy of its snapshot.
+    pub fn af_sandbox(&self) -> &Sandbox<'a> {
+        match self.layers.last() {
+            Some(layer) => layer.af.get_or_init(|| {
+                let mut af = Sandbox::new(self.sandbox.base_ref());
+                af.restore_snapshot(layer.snapshot.clone());
+                af
+            }),
+            None => &*self.sandbox,
+        }
     }
 
     fn tab_mut(&mut self) -> &mut DeferredCredits {
@@ -372,7 +385,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
 
     /// Tables from the innermost layer outward, then the root — the order
     /// `for (curSB = this; curSB; curSB = curSB->ps_)` walks them.
-    fn tabs(&self) -> impl Iterator<Item = &DeferredCredits> {
+    fn tabs(&self) -> impl Iterator<Item = &DeferredCredits> + use<'_, 'a> {
         self.layers.iter().rev().map(|l| &l.tab).chain(std::iter::once(&self.root_tab))
     }
 
@@ -381,7 +394,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// afView's `ps_` chain is its own table (never credited: the offer
     /// stream only reads it) and then the flow's tables — every table but
     /// the innermost layer's, which is the strand trial itself.
-    fn af_tabs(&self) -> impl Iterator<Item = &DeferredCredits> {
+    fn af_tabs(&self) -> impl Iterator<Item = &DeferredCredits> + use<'_, 'a> {
         self.layers.iter().rev().skip(1).map(|l| &l.tab).chain(std::iter::once(&self.root_tab))
     }
 
