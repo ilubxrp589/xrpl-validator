@@ -1,11 +1,15 @@
-//! invariant_watch: rippled's 32 invariant checks (`xrpl_ledger::ledger::invariants`) run on the live writer after
-//! every transaction it settles, in WATCH mode. A failure changes nothing: it is counted per check, logged, and
-//! written as a receipt to `XRPL_INVARIANTS_LOG` (default `<data>/invariants.jsonl`). rippled would turn it into
-//! tecINVARIANT_FAILED; for us it means the engine left a state rippled's own code refuses, an engine bug to drill.
+//! invariant_watch: rippled's 32 invariant checks (`xrpl_ledger::ledger::invariants`) on the live writer, for
+//! every transaction it settles. `XRPL_INVARIANTS` picks the mode (`invariants::mode`):
+//! - `watch` (the default): the checks run here, beside the records, and a failure changes nothing: it is counted
+//!   per check, logged, and written as a receipt to `XRPL_INVARIANTS_LOG` (default `<data>/invariants.jsonl`). For
+//!   us it means the engine left a state rippled's own code refuses, an engine bug to drill.
+//! - `enforce`: the checks run inside the apply (`ledger::post_apply`), as rippled runs them, and a failure IS the
+//!   result: tecINVARIANT_FAILED (a fee claim), or tefINVARIANT_FAILED when the claim fails too. This module then
+//!   only reports what the apply did ([`note_enforced`]), with the original result and the outcome in each receipt.
+//! - `0` / `off`: nothing.
 //!
-//! On by default; `XRPL_INVARIANTS=0` turns it off. The walk that runs the checks may be one the writer later
-//! discards (an order it tried and dropped), so a walk collects its findings in a [`Batch`] and only the walk the
-//! writer keeps publishes them ([`publish`]).
+//! The walk that runs the checks may be one the writer later discards (an order it tried and dropped), so a walk
+//! collects its findings in a [`Batch`] and only the walk the writer keeps publishes them ([`publish`]).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -14,13 +18,18 @@ use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use xrpl_core::types::Hash256;
-use xrpl_ledger::ledger::invariants::{self, CATALOGUE};
+use xrpl_ledger::ledger::invariants::{self, Mode, CATALOGUE};
 use xrpl_ledger::ledger::state::LedgerState;
 use xrpl_ledger::ledger::transactor::TxFields;
 
+/// The checks run at all (watch or enforce).
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("XRPL_INVARIANTS").map(|v| v != "0").unwrap_or(true))
+    invariants::mode() != Mode::Off
+}
+
+/// The apply itself checks and turns failures into results ([`Mode::Enforce`]).
+pub fn enforcing() -> bool {
+    invariants::mode() == Mode::Enforce
 }
 
 struct Stats {
@@ -65,6 +74,11 @@ pub fn check(
     tc: &crate::native_apply::TxChanges,
     fee_drops: u64,
 ) {
+    if enforcing() {
+        // The apply checked already (and its result may be the reset's): report that, don't check twice.
+        note_enforced(batch, seq, tx, txf);
+        return;
+    }
     if !enabled() || !(tc.result.starts_with("tes") || tc.result.starts_with("tec")) {
         return;
     }
@@ -89,6 +103,41 @@ pub fn check(
             note(batch, seq, &inner.id.to_uppercase(), &itxf.tx_type, &inner.result, Some(&hash), &f);
         }
         invariants::fold_into(&mut overlay, &inner.changes);
+    }
+}
+
+/// [`Mode::Enforce`]: what the apply of the settled transaction `tx` checked and did (`invariants::take_enforced`,
+/// one entry per transaction checked: the outer and each inner), as receipts. Each receipt names the result the
+/// transaction came to (`result`) and what enforcing made of it (`enforced`); a check that failed on the fee
+/// claim it was reset to carries `"on_claim": true`.
+pub fn note_enforced(batch: &mut Batch, seq: u32, tx: &Value, txf: &TxFields) {
+    let log = invariants::take_enforced();
+    if log.is_empty() {
+        return;
+    }
+    let hash = tx["hash"].as_str().unwrap_or("").to_uppercase();
+    let inner_ids = if txf.tx_type == "Batch" { crate::native_apply::batch_inner_ids(tx) } else { Vec::new() };
+    let raws = if txf.tx_type == "Batch" { inner_txs(tx) } else { HashMap::new() };
+    for e in log {
+        batch.txs_checked += 1;
+        let (id, ty, outer) = match e.inner {
+            None => (hash.clone(), txf.tx_type.clone(), None),
+            Some(i) => {
+                let id = inner_ids.get(i).cloned().unwrap_or_default().to_uppercase();
+                let ty = raws.get(&id).map(|f| f.tx_type.clone()).unwrap_or_default();
+                (id, ty, Some(hash.as_str()))
+            }
+        };
+        let first = batch.receipts.len();
+        note(batch, seq, &id, &ty, &e.result, outer, &e.failures);
+        note(batch, seq, &id, &ty, &e.result, outer, &e.claim_failures);
+        let on_claim_from = first + e.failures.len();
+        for (n, r) in batch.receipts[first..].iter_mut().enumerate() {
+            r["enforced"] = json!(e.outcome);
+            if first + n >= on_claim_from {
+                r["on_claim"] = json!(true);
+            }
+        }
     }
 }
 
@@ -139,7 +188,8 @@ pub fn publish(seq: u32, batch: Batch) {
             let crashed = r["crashed"].as_bool().unwrap_or(false);
             if crashed { &st.crashed[i] } else { &st.failed[i] }.fetch_add(1, Ordering::Relaxed);
         }
-        eprintln!("[invariants] #{seq} {} {} {}: {} FAILED — {}", r["tx"].as_str().unwrap_or(""), r["type"].as_str().unwrap_or(""), r["result"].as_str().unwrap_or(""), name, r["why"].as_str().unwrap_or(""));
+        let enforced = r["enforced"].as_str().map(|o| format!(" -> {o}")).unwrap_or_default();
+        eprintln!("[invariants] #{seq} {} {} {}{enforced}: {} FAILED — {}", r["tx"].as_str().unwrap_or(""), r["type"].as_str().unwrap_or(""), r["result"].as_str().unwrap_or(""), name, r["why"].as_str().unwrap_or(""));
     }
     if let Ok(mut l) = st.last.lock() {
         *l = batch.receipts.last().cloned();
@@ -172,7 +222,7 @@ pub fn json() -> Value {
     let failed: u64 = st.failed.iter().map(l).sum();
     let crashed: u64 = st.crashed.iter().map(l).sum();
     json!({
-        "enabled": enabled(), "mode": "watch", "ledgers": l(&st.ledgers), "last_seq": l(&st.last_seq),
+        "enabled": enabled(), "mode": invariants::mode().name(), "ledgers": l(&st.ledgers), "last_seq": l(&st.last_seq),
         "txs_checked": l(&st.txs_checked), "failed": failed, "crashed": crashed,
         "ported": CATALOGUE.iter().filter(|e| e.ported).count(), "total": CATALOGUE.len(),
         "checks": checks, "last": st.last.lock().ok().and_then(|g| g.clone()),
@@ -187,8 +237,8 @@ pub fn metrics_text() -> String {
     let crashed: u64 = st.crashed.iter().map(l).sum();
     let mut s = String::new();
     for (name, help, v) in [
-        ("xrpl_invariants_txs_checked_total", "Transactions the 32 invariant checks ran over (watch mode).", l(&st.txs_checked)),
-        ("xrpl_invariants_failed_total", "Invariant checks that failed (an engine state rippled would refuse).", failed),
+        ("xrpl_invariants_txs_checked_total", "Transactions the 32 invariant checks ran over (watch or enforce mode).", l(&st.txs_checked)),
+        ("xrpl_invariants_failed_total", "Invariant checks that failed (an engine state rippled would refuse; enforced: the transaction was reset).", failed),
         ("xrpl_invariants_crashed_total", "Invariant checks that crashed instead of answering.", crashed),
     ] {
         s.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {v}\n"));

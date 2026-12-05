@@ -79,6 +79,63 @@ fn with_changes(code: String, sb: Sandbox) -> Applied {
     (code, sb.into_changes())
 }
 
+/// A result that is filed (tesSUCCESS or a claimed tec), after rippled's invariant step
+/// (`xrpl_ledger::ledger::post_apply::enforce_invariants`; a no-op unless `XRPL_INVARIANTS=enforce`). A lone
+/// transaction starts on an empty sandbox. When enforcing resets the transaction, REACHED_DO_APPLY becomes
+/// whether rippled claims the original result under tapRETRY (`post_apply::claimed_under_retry`), so
+/// `native_order::classify` keeps rippled's pass decision for tecINVARIANT_FAILED / tefINVARIANT_FAILED: the
+/// checks run after `canApply`, which the original result decided.
+///
+/// A tecINVARIANT_FAILED the transactor itself returned (BookStep's AMM product check, fixAMMOverflowOffer) is an
+/// ordinary doApply tec, retried under tapRETRY: REACHED_DO_APPLY is cleared for it, since `classify` now reads a
+/// set flag on tecINVARIANT_FAILED as "claimed under tapRETRY".
+fn filed(tx: &TxFields, r: TxResult, mut sb: Sandbox) -> Applied {
+    use xrpl_ledger::ledger::post_apply;
+    let (out, reset) = post_apply::enforce_invariants(tx, &mut sb, &HashMap::new(), r, None);
+    if reset {
+        REACHED_DO_APPLY.with(|d| d.set(post_apply::claimed_under_retry(r.code_str(), d.get())));
+    } else if out == TxResult::InvariantFailed {
+        REACHED_DO_APPLY.with(|d| d.set(false));
+    }
+    with_changes(out.code_str().to_string(), sb)
+}
+
+/// [`filed`] for a Batch outer: rippled checks the outer on its own changes (fee, sequence or ticket,
+/// AccountTxnID) before any inner runs (apply.cpp `applyTransaction`: the inners apply only after the outer's
+/// `apply` returned tesSUCCESS), and each inner on its own inside `tx::batch` (`dispatch::apply_on_sandbox`).
+/// Our Batch applies its inners inside the outer's sandbox, so the outer is checked on the sandbox it held when
+/// the inners started (`batch::outer_changes`). A failure there resets the outer to a fee claim, and the inners
+/// never ran: their records and log entries go.
+fn filed_batch(tx: &TxFields, state: &LedgerState, mut sb: Sandbox) -> Applied {
+    use xrpl_ledger::ledger::invariants::{self, Mode};
+    use xrpl_ledger::ledger::post_apply;
+    if invariants::mode() != Mode::Enforce {
+        return with_changes(TxResult::Success.code_str().to_string(), sb);
+    }
+    let Some(outer) = xrpl_ledger::tx::batch::outer_changes() else {
+        return filed(tx, TxResult::Success, sb);
+    };
+    let inner_log = invariants::take_enforced();
+    let mut own = Sandbox::new(state);
+    own.restore_snapshot(outer);
+    let (out, reset) = post_apply::enforce_invariants(tx, &mut own, &HashMap::new(), TxResult::Success, None);
+    let outer_log = invariants::take_enforced();
+    if !reset {
+        // rippled's order: the outer's check, then each inner's.
+        for e in outer_log.into_iter().chain(inner_log) {
+            invariants::note_enforced(e);
+        }
+        return with_changes(TxResult::Success.code_str().to_string(), sb);
+    }
+    for e in outer_log {
+        invariants::note_enforced(e);
+    }
+    xrpl_ledger::tx::batch::discard_inners();
+    REACHED_DO_APPLY.with(|d| d.set(true));
+    drop(sb);
+    with_changes(out.code_str().to_string(), own)
+}
+
 pub fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>) {
     apply_bounded(state, tx)
 }
@@ -393,6 +450,18 @@ fn batch_changes(
     (outer, inners)
 }
 
+/// The length of a Batch inner's record as the transaction tree would file it (rippled 3.5.0's per-inner bound,
+/// `tx::batch::bound_inner_record`): the record [`batch_changes`] builds for the last inner in `q.views`, encoded
+/// with its ParentBatchID (`meta_check::inner_meta`). Its TransactionIndex is a UInt32, as long at any position.
+/// The record files the same bytes once the whole Batch is applied: an inner's record depends only on the outer
+/// and the inners before it.
+pub fn inner_record_len(q: &xrpl_ledger::tx::batch::InnerRecordQuery<'_>) -> Option<usize> {
+    let (_, inners) = batch_changes(q.base, q.outer_hash, q.ledger_seq, q.views, q.ids, q.results);
+    let want = q.ids.get(q.views.inners.len().checked_sub(1)?)?;
+    let last = inners.last().filter(|i| &i.id == want)?;
+    crate::meta_check::encode(&crate::meta_check::inner_meta(last, 0, q.outer_hash)).ok().map(|b| b.len())
+}
+
 /// Whether an inner wrote `k`: its sandbox entry after the inner holds other bytes than before it (or is new).
 fn rewrote(before: &HashMap<Hash256, SandboxEntry>, after: &HashMap<Hash256, SandboxEntry>, k: &Hash256) -> bool {
     fn bytes(e: Option<&SandboxEntry>) -> Option<&Vec<u8>> {
@@ -429,6 +498,9 @@ pub fn native_apply_one_changes_staged(state: &LedgerState, tx: &TxFields, tx_ha
 
 fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     xrpl_ledger::tx::reset_thread_state();
+    xrpl_ledger::ledger::invariants::enforced_begin();
+    // rippled 3.5.0 bounds each Batch inner's record inside the Batch (tx::batch); the record builder is ours.
+    xrpl_ledger::tx::batch::set_inner_record_len(inner_record_len);
     // Number's mantissa scale for this transaction, from the ledger's amendments (rippled's
     // CurrentTransactionRulesGuard, Rules.cpp:35-74): Small unless SingleAssetVault or LendingProtocol is on.
     let _number_scale = xrpl_ledger::ledger::amendments::number_scale_guard(&Sandbox::new(state));
@@ -450,8 +522,13 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         }
         let mut sb = Sandbox::new(state);
         let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
+        // A pseudo-transaction runs Transactor::operator() too (Change.cpp): the cap and the checks apply.
+        if xrpl_ledger::ledger::post_apply::over_cap(&sb, &HashMap::new()) {
+            let r = xrpl_ledger::ledger::post_apply::oversize_claim(tx, &mut sb, &HashMap::new());
+            return if r.is_claimed() { filed(tx, r, sb) } else { not_filed(r) };
+        }
         if applied.is_success() {
-            return with_changes(TxResult::Success.code_str().to_string(), sb);
+            return filed(tx, TxResult::Success, sb);
         }
         return (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
     }
@@ -462,7 +539,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
             let mut sb = Sandbox::new(state);
             let common = apply_common(tx, &mut sb);
             if common.is_success() {
-                return with_changes(preflight.code_str().to_string(), sb);
+                return filed(tx, preflight, sb);
             }
             return (common.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
         }
@@ -498,7 +575,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         if fee.is_claimed() {
             let common = apply_common(tx, &mut sb);
             if common.is_success() {
-                return with_changes(fee.code_str().to_string(), sb);
+                return filed(tx, fee, sb);
             }
             return (common.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
         }
@@ -511,7 +588,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     if !preclaim.is_success() {
         let common = apply_common(tx, &mut sb);
         if common.is_success() {
-            return with_changes(preclaim.code_str().to_string(), sb);
+            return filed(tx, preclaim, sb);
         }
         return (common.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
     }
@@ -528,12 +605,30 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
     }
     let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
+    // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0; ungated): counted on the
+    // sandbox as doApply left it, whatever it returned, and a fee claim in every pass (post_apply). A Batch's
+    // own table is its fee and sequence: its inners are capped one by one inside it.
+    let own_table = if tx.tx_type == "Batch" { xrpl_ledger::tx::batch::outer_changes() } else { None };
+    let over = match &own_table {
+        Some(outer) => xrpl_ledger::ledger::invariants::table_size(&HashMap::new(), outer) > xrpl_ledger::ledger::post_apply::cap(),
+        None => xrpl_ledger::ledger::post_apply::over_cap(&sb, &HashMap::new()),
+    };
+    if over {
+        if tx.tx_type == "Batch" {
+            xrpl_ledger::tx::batch::discard_inners();
+        }
+        let r = xrpl_ledger::ledger::post_apply::oversize_claim(tx, &mut sb, &HashMap::new());
+        return if r.is_claimed() { filed(tx, r, sb) } else { not_filed(r) };
+    }
     if applied.is_success() {
         // Success-only (Transactor.cpp:660; tec rolls the stamp back).
         if !early {
             xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
         }
-        with_changes(TxResult::Success.code_str().to_string(), sb)
+        if tx.tx_type == "Batch" {
+            return filed_batch(tx, state, sb);
+        }
+        filed(tx, TxResult::Success, sb)
     } else if applied.is_claimed() {
         // tecEXPIRED keeps its NFTokenOffer / Credential erasures (finding 245,
         // rippled's processPersistentChanges) — same settlement as apply.rs.
@@ -542,10 +637,15 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         } else if applied != TxResult::Killed {
             sb.restore_snapshot(snap);
         }
-        with_changes(applied.code_str().to_string(), sb)
+        filed(tx, applied, sb)
     } else {
         (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default())
     }
+}
+
+/// A result that applies nothing.
+fn not_filed(r: TxResult) -> Applied {
+    (r.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default())
 }
 
 /// Whether the transaction's Delegate object (Account → Delegate) is in the state. On a partial
@@ -1659,5 +1759,249 @@ mod batch_attribution_tests {
         // entry in the ledger and so no owner.
         let unfiled: Vec<(String, Vec<String>)> = vec![(s("O1"), pair()), (s("PAY"), vec![])];
         assert!(batch_inner_owners(&unfiled, None).is_empty());
+    }
+}
+
+/// What `Transactor::operator()` does after doApply, through the node's apply (`apply_core`): the 5,200-entry
+/// cap, the invariant step under `XRPL_INVARIANTS=enforce` with its pass decisions, and rippled 3.5.0's bound on
+/// each Batch inner's record (`tx::batch`, measured by [`inner_record_len`]).
+#[cfg(test)]
+mod postapply_tests {
+    use super::*;
+    use xrpl_ledger::ledger::close::ApplyOutcome;
+    use xrpl_ledger::ledger::header::LedgerHeader;
+    use xrpl_ledger::ledger::invariants::{take_enforced, with_mode, Mode};
+    use xrpl_ledger::ledger::post_apply::with_cap;
+
+    const ALICE: [u8; 20] = [0x0A; 20];
+    const BOB: [u8; 20] = [0x0B; 20];
+    const FEE: u64 = 12;
+    const FUNDS: u64 = 100_000_000_000;
+    const INITIAL_XRP: u64 = 100_000_000_000_000_000;
+
+    fn root(account: [u8; 20], balance: u64, seq: u32, domain: usize) -> Value {
+        let mut v = json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode_upper(account), "Balance": balance.to_string(),
+                           "Flags": 0, "OwnerCount": 0, "Sequence": seq, "PreviousTxnID": "5A".repeat(32), "PreviousTxnLgrSeq": 150});
+        if domain > 0 {
+            v["Domain"] = json!("AB".repeat(domain));
+        }
+        v
+    }
+
+    /// Ledger #200 is being built on #199, which holds Alice's and Bob's roots (`domain`: blob bytes on each).
+    fn state(alice: (u64, usize), bob: (u64, usize)) -> LedgerState {
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 199,
+            total_coins: INITIAL_XRP,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        for (account, v) in [(ALICE, root(ALICE, alice.0, 7, alice.1)), (BOB, root(BOB, bob.0, 1, bob.1))] {
+            state.state_map.insert(keylet::account_root_key(&account), v.to_string().into_bytes()).expect("insert");
+        }
+        state
+    }
+
+    fn payment(to: [u8; 20], drops: u64) -> TxFields {
+        TxFields {
+            account: ALICE,
+            tx_type: "Payment".to_string(),
+            fee: FEE,
+            sequence: 7,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields: json!({"TransactionType": "Payment", "Account": hex::encode_upper(ALICE), "Destination": hex::encode_upper(to),
+                           "Amount": drops.to_string(), "Fee": FEE.to_string(), "Sequence": 7, "Flags": 0, "hash": "C1".repeat(32)}),
+            inner_batch: false,
+        }
+    }
+
+    fn at(mods: &HashMap<Hash256, SandboxEntry>, account: [u8; 20]) -> Option<Value> {
+        match mods.get(&keylet::account_root_key(&account))? {
+            SandboxEntry::Modified(b) | SandboxEntry::Created(b) => serde_json::from_slice(b).ok(),
+            SandboxEntry::Deleted => None,
+        }
+    }
+
+    /// Both staged applies (with and without the records) and the pass rule for every pass.
+    fn applied(state: &LedgerState, tx: &TxFields) -> (TxChanges, bool, [ApplyOutcome; 2]) {
+        let (code, mods, from_do_apply) = native_apply_one_staged(state, tx);
+        let (tc, from_do_apply_rec) = native_apply_one_changes_staged(state, tx, &"C1".repeat(32), 200);
+        assert_eq!((code.as_str(), from_do_apply), (tc.result.as_str(), from_do_apply_rec), "with and without the record");
+        assert_eq!(mods.len(), tc.mods.len());
+        let passes = [true, false].map(|certain_retry| crate::native_order::classify(&tc.result, certain_retry, from_do_apply));
+        (tc, from_do_apply, passes)
+    }
+
+    /// The cap through the node's apply: an XRP Payment writes two entries; over a cap of 1 it is a tecOVERSIZE
+    /// fee claim, claimed in every pass (processPersistentChanges makes canApply true, Transactor.cpp:1614-1621).
+    #[test]
+    fn a_transaction_over_the_cap_is_a_tecoversize_claim_in_every_pass() {
+        let s = state((FUNDS, 0), (50_000_000, 0));
+        let (tc, from_do_apply, passes) = with_cap(1, || applied(&s, &payment(BOB, 1_000_000)));
+        assert_eq!(tc.result, "tecOVERSIZE");
+        assert!(from_do_apply);
+        assert_eq!(passes, [ApplyOutcome::Success, ApplyOutcome::Success]);
+        assert_eq!(tc.mods.len(), 1);
+        assert_eq!(at(&tc.mods, ALICE).expect("alice")["Sequence"], json!(8));
+        assert!(at(&tc.mods, BOB).is_none(), "bob is not paid");
+        let (tc, _, _) = with_cap(2, || applied(&s, &payment(BOB, 1_000_000)));
+        assert_eq!(tc.result, "tesSUCCESS");
+    }
+
+    /// Enforce: Bob's balance would pass the whole XRP supply (XRPBalanceChecks). rippled: tecINVARIANT_FAILED,
+    /// Alice's fee and sequence only, claimed in every pass (the tesSUCCESS was applied). Watch: tesSUCCESS.
+    /// The receipts name the original result and the outcome.
+    #[test]
+    fn enforcing_makes_a_failing_payment_a_tecinvariant_failed_claim_in_every_pass() {
+        let s = state((FUNDS, 0), (INITIAL_XRP - 10, 0));
+        let tx = payment(BOB, 1_000_000);
+        let (tc, _, _) = with_mode(Mode::Watch, || applied(&s, &tx));
+        assert_eq!(tc.result, "tesSUCCESS");
+        let (tc, from_do_apply, passes, receipts) = with_mode(Mode::Enforce, || {
+            let (tc, f, p) = applied(&s, &tx);
+            // What invariant_watch reports for the walk the writer keeps.
+            let mut batch = crate::invariant_watch::Batch::default();
+            let txv = json!({"hash": "C1".repeat(32), "TransactionType": "Payment"});
+            crate::invariant_watch::note_enforced(&mut batch, 200, &txv, &tx);
+            (tc, f, p, batch.receipts)
+        });
+        assert_eq!(tc.result, "tecINVARIANT_FAILED");
+        assert!(from_do_apply, "the original tesSUCCESS was applied in every pass");
+        assert_eq!(passes, [ApplyOutcome::Success, ApplyOutcome::Success]);
+        assert_eq!(at(&tc.mods, ALICE).expect("alice")["Balance"], json!((FUNDS - FEE).to_string()));
+        assert!(at(&tc.mods, BOB).is_none());
+        assert_eq!(tc.delivered, None);
+        let checks: Vec<&str> = receipts.iter().filter_map(|r| r["check"].as_str()).collect();
+        assert!(checks.contains(&"XRPBalanceChecks"), "{receipts:?}");
+        assert!(receipts.iter().all(|r| r.get("on_claim").is_none()), "the claim passed");
+        assert_eq!((receipts[0]["result"].clone(), receipts[0]["enforced"].clone()), (json!("tesSUCCESS"), json!("tecINVARIANT_FAILED")));
+    }
+
+    /// The claim fails too (Alice's own balance is past the supply): tefINVARIANT_FAILED, nothing applied. After an
+    /// applied tesSUCCESS it fails in every pass; after a tec that waits under tapRETRY it waits (rippled checks
+    /// only what it applies), and fails in the last pass.
+    #[test]
+    fn a_tefinvariant_failed_follows_the_original_results_pass() {
+        let s = state((INITIAL_XRP + 1_000_000_000, 0), (50_000_000, 0));
+        let (tc, from_do_apply, passes) = with_mode(Mode::Enforce, || applied(&s, &payment(BOB, 1_000_000)));
+        assert_eq!(tc.result, "tefINVARIANT_FAILED");
+        assert!(tc.mods.is_empty() && tc.changes.is_empty());
+        assert!(from_do_apply);
+        assert_eq!(passes, [ApplyOutcome::Fail, ApplyOutcome::Fail]);
+        // A Payment to an account that does not exist, below the reserve: a tec rippled retries under tapRETRY.
+        let nobody = [0x0C; 20];
+        let (watch, _, _) = with_mode(Mode::Watch, || applied(&s, &payment(nobody, 1)));
+        assert!(watch.result.starts_with("tec") && !xrpl_ledger::ledger::close::ALWAYS_CLAIMED.contains(&watch.result.as_str()), "{}", watch.result);
+        let (tc, from_do_apply, passes) = with_mode(Mode::Enforce, || applied(&s, &payment(nobody, 1)));
+        assert_eq!(tc.result, "tefINVARIANT_FAILED");
+        assert!(!from_do_apply);
+        assert_eq!(passes, [ApplyOutcome::Retry, ApplyOutcome::Fail]);
+        let _ = take_enforced();
+    }
+
+    /// A transactor's own tecINVARIANT_FAILED (BookStep's AMM product check) stays an ordinary doApply tec: it
+    /// waits under tapRETRY. One the invariant step set after a tesSUCCESS does not.
+    #[test]
+    fn classify_tells_a_transactors_tecinvariant_failed_from_the_steps() {
+        use crate::native_order::classify;
+        assert_eq!(classify("tecINVARIANT_FAILED", true, false), ApplyOutcome::Retry);
+        assert_eq!(classify("tecINVARIANT_FAILED", false, false), ApplyOutcome::Success);
+        assert_eq!(classify("tecINVARIANT_FAILED", true, true), ApplyOutcome::Success);
+        assert_eq!(classify("tefINVARIANT_FAILED", true, false), ApplyOutcome::Retry);
+        assert_eq!(classify("tefINVARIANT_FAILED", true, true), ApplyOutcome::Fail);
+        assert_eq!(classify("tefINVARIANT_FAILED", false, false), ApplyOutcome::Fail);
+        assert_eq!(classify("tefPAST_SEQ", true, false), ApplyOutcome::Fail, "other tef unchanged");
+        assert_eq!(classify("tecPATH_DRY", true, true), ApplyOutcome::Retry, "other tec unchanged");
+    }
+
+    fn batch(inners: Vec<Value>) -> TxFields {
+        let raw: Vec<Value> = inners;
+        let fields = json!({"TransactionType": "Batch", "Account": hex::encode_upper(ALICE), "Fee": "1000", "Sequence": 7,
+                            "Flags": xrpl_ledger::tx::batch::TF_INDEPENDENT, "RawTransactions": raw, "hash": "B0".repeat(32)});
+        let mut f = TxFields::from_json(&fields).expect("batch fields");
+        f.fields["hash"] = json!("B0".repeat(32));
+        f
+    }
+
+    fn inner_payment(to: [u8; 20], drops: u64, seq: u32) -> Value {
+        json!({"RawTransaction": {"TransactionType": "Payment", "Account": hex::encode_upper(ALICE), "Destination": hex::encode_upper(to),
+                                  "Amount": drops.to_string(), "Fee": "0", "Sequence": seq, "Flags": 0x4000_0000u64, "SigningPubKey": ""}})
+    }
+
+    /// Enforce on a Batch: the outer is checked on its own changes first, then each inner on its own; a failing
+    /// inner is reset alone.
+    #[test]
+    fn a_batch_is_checked_outer_first_then_each_inner() {
+        let s = state((FUNDS, 0), (INITIAL_XRP - 10, 0));
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment([0x0D; 20], 20_000_000, 9)]);
+        let (tc, log) = with_mode(Mode::Enforce, || {
+            let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+            (tc, take_enforced())
+        });
+        assert_eq!(tc.result, "tesSUCCESS");
+        let results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(results, vec!["tecINVARIANT_FAILED", "tesSUCCESS"]);
+        let at: Vec<(Option<usize>, &str)> = log.iter().map(|e| (e.inner, e.outcome.as_str())).collect();
+        assert_eq!(at, vec![(None, "tesSUCCESS"), (Some(0), "tecINVARIANT_FAILED"), (Some(1), "tesSUCCESS")]);
+        assert_eq!(at_bob(&tc), None, "the failing inner's payment to bob is undone");
+    }
+
+    fn at_bob(tc: &TxChanges) -> Option<Value> {
+        at(&tc.mods, BOB)
+    }
+
+    /// rippled 3.5.0 bounds each Batch inner's record on its own (the inner's own operator(),
+    /// Transactor.cpp:1802-1828; apply.cpp:214-232). Alice's and Bob's roots carry long blobs, which every
+    /// ModifiedNode's FinalFields repeat: the inner Payment's record is over 918,744 bytes, its tecOVERSIZE claim
+    /// (Alice's sequence) fits.
+    #[test]
+    fn a_batch_inner_whose_record_is_too_long_is_a_tecoversize_claim() {
+        let s = state((FUNDS, 300_000), (50_000_000, 700_000));
+        // A Batch carries two inners at least (temARRAY_EMPTY otherwise); the second pays a new account: Alice's
+        // root and a short new one, a record that fits.
+        let carol = [0x0D; 20];
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment(carol, 20_000_000, 9)]);
+        let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+        assert_eq!(tc.result, "tesSUCCESS");
+        let results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(results, vec!["tecOVERSIZE", "tesSUCCESS"], "tfIndependent goes on");
+        let inner = &tc.inners[0];
+        assert_eq!(inner.delivered, None);
+        let len = crate::meta_check::encode(&crate::meta_check::inner_meta(inner, 1, &"B0".repeat(32))).expect("encodes").len();
+        assert!(len > 300_000 && len <= xrpl_ledger::tx::batch::MAX_RECORD_LEN, "{len}");
+        let nodes = xrpl_ledger::ledger::tx_meta::affected_nodes(&inner.changes);
+        assert_eq!(nodes.len(), 1, "Alice's root alone");
+        let alice = at(&tc.mods, ALICE).expect("alice");
+        assert_eq!(alice["Sequence"], json!(10), "the outer's and both inners' sequences");
+        assert_eq!(alice["Balance"], json!((FUNDS - 1000 - 20_000_000).to_string()), "the outer's fee and carol's payment");
+        assert!(at(&tc.mods, BOB).is_none(), "bob is not paid");
+        assert!(at(&tc.mods, carol).is_some());
+
+        // Short records are left alone.
+        let small = state((FUNDS, 16), (50_000_000, 16));
+        let tc = native_apply_one_changes(&small, &tx, &"B0".repeat(32), 200);
+        assert_eq!(tc.inners[0].result, "tesSUCCESS");
+    }
+
+    /// Even the claim's record (Alice's root alone) is too long: tefTOO_BIG, the inner applies nothing
+    /// (Transactor.cpp:1819-1825), its sequence not consumed.
+    #[test]
+    fn a_batch_inner_whose_claim_is_too_long_too_is_teftoo_big() {
+        let s = state((FUNDS, 950_000), (50_000_000, 16));
+        // The second inner then waits on a sequence the first never consumed (terPRE_SEQ, not applied).
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment(BOB, 2_000_000, 9)]);
+        let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+        let inner_results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(inner_results[0], "tefTOO_BIG", "{inner_results:?}");
+        assert!(tc.inners[0].changes.is_empty());
+        let alice = at(&tc.mods, ALICE).expect("alice");
+        assert_eq!(alice["Sequence"], json!(8), "the outer's sequence only: the first inner consumed nothing");
+        assert!(at(&tc.mods, BOB).is_none());
     }
 }

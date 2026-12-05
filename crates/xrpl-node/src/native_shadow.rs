@@ -1281,8 +1281,11 @@ impl NativeShadow {
         let fee_now = xrpl_ledger::ledger::transactor::fee_charged(txf, &xrpl_ledger::ledger::sandbox::Sandbox::new(&self.state));
         run.burned += fee_now;
         // rippled's invariant checks, watch mode: over the same changes the record is built from, on the state the
-        // transaction applied on (its writes have not landed yet).
-        if let Some(tc) = &tc {
+        // transaction applied on (its writes have not landed yet). Enforce mode: the apply checked, and its result
+        // already is the outcome; report what it did, records or not.
+        if crate::invariant_watch::enforcing() {
+            crate::invariant_watch::note_enforced(&mut run.inv, seq, tx, txf);
+        } else if let Some(tc) = &tc {
             crate::invariant_watch::check(&mut run.inv, &self.state, seq, tx, txf, tc, fee_now);
         }
         // Threading stamps (PreviousTxnID/PreviousTxnLgrSeq) — the replay

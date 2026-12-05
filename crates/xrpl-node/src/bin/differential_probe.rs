@@ -2723,7 +2723,7 @@ fn run_passes(
 ) {
     let tx_json = |h: &str| tx_map.get(h).or_else(|| tx_map.get(&h.to_lowercase()));
     let net_ter = |h: &str| net_map.get(h).or_else(|| net_map.get(&h.to_lowercase())).and_then(|t| t["ter"].as_str()).map(str::to_string);
-    use xrpl_ledger::ledger::close::{apply_in_passes, canonical_order, consensus_salt, ApplyOutcome, SeqProxy, TransactionEntry, ALWAYS_CLAIMED};
+    use xrpl_ledger::ledger::close::{apply_in_passes, canonical_order, consensus_salt, ApplyOutcome, SeqProxy, TransactionEntry};
     let mainnet: Vec<String> = order.iter().filter(|h| !batch_skip.contains(&h.to_uppercase())).map(|h| h.to_uppercase()).collect();
     let mut entries: Vec<TransactionEntry> = Vec::new();
     for h in &mainnet {
@@ -2746,13 +2746,8 @@ fn run_passes(
             txf.fields["hash"] = Value::String(h.clone()); // the AccountTxnID stamp reads it
         }
         let (code, mods, from_do_apply) = xrpl_node::native_apply::native_apply_one_staged(&st, &txf);
-        let outcome = match &code[..3.min(code.len())] {
-            "tes" => ApplyOutcome::Success,
-            "ter" => ApplyOutcome::Retry,
-            "tec" if certain_retry && !(from_do_apply && ALWAYS_CLAIMED.contains(&code.as_str())) => ApplyOutcome::Retry,
-            "tec" => ApplyOutcome::Success,
-            _ => ApplyOutcome::Fail,
-        };
+        // The live writer's rule, which also places the invariant step's codes (XRPL_INVARIANTS=enforce).
+        let outcome = xrpl_node::native_order::classify(&code, certain_retry, from_do_apply);
         if outcome == ApplyOutcome::Success {
             let _ = apply_modifications(&mut st, mods);
             ours.insert(h, code);

@@ -58,8 +58,13 @@ pub enum TxResult {
     NoTarget,
     /// IoC/FoK offer crossed nothing (or FoK not fully filled).
     Killed,
-    /// tecINVARIANT_FAILED — an AMM offer whose pool product would fall (fixAMMOverflowOffer).
+    /// tecINVARIANT_FAILED — an AMM offer whose pool product would fall (fixAMMOverflowOffer), or, with the
+    /// invariants enforced, a transaction whose result failed a check and was reset to a fee claim
+    /// (`ledger::post_apply`).
     InvariantFailed,
+    /// tecOVERSIZE — the transaction wrote more than 5,200 ledger entries (`kOversizeMetaDataCap`), or (rippled
+    /// 3.5.0) its metadata does not fit a transaction-tree entry: a fee claim (`ledger::post_apply`).
+    Oversize,
     /// temBAD_PATH
     BadPath,
     /// terNO_RIPPLE
@@ -309,6 +314,12 @@ pub enum TxResult {
     /// A VaultCreate / VaultSet AssetsMaximum beyond the asset's range throws in
     /// `associateAsset` before fixCleanup3_5_0.
     TefException,
+    /// tefINVARIANT_FAILED — the fee claim a failed invariant check reset the transaction to failed a check
+    /// too; nothing is applied (rippled `failInvariantCheck`, InvariantRunner.cpp).
+    TefInvariantFailed,
+    /// tefTOO_BIG — rippled 3.5.0: even the tecOVERSIZE fee claim's metadata does not fit a transaction-tree
+    /// entry; nothing is applied (Transactor.cpp:1819-1825).
+    TefTooBig,
     // ter — retry, not applied
     /// terADDRESS_COLLISION — none of a pseudo-account's 256 candidate addresses is free
     /// (AMMCreate.cpp:190-193 under SingleAssetVault).
@@ -422,6 +433,8 @@ impl TxResult {
             // Set by an invariant checker (Transactor.cpp:1638-1645) or thrown
             // by the payment engine (BookStep.cpp:920): a tec like any other.
             | TxResult::InvariantFailed
+            // The 5,200-entry cap (Transactor.cpp:1604-1605, 3.4.1), a fee claim in every pass.
+            | TxResult::Oversize
             | TxResult::Unsupported => true,
             // tem/tef: not claimed
             _ => false,
@@ -451,6 +464,7 @@ impl TxResult {
             TxResult::NoTarget => "tecNO_TARGET",
             TxResult::Killed => "tecKILLED",
             TxResult::InvariantFailed => "tecINVARIANT_FAILED",
+            TxResult::Oversize => "tecOVERSIZE",
             TxResult::BadPath => "temBAD_PATH",
             TxResult::NoRipple => "terNO_RIPPLE",
             TxResult::RippleEmpty => "temRIPPLE_EMPTY",
@@ -467,6 +481,8 @@ impl TxResult {
             TxResult::TefInternal => "tefINTERNAL",
             TxResult::TefBadLedger => "tefBAD_LEDGER",
             TxResult::TefException => "tefEXCEPTION",
+            TxResult::TefInvariantFailed => "tefINVARIANT_FAILED",
+            TxResult::TefTooBig => "tefTOO_BIG",
             TxResult::AddressCollision => "terADDRESS_COLLISION",
             TxResult::PathPartial => "tecPATH_PARTIAL",
             TxResult::DstTagNeeded => "tecDST_TAG_NEEDED",
@@ -986,6 +1002,17 @@ mod claim_tests {
         assert_eq!(TxResult::InvariantFailed.code_str(), "tecINVARIANT_FAILED");
         assert!(TxResult::InvariantFailed.is_claimed(), "a tec claims the fee and consumes the sequence");
         assert!(!TxResult::InvariantFailed.is_success());
+    }
+
+    /// The codes `ledger::post_apply` sets: tecOVERSIZE claims (TER.h:314, 145); the two tef never apply.
+    #[test]
+    fn the_post_apply_codes_are_spelled_and_classed_as_rippled_has_them() {
+        assert_eq!(TxResult::Oversize.code_str(), "tecOVERSIZE");
+        assert!(TxResult::Oversize.is_claimed());
+        assert_eq!(TxResult::TefInvariantFailed.code_str(), "tefINVARIANT_FAILED");
+        assert!(!TxResult::TefInvariantFailed.is_claimed());
+        assert_eq!(TxResult::TefTooBig.code_str(), "tefTOO_BIG");
+        assert!(!TxResult::TefTooBig.is_claimed());
     }
 }
 

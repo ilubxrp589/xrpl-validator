@@ -235,6 +235,10 @@ struct BalanceChange {
 struct IssuerChanges {
     senders: Vec<BalanceChange>,
     receivers: Vec<BalanceChange>,
+    /// rippled 3.5.0 `IssuerChanges::hasIssuerLeg` (FreezeInvariant.h:38-51): some line in the group has this
+    /// account as its issuer side (its own balance below zero before or after). Recorded whatever the rules; read
+    /// only under fixCleanup3_5_0.
+    has_issuer_leg: bool,
 }
 
 /// `LoanDefaultFreezeExemptAccounts` (LendingHelpers.h:76), with the asset reduced to what the check uses: the
@@ -278,6 +282,8 @@ fn loan_default_exempt(cx: &Ctx<'_>) -> Option<LoanDefaultExempt> {
 /// line, nor into or out of a deep-frozen line or a line under the issuer's global freeze, unless the issuer
 /// itself is the other party. Changes are grouped per (currency, issuer) and judged only when that issuer has both
 /// a sender and a receiver. Enforced (Err) under DeepFreeze; without it rippled only logs and passes, as here.
+/// Under fixCleanup3_5_0 (rippled 3.5.0) a group whose account is only a holder on every one of its lines is not
+/// judged at all.
 #[derive(Default)]
 pub struct TransfersNotFrozen {
     /// rippled's `std::map<Issue, IssuerChanges>`: ordered by (currency, account).
@@ -287,9 +293,10 @@ pub struct TransfersNotFrozen {
 }
 
 impl TransfersNotFrozen {
-    /// `recordBalance`.
-    fn record(&mut self, issue: ([u8; 20], [u8; 20]), change: BalanceChange) {
+    /// `recordBalance` (3.5.0 FreezeInvariant.cpp:178-196: the record also tags the group's issuer leg).
+    fn record(&mut self, issue: ([u8; 20], [u8; 20]), change: BalanceChange, is_issuer_leg: bool) {
         let changes = self.balance_changes.entry(issue).or_default();
+        changes.has_issuer_leg |= is_issuer_leg;
         if change.sign < 0 {
             changes.senders.push(change);
         } else {
@@ -430,15 +437,22 @@ impl Invariant for TransfersNotFrozen {
             return;
         };
         let line = Line { key: *c.key, flags: flags(after), currency, low, high };
+        // rippled 3.5.0 recordBalanceChanges (FreezeInvariant.cpp:221-226): the balance is the low account's, so
+        // the low side is ever an issuer iff a balance (before or after, zero for a created / deleted line) is
+        // below zero, the high side iff one is above zero. Collected whatever the rules (data only).
+        let low_is_issuer = before.signum() < 0 || after_bal.signum() < 0;
+        let high_is_issuer = before.signum() > 0 || after_bal.signum() > 0;
         // From the low account's view (the line's default): the issuer is the high side.
-        self.record((currency, high), BalanceChange { line: line.clone(), sign });
+        self.record((currency, high), BalanceChange { line: line.clone(), sign }, high_is_issuer);
         // From the high account's view, which reverses the sign.
-        self.record((currency, low), BalanceChange { line, sign: -sign });
+        self.record((currency, low), BalanceChange { line, sign: -sign }, low_is_issuer);
     }
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
         let enforce = cx.view.enabled("DeepFreeze");
         let fix_override_freeze = cx.view.enabled("fixCleanup3_4_0");
+        // rippled 3.5.0 FreezeInvariant.cpp:81.
+        let fix_issuer_grouping = cx.view.enabled("fixCleanup3_5_0");
         let loan = if self.balance_changes.is_empty() { None } else { loan_default_exempt(cx) };
 
         for ((currency, issuer_id), changes) in &self.balance_changes {
@@ -454,6 +468,12 @@ impl Invariant for TransfersNotFrozen {
             };
 
             // validateIssuerChanges (:215-264).
+            // fixCleanup3_5_0 (3.5.0 FreezeInvariant.cpp:267-273): an account that is only a holder on every line
+            // of its group issues nothing here, so its own freeze flags (GlobalFreeze included) don't restrict the
+            // movements. Checked after the issuer lookup, as rippled's finalize finds the issuer first.
+            if fix_issuer_grouping && !changes.has_issuer_leg {
+                continue;
+            }
             let global_freeze = flags(&issuer) & LSF_GLOBAL_FREEZE != 0;
             if changes.receivers.is_empty() || changes.senders.is_empty() {
                 // Only issuing, or only returning to the issuer: allowed whatever the freezes.
@@ -1124,6 +1144,88 @@ mod tests {
             run::<TransfersNotFrozen>(&s, &a1_pays_a2(LSF_AMM_NODE, 0), &txn("AMMClawback"), "tesSUCCESS", 12),
             Ok(())
         );
+    }
+
+    /// G3 (~/xrpl-ops/port350/final-vs-rc1.md A-iv): A1, only a HOLDER of USD from G (G low, balance below zero)
+    /// and from GH (GH high, balance above zero), has lsfGlobalFreeze on its own root. An offer crossing swaps its
+    /// G.USD for GH.USD with A2. Grouped under A1, G receives and GH sends, so before rippled 3.5.0's
+    /// fixCleanup3_5_0 A1's own global freeze fails the transaction (DeepFreeze enforces: tecINVARIANT_FAILED on
+    /// mainnet today); with the fix A1 has no issuer leg in its group and is not judged (FreezeInvariant.cpp:221-226,
+    /// :267-273).
+    fn holder_only_swap() -> Vec<Touch> {
+        vec![
+            modify(lkey(&G, &A1), line(&G, &A1, "-1000", 0), line(&G, &A1, "-900", 0)),
+            modify(lkey(&G, &A2), line(&G, &A2, "0", 0), line(&G, &A2, "-100", 0)),
+            modify(lkey(&GH, &A1), line(&GH, &A1, "0", 0), line(&GH, &A1, "100", 0)),
+            modify(lkey(&GH, &A2), line(&GH, &A2, "200", 0), line(&GH, &A2, "100", 0)),
+        ]
+    }
+
+    #[test]
+    fn g3_a_holder_only_account_with_global_freeze_fails_until_fix_cleanup_3_5_0() {
+        for fix in [false, true] {
+            let mut s = freeze_state(if fix { &["fixCleanup3_5_0"][..] } else { &[][..] }, 0);
+            put(&mut s, keylet::account_root_key(&A1), &root(&A1, LSF_GLOBAL_FREEZE));
+            let r = run::<TransfersNotFrozen>(&s, &holder_only_swap(), &txn("OfferCreate"), "tesSUCCESS", 12);
+            if fix {
+                assert_eq!(r, Ok(()), "fixCleanup3_5_0: a holder-only group is not judged");
+            } else {
+                let e = r.unwrap_err();
+                assert!(e.contains("global freeze") && e.contains(&hex::encode_upper(A1)), "{e}");
+            }
+        }
+        // Without DeepFreeze rippled only logs, with or without the fix.
+        let mut s = state_with(&[]);
+        for a in [G, GH, A2] {
+            put(&mut s, keylet::account_root_key(&a), &root(&a, 0));
+        }
+        put(&mut s, keylet::account_root_key(&A1), &root(&A1, LSF_GLOBAL_FREEZE));
+        assert_eq!(run::<TransfersNotFrozen>(&s, &holder_only_swap(), &txn("OfferCreate"), "tesSUCCESS", 12), Ok(()));
+    }
+
+    /// The holder-only account's touched root is the one read (possibleIssuers_), as before the fix.
+    #[test]
+    fn g3_the_holder_setting_global_freeze_in_the_same_transaction_counts() {
+        let s = freeze_state(&[], 0);
+        let mut touches = holder_only_swap();
+        touches.push(modify(keylet::account_root_key(&A1), root(&A1, 0), root(&A1, LSF_GLOBAL_FREEZE)));
+        assert!(run::<TransfersNotFrozen>(&s, &touches, &txn("OfferCreate"), "tesSUCCESS", 12).is_err());
+        let s = freeze_state(&["fixCleanup3_5_0"], 0);
+        assert_eq!(run::<TransfersNotFrozen>(&s, &touches, &txn("OfferCreate"), "tesSUCCESS", 12), Ok(()));
+    }
+
+    /// A group with one issuer leg keeps its holder lines (FreezeInvariant.cpp:203-212): A1 redeems 100 USD to G
+    /// (G issues to A1) while G pays A2 100 out of its holding of A2's USD (G is a holder there). Under G both lines
+    /// count, so G's global freeze still fails the transaction with the fix on.
+    #[test]
+    fn an_issuer_group_keeps_its_holder_lines_under_fix_cleanup_3_5_0() {
+        let touches = vec![
+            modify(lkey(&G, &A1), line(&G, &A1, "-1000", 0), line(&G, &A1, "-900", 0)),
+            modify(lkey(&G, &A2), line(&G, &A2, "500", 0), line(&G, &A2, "400", 0)),
+        ];
+        for fix in [false, true] {
+            let s = freeze_state(if fix { &["fixCleanup3_5_0"][..] } else { &[][..] }, LSF_GLOBAL_FREEZE);
+            let e = run::<TransfersNotFrozen>(&s, &touches, &txn("Payment"), "tesSUCCESS", 12).unwrap_err();
+            assert!(e.contains("global freeze"), "{e}");
+        }
+    }
+
+    /// The ordinary holder-to-holder cases are issuer groups (G is below zero on both lines): unchanged by the fix.
+    #[test]
+    fn fix_cleanup_3_5_0_leaves_issuer_groups_judged() {
+        let s = freeze_state(&["fixCleanup3_5_0"], LSF_GLOBAL_FREEZE);
+        assert!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(0, 0), &txn("Payment"), "tesSUCCESS", 12).is_err());
+        let s = freeze_state(&["fixCleanup3_5_0"], 0);
+        assert!(run::<TransfersNotFrozen>(&s, &a1_pays_a2(G_FROZE, 0), &txn("Payment"), "tesSUCCESS", 12).is_err());
+        assert!(run::<TransfersNotFrozen>(&s, &a2_pays_a1(G_DEEP, 0), &txn("Payment"), "tesSUCCESS", 12).is_err());
+        assert_eq!(run::<TransfersNotFrozen>(&s, &a2_pays_a1(G_FROZE, 0), &txn("Payment"), "tesSUCCESS", 12), Ok(()));
+        // A line created (balance zero before) and one deleted (zero after) still tag their issuer side: G is below
+        // zero on the other side of each.
+        let touches = vec![
+            delete(lkey(&G, &A1), line(&G, &A1, "-1000", G_FROZE)),
+            create(lkey(&G, &A2), line(&G, &A2, "-1000", 0)),
+        ];
+        assert!(run::<TransfersNotFrozen>(&s, &touches, &txn("Payment"), "tesSUCCESS", 12).is_err());
     }
 
     /// A Loan -> LoanBroker -> Vault chain whose vault holds `asset`; broker pseudo-account A1, vault A2.
