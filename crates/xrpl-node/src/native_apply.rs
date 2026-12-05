@@ -2235,6 +2235,33 @@ mod postapply_tests {
         assert!(batch.receipts.iter().all(|r| r.get("source").is_none()));
     }
 
+    /// A transaction type the engine does not implement is filed as our tecUNSUPPORTED placeholder (its fee and
+    /// sequence), on which `post_apply::enforce_invariants` runs no sandbox check. Watch mode's comparison skips it:
+    /// no disagree receipt, no sandbox count (each one used to be a disagreement, filling the receipt file's
+    /// 32-line cap ahead of the record check's own receipts).
+    #[test]
+    fn watch_mode_does_not_compare_an_unsupported_transaction() {
+        use xrpl_ledger::ledger::invariants::{take_shadow, with_sandbox_shadow};
+        let s = state((FUNDS, 0), (50_000_000, 0));
+        let mut tx = payment(BOB, 1_000_000);
+        tx.tx_type = "NotATransactionType".to_string();
+        tx.fields["TransactionType"] = json!("NotATransactionType");
+        let txv = json!({"hash": "C1".repeat(32), "TransactionType": "NotATransactionType"});
+        let (tc, batch) = with_mode(Mode::Watch, || {
+            with_sandbox_shadow(true, || {
+                let (tc, _) = native_apply_one_changes_staged(&s, &tx, &"C1".repeat(32), 200);
+                let mut batch = crate::invariant_watch::Batch::default();
+                crate::invariant_watch::check(&mut batch, &s, 200, &txv, &tx, &tc, FEE);
+                assert!(take_shadow().is_empty());
+                (tc, batch)
+            })
+        });
+        assert_eq!(tc.result, "tecUNSUPPORTED");
+        assert_eq!(at(&tc.mods, ALICE).expect("alice charged")["Sequence"], json!(8));
+        assert_eq!((batch.txs_checked, batch.sandbox_checked), (1, 0));
+        assert!(batch.receipts.iter().all(|r| r["source"] != "disagree"), "{:?}", batch.receipts);
+    }
+
     /// The same for a Batch: the outer on its own changes, then each inner, each compared with its record check.
     /// The first inner pays bob past the supply (both checks fail it, its result stands in watch mode); no
     /// disagreement.

@@ -13,7 +13,14 @@
 //! run, which the record check here never exercises. [`check`] compares the two per transaction: the sandbox check's
 //! failures and crashes are counted apart (`sandbox` in [`json`], receipts with `"source": "sandbox"`), and a
 //! transaction where the two checks disagree (other checks failed or crashed, another result, or no sandbox check at
-//! all) is a `"source": "disagree"` receipt. A watch soak showing 0/0/0 there is the evidence enforce needs.
+//! all) is a `"source": "disagree"` receipt. A watch soak showing 0/0/0 there is the evidence enforce needs. Our
+//! `tecUNSUPPORTED` placeholder (a transaction type the engine does not implement: fee and sequence only) is not
+//! compared: the sandbox check never runs on it (`post_apply::enforce_invariants`), so it is not a disagreement.
+//!
+//! The sandbox and disagree receipts are written to their own file, `XRPL_INVARIANTS_SANDBOX_LOG` (default
+//! `<data>/invariants_sandbox.jsonl`), under their own per-ledger cap and size stop, and printed under their own
+//! per-ledger cap ([`PRINT_SANDBOX`]): however many there are, they never take a record-check receipt's place in
+//! `invariants.jsonl` or on stderr. The `/api/engine` counters count every receipt, written or not.
 //!
 //! The walk that runs the checks may be one the writer later discards (an order it tried and dropped), so a walk
 //! collects its findings in a [`Batch`] and only the walk the writer keeps publishes them ([`publish`]).
@@ -52,23 +59,32 @@ struct Stats {
     sandbox_failed: Vec<AtomicU64>,
     sandbox_crashed: Vec<AtomicU64>,
     disagree: AtomicU64,
+    /// The newest record-check (or enforce-mode) receipt, and the newest sandbox / disagree one.
     last: Mutex<Option<Value>>,
+    last_sandbox: Mutex<Option<Value>>,
+}
+
+impl Stats {
+    fn new() -> Stats {
+        Stats {
+            txs_checked: AtomicU64::new(0),
+            ledgers: AtomicU64::new(0),
+            last_seq: AtomicU64::new(0),
+            failed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
+            crashed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
+            sandbox_checked: AtomicU64::new(0),
+            sandbox_failed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
+            sandbox_crashed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
+            disagree: AtomicU64::new(0),
+            last: Mutex::new(None),
+            last_sandbox: Mutex::new(None),
+        }
+    }
 }
 
 fn stats() -> &'static Stats {
     static S: OnceLock<Stats> = OnceLock::new();
-    S.get_or_init(|| Stats {
-        txs_checked: AtomicU64::new(0),
-        ledgers: AtomicU64::new(0),
-        last_seq: AtomicU64::new(0),
-        failed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
-        crashed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
-        sandbox_checked: AtomicU64::new(0),
-        sandbox_failed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
-        sandbox_crashed: CATALOGUE.iter().map(|_| AtomicU64::new(0)).collect(),
-        disagree: AtomicU64::new(0),
-        last: Mutex::new(None),
-    })
+    S.get_or_init(Stats::new)
 }
 
 /// One walk's findings, held until the writer keeps or drops the walk.
@@ -164,7 +180,7 @@ pub fn check(
     let failures = invariants::check_transaction(state, &overlay, &tc.changes, &tc.unchanged, txf, &tc.result, fee_drops, seq, parent_close);
     batch.txs_checked += 1;
     note(batch, seq, &hash, &txf.tx_type, &tc.result, None, &failures);
-    if let Some(log) = shadow.as_mut() {
+    if let Some(log) = shadow.as_mut().filter(|_| sandbox_checks(&tc.result)) {
         compare(batch, seq, &hash, &txf.tx_type, &tc.result, None, &failures, take_entry(log, None));
     }
     if !tc.inners.is_empty() {
@@ -180,7 +196,7 @@ pub fn check(
                 batch.txs_checked += 1;
                 let id = inner.id.to_uppercase();
                 note(batch, seq, &id, &itxf.tx_type, &inner.result, Some(&hash), &f);
-                if let Some(log) = shadow.as_mut() {
+                if let Some(log) = shadow.as_mut().filter(|_| sandbox_checks(&inner.result)) {
                     let position = ids.iter().position(|x| x.eq_ignore_ascii_case(&id));
                     let entry = position.and_then(|p| take_entry(log, Some(p)));
                     compare(batch, seq, &id, &itxf.tx_type, &inner.result, Some(&hash), &f, entry);
@@ -194,6 +210,13 @@ pub fn check(
     if let Some(rest) = shadow {
         shadow_only(batch, seq, tx, txf, rest);
     }
+}
+
+/// Whether watch mode's sandbox check runs on a filed `result`, as `post_apply::enforce_invariants` decides it: not on
+/// our `tecUNSUPPORTED` placeholder (native_apply's and dispatch's unsupported branch files the fee claim without
+/// it). Such a transaction has no sandbox entry to compare, and its missing entry is no disagreement.
+fn sandbox_checks(result: &str) -> bool {
+    result != xrpl_ledger::ledger::transactor::TxResult::Unsupported.code_str()
 }
 
 /// Take `inner`'s entry (None: the transaction itself) out of the shadow log.
@@ -340,19 +363,53 @@ fn note_source(batch: &mut Batch, seq: u32, hash: &str, tx_type: &str, result: &
     }
 }
 
+/// Receipts printed to stderr per ledger: the record check's (enforce mode's too), and apart from them watch mode's
+/// sandbox and disagree ones. The rest of a ledger's receipts are one summary line; every one is counted.
+pub const PRINT_RECORD: usize = 32;
+pub const PRINT_SANDBOX: usize = 4;
+
+/// Where a receipt comes from: `record` (the record check, or enforce mode's), `sandbox` or `disagree`.
+fn source_of(r: &Value) -> &str {
+    r["source"].as_str().unwrap_or("record")
+}
+
+/// The files [`publish`] writes.
+struct Logs {
+    /// Record-check (and enforce-mode) receipts: `XRPL_INVARIANTS_LOG`, default `<data>/invariants.jsonl`.
+    record: String,
+    /// Watch mode's sandbox and disagree receipts: `XRPL_INVARIANTS_SANDBOX_LOG`, default
+    /// `<data>/invariants_sandbox.jsonl`.
+    sandbox: String,
+    /// [`TABLE_SIZE_LOG_MIN`]'s lines: `XRPL_TABLE_SIZE_LOG`, default `<data>/table_size.jsonl`.
+    sizes: String,
+}
+
+impl Logs {
+    fn from_env() -> Logs {
+        let at = |var: &str, name: &str| std::env::var(var).unwrap_or_else(|_| format!("{}/{name}", crate::paths::data_dir()));
+        Logs {
+            record: at("XRPL_INVARIANTS_LOG", "invariants.jsonl"),
+            sandbox: at("XRPL_INVARIANTS_SANDBOX_LOG", "invariants_sandbox.jsonl"),
+            sizes: at("XRPL_TABLE_SIZE_LOG", "table_size.jsonl"),
+        }
+    }
+}
+
 /// The kept walk's findings for ledger `seq`: count them, keep the newest, write the receipts.
 pub fn publish(seq: u32, batch: Batch) {
+    publish_with(stats(), &Logs::from_env(), seq, batch);
+}
+
+fn publish_with(st: &Stats, logs: &Logs, seq: u32, batch: Batch) {
     if !batch.sizes.is_empty() {
         for s in &batch.sizes {
             eprintln!("[invariants] #{seq} {} {} {}: table size {} (cap {}; AffectedNodes {}, unchanged {})", s["tx"].as_str().unwrap_or(""), s["type"].as_str().unwrap_or(""), s["result"].as_str().unwrap_or(""), s["table_size"], s["cap"], s["affected_nodes"], s["unchanged"]);
         }
-        let path = std::env::var("XRPL_TABLE_SIZE_LOG").unwrap_or_else(|_| format!("{}/table_size.jsonl", crate::paths::data_dir()));
-        append_jsonl(&path, &batch.sizes);
+        append_jsonl(&logs.sizes, &batch.sizes);
     }
     if !enabled() {
         return;
     }
-    let st = stats();
     st.ledgers.fetch_add(1, Ordering::Relaxed);
     st.last_seq.store(u64::from(seq), Ordering::Relaxed);
     st.txs_checked.fetch_add(batch.txs_checked, Ordering::Relaxed);
@@ -360,9 +417,12 @@ pub fn publish(seq: u32, batch: Batch) {
     if batch.receipts.is_empty() {
         return;
     }
+    // Every receipt is counted; the printing is capped per source ([`PRINT_RECORD`], [`PRINT_SANDBOX`]).
+    let (mut printed_record, mut printed_sandbox) = (0usize, 0usize);
+    let mut unprinted: HashMap<&str, u64> = HashMap::new();
     for r in &batch.receipts {
         let name = r["check"].as_str().unwrap_or("");
-        let source = r["source"].as_str().unwrap_or("record");
+        let source = source_of(r);
         if source == "disagree" {
             st.disagree.fetch_add(1, Ordering::Relaxed);
         } else if let Some(i) = CATALOGUE.iter().position(|e| e.name == name) {
@@ -370,29 +430,49 @@ pub fn publish(seq: u32, batch: Batch) {
             let (failed, crash) = if source == "sandbox" { (&st.sandbox_failed, &st.sandbox_crashed) } else { (&st.failed, &st.crashed) };
             if crashed { &crash[i] } else { &failed[i] }.fetch_add(1, Ordering::Relaxed);
         }
+        let (printed, cap) = if source == "record" { (&mut printed_record, PRINT_RECORD) } else { (&mut printed_sandbox, PRINT_SANDBOX) };
+        if *printed >= cap {
+            *unprinted.entry(source).or_default() += 1;
+            continue;
+        }
+        *printed += 1;
         let enforced = r["enforced"].as_str().map(|o| format!(" -> {o}")).unwrap_or_default();
         let label = if source == "record" { String::new() } else { format!(" [{source}]") };
         eprintln!("[invariants]{label} #{seq} {} {} {}{enforced}: {} FAILED — {}", r["tx"].as_str().unwrap_or(""), r["type"].as_str().unwrap_or(""), r["result"].as_str().unwrap_or(""), name, r["why"].as_str().unwrap_or(""));
     }
-    if let Ok(mut l) = st.last.lock() {
-        *l = batch.receipts.last().cloned();
+    if !unprinted.is_empty() {
+        let n = |s: &str| unprinted.get(s).copied().unwrap_or(0);
+        eprintln!(
+            "[invariants] #{seq}: {} more receipts not printed (record {}, sandbox {}, disagree {}); all are counted in /api/engine",
+            unprinted.values().sum::<u64>(),
+            n("record"),
+            n("sandbox"),
+            n("disagree")
+        );
     }
-    log_receipts(&batch.receipts);
+    let (record, sandbox): (Vec<&Value>, Vec<&Value>) = batch.receipts.iter().partition(|r| source_of(r) == "record");
+    for (newest, slot) in [(record.last(), &st.last), (sandbox.last(), &st.last_sandbox)] {
+        if let (Some(r), Ok(mut l)) = (newest, slot.lock()) {
+            *l = Some((*r).clone());
+        }
+    }
+    append_jsonl(&logs.record, record);
+    append_jsonl(&logs.sandbox, sandbox);
 }
 
-fn log_receipts(receipts: &[Value]) {
-    let path = std::env::var("XRPL_INVARIANTS_LOG").unwrap_or_else(|_| format!("{}/invariants.jsonl", crate::paths::data_dir()));
-    append_jsonl(&path, receipts);
-}
+/// The most lines [`append_jsonl`] writes to one file for one ledger, and the size past which it writes none.
+pub const LOG_LINES_PER_LEDGER: usize = 32;
+pub const LOG_MAX_BYTES: u64 = 20 << 20;
 
-/// Append at most 32 lines a ledger to `path`, while it is under 20 MB: one per check (or large transaction), so
-/// something that fires on every transaction can't flood the disk.
-fn append_jsonl(path: &str, lines: &[Value]) {
-    if std::fs::metadata(path).map(|m| m.len() > 20 << 20).unwrap_or(false) {
+/// Append at most [`LOG_LINES_PER_LEDGER`] lines a ledger to `path`, while it is under [`LOG_MAX_BYTES`]: one per
+/// check (or large transaction), so something that fires on every transaction can't flood the disk.
+fn append_jsonl<'a>(path: &str, lines: impl IntoIterator<Item = &'a Value>) {
+    let mut lines = lines.into_iter().peekable();
+    if lines.peek().is_none() || std::fs::metadata(path).map(|m| m.len() > LOG_MAX_BYTES).unwrap_or(false) {
         return;
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        for r in lines.iter().take(32) {
+        for r in lines.take(LOG_LINES_PER_LEDGER) {
             let _ = writeln!(f, "{r}");
         }
     }
@@ -418,7 +498,7 @@ pub fn json() -> Value {
         "sandbox": {
             "on": invariants::sandbox_shadow_on(), "txs_checked": l(&st.sandbox_checked),
             "failed": st.sandbox_failed.iter().map(l).sum::<u64>(), "crashed": st.sandbox_crashed.iter().map(l).sum::<u64>(),
-            "disagree": l(&st.disagree),
+            "disagree": l(&st.disagree), "last": st.last_sandbox.lock().ok().and_then(|g| g.clone()),
         },
         "ported": CATALOGUE.iter().filter(|e| e.ported).count(), "total": CATALOGUE.len(),
         "checks": checks, "last": st.last.lock().ok().and_then(|g| g.clone()),
@@ -489,6 +569,7 @@ mod tests {
         let mut batch = Batch::default();
         compare(&mut batch, 9, "AB", "Payment", "tesSUCCESS", None, &[], Some(entry("tesSUCCESS", vec![f(a, false)])));
         std::env::set_var("XRPL_INVARIANTS_LOG", "/dev/null");
+        std::env::set_var("XRPL_INVARIANTS_SANDBOX_LOG", "/dev/null");
         publish(9, batch);
         let after = (stats().disagree.load(Ordering::Relaxed), stats().sandbox_failed[1].load(Ordering::Relaxed), stats().failed[1].load(Ordering::Relaxed));
         assert_eq!(after, (before.0 + 1, before.1 + 1, before.2), "the sandbox's failure is counted apart from the record check's");
@@ -532,11 +613,104 @@ mod tests {
         let path = std::env::temp_dir().join(format!("table_size_test_{}.jsonl", std::process::id()));
         std::env::set_var("XRPL_TABLE_SIZE_LOG", &path);
         std::env::set_var("XRPL_INVARIANTS_LOG", "/dev/null");
+        std::env::set_var("XRPL_INVARIANTS_SANDBOX_LOG", "/dev/null");
         publish(9, batch);
         let written = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_file(&path);
         assert_eq!(written.lines().count(), 1, "{written}");
         assert!(written.contains("\"table_size\":3"));
+    }
+
+    /// Watch mode's sandbox and disagree receipts have their own file, per-ledger cap and size stop: forty
+    /// disagreements and five sandbox failures ahead of three record-check failures in one ledger leave all three
+    /// record receipts in invariants.jsonl (the shared 32-line cap kept the first 32 and dropped them), and a
+    /// sandbox file past its size stop does not stop the record file. Every receipt is counted either way, and the
+    /// newest record receipt stays `last`.
+    #[test]
+    fn sandbox_receipts_never_displace_record_receipts() {
+        let dir = std::env::temp_dir().join(format!("invariant_watch_sep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let logs = Logs {
+            record: dir.join("invariants.jsonl").to_string_lossy().into_owned(),
+            sandbox: dir.join("invariants_sandbox.jsonl").to_string_lossy().into_owned(),
+            sizes: dir.join("table_size.jsonl").to_string_lossy().into_owned(),
+        };
+        let receipt = |i: usize, source: Option<&str>, check: &str| {
+            let mut r = json!({"seq": 9, "tx": format!("{i:064X}"), "type": "Payment", "result": "tesSUCCESS",
+                               "check": check, "why": "test", "crashed": false});
+            if let Some(s) = source {
+                r["source"] = json!(s);
+            }
+            r
+        };
+        let (a, b) = (CATALOGUE[3].name, CATALOGUE[4].name);
+        let mut receipts: Vec<Value> = (0..40).map(|i| receipt(i, Some("disagree"), "record_vs_sandbox")).collect();
+        receipts.extend((40..45).map(|i| receipt(i, Some("sandbox"), a)));
+        receipts.extend((45..48).map(|i| receipt(i, None, b)));
+        let batch = || Batch { txs_checked: 48, sandbox_checked: 45, receipts: receipts.clone(), sizes: Vec::new() };
+        let lines = |p: &str| std::fs::read_to_string(p).unwrap_or_default().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).collect::<Vec<_>>();
+        let st = Stats::new();
+        invariants::with_mode(Mode::Watch, || publish_with(&st, &logs, 9, batch()));
+        let rec = lines(&logs.record);
+        assert_eq!(rec.len(), 3, "the three record receipts, none displaced");
+        assert!(rec.iter().all(|r| r.get("source").is_none() && r["check"] == b));
+        let side = lines(&logs.sandbox);
+        assert_eq!(side.len(), LOG_LINES_PER_LEDGER, "the sandbox file's own cap");
+        assert!(side.iter().all(|r| r["source"] == "disagree" || r["source"] == "sandbox"));
+        let l = |x: &AtomicU64| x.load(Ordering::Relaxed);
+        assert_eq!((l(&st.disagree), l(&st.sandbox_failed[3]), l(&st.failed[4])), (40, 5, 3), "every receipt counted");
+        assert_eq!((l(&st.txs_checked), l(&st.sandbox_checked)), (48, 45));
+        assert_eq!(st.last.lock().unwrap().as_ref().map(|r| r["tx"].clone()), Some(json!(format!("{:064X}", 47))));
+        assert_eq!(st.last_sandbox.lock().unwrap().as_ref().map(|r| r["source"].clone()), Some(json!("sandbox")));
+
+        // The sandbox file past its size stop: nothing more goes there, the record file still gets its receipts.
+        std::fs::OpenOptions::new().append(true).open(&logs.sandbox).unwrap().set_len(LOG_MAX_BYTES + 1).unwrap();
+        invariants::with_mode(Mode::Watch, || publish_with(&st, &logs, 10, batch()));
+        assert_eq!(lines(&logs.record).len(), 6);
+        assert_eq!(std::fs::metadata(&logs.sandbox).unwrap().len(), LOG_MAX_BYTES + 1);
+        assert_eq!((l(&st.disagree), l(&st.sandbox_failed[3]), l(&st.failed[4])), (80, 10, 6), "still counted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Our tecUNSUPPORTED placeholder files a fee claim the sandbox check never runs on (`enforce_invariants` skips
+    /// it): it is not compared, so a missing sandbox entry is no disagreement there, where it is for a tesSUCCESS.
+    #[test]
+    fn an_unsupported_result_is_not_compared_with_the_sandbox_check() {
+        use xrpl_ledger::ledger::header::LedgerHeader;
+        let state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 199,
+            total_coins: 100_000_000_000_000_000,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        let txv = json!({"hash": "ab".repeat(32), "TransactionType": "Payment"});
+        let txf = TxFields::from_json(&json!({"TransactionType": "Payment", "Account": "11".repeat(20), "Fee": "0", "Sequence": 1})).unwrap();
+        let run = |result: &str| {
+            let tc = crate::native_apply::TxChanges {
+                result: result.into(),
+                mods: HashMap::new(),
+                changes: Vec::new(),
+                delivered: None,
+                inners: Vec::new(),
+                unchanged: Vec::new(),
+            };
+            invariants::with_mode(Mode::Watch, || {
+                invariants::with_sandbox_shadow(true, || {
+                    let _ = invariants::take_shadow();
+                    let mut batch = Batch::default();
+                    check(&mut batch, &state, 200, &txv, &txf, &tc, 0);
+                    let disagree = batch.receipts.iter().filter(|r| r["source"] == "disagree").count();
+                    (batch.txs_checked, batch.sandbox_checked, disagree)
+                })
+            })
+        };
+        assert_eq!(run("tecUNSUPPORTED"), (1, 0, 0));
+        assert_eq!(run("tesSUCCESS"), (1, 0, 1), "a tesSUCCESS with no sandbox entry is a disagreement");
     }
 
     #[test]
@@ -550,6 +724,7 @@ mod tests {
             receipts: vec![json!({"seq": 9, "tx": "AB", "type": "Payment", "result": "tesSUCCESS", "check": name, "why": "test", "crashed": false})],
         };
         std::env::set_var("XRPL_INVARIANTS_LOG", "/dev/null");
+        std::env::set_var("XRPL_INVARIANTS_SANDBOX_LOG", "/dev/null");
         publish(9, batch);
         assert_eq!(stats().failed[5].load(Ordering::Relaxed), before + 1);
     }
