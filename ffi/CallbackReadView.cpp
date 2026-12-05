@@ -79,37 +79,37 @@ CallbackReadView::txExists(key_type const& /*key*/) const
     return false;
 }
 
-ReadView::tx_type
+callback_read_view_detail::TxReadResult
 CallbackReadView::txRead(key_type const& /*key*/) const
 {
     throw std::runtime_error("CallbackReadView::txRead — not implemented");
 }
 
-std::unique_ptr<ReadView::SlesType::iter_base>
+callback_read_view_detail::SlesIterPtr
 CallbackReadView::slesBegin() const
 {
     throw std::runtime_error("CallbackReadView::slesBegin — not implemented");
 }
 
-std::unique_ptr<ReadView::SlesType::iter_base>
+callback_read_view_detail::SlesIterPtr
 CallbackReadView::slesEnd() const
 {
     throw std::runtime_error("CallbackReadView::slesEnd — not implemented");
 }
 
-std::unique_ptr<ReadView::SlesType::iter_base>
+callback_read_view_detail::SlesIterPtr
 CallbackReadView::slesUpperBound(key_type const& /*key*/) const
 {
     throw std::runtime_error("CallbackReadView::slesUpperBound — not implemented");
 }
 
-std::unique_ptr<ReadView::TxsType::iter_base>
+callback_read_view_detail::TxsIterPtr
 CallbackReadView::txsBegin() const
 {
     throw std::runtime_error("CallbackReadView::txsBegin — not implemented");
 }
 
-std::unique_ptr<ReadView::TxsType::iter_base>
+callback_read_view_detail::TxsIterPtr
 CallbackReadView::txsEnd() const
 {
     throw std::runtime_error("CallbackReadView::txsEnd — not implemented");
