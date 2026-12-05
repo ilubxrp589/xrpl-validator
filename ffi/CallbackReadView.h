@@ -14,9 +14,22 @@
 #include <xrpl/protocol/Fees.h>
 
 #include <functional>
+#include <memory>
 #include <optional>
+#include <utility>
 
 namespace xrpl {
+
+// rippled 3.5.0's identifier-naming sweep renamed ReadView's nested types: tx_type -> TxType and
+// SlesType/TxsType::iter_base -> IterBase (ReadView.h at tag 3.5.0: :43, :217-234, :254), with no alias
+// for the old names. The overrides below name each type through the return type of the virtual it
+// overrides, so this one source builds against libxrpl 3.4.x and 3.5.0 alike.
+namespace callback_read_view_detail {
+using TxReadResult =
+    decltype(std::declval<ReadView const&>().txRead(std::declval<ReadView::key_type const&>()));
+using SlesIterPtr = decltype(std::declval<ReadView const&>().slesBegin());
+using TxsIterPtr = decltype(std::declval<ReadView const&>().txsBegin());
+}  // namespace callback_read_view_detail
 
 /** Callback signature for SLE lookup.
  *  Returns true if found, fills out_data and out_len.
@@ -64,17 +77,17 @@ public:
 
     // === txRead / txExists — not needed for apply ===
     bool txExists(key_type const& key) const override;
-    tx_type txRead(key_type const& key) const override;
+    callback_read_view_detail::TxReadResult txRead(key_type const& key) const override;
 
     // === Hooks: 3.2.0's balanceHookIOU/MPT/SelfIssueMPT + ownerCountHook are all
     //     non-pure with no-op defaults, so we no longer override them. ===
 
     // === Iteration — THROWS (not needed for single-tx apply) ===
-    std::unique_ptr<SlesType::iter_base> slesBegin() const override;
-    std::unique_ptr<SlesType::iter_base> slesEnd() const override;
-    std::unique_ptr<SlesType::iter_base> slesUpperBound(key_type const& key) const override;
-    std::unique_ptr<TxsType::iter_base> txsBegin() const override;
-    std::unique_ptr<TxsType::iter_base> txsEnd() const override;
+    callback_read_view_detail::SlesIterPtr slesBegin() const override;
+    callback_read_view_detail::SlesIterPtr slesEnd() const override;
+    callback_read_view_detail::SlesIterPtr slesUpperBound(key_type const& key) const override;
+    callback_read_view_detail::TxsIterPtr txsBegin() const override;
+    callback_read_view_detail::TxsIterPtr txsEnd() const override;
 
 private:
     LedgerHeader header_;
