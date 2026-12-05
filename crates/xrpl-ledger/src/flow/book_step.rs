@@ -303,13 +303,34 @@ impl BookStep {
         let mut counter = StepCounter::new(self.max_offers_to_consume);
         let expire = sb.sandbox().base().header.close_time as u64;
         let mut offers = FlowOfferStream::new(self.book.input, self.book.output, self.book.domain.as_ref(), expire);
+        // P6 (3.5.0 BookStep.cpp:795-806, 7307ec804): "With more than one
+        // strand active, the strands were ranked by the raw book tip, and the
+        // step only consumes offers in that quality directory. The stream reads
+        // the same raw tip. If the first usable offer is in a worse directory
+        // (the tip offers were unfunded, expired, or otherwise unusable), the
+        // step consumes nothing; flow() removes those offers and ranks the
+        // strands again, so the pass is filled at the quality the ranking saw.
+        // [...] A single strand is not ranked and runs as before."
+        // `ammContext_.multiPath()` is the flow's, whether or not this book has
+        // a pool.
+        let strands_ranked = self.amm_ctx.borrow().multi_path() && crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox());
         let mut offer_attempted = false;
         let mut ofr_q: Option<Quality> = None;
+        // `rankedQ` (:809-811): "The quality of the first offer seen, which is
+        // the quality the strand was ranked by. ofrQ moves past it only after a
+        // removal."
+        let mut ranked_q: Option<Quality> = None;
 
         // `execOffer`, written as a closure over the same state.
-        let mut exec_offer = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, offer: &mut Offer, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
+        #[allow(clippy::too_many_arguments)]
+        let mut exec_offer = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, offer: &mut Offer, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, ranked_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
             match ofr_q {
-                None => *ofr_q = Some(offer.quality),
+                None => {
+                    *ofr_q = Some(offer.quality);
+                    if ranked_q.is_none() {
+                        *ranked_q = *ofr_q;
+                    }
+                }
                 Some(q) if *q != offer.quality => return Ok(false),
                 _ => {}
             }
@@ -370,20 +391,32 @@ impl BookStep {
                 super::exception::rethrow(kind);
                 return Err(FlowError(crate::ledger::transactor::TxResult::TecInternal));
             }
+            // P6 (3.5.0 BookStep.cpp:1013-1020), the last thing inside the
+            // `try` before the callback: "A ranked strand fills only at the
+            // quality it was ranked by. This offer is usable but in a worse
+            // directory than the offers removed ahead of it, so it waits for
+            // the next pass, when those removals are applied and the strands
+            // are ranked again. The removals are what make flow() retry the
+            // pass; with none, a retry would change nothing, so the fill goes
+            // ahead." It cannot throw, so here, after the catch, is the same.
+            if strands_ranked && *ofr_q != *ranked_q && !offers.perm_to_remove().is_empty() {
+                return Ok(false);
+            }
             *offer_attempted = true;
             callback(sb, offer, ofr_amt, stp_amt, owner_gives, ofr_in_rate, ofr_out_rate)
         };
 
         // `tryAMM(lobQuality)`: slice 3 fills `amm_offer`; a domain book
         // never has one.
-        let try_amm = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, lob_quality: Option<Quality>, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
+        #[allow(clippy::too_many_arguments)]
+        let try_amm = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, lob_quality: Option<Quality>, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, ranked_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
             if this.book.domain.is_some() {
                 return Ok(true);
             }
             let quality_threshold = lob_quality.and_then(|lq| this.quality_threshold(lq, this.amm_multi_path()));
             match this.amm_offer(sb, quality_threshold) {
                 None => Ok(true),
-                Some(mut amm) => exec_offer(this, sb, offers, &mut amm, offer_attempted, ofr_q, callback),
+                Some(mut amm) => exec_offer(this, sb, offers, &mut amm, offer_attempted, ofr_q, ranked_q, callback),
             }
         };
 
@@ -399,10 +432,22 @@ impl BookStep {
         }
         if stepped {
             let tip_q = offers.tip().map(|o| o.quality);
-            if try_amm(self, sb, &mut offers, tip_q, &mut offer_attempted, &mut ofr_q, callback)? {
+            // P6 (3.5.0 BookStep.cpp:1063-1076): "The stream removed the tip
+            // offers it stepped over, and the first usable offer is in a worse
+            // quality directory than the raw tip the strand was ranked by. (An
+            // entry skipped without removal would be at the tip again next
+            // pass, so that case fills as before.)"
+            let raw_tip_q = offers.raw_tip_quality();
+            let stale_tip = strands_ranked && !offers.perm_to_remove().is_empty() && raw_tip_q.is_some() && raw_tip_q != tip_q;
+            if stale_tip {
+                // "AMM only, at the ranked quality. The order book offers wait
+                // for the next pass, once the removed offers are gone and the
+                // strands are ranked again."
+                try_amm(self, sb, &mut offers, raw_tip_q, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
+            } else if try_amm(self, sb, &mut offers, tip_q, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)? {
                 loop {
                     let mut offer = offers.tip().cloned().expect("stream sits on an offer");
-                    let cont = exec_offer(self, sb, &mut offers, &mut offer, &mut offer_attempted, &mut ofr_q, callback)?;
+                    let cont = exec_offer(self, sb, &mut offers, &mut offer, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
                     // The callback may have consumed the offer: carry its
                     // amounts back into the stream's copy.
                     if let Some(t) = offers.tip_mut() {
@@ -418,7 +463,13 @@ impl BookStep {
                 }
             }
         } else {
-            try_amm(self, sb, &mut offers, None, &mut offer_attempted, &mut ofr_q, callback)?;
+            // "Might have AMM offer if there are no LOB offers. If the stream
+            // removed every offer it stepped over, the strand was ranked by the
+            // raw tip, and the AMM fills at that quality or waits for the next
+            // pass, as above." (3.5.0 BookStep.cpp:1086-1093)
+            let ranked_tip_removed = strands_ranked && !offers.perm_to_remove().is_empty();
+            let lob_quality = if ranked_tip_removed { offers.raw_tip_quality() } else { None };
+            try_amm(self, sb, &mut offers, lob_quality, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
         }
         Ok((offers.perm_to_remove().to_vec(), counter.count()))
     }

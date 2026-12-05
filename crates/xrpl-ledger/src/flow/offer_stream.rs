@@ -47,13 +47,20 @@ pub struct BookTip {
     entry: Option<OfferEntry>,
     quality: Option<Quality>,
     valid: bool,
+    /// The quality of the first entry [`Self::step`] landed on: the stream's
+    /// `rawTipQuality_` (3.5.0 OfferStream.h:89-92, OfferStream.cpp:269-270;
+    /// 7307ec804), "the raw book tip, which is also what strand ranking
+    /// reads". The stream is `BookTip::step`'s only caller, and rippled sets it
+    /// right after the first `tip_.step()` that returns true, before the step
+    /// counter and every test of the entry. Read only under fixCleanup3_5_0.
+    first_quality: Option<Quality>,
 }
 
 impl BookTip {
     /// `BookTip(view, book)`.
     pub fn new(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> BookTip {
         let base = book_base(input, output, domain);
-        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false }
+        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false, first_quality: None }
     }
 
     pub fn dir(&self) -> Option<Hash256> {
@@ -113,6 +120,9 @@ impl BookTip {
                 self.entry = read_offer(ps.sandbox(), &index);
                 self.quality = Some(Quality(page_quality(&first_page)));
                 self.valid = true;
+                if self.first_quality.is_none() {
+                    self.first_quality = self.quality;
+                }
                 // Next query starts before this directory: the quality
                 // immediately before the next quality (`--m_book`).
                 self.book = first_page;
@@ -459,6 +469,13 @@ impl FlowOfferStream {
     /// owner).
     pub fn perm_rm_offer_pub(&mut self, key: Hash256) {
         self.perm_rm_offer(key);
+    }
+
+    /// `rawTipQuality()` (3.5.0 OfferStream.h:157-161): "Quality of the first
+    /// directory entry stepped over, usable offer or not. Unset until step()
+    /// is called or if the book is empty."
+    pub fn raw_tip_quality(&self) -> Option<Quality> {
+        self.tip.first_quality
     }
 
     /// `FlowOfferStream::permRmOffer`: recorded, not deleted here — the

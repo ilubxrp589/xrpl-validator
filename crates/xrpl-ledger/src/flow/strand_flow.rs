@@ -45,13 +45,19 @@ fn is_zero(a: &EitherAmount) -> bool {
 /// apply or discard; on failure it is discarded here.
 pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<EitherAmount>, out: EitherAmount, in_xrp: bool, out_xrp: bool) -> StrandResult {
     let mut ofrs_to_rm = OffersToRemove::new();
+    // `StrandResult(strand, ofrsToRm)`, the failure constructor. 3.5.0
+    // (StrandFlow.h:85-96, 7307ec804) reports the steps' `inactive()` here too,
+    // "so that a strand which hit a step's offer limit without filling is not
+    // run again"; 3.4.1 left it false. Only fixCleanup3_5_0's re-rank test in
+    // `flow_strands` reads a failed strand's flag, so this changes nothing
+    // without the amendment.
     let fail = |strand: &Strand, ofrs_to_rm: OffersToRemove| StrandResult {
         success: false,
         input: EitherAmount::zero(in_xrp),
         out: EitherAmount::zero(out_xrp),
         ofrs_to_rm,
         ofrs_used: super::steps::offers_used(strand),
-        inactive: false,
+        inactive: strand.iter().any(|st| st.inactive()),
     };
     if strand.is_empty() {
         return fail(strand, ofrs_to_rm);
@@ -388,6 +394,8 @@ pub fn flow_strands(
     let mut saved_ins: Vec<EitherAmount> = Vec::new();
     let mut saved_outs: Vec<EitherAmount> = Vec::new();
     let mut ofrs_to_rm_on_fail = OffersToRemove::new();
+    // `fix350Enabled` (3.5.0 StrandFlow.h:709): the ledger's fixCleanup3_5_0.
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox());
 
     while remaining_out.signum() > 0 && remaining_in.is_none_or(|r| r.signum() > 0) {
         cur_try += 1;
@@ -412,6 +420,14 @@ pub fn flow_strands(
         // (in, out, strand index, quality) of the best strand; its layer is
         // left open on `sb` while it is the best.
         let mut best: Option<(EitherAmount, EitherAmount, usize, Quality)> = None;
+        // P6 (3.5.0 StrandFlow.h:754-761, 7307ec804): "A strand ranked by
+        // unusable offers at a book tip consumes nothing (see
+        // BookStep::forEachOffer). The pass ends without a fill, those offers
+        // are removed, and the next pass ranks the strands again. A pass that
+        // starts over the offer budget may still fill, but it does not rank
+        // the strands again, so at most one pass runs over budget."
+        let budget_left = offers_considered < max_offers_to_consider;
+        let mut retried = false;
         let mut strand_index = 0usize;
         while strand_index < active.size() {
             let Some(si) = active.get(strand_index) else { strand_index += 1; continue };
@@ -445,6 +461,20 @@ pub fn flow_strands(
                 if f.success {
                     sb.discard();
                 }
+                // P6 (3.5.0 StrandFlow.h:789-803): "With more than one strand,
+                // a strand that removed offers but filled nothing may have been
+                // ranked by a tip it could not fill. Rank again before treating
+                // it as dry. Every such pass removes an offer, so this
+                // terminates." This strand and every one after it go back to
+                // `next_`; the strands before it that failed are dry, as before.
+                if amm_ctx.borrow().multi_path() && budget_left && !f.inactive && !f.ofrs_to_rm.is_empty() && fix350 {
+                    if std::env::var("XRPL_FLOW_TRACE").is_ok() {
+                        eprintln!("FLOW iter {} strand {si}: unusable tip, strands ranked again next pass", cur_try - 1);
+                    }
+                    active.push_remaining_cur_to_next(strand_index);
+                    retried = true;
+                    break;
+                }
                 strand_index += 1;
                 continue;
             }
@@ -471,7 +501,12 @@ pub fn flow_strands(
             active.push_remaining_cur_to_next(strand_index + 1);
             break;
         }
-        let should_break = best.is_none() || offers_considered >= max_offers_to_consider;
+        // 3.5.0 StrandFlow.h:834-840: "A retried pass fills nothing, so
+        // neither the dry check nor the offer cap ends the payment on it. The
+        // next pass cannot retry once the budget is spent (see budgetLeft), so
+        // the cap ends the payment there." (`retried` is false without
+        // fixCleanup3_5_0: 3.4.1's test.)
+        let should_break = !retried && (best.is_none() || offers_considered >= max_offers_to_consider);
         if let Some((bin, bout, _si, _q)) = best {
             saved_ins.push(bin);
             saved_outs.push(bout);
