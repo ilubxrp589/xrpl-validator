@@ -342,6 +342,21 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
         }
     }
 
+    /// The `afView` as a read-only [`Sandbox`]: the base ledger under the
+    /// innermost layer's opening snapshot (or under the live view outside any
+    /// layer) — the entries [`Self::af_read`] answers, for a check that runs a
+    /// whole helper over the `cancelView` (fixCleanup3_5_0's LPToken
+    /// authorization, OfferStream.cpp:327). It copies the snapshot: callers
+    /// build it only where rippled reads the cancelView that way.
+    pub fn af_sandbox(&self) -> Sandbox<'_> {
+        let mut af = Sandbox::new(self.sandbox.base());
+        af.restore_snapshot(match self.layers.last() {
+            Some(layer) => layer.snapshot.clone(),
+            None => self.sandbox.snapshot(),
+        });
+        af
+    }
+
     fn tab_mut(&mut self) -> &mut DeferredCredits {
         match self.layers.last_mut() {
             Some(layer) => &mut layer.tab,
