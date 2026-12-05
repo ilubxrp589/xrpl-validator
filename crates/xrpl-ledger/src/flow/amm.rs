@@ -326,7 +326,7 @@ impl AmmOffer {
         if let (EitherAmount::Xrp(b), EitherAmount::Xrp(c)) = (self.balances_in, consumed_in) {
             if b + c > i64::MAX as i128 {
                 if super::exception::fix_cleanup_3_5_0() {
-                    super::exception::throw();
+                    super::exception::throw_overflow();
                 }
                 return false;
             }
