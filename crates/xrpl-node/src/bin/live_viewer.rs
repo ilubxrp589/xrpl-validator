@@ -400,7 +400,6 @@ async fn main() {
             list: vec![xrpl_node::peer::protocol::TmManifest {
                 stobject: manifest_bytes.clone(),
             }],
-            history: None,
         };
         let payload = tm_manifest.encode_to_vec();
         let type_code: u16 = 2; // mtMANIFESTS
@@ -1730,10 +1729,10 @@ async fn main() {
                         if !validation_bytes.is_empty() {
                             // Wrap in TMValidation protobuf
                             use prost::Message;
+                            // rippled 3.5.0 removed checkedSignature and hops (xrpl.proto:184, reserved
+                            // 2, 3); a peer counts either as an unknown field (MessageLimits.h:80).
                             let tm_val = xrpl_node::peer::protocol::TmValidation {
                                 validation: validation_bytes,
-                                checked_signature: None,
-                                hops: Some(0),
                             };
                             // Encode as framed peer message: 4-byte len + 2-byte type + payload
                             let payload = tm_val.encode_to_vec();
@@ -2633,11 +2632,10 @@ async fn run_peer_connection(
                             let objects = req.objects.clone();
                             let obj_type = req.r#type;
                             let ledger_hash_req = req.ledger_hash.clone();
-                            let seq = req.seq;
                             tokio::spawn(async move {
                                 serve_get_objects(
                                     &writer_c, &db_c, obj_type, &objects,
-                                    ledger_hash_req.as_deref(), seq,
+                                    ledger_hash_req.as_deref(),
                                 ).await;
                             });
                         }
@@ -2846,7 +2844,6 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
     obj_type: i32,
     objects: &[xrpl_node::peer::protocol::TmIndexedObject],
     ledger_hash: Option<&[u8]>,
-    seq: Option<u32>,
 ) {
     use prost::Message;
 
@@ -2858,17 +2855,16 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
             None => return,
         };
 
+        // As rippled 3.5.0 answers (PeerImp.cpp:3683-3739): looked up by hash; each object found carries its
+        // hash, its data and the query's ledgerSeq. TMIndexedObject's nodeID/index and the request's seq/fat are
+        // gone from 3.5.0's xrpl.proto (reserved), so nothing else is copied back.
         let mut found = Vec::new();
         for obj in objects {
-            let key = obj.hash.as_deref()
-                .or(obj.index.as_deref());
-            if let Some(k) = key {
+            if let Some(k) = obj.hash.as_deref() {
                 if k.len() == 32 {
                     if let Some(data) = engine.get(k) {
                         found.push(xrpl_node::peer::protocol::TmIndexedObject {
                             hash: obj.hash.clone(),
-                            node_id: obj.node_id.clone(),
-                            index: obj.index.clone(),
                             data: Some(data),
                             ledger_seq: obj.ledger_seq,
                         });
@@ -2886,9 +2882,7 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
     let resp = xrpl_node::peer::protocol::TmGetObjectByHash {
         r#type: obj_type,
         query: false, // This is a reply
-        seq,
         ledger_hash: hash_vec,
-        fat: None,
         objects: found,
     };
 

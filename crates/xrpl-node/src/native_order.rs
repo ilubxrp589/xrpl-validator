@@ -176,6 +176,17 @@ pub fn building(seq: u32) -> Option<[u8; 32]> {
 /// the ledger's own transactions, which is the same set whenever every one was filed. Mainnet #107652744,
 /// #107652745, #107652752 (soak #48): our order differed at position 0 on exactly the three ledgers whose own root
 /// was not the validators' set (13 neighbours agreed).
+///
+/// The set ordered here is always a validated ledger's own transactions (ws-sync's RPC or peer pull): nothing in
+/// this engine applies an agreed set before it validates. When the in-round build (independence 5.4) fetches the
+/// agreed set itself (`liTS_CANDIDATE` leaves, blobs without records), its entries must be parsed the way rippled
+/// 3.5.0's `doAccept` does before they come here (RCLConsensus.cpp:506-518, ungated): an entry whose blob does not
+/// parse as an STTx is left out of the set (`failed.insert`), not applied and not a reason to give up the round.
+/// 3.5.0's parser refuses a blob shorter than 32 or longer than 918,744 bytes (`kTxMinSizeBytes`/`kTxMaxSizeBytes`,
+/// Protocol.h:32,41; STTx.cpp:84-89), an end-of-object marker at the top level (STObject.cpp:228-233), and a nested
+/// object or array without its end marker (STObject.cpp:266-267, STArray.cpp:83-84). Our decoder must refuse the
+/// same blobs, and only those, for that skip to leave the same set. A validated ledger never holds such a blob,
+/// which is why the paths that exist today need no skip (A2/A3 in ~/xrpl-ops/port350/final-vs-rc1.md).
 pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<[u8; 32]>) -> Vec<TransactionEntry> {
     let mut entries: Vec<TransactionEntry> = ordered
         .iter()

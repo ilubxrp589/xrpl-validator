@@ -20,10 +20,17 @@ use super::hash::{
 use super::node::ZERO_HASH;
 use xrpl_core::types::Hash256;
 
+/// The longest value a VL prefix can carry: rippled's `Serializer::kMaxValueOfLengthFor3ByteHeader`
+/// (include/xrpl/protocol/Serializer.h:118 at 3.5.0). A transaction-tree leaf is `VL(tx) VL(meta)`, so no
+/// transaction and no record longer than this can be filed. Since 3.5.0 (ApplyStateTable.cpp:261-273,
+/// Transactor.cpp:1802-1828, ungated) a transaction whose record would be longer is filed as a `tecOVERSIZE`
+/// fee claim instead (`native_apply::bound_record` in xrpl-node).
+pub const MAX_VL_LENGTH: usize = 918_744;
+
 /// Encode an XRPL variable-length (VL) length prefix.
-/// Mirrors rippled `Serializer::addEncoded` exactly. tx/meta blobs never approach
-/// the 3-byte ceiling; the final branch clamps defensively (a wrong prefix can only
-/// cause a completeness mismatch, never silent corruption — the gate would re-pull).
+/// Mirrors rippled `Serializer::addEncoded` exactly. tx/meta blobs never pass
+/// [`MAX_VL_LENGTH`] (rippled's `addVL` throws there); the final branch clamps defensively (a wrong prefix can
+/// only cause a completeness mismatch, never silent corruption — the gate would re-pull).
 pub(super) fn vl_prefix(len: usize) -> Vec<u8> {
     if len <= 192 {
         vec![len as u8]
@@ -31,7 +38,7 @@ pub(super) fn vl_prefix(len: usize) -> Vec<u8> {
         let l = len - 193;
         vec![(193 + (l >> 8)) as u8, (l & 0xff) as u8]
     } else {
-        let l = len.min(918_744) - 12481;
+        let l = len.min(MAX_VL_LENGTH) - 12481;
         vec![
             (241 + (l >> 16)) as u8,
             ((l >> 8) & 0xff) as u8,
@@ -185,5 +192,19 @@ mod tests {
             expected,
             "truncated tail must change the root"
         );
+    }
+
+    /// rippled `Serializer::addEncoded` at each length boundary, up to the longest a record can be
+    /// (Serializer.h:118, `kMaxValueOfLengthFor3ByteHeader`): every filed record is at most that long since
+    /// 3.5.0's tecOVERSIZE bound, so the prefix never clamps.
+    #[test]
+    fn vl_prefix_boundaries_up_to_the_longest_record() {
+        assert_eq!(vl_prefix(192), [0xC0]);
+        assert_eq!(vl_prefix(193), [0xC1, 0x00]);
+        assert_eq!(vl_prefix(12480), [0xF0, 0xFF]);
+        assert_eq!(vl_prefix(12481), [0xF1, 0x00, 0x00]);
+        assert_eq!(MAX_VL_LENGTH, 918_744);
+        // 918,744 - 12,481 = 906,263 = 0x0DD417; 241 + 0x0D = 0xFE.
+        assert_eq!(vl_prefix(MAX_VL_LENGTH), [0xFE, 0xD4, 0x17]);
     }
 }
