@@ -255,10 +255,14 @@ impl EitherAmount {
     /// here (MPT strands are not ported), so rippled's MPT arm has nothing to
     /// mirror.
     ///
-    /// An IOU adds through `Number`. A sum past the IOU range throws
-    /// `std::overflow_error` (3.4.1 Steps.h:525-529, `lhs + rhs`): it is
-    /// thrown here ([`super::exception`]) and None carries the unwinding to
-    /// the caller's boundary; the flow then ends tecINTERNAL.
+    /// An IOU adds through `Number`. A sum past the IOU range (P1, 3.5.0
+    /// Steps.h:527-540, commit 5bdfe6329): under fixCleanup3_5_0 it is None
+    /// like an XRP overflow — `checkedStepAdd` throws FlowException(
+    /// tecPATH_DRY) and the strand fails (BookStep.cpp:1314, :1438), flow()'s
+    /// own `sum` reads it as a dry path (StrandFlow.h:709-722). Before, the
+    /// `std::overflow_error` propagates (3.4.1 Steps.h:525-529): it is thrown
+    /// here ([`super::exception`]) and None carries the unwinding to the
+    /// caller's boundary; the flow then ends tecINTERNAL.
     pub fn checked_step_add(self, other: EitherAmount) -> Option<EitherAmount> {
         match (self, other) {
             (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => a
@@ -268,7 +272,9 @@ impl EitherAmount {
             (EitherAmount::Iou(a), EitherAmount::Iou(b)) => match a.checked_add(b) {
                 Some(s) => Some(EitherAmount::Iou(s)),
                 None => {
-                    super::exception::throw_overflow();
+                    if !super::exception::fix_cleanup_3_5_0() {
+                        super::exception::throw_overflow();
+                    }
                     None
                 }
             },

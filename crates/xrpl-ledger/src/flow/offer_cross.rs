@@ -73,40 +73,77 @@ fn quality(out: EitherAmount, input: EitherAmount) -> Option<Quality> {
     keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
 }
 
+/// `Quality::rate() == beast::kZero`: `amountFromQuality` of a value whose
+/// mantissa bits are zero (getRate's 0, "not representable").
+fn rate_is_zero(q: Quality) -> bool {
+    q.0 & 0x00FF_FFFF_FFFF_FFFF == 0
+}
+
 /// What flowCross computes between the funds check and `flow()`: the
 /// gateway's transfer rate on what the taker gives, `sendMax` (before the
 /// clamp to the balance) and the crossing's limit quality. None when it
 /// throws — the exception reaches flowCross's `catch` and the crossing is
 /// `{tecINTERNAL, takerAmount}` (3.4.1 OfferCreate.cpp:577-581).
 ///
-/// - G1 (mainnet today; 3.4.1 :411-414): `multiplyRound(takerAmount.in,
-///   gatewayXferRate, …, true)` of an IOU TakerGets near the top of the range
-///   (9e95 at a 0.2% fee) is past kMaxOffset and throws. It used to fall back
-///   to the ungrossed TakerGets and keep crossing.
+/// - G1 (mainnet today; 3.4.1 :411-414, 3.5.0 :445-452 and :475-476 without
+///   the amendment): `multiplyRound(takerAmount.in, gatewayXferRate, …,
+///   true)` of an IOU TakerGets near the top of the range (9e95 at a 0.2%
+///   fee) is past kMaxOffset and throws. It used to fall back to the ungrossed
+///   TakerGets and keep crossing.
+/// - P4 (fixCleanup3_5_0, 3.5.0 :453-506, commit 2e915e047): that overflow is
+///   caught — sendMax is the starting balance (the taker can't send more
+///   anyway), and the threshold is the taker's own price composed with the fee
+///   rate, as BookStep composes an offer's, or the taker's own price when that
+///   composition overflows too or the own price is not representable.
 /// - The threshold is `Quality{out, in}` = getRate, which is 0 for a ratio the
 ///   STAmount range can't hold (3.4.1 STAmount.cpp:422-443) — the best quality
 ///   there is, which admits no offer. It used to be refused as Malformed.
-/// - tfPassive's `++threshold` on that zero wraps to 0xFFFF…FFFF, the worst
-///   quality, which admits every offer (3.4.1 Quality.cpp:22-27: `--value_`,
-///   an assert only). It used to saturate at zero.
+/// - P5 (3.5.0 :513-519): tfPassive's `++threshold` on that zero wraps to
+///   0xFFFF…FFFF, the worst quality, which admits every offer (3.4.1
+///   Quality.cpp:22-27: `--value_`, an assert only). Under fixCleanup3_5_0 a
+///   zero threshold is not incremented.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cross_prelude(ps: &PaymentSandbox, account: &[u8; 20], asset_in: &Asset, taker_in: EitherAmount, taker_out: EitherAmount, tf_passive: bool) -> Option<(u32, EitherAmount, Quality)> {
+pub(crate) fn cross_prelude(ps: &PaymentSandbox, fix350: bool, account: &[u8; 20], asset_in: &Asset, taker_in: EitherAmount, taker_out: EitherAmount, in_start_balance: EitherAmount, tf_passive: bool) -> Option<(u32, EitherAmount, Quality)> {
     // The gateway's transfer rate on what the taker gives, unless the
     // taker is its issuer.
     let mut gateway_rate = QUALITY_ONE;
     let mut send_max = taker_in;
+    // "the threshold is computed from the grossed-up input" (3.5.0 :436-438).
+    let mut threshold_in = send_max;
+    // Set when the grossed-up input is not representable (P4).
+    let mut fee_adjusted_threshold: Option<Quality> = None;
     if let (EitherAmount::Iou(_), Some(iss)) = (taker_in, asset_in.issuer) {
         if *account != iss {
             gateway_rate = transfer_rate(ps.sandbox(), &iss);
             if gateway_rate != QUALITY_ONE {
-                // `multiplyRound(takerAmount.in, rate, issue, true)`; G1.
+                // `multiplyRound(takerAmount.in, rate, issue, true)`.
                 let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
-                send_max = un_st(mul_round(&st(taker_in), &rate_st, false, true).ok()?);
+                match mul_round(&st(taker_in), &rate_st, false, true) {
+                    Ok(v) => {
+                        send_max = un_st(v);
+                        threshold_in = send_max;
+                    }
+                    // `catch (std::overflow_error const&)` — 3.5.0 :453; the
+                    // legacy rethrow at :475-476 (G1).
+                    Err(e) => {
+                        if !fix350 || e != super::st_amount::StError::Overflow {
+                            return None;
+                        }
+                        send_max = in_start_balance;
+                        // :488-503: `composedQuality(feeQ, ownQuality)`, feeQ =
+                        // `getRate(STAmount(QUALITY_ONE), STAmount(rate))`.
+                        fee_adjusted_threshold = quality(taker_out, taker_in).and_then(|own| {
+                            let fee_q = quality(EitherAmount::Xrp(QUALITY_ONE as i128), EitherAmount::Xrp(gateway_rate as i128))?;
+                            super::book_step::try_composed_quality(fee_q, own).ok()
+                        });
+                    }
+                }
             }
         }
     }
-    let mut threshold = quality(taker_out, send_max).unwrap_or(Quality(0));
-    if tf_passive {
+    // :508-510.
+    let mut threshold = fee_adjusted_threshold.unwrap_or_else(|| quality(taker_out, threshold_in).unwrap_or(Quality(0)));
+    if tf_passive && !(fix350 && rate_is_zero(threshold)) {
         // `++threshold`: one notch better (a smaller encoded value) — and
         // from zero, around to the worst.
         threshold = Quality(threshold.0.wrapping_sub(1));
@@ -122,8 +159,9 @@ pub(crate) fn cross_prelude(ps: &PaymentSandbox, account: &[u8; 20], asset_in: &
 #[allow(clippy::too_many_arguments)]
 pub fn throws_before_flow(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, taker_out: EitherAmount, flags: u64) -> bool {
     let ps = PaymentSandbox::new(sandbox);
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
     let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
-    in_start_balance.signum() > 0 && cross_prelude(&ps, account, &asset_in, taker_in, taker_out, flags & 0x0001_0000 != 0).is_none()
+    in_start_balance.signum() > 0 && cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, flags & 0x0001_0000 != 0).is_none()
 }
 
 /// `CreateOffer::flowCross(psb, psbCancel, takerAmount, domainID)`.
@@ -131,6 +169,7 @@ pub fn throws_before_flow(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: A
 #[allow(clippy::too_many_arguments)]
 pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, asset_out: Asset, taker_out: EitherAmount, flags: u64, domain: Option<Hash256>) -> CrossResult {
     let mut ps = PaymentSandbox::new(sandbox);
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
     let unchanged = |ter: TxResult| CrossResult { ter, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
     let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
     if in_start_balance.signum() <= 0 {
@@ -139,7 +178,7 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     let tf_passive = flags & 0x0001_0000 != 0;
     let tf_sell = flags & 0x0008_0000 != 0;
     let tf_fill_or_kill = flags & 0x0004_0000 != 0;
-    let Some((gateway_rate, mut send_max, threshold)) = cross_prelude(&ps, account, &asset_in, taker_in, taker_out, tf_passive) else {
+    let Some((gateway_rate, mut send_max, threshold)) = cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, tf_passive) else {
         return unchanged(TxResult::TecInternal);
     };
     if send_max.gt(&in_start_balance) {
