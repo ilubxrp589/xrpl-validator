@@ -822,3 +822,182 @@ fn payengine_scenarios_against_libxrpl() {
     }
     assert!(failed.is_empty(), "differ: {failed:?}");
 }
+
+// ---- p350/lpfrozen: fixFrozenLPTokenTransfer (mainnet today) -----------------
+//
+// An AMM's LPToken is frozen for a holder while either pool asset is
+// (`isLPTokenFrozen`, 3.4.1 View.cpp:173-181, unchanged at 3.5.0). rippled reads
+// it in `getLineIfUsable` (TokenHelpers.cpp:293-312: every accountHolds /
+// accountFunds under ZeroIfFrozen) and in `checkFreeze` (StepChecks.h:50-63: a
+// DirectStep into the AMM account). maker5 creates a USD/EUR pool, offers 100
+// LPTokens for 100 XRP and writes bob a check for 10; then gw freezes maker5's
+// USD line (its side), or egw freezes globally, or maker5 freezes its own side
+// (which is not `isFrozen`), or nothing. Each scenario runs with the amendment
+// in the Amendments object (mainnet) and removed from it (both legs). Run as
+// `--test overflow_differential lpfrozen`; the same OVERFLOW_DIFF_FIX350 /
+// OVERFLOW_DIFF_LIBXRPL switches.
+
+const FIX_FROZEN_LPT: &str = "83FD6594FF83C1D105BD2B41D7E242D86ECB4A8220BD9AF4DA35CB0F69E39B2A";
+const LSF_HIGH_FREEZE: u64 = 0x0080_0000;
+const LSF_GLOBAL_FREEZE: u64 = 0x0040_0000;
+
+#[derive(Clone, Copy)]
+enum LpFreeze {
+    None,
+    /// gw freezes maker5's USD line (the issuer's side).
+    Issuer,
+    /// egw freezes all its EUR (lsfGlobalFreeze).
+    Global,
+    /// maker5 freezes its own side of its USD line.
+    OwnSide,
+}
+
+/// The pool's AMM account and LPToken currency.
+struct Lp {
+    amm: [u8; 20],
+    lpt: [u8; 20],
+}
+
+impl Lp {
+    fn amount(&self, v: &str) -> Value {
+        json!({"currency": hex::encode_upper(self.lpt), "issuer": addr(&self.amm), "value": v})
+    }
+}
+
+fn lp_world(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Lp) {
+    let mut w = World::new(fix350);
+    if !lp_fix {
+        let key = keylet::amendments_key().0;
+        let mut am = decode(&w.pre[&key]);
+        let ids = am["Amendments"].as_array_mut().unwrap();
+        let before = ids.len();
+        ids.retain(|v| !v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(FIX_FROZEN_LPT)));
+        assert_eq!(ids.len(), before - 1, "mainnet's Amendments carry fixFrozenLPTokenTransfer");
+        w.pre.insert(key, encode(&am));
+    }
+    for id in [GW, EGW] {
+        w.account(&id, None);
+        or_flags(&mut w, keylet::account_root_key(&id).0, LSF_DEFAULT_RIPPLE);
+    }
+    for id in [ALICE, BOB, MAKER5] {
+        w.account(&id, None);
+    }
+    w.line(&MAKER5, &GW, "USD", "2000", "10000", 0);
+    w.line(&MAKER5, &EGW, "EUR", "2000", "10000", 0);
+    let mut tx = w.tx(&MAKER5, json!({"TransactionType": "AMMCreate", "Amount": usd("1000"), "Amount2": eur("1000"), "TradingFee": 0}));
+    tx["Fee"] = json!("200000");
+    w.commit(&MAKER5, tx);
+    let amm_obj = decode(&w.pre[&keylet::amm_key(&cur20("USD"), &GW, &cur20("EUR"), &EGW).0]);
+    let lp = Lp {
+        amm: xrpl_node::native_apply::decode_address(amm_obj["Account"].as_str().unwrap()).unwrap(),
+        lpt: keylet::amm_lpt_currency(&cur20("USD"), &cur20("EUR")),
+    };
+    let trust = w.tx(&BOB, json!({"TransactionType": "TrustSet", "LimitAmount": lp.amount("1000000"), "Flags": 0}));
+    w.commit(&BOB, trust);
+    w.offer(&MAKER5, json!("100000000"), lp.amount("100"));
+    let check = w.tx(&MAKER5, json!({"TransactionType": "CheckCreate", "Destination": addr(&BOB), "SendMax": lp.amount("10")}));
+    w.commit(&MAKER5, check);
+    match freeze {
+        LpFreeze::None => {}
+        LpFreeze::Issuer => or_flags(&mut w, line_key(&MAKER5, &GW, "USD"), LSF_HIGH_FREEZE),
+        LpFreeze::Global => or_flags(&mut w, keylet::account_root_key(&EGW).0, LSF_GLOBAL_FREEZE),
+        LpFreeze::OwnSide => or_flags(&mut w, line_key(&MAKER5, &GW, "USD"), LSF_LOW_FREEZE),
+    }
+    (w, lp)
+}
+
+/// alice pays bob 10 LPTokens for up to 10 XRP through maker5's offer (LPTokenTransfer_test testBookStep).
+fn lp_offer_payment(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Value) {
+    let (mut w, lp) = lp_world(fix350, lp_fix, freeze);
+    let tx = w.tx(&ALICE, json!({"TransactionType": "Payment", "Destination": addr(&BOB), "Amount": lp.amount("10"), "SendMax": "10000000", "Flags": TF_PARTIAL}));
+    (w, tx)
+}
+
+/// alice offers 10 XRP for 10 LPTokens, crossing maker5's offer (testOfferCrossing).
+fn lp_offer_cross(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Value) {
+    let (mut w, lp) = lp_world(fix350, lp_fix, freeze);
+    let tx = w.tx(&ALICE, json!({"TransactionType": "OfferCreate", "TakerPays": lp.amount("10"), "TakerGets": "10000000", "Flags": 0}));
+    (w, tx)
+}
+
+/// maker5 pays bob 10 LPTokens (testDirectStep).
+fn lp_direct_payment(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Value) {
+    let (mut w, lp) = lp_world(fix350, lp_fix, freeze);
+    let tx = w.tx(&MAKER5, json!({"TransactionType": "Payment", "Destination": addr(&BOB), "Amount": lp.amount("10"), "Flags": 0}));
+    (w, tx)
+}
+
+/// maker5 offers 10 more LPTokens for 10 XRP (testOfferCreation).
+fn lp_sell_offer(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Value) {
+    let (mut w, lp) = lp_world(fix350, lp_fix, freeze);
+    let tx = w.tx(&MAKER5, json!({"TransactionType": "OfferCreate", "TakerPays": "10000000", "TakerGets": lp.amount("10"), "Flags": TF_PASSIVE}));
+    (w, tx)
+}
+
+/// bob cashes maker5's check for 10 LPTokens (testCheck).
+fn lp_check_cash(fix350: bool, lp_fix: bool, freeze: LpFreeze) -> (World, Value) {
+    let (mut w, lp) = lp_world(fix350, lp_fix, freeze);
+    // maker5's sequences: 1 AMMCreate, 2 the offer, 3 the check.
+    let id = keylet::check_key(&MAKER5, 3);
+    assert!(w.pre.contains_key(&id.0), "maker5's check (sequence 3)");
+    let tx = w.tx(&BOB, json!({"TransactionType": "CheckCash", "CheckID": hex::encode_upper(id.0), "Amount": lp.amount("10")}));
+    (w, tx)
+}
+
+#[test]
+fn lpfrozen_scenarios_against_libxrpl() {
+    std::env::set_var("XRPL_FLOW_ENGINE", "port");
+    let version = xrpl_ffi::libxrpl_version();
+    println!("DIFF libxrpl {version}");
+    if let Ok(want) = std::env::var("OVERFLOW_DIFF_LIBXRPL") {
+        assert!(version.contains(&want), "linked against libxrpl {version}, expected {want}");
+    }
+    let fix = std::env::var("OVERFLOW_DIFF_FIX350").is_ok_and(|v| v == "1");
+    type LpScenario = fn(bool, bool, LpFreeze) -> (World, Value);
+    let scenarios: &[(&str, LpScenario, LpFreeze)] = &[
+        ("lp_offer_payment", lp_offer_payment, LpFreeze::Issuer),
+        ("lp_offer_payment_global", lp_offer_payment, LpFreeze::Global),
+        ("lp_offer_payment_control", lp_offer_payment, LpFreeze::None),
+        ("lp_offer_cross", lp_offer_cross, LpFreeze::Issuer),
+        ("lp_offer_cross_own_side", lp_offer_cross, LpFreeze::OwnSide),
+        ("lp_offer_cross_control", lp_offer_cross, LpFreeze::None),
+        ("lp_direct_payment", lp_direct_payment, LpFreeze::Issuer),
+        ("lp_direct_payment_control", lp_direct_payment, LpFreeze::None),
+        ("lp_sell_offer", lp_sell_offer, LpFreeze::Issuer),
+        ("lp_sell_offer_control", lp_sell_offer, LpFreeze::None),
+        ("lp_check_cash", lp_check_cash, LpFreeze::Issuer),
+        ("lp_check_cash_control", lp_check_cash, LpFreeze::None),
+    ];
+    let mut failed = Vec::new();
+    for lp_fix in [true, false] {
+        for (name, build, freeze) in scenarios {
+            let (w, tx) = build(fix, lp_fix, *freeze);
+            let (lib_ter, lib, log) = lib_apply(&w.pre, &tx);
+            let (our_ter, ours) = our_apply(&w.pre, &tx);
+            let verdict = if lib_ter != our_ter { Err(vec![format!("result: ours {our_ter} / libxrpl {lib_ter}")]) } else { compare(&w.pre, &lib, &ours) };
+            // What libxrpl wrote, in short: offers and lines created, modified, deleted.
+            let summary: Vec<String> = lib
+                .iter()
+                .filter_map(|(k, (kind, b))| {
+                    let v = if *kind == 2 { decode(&w.pre[k]) } else { decode(b) };
+                    let t = v["LedgerEntryType"].as_str().unwrap_or("?").to_string();
+                    (t == "Offer" || t == "RippleState" || t == "Check").then(|| format!("{}{}:{}", ["+", "~", "-"][*kind as usize], t, &hex::encode_upper(k)[..8]))
+                })
+                .collect();
+            match verdict {
+                Ok(class) => println!("DIFF {class} {name} fix350={fix} lpfix={lp_fix} {lib_ter} [{}]", summary.join(" ")),
+                Err(lines) => {
+                    println!("DIFF DIFFER {name} fix350={fix} lpfix={lp_fix} ours {our_ter} / libxrpl {lib_ter} [{}]", summary.join(" "));
+                    for l in &lines {
+                        println!("    {l}");
+                    }
+                    if !log.is_empty() {
+                        println!("    libxrpl log: {}", log.chars().take(600).collect::<String>());
+                    }
+                    failed.push(format!("{name}/lpfix={lp_fix}"));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
