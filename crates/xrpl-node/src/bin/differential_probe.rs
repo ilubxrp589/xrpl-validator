@@ -3262,9 +3262,20 @@ fn run() -> i32 {
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .map(Hash256)
         .unwrap_or(Hash256([0; 32]));
+    let forced = xrpl_node::amendments::forced_from_env();
+    if !forced.is_empty() {
+        eprintln!(
+            "DX_FORCE_AMENDMENTS: ON for both legs (engine Amendments object + libxrpl rules): {}; libxrpl {}",
+            xrpl_node::amendments::describe_forced(&forced),
+            xrpl_ffi::libxrpl_version()
+        );
+    }
     let mut fuzz = (fuzz_k > 0).then(|| {
         eprintln!("FUZZ: {fuzz_k} mutants per tx, seed {fuzz_seed}, bundles -> {fuzz_out}/");
-        xrpl_node::tx_fuzz::FuzzCtx::new(&rpc_url, seq as u32, hdr, parent_hash.0, &fuzz_out, fuzz_seed, fuzz_k)
+        let mut ctx =
+            xrpl_node::tx_fuzz::FuzzCtx::new(&rpc_url, seq as u32, hdr, parent_hash.0, &fuzz_out, fuzz_seed, fuzz_k);
+        xrpl_node::amendments::add_forced(&mut ctx.amendments, &forced);
+        ctx
     });
     let mut fuzz_tally = xrpl_node::tx_fuzz::FuzzTally::default();
     let mut fuzz_deleted: HashSet<[u8; 32]> = HashSet::new();
@@ -3420,6 +3431,24 @@ fn run() -> i32 {
         }
     }
     eprintln!("Loaded {} pre-state objects.", obj_seen.len());
+    // DX_FORCE_AMENDMENTS (xrpl_node::amendments::FORCE_ENV): amendments mainnet has not enabled, ON for both legs —
+    // in the Amendments object our engine reads, and (below, --fuzz) in libxrpl's rules.
+    if !forced.is_empty() {
+        let ak = keylet::amendments_key();
+        let edited = state
+            .state_map
+            .lookup(&ak)
+            .and_then(|b| xrpl_node::amendments::force_into_amendments_object(b, &forced));
+        match edited {
+            Some(b) => {
+                let _ = state.state_map.insert(ak, b);
+            }
+            None => {
+                eprintln!("DX_FORCE_AMENDMENTS: the pre-state has no readable Amendments object; nothing forced");
+                return 2;
+            }
+        }
+    }
 
     // Independence 3.2(b) (DX_PASSES): the ledger rebuilt from its set alone, on a copy of the pre-state:
     // rippled's canonical order (3.1) and apply passes (3.2), each attempt judged by the engine's own result,
