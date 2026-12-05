@@ -158,16 +158,20 @@ fn has_privilege(tx: &TxFields, p: u16) -> bool {
     privileges(&tx.tx_type) & p != 0
 }
 
-/// `kConfidentialMptTxTypes` (MPTInvariant.cpp:37-43).
-fn is_confidential_tx(tx_type: &str) -> bool {
-    matches!(
-        tx_type,
+/// `kConfidentialMptTxTypes` (MPTInvariant.cpp:37-43; rippled 3.5.0 :37-45). 3.5.0 adds
+/// ConfidentialMPTMirrorUpdate and ConfidentialMPTHolderKeyUpdate, types that exist only under
+/// ConfidentialMPTKeyRotation (`Supported::No`; without it they never pass preflight, so never reach a check): gated
+/// on it here, which decides the same. Shared by ValidMPTBalanceChanges and ValidConfidentialMPToken, as in rippled.
+fn is_confidential_tx(tx_type: &str, view: &View<'_>) -> bool {
+    match tx_type {
         "ConfidentialMPTSend"
-            | "ConfidentialMPTConvert"
-            | "ConfidentialMPTConvertBack"
-            | "ConfidentialMPTMergeInbox"
-            | "ConfidentialMPTClawback"
-    )
+        | "ConfidentialMPTConvert"
+        | "ConfidentialMPTConvertBack"
+        | "ConfidentialMPTMergeInbox"
+        | "ConfidentialMPTClawback" => true,
+        "ConfidentialMPTMirrorUpdate" | "ConfidentialMPTHolderKeyUpdate" => view.enabled("ConfidentialMPTKeyRotation"),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -181,6 +185,10 @@ fn is_confidential_tx(tx_type: &str) -> bool {
 ///
 /// rippled reads fixCleanup3_2_0 in `visitEntry` too, to skip the bookkeeping; here `visit` always records it and
 /// `finalize` applies the gate, which decides the same.
+///
+/// rippled 3.5.0 adds under fixCleanup3_5_0 (R14): no issuance flag but lsfMPTLocked may be cleared and no MPToken
+/// may be deleted holding an MPTAmount, whatever the result (MPTInvariant.cpp:209-231); with LendingProtocol a
+/// LoanBrokerDelete may create one MPToken and delete one (:353-358).
 #[derive(Default)]
 pub struct ValidMPTIssuance {
     issuances_created: u32,
@@ -193,6 +201,9 @@ pub struct ValidMPTIssuance {
     reference_holding_mutated: Option<Hash256>,
     /// Deleted MPTokens and RippleStates (key, content at deletion).
     deleted_holdings: Vec<(Hash256, Value)>,
+    /// rippled 3.5.0 `issuanceFlagsCleared_` (MPTInvariant.cpp:94-96): the flags other than lsfMPTLocked some
+    /// modified issuance lost. Collected whatever the rules; read under fixCleanup3_5_0.
+    issuance_flags_cleared: u32,
 }
 
 impl Invariant for ValidMPTIssuance {
@@ -205,6 +216,9 @@ impl Invariant for ValidMPTIssuance {
             if c.is_delete {
                 self.issuances_deleted += 1;
             } else if let Some(before) = c.before {
+                // rippled 3.5.0 MPTInvariant.cpp:92-98: lsfMPTLocked is the only issuance flag with a legal clear
+                // path (tfMPTUnlock); the rest are fixed at creation or set-once.
+                self.issuance_flags_cleared |= flags(before) & !flags(after) & !LSF_MPT_LOCKED;
                 let b = mptx::key_field(before, "ReferenceHolding");
                 let a = mptx::key_field(after, "ReferenceHolding");
                 let bp = before.get("ReferenceHolding").is_some();
@@ -279,6 +293,20 @@ impl Invariant for ValidMPTIssuance {
             }
         }
 
+        // rippled 3.5.0 MPTInvariant.cpp:209-231, fixCleanup3_5_0, whatever the result: no issuance flag but
+        // lsfMPTLocked may be cleared, and no MPToken may be deleted holding an MPTAmount.
+        let fix350 = cx.view.enabled("fixCleanup3_5_0");
+        if fix350 && self.issuance_flags_cleared != 0 {
+            return Err(format!("immutable MPTokenIssuance flag cleared: {:#x}", self.issuance_flags_cleared));
+        }
+        if fix350 {
+            for (k, holding) in &self.deleted_holdings {
+                if is(holding, "MPToken") && dec(holding, "MPTAmount") > 0 {
+                    return Err(format!("MPToken {} deleted with non-zero balance {}", h(&k.0), dec(holding, "MPTAmount")));
+                }
+            }
+        }
+
         let (ic, id, tc, td) = (self.issuances_created, self.issuances_deleted, self.mptokens_created, self.mptokens_deleted);
 
         // MPTInvariant.cpp:197-406.
@@ -345,6 +373,10 @@ impl Invariant for ValidMPTIssuance {
                     } else if cx.view.enabled("fixCleanup3_4_0") && txn == "LoanSet" {
                         td != 0 || tc > 2
                     } else if cx.view.enabled("fixCleanup3_4_0") && txn == "VaultWithdraw" {
+                        tc > 1 || td > 1
+                    } else if fix350 && txn == "LoanBrokerDelete" {
+                        // rippled 3.5.0 MPTInvariant.cpp:353-358: the cover payout may create the owner's MPToken
+                        // while the pseudo-account's MPToken is deleted.
                         tc > 1 || td > 1
                     } else {
                         tc + td > 1
@@ -505,7 +537,7 @@ impl Invariant for ValidMPTBalanceChanges {
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
         let fix340 = cx.view.enabled("fixCleanup3_4_0");
-        if !(cx.is_tes() || fix340) || is_confidential_tx(&cx.tx.tx_type) {
+        if !(cx.is_tes() || fix340) || is_confidential_tx(&cx.tx.tx_type, cx.view) {
             return Ok(());
         }
         let enforce = cx.view.enabled("MPTokensV2") || fix340;
@@ -555,6 +587,10 @@ struct ConfChanges {
     outstanding_delta: i128,
     issuance: Option<Value>,
     deleted_with_encrypted: bool,
+    /// rippled 3.5.0 `deletedWithBalanceBefore` (MPTInvariant.cpp:625-635): an MPToken of this issuance was deleted
+    /// holding a public MPTAmount. Before fixCleanup3_5_0 it feeds the COA gate with `deleted_with_encrypted`; the
+    /// fix moved that check to ValidMPTIssuance. Recorded whatever the rules; the gate is read in `finalize`.
+    deleted_with_balance_before: bool,
     bad_consistency: bool,
     bad_coa: bool,
     changes_confidential_fields: bool,
@@ -575,7 +611,9 @@ const CONFIDENTIAL_FIELDS: [&str; 4] =
 /// confidential fields are only created or changed under lsfMPTCanHoldConfidentialBalance; a COA change is matched
 /// by the holders' and the outstanding amounts; a confidential transaction that leaves COA alone moves neither;
 /// and the balance version changes whenever the spending balance does. Not amendment-gated in rippled (the fields
-/// exist only under ConfidentialTransfer); with no confidential fields it passes every transaction.
+/// exist only under ConfidentialTransfer); with no confidential fields it passes every transaction. Under rippled
+/// 3.5.0's fixCleanup3_5_0 a deleted MPToken's public balance no longer feeds the COA gate (moved to
+/// ValidMPTIssuance, MPTInvariant.cpp:625-635, :763-776).
 #[derive(Default)]
 pub struct ValidConfidentialMPToken {
     changes: BTreeMap<MptId, ConfChanges>,
@@ -594,9 +632,12 @@ impl Invariant for ValidConfidentialMPToken {
                 let ch = self.changes.entry(id).or_default();
                 ch.mpt_amount_delta -= signed_mpt(dec(b, "MPTAmount"));
                 if c.is_delete {
-                    let has_public = dec(b, "MPTAmount") > 0;
-                    let has_encrypted = CONFIDENTIAL_FIELDS.iter().any(|f| b.get(*f).is_some());
-                    if has_public || has_encrypted {
+                    // 3.4.1 set one flag for either; rippled 3.5.0 (:625-645) keeps the two apart. Only ever set,
+                    // never cleared: sibling holders of one issuance share this entry.
+                    if dec(b, "MPTAmount") > 0 {
+                        ch.deleted_with_balance_before = true;
+                    }
+                    if CONFIDENTIAL_FIELDS.iter().any(|f| b.get(*f).is_some()) {
                         ch.deleted_with_encrypted = true;
                     }
                 }
@@ -673,7 +714,9 @@ impl Invariant for ValidConfidentialMPToken {
         if !cx.is_tes() {
             return Ok(());
         }
-        let confidential_tx = is_confidential_tx(&cx.tx.tx_type);
+        let confidential_tx = is_confidential_tx(&cx.tx.tx_type, cx.view);
+        // rippled 3.5.0 MPTInvariant.cpp:747, :763-776.
+        let fix350 = cx.view.enabled("fixCleanup3_5_0");
         for (id, ch) in &self.changes {
             let issuance = match &ch.issuance {
                 Some(i) => Some(i.clone()),
@@ -682,7 +725,9 @@ impl Invariant for ValidConfidentialMPToken {
             // A deleted issuance: nothing left to check.
             let Some(issuance) = issuance else { continue };
             let mpt = h(id);
-            if ch.deleted_with_encrypted && dec(&issuance, "ConfidentialOutstandingAmount") > 0 {
+            let deleted_with_encrypted =
+                if fix350 { ch.deleted_with_encrypted } else { ch.deleted_with_encrypted || ch.deleted_with_balance_before };
+            if deleted_with_encrypted && dec(&issuance, "ConfidentialOutstandingAmount") > 0 {
                 return Err(format!("MPToken of MPT {mpt} deleted with encrypted fields while COA > 0"));
             }
             if ch.bad_consistency {
@@ -890,7 +935,8 @@ struct Amounts {
 
 /// rippled `ValidMPTTransfer` (MPTInvariant.cpp:812-1034, MPTInvariant.h:206-280): when MPT moves between two
 /// holders (someone's MPTAmount fell and someone else's rose), the issuance must allow transfers (lsfMPTCanTransfer,
-/// waived for AMMWithdraw and — with fixCleanup3_2_0 — VaultWithdraw, LoanBrokerCoverWithdraw, LoanPay), and
+/// waived for AMMWithdraw, with fixCleanup3_2_0 for VaultWithdraw, LoanBrokerCoverWithdraw, LoanPay, and with
+/// rippled 3.5.0's fixCleanup3_5_0 for LoanBrokerDelete and a LoanManage default's own vault asset), and
 /// trading too for a DEX transaction (cross-currency Payment, OfferCreate, AMMCreate, AMMDeposit); and no holder
 /// whose balance moved may be frozen (except the broker and vault in a LoanManage default under fixCleanup3_4_0) or
 /// unauthorized (pseudo-accounts always are). A token whose issuance is gone can only be deleted. With
@@ -1001,14 +1047,17 @@ impl Invariant for ValidMPTTransfer {
                 continue;
             };
 
+            let loan_default_asset = loan_default.as_ref().filter(|ld| ld.asset == Some(HeldAsset::Mpt(*id)));
+            // rippled 3.5.0 MPTInvariant.cpp:1026-1040: under fixCleanup3_5_0 CanTransfer is also waived for the
+            // LoanManage default's own vault asset and for LoanBrokerDelete.
             let waives_can_transfer = txn == "AMMWithdraw"
                 || (cx.view.enabled("fixCleanup3_2_0")
-                    && matches!(txn, "VaultWithdraw" | "LoanBrokerCoverWithdraw" | "LoanPay"));
+                    && matches!(txn, "VaultWithdraw" | "LoanBrokerCoverWithdraw" | "LoanPay"))
+                || (cx.view.enabled("fixCleanup3_5_0") && (loan_default_asset.is_some() || txn == "LoanBrokerDelete"));
             let iflags = flags(&issuance);
             let can_transfer = iflags & LSF_MPT_CAN_TRANSFER != 0 || waives_can_transfer;
             let can_trade = iflags & LSF_MPT_CAN_TRADE != 0;
             let req_auth = iflags & LSF_MPT_REQUIRE_AUTH != 0;
-            let loan_default_asset = loan_default.as_ref().filter(|ld| ld.asset == Some(HeldAsset::Mpt(*id)));
 
             let mut senders = 0u32;
             let mut receivers = 0u32;
@@ -1457,6 +1506,68 @@ mod tests {
         fails_with(vi(MAINNET, &[d(&A1), d(&A2)], &[], &claw, "tesSUCCESS"), "a MPToken was deleted");
     }
 
+    /// rippled 3.5.0 MPTInvariant.cpp:209-218 and InvariantsMPT_test.cpp:1115-1160: under fixCleanup3_5_0 no
+    /// issuance flag but lsfMPTLocked may be cleared, whatever the transaction and its result.
+    #[test]
+    fn issuance_flags_never_cleared_under_fix_cleanup_3_5_0() {
+        let id = mptid(5, GW);
+        let all = LSF_MPT_LOCKED | LSF_MPT_REQUIRE_AUTH | LSF_MPT_CAN_TRADE | LSF_MPT_CAN_TRANSFER | 0x08 | 0x40;
+        let fix = with(MAINNET, &["fixCleanup3_5_0"]);
+        let t = txn("AccountSet", json!({}));
+        for flag in [LSF_MPT_REQUIRE_AUTH, 0x08, LSF_MPT_CAN_TRADE, LSF_MPT_CAN_TRANSFER, 0x40, LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE] {
+            let cleared = [modify(ik(&id), issuance(&id, all | flag, 100, json!({})), issuance(&id, (all | flag) & !flag, 100, json!({})))];
+            assert_eq!(vi(MAINNET, &cleared, &[], &t, "tesSUCCESS"), Ok(()), "{flag:#x} before the fix");
+            fails_with(vi(&fix, &cleared, &[], &t, "tesSUCCESS"), "immutable MPTokenIssuance flag cleared");
+            fails_with(vi(&fix, &cleared, &[], &t, "tecNO_PERMISSION"), "immutable MPTokenIssuance flag cleared");
+        }
+        // tfMPTUnlock clears lsfMPTLocked legitimately; setting a flag is not clearing one.
+        let unlock = [modify(ik(&id), issuance(&id, all, 100, json!({})), issuance(&id, all & !LSF_MPT_LOCKED, 100, json!({})))];
+        assert_eq!(vi(&fix, &unlock, &[], &txn("MPTokenIssuanceSet", json!({})), "tesSUCCESS"), Ok(()));
+        let lock = [modify(ik(&id), issuance(&id, 0, 100, json!({})), issuance(&id, LSF_MPT_LOCKED, 100, json!({})))];
+        assert_eq!(vi(&fix, &lock, &[], &txn("MPTokenIssuanceSet", json!({})), "tesSUCCESS"), Ok(()));
+    }
+
+    /// rippled 3.5.0 MPTInvariant.cpp:220-231, InvariantsMPT_test.cpp:1726-1840 (testDeleteWithBalanceTwoHolders).
+    #[test]
+    fn an_mptoken_deleted_with_a_balance_fails_under_fix_cleanup_3_5_0() {
+        let id = mptid(5, GW);
+        let funded = |h: &AccountId| delete(tk(&id, h), token(&id, h, 100, 0, json!({})));
+        let empty = |h: &AccountId| delete(tk(&id, h), token(&id, h, 0, 0, json!({})));
+        let fix = with(MAINNET, &["fixCleanup3_5_0"]);
+        let set = txn("AccountSet", json!({}));
+        fails_with(vi(&fix, &[funded(&A1)], &[], &set, "tesSUCCESS"), "deleted with non-zero balance");
+        // Two holders erased, the funded one visited first or last.
+        fails_with(vi(&fix, &[funded(&A1), empty(&A2)], &[], &set, "tesSUCCESS"), "deleted with non-zero balance");
+        fails_with(vi(&fix, &[empty(&A2), funded(&A1)], &[], &set, "tesSUCCESS"), "deleted with non-zero balance");
+        // fixCleanup3_5_0 without fixCleanup3_2_0: the two are independent.
+        fails_with(vi(&["MPTokensV1", "fixCleanup3_5_0"], &[funded(&A1)], &[], &set, "tesSUCCESS"), "deleted with non-zero balance");
+        // Whatever the result.
+        fails_with(vi(&fix, &[funded(&A1)], &[], &set, "tecKILLED"), "deleted with non-zero balance");
+        // Without the fix: the holder's own MPTokenAuthorize deleting a funded token passes this check.
+        let auth = txn("MPTokenAuthorize", json!({}));
+        assert_eq!(vi(MAINNET, &[funded(&A1)], &[], &auth, "tesSUCCESS"), Ok(()));
+        fails_with(vi(&fix, &[funded(&A1)], &[], &auth, "tesSUCCESS"), "deleted with non-zero balance");
+        assert_eq!(vi(&fix, &[empty(&A1)], &[], &auth, "tesSUCCESS"), Ok(()));
+    }
+
+    /// rippled 3.5.0 MPTInvariant.cpp:353-358, InvariantsMPT_test.cpp:972-1010: with LendingProtocol, LoanBrokerDelete
+    /// may create one MPToken and delete one under fixCleanup3_5_0; before it, created + deleted <= 1.
+    #[test]
+    fn loan_broker_delete_cap_under_fix_cleanup_3_5_0() {
+        let id = mptid(5, GW);
+        let c = |h: &AccountId| create(tk(&id, h), token(&id, h, 0, 0, json!({})));
+        let d = |h: &AccountId| delete(tk(&id, h), token(&id, h, 0, 0, json!({})));
+        let lend = with(MAINNET, &["SingleAssetVault", "LendingProtocol"]);
+        let fix = with(&lend, &["fixCleanup3_5_0"]);
+        let lbd = txn("LoanBrokerDelete", json!({}));
+        assert_eq!(vi(&fix, &[c(&A1), d(&A2)], &[], &lbd, "tesSUCCESS"), Ok(()));
+        assert_eq!(vi(&fix, &[c(&A1)], &[], &lbd, "tesSUCCESS"), Ok(()));
+        fails_with(vi(&fix, &[c(&A1), c(&A2)], &[], &lbd, "tesSUCCESS"), "bad number mptokens");
+        fails_with(vi(&fix, &[d(&A1), d(&A2)], &[], &lbd, "tesSUCCESS"), "bad number mptokens");
+        fails_with(vi(&lend, &[c(&A1), d(&A2)], &[], &lbd, "tesSUCCESS"), "bad number mptokens");
+        assert_eq!(vi(&lend, &[c(&A1)], &[], &lbd, "tesSUCCESS"), Ok(()));
+    }
+
     #[test]
     fn amm_withdraw_and_clawback_caps_under_mptokens_v2() {
         let id = mptid(5, GW);
@@ -1693,6 +1804,44 @@ mod tests {
         assert_eq!(vc(&del, &[], &txn("MPTokenAuthorize", json!({})), "tesSUCCESS"), Ok(()));
     }
 
+    /// rippled 3.5.0 MPTInvariant.cpp:625-635, :763-776: before fixCleanup3_5_0 an MPToken deleted holding a PUBLIC
+    /// balance trips the COA gate like an encrypted one; the fix moves that check to ValidMPTIssuance, so only
+    /// encrypted state counts here.
+    #[test]
+    fn confidential_public_balance_leg_retired_by_fix_cleanup_3_5_0() {
+        let id = mptid(5, GW);
+        let iss_coa = (ik(&id), issuance(&id, PRIV, 100, json!({"ConfidentialOutstandingAmount": "100"})));
+        let public = [delete(tk(&id, &A1), token(&id, &A1, 7, 0, json!({})))];
+        let auth = txn("MPTokenAuthorize", json!({}));
+        let off = ["MPTokensV1", "ConfidentialTransfer"];
+        let on = ["MPTokensV1", "ConfidentialTransfer", "fixCleanup3_5_0"];
+        fails_with(check::<ValidConfidentialMPToken>(&off, &public, &[iss_coa.clone()], &auth, "tesSUCCESS"), "deleted with encrypted fields");
+        assert_eq!(check::<ValidConfidentialMPToken>(&on, &public, &[iss_coa.clone()], &auth, "tesSUCCESS"), Ok(()));
+        // A public-balance sibling must not mask an encrypted one, in either order, with the fix.
+        let enc_del = delete(tk(&id, &A2), token(&id, &A2, 0, 0, enc("BB", 1)));
+        for touches in [[public[0].clone(), enc_del.clone()], [enc_del.clone(), public[0].clone()]] {
+            fails_with(check::<ValidConfidentialMPToken>(&on, &touches, &[iss_coa.clone()], &auth, "tesSUCCESS"), "deleted with encrypted fields");
+        }
+    }
+
+    /// rippled 3.5.0 MPTInvariant.cpp:37-45: ConfidentialMPTMirrorUpdate and ConfidentialMPTHolderKeyUpdate join the
+    /// confidential types (they exist only under ConfidentialMPTKeyRotation), so neither may move a public balance.
+    #[test]
+    fn confidential_key_rotation_types_join_the_list() {
+        let id = mptid(5, GW);
+        let iss = (ik(&id), issuance(&id, PRIV, 100, json!({})));
+        let moved = [modify(tk(&id, &A1), token(&id, &A1, 100, 0, json!({})), token(&id, &A1, 90, 0, json!({})))];
+        for ty in ["ConfidentialMPTMirrorUpdate", "ConfidentialMPTHolderKeyUpdate"] {
+            let t = txn(ty, json!({}));
+            let rotation = ["MPTokensV1", "ConfidentialTransfer", "ConfidentialMPTKeyRotation"];
+            fails_with(check::<ValidConfidentialMPToken>(&rotation, &moved, &[iss.clone()], &t, "tesSUCCESS"), "MPTAmount changed");
+            assert_eq!(check::<ValidConfidentialMPToken>(&["MPTokensV1", "ConfidentialTransfer"], &moved, &[iss.clone()], &t, "tesSUCCESS"), Ok(()));
+            // ValidMPTBalanceChanges skips the confidential types, the new ones included.
+            let unbalanced = [modify(tk(&id, &A1), token(&id, &A1, 100, 0, json!({})), token(&id, &A1, 90, 0, json!({})))];
+            assert_eq!(check::<ValidMPTBalanceChanges>(&with(MAINNET, &rotation), &unbalanced, &[], &t, "tesSUCCESS"), Ok(()));
+        }
+    }
+
     #[test]
     fn confidential_field_consistency_coa_and_privacy_flag() {
         let id = mptid(5, GW);
@@ -1902,6 +2051,45 @@ mod tests {
         fails_with(vt(MAINNET, &t, &x, &other, "tesSUCCESS"), "is frozen");
         // The exemption itself is fixCleanup3_4_0's; MPTokensV2 alone still enforces.
         fails_with(vt(&["MPTokensV1", "MPTokensV2"], &t, &x, &default, "tesSUCCESS"), "is frozen");
+    }
+
+    /// rippled 3.5.0 MPTInvariant.cpp:1026-1040: fixCleanup3_5_0 waives CanTransfer for the LoanManage default's
+    /// own vault asset and for LoanBrokerDelete. Off: today's verdict (the issuance forbids transfers).
+    #[test]
+    fn transfer_can_transfer_waivers_of_fix_cleanup_3_5_0() {
+        let fix = with(MAINNET, &["fixCleanup3_5_0"]);
+        let (_, t, x) = holder_transfer(0, 0);
+        let lbd = txn("LoanBrokerDelete", json!({}));
+        fails_with(vt(MAINNET, &t, &x, &lbd, "tesSUCCESS"), "does not allow transfers");
+        assert_eq!(vt(&fix, &t, &x, &lbd, "tesSUCCESS"), Ok(()));
+
+        let id = mptid(5, GW);
+        let broker: AccountId = [0x61; 20];
+        let vault: AccountId = [0x62; 20];
+        let (lk, bk, vk) = (Hash256([0x31; 32]), Hash256([0x32; 32]), Hash256([0x33; 32]));
+        let chain = |asset: Value| {
+            vec![
+                (ik(&id), issuance(&id, 0, 100, json!({}))),
+                (lk, json!({"LedgerEntryType": "Loan", "LoanBrokerID": hx(&bk.0)})),
+                (bk, json!({"LedgerEntryType": "LoanBroker", "VaultID": hx(&vk.0), "Account": hx(&broker)})),
+                (vk, json!({"LedgerEntryType": "Vault", "Account": hx(&vault), "Asset": asset})),
+                (rk(&broker), root(&broker, json!({"LoanBrokerID": hx(&bk.0)}))),
+                (rk(&vault), root(&vault, json!({"VaultID": hx(&vk.0)}))),
+            ]
+        };
+        let t = [
+            modify(tk(&id, &broker), token(&id, &broker, 50, 0, json!({})), token(&id, &broker, 40, 0, json!({}))),
+            modify(tk(&id, &vault), token(&id, &vault, 0, 0, json!({})), token(&id, &vault, 10, 0, json!({}))),
+        ];
+        let x = chain(json!({"mpt_issuance_id": hx(&id)}));
+        let default = txn("LoanManage", json!({"LoanID": hx(&lk.0), "Flags": TF_LOAN_DEFAULT}));
+        fails_with(vt(MAINNET, &t, &x, &default, "tesSUCCESS"), "does not allow transfers");
+        assert_eq!(vt(&fix, &t, &x, &default, "tesSUCCESS"), Ok(()));
+        // Not a default, or a vault on another asset: no waiver.
+        let other = txn("LoanManage", json!({"LoanID": hx(&lk.0), "Flags": 0}));
+        fails_with(vt(&fix, &t, &x, &other, "tesSUCCESS"), "does not allow transfers");
+        let x = chain(json!({"mpt_issuance_id": hx(&mptid(6, GW))}));
+        fails_with(vt(&fix, &t, &x, &default, "tesSUCCESS"), "does not allow transfers");
     }
 
     #[test]
