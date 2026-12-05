@@ -137,7 +137,7 @@ target/debug/examples/pq_peer_listen --peer 127.0.0.1:15911 --network-id 24199 -
 
 ## 7. Still open
 
-- **Multi-signed transactions** are not signature-checked in the mempool, for any key type. This was the case before this branch.
+- **Multi-signed transactions** are not signature-checked in the mempool, for any key type. This was the case before this branch. Since the catch-up (§8), a Dilithium key in any signer *is* refused before Quantum, as in rippled. After Quantum, multi-signatures are still not verified here, as for secp256k1.
 - **Inbound peers** get no handshake at all yet (`live_viewer.rs`: "simplified — no full handshake for now").
 - `unl_fetch.rs:80`: the unverified fallback (off in enforce mode) still takes 33-byte keys only.
 - `consensus/quorum.rs:66` (negative-UNL keys); `live_viewer.rs:2977-2994` (key scan for the dashboard).
@@ -145,3 +145,36 @@ target/debug/examples/pq_peer_listen --peer 127.0.0.1:15911 --network-id 24199 -
 - `validation.rs:305-310` writes the 3-byte VL length wrongly (fields > 12,480 bytes, e.g. a UOV key).
 - Our own validator signing with ML-DSA-44 (`validation.rs:268-272`, `:427/:432`).
 - **UOV**: waits until XRPLF posts its findings from the UOV drill.
+
+## 8. Catch-up with `xrplf/quantum` @d3b91dc310 (2026-12-04/05)
+
+Sections 1–7 were checked against `XRPLF/rippled` `xrplf/quantum` @ee54310ad4. On 12-03 and 12-04, XRPLF pushed 36 commits to that branch, most of them hardening its Dilithium code. The head reached `d3b91dc310292ae2fe4e6d2e8d3a8d97f6428542`. The Dilithium library itself did not change: `XRPLF/dilithium` is a fork of the earlier source, pinned to the same commit `3032292c`.
+
+Every commit that changes non-test code in an area this branch copies was read and compared with the engine:
+
+| XRPLF commit | Change | The engine |
+|---|---|---|
+| `1fab68d84b` | a proposal's Dilithium signature must be exactly 2420 bytes | already so (`pq::verify_digest`) |
+| `5c919aaa4a` | before Quantum, refuse without verifying | already so at all five sites: the Quantum check comes first |
+| `268a1a6ec6` + `quantumGatesSignature` (`apply.cpp`) | before Quantum, a Dilithium key in **any** signature object refuses the transaction: the transaction's own key, its `Signers`, `CounterpartySignature` / `SponsorSignature` (and their `Signers`), each `BatchSigner` (and its `Signers`) | **gap, fixed**: `mempool/validate.rs` checked only the transaction's own key. The new `quantum_gates_signature` reads every object and refuses with rippled's message `ML-DSA-44 (dilithium) key before Quantum`, before any signature check. |
+| `681fa6b1b8` | no cached verdict for a refusal caused only by Quantum being off | not needed: the mempool caches no verdicts |
+| `924c554d0c` | stored manifests are applied at startup only if their key type is enabled | not needed: the engine stores no manifests |
+| `ab1c949ebd` | on activation, re-parse pending validator lists | equivalent: the list is fetched again on the refresh timer |
+| `17277a3d25`, `42f47b7bd0` | 1 MiB socket buffers on outbound peers (for macOS) | not needed on Linux; no messages lost in the runs below |
+
+**New test:** `tests/pq_verify.rs` `quantum_gates_every_signature_object`, vector file `tests/vectors/pq_dilithium_catchup_2026-12-04.json`.
+- It uses a **real** Payment multisigned by one Dilithium signer, applied and validated by XRPLF's xrpld (hash `6D103C6E7F4DD4FF9C3AD3D161353875EF37D24A0EAA8D3EB61AAD6DD81C80E2`). Before Quantum it is refused; after Quantum it is `Valid`.
+- Four more cases are built from it: a counterparty and a batch signer, each with its own key and with a multi-signer. All four are refused before Quantum. Their secp256k1 twins are not.
+- The six one-byte forgeries get the gate's message before Quantum, without any verifying.
+- The test was also run with the fix switched off. It **fails** as it should (the real Payment comes back `Valid` before Quantum), so it catches the gap.
+
+**Results:**
+- `pq_verify`: 8/8.
+- Full `xrpl-node` suite with `--features pq`: 1,895 passed (+1). The same 502 failures as in §4 remain, in the same five files with the same counts. No regressions.
+- Against xrpld rebuilt at d3b91dc310 (sha256 `b1c2ea36…4baa`), on 12-05 00:01–00:15 EST, every live run of §4 was repeated:
+  - Rolling switch: 60 proposals and 60 validations from 3 ML-DSA-44 keys, all `Valid`; one-byte forgeries `Invalid`.
+  - Brand-new ML-DSA-44 network, Quantum off: the handshake refuses the identity.
+  - The same network, Quantum on: the 1312-byte identity and its session signature verify; 60 + 60, all `Valid`.
+- Full log, transcripts and captures: `referee/catchup-2026-12-04.md` in [ilubxrp589/xrpl-pq-lab](https://github.com/ilubxrp589/xrpl-pq-lab).
+
+To repeat a catch-up: read every non-test change in `gh api repos/XRPLF/rippled/compare/<old>...xrplf/quantum` against this branch, then rebuild xrpld at the new head and re-run `pq_verify` and the two live runs.
