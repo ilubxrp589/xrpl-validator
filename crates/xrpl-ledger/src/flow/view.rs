@@ -67,6 +67,69 @@ pub fn is_deep_frozen(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> bool {
     line["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0
 }
 
+/// What `issuer`'s AccountRoot says about it as an LPToken issuer — the reads
+/// `getLineIfUsable` and `checkFreeze` make under fixFrozenLPTokenTransfer.
+/// The currency is never compared: any line whose issuer side is an AMM
+/// account counts (3.4.1 TokenHelpers.cpp:299-303, StepChecks.h:52-53).
+enum AmmIssuer {
+    /// No AccountRoot.
+    Missing,
+    /// An account without sfAMMID.
+    NotAmm,
+    /// An AMM account whose AMM object is missing (or has no readable
+    /// sfAsset / sfAsset2, both SoeRequired): unreachable on a valid ledger.
+    NoAmmObject,
+    /// An AMM account and its pool's `(sfAsset, sfAsset2)`.
+    Pool(crate::tx::mpt::HeldAsset, crate::tx::mpt::HeldAsset),
+}
+
+fn amm_issuer(sb: &Sandbox, issuer: &[u8; 20]) -> AmmIssuer {
+    let Some(root) = json_at(sb, &keylet::account_root_key(issuer)) else { return AmmIssuer::Missing };
+    if root.get("AMMID").is_none() {
+        return AmmIssuer::NotAmm;
+    }
+    // `keylet::amm(sfAMMID)` is the AMM object at the id itself.
+    let Some(amm) = crate::tx::mpt::key_field(&root, "AMMID").and_then(|k| json_at(sb, &k)) else {
+        return AmmIssuer::NoAmmObject;
+    };
+    let asset = |field: &str| amm.get(field).and_then(crate::tx::mpt::parse_asset);
+    match (asset("Asset"), asset("Asset2")) {
+        (Some(a1), Some(a2)) => AmmIssuer::Pool(a1, a2),
+        _ => AmmIssuer::NoAmmObject,
+    }
+}
+
+/// `isLPTokenFrozen(view, account, asset, asset2)` (3.4.1 View.cpp:173-181;
+/// 3.5.0 View.cpp:178-186): `isFrozen(account, asset) || isFrozen(account,
+/// asset2)` — XRP never; an IOU by its issuer's global freeze or the
+/// ISSUER's side of `account`'s line (RippleStateHelpers.cpp:126-146), not
+/// a freeze or deep freeze the holder put on its own side ("Deep freeze is
+/// not considered for LPToken transfer", LPTokenTransfer_test.cpp:65-66); an
+/// MPT by its lock.
+fn is_lp_token_frozen(sb: &Sandbox, account: &[u8; 20], asset: &crate::tx::mpt::HeldAsset, asset2: &crate::tx::mpt::HeldAsset) -> bool {
+    crate::tx::holding::is_frozen(sb, account, asset) || crate::tx::holding::is_frozen(sb, account, asset2)
+}
+
+/// `getLineIfUsable`'s fixFrozenLPTokenTransfer arm (3.4.1
+/// TokenHelpers.cpp:293-312; 3.5.0 :296-315, unchanged), for an existing
+/// line under ZeroIfFrozen: with the amendment, `account`'s line to
+/// `issuer` gives no funds when the issuer has no AccountRoot, or is an AMM
+/// account whose AMM object is missing, or whose pool asset is frozen for
+/// `account` ([`is_lp_token_frozen`]). False without the amendment.
+///
+/// (The arm after it, `canTransferLPToken` (3.4.1 :314-322), only refuses
+/// an MPT pool asset, which needs MPTokensV2: not ported.)
+pub fn lp_token_line_unusable(sb: &Sandbox, account: &[u8; 20], issuer: &[u8; 20]) -> bool {
+    if !crate::ledger::amendments::fix_frozen_lp_token_transfer(sb) {
+        return false;
+    }
+    match amm_issuer(sb, issuer) {
+        AmmIssuer::NotAmm => false,
+        AmmIssuer::Missing | AmmIssuer::NoAmmObject => true,
+        AmmIssuer::Pool(a1, a2) => is_lp_token_frozen(sb, account, &a1, &a2),
+    }
+}
+
 /// `requireAuth(view, issue, account)` as a boolean: true when the holder
 /// is authorised (or the issuer requires none, or IS the holder).
 pub fn is_authorized(sb: &Sandbox, asset: &Asset, account: &[u8; 20]) -> bool {
@@ -107,11 +170,16 @@ pub fn line_balance(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> IouAmoun
 
 /// `accountHolds(view, account, currency, issuer, freeze, auth)` for an
 /// IOU: the holder's positive balance, zeroed when frozen or unauthorised
-/// (per the handling flags), then through `balanceHookIOU`.
+/// (per the handling flags), then through `balanceHookIOU`. ZeroIfFrozen is
+/// `getLineIfUsable`'s: the line frozen or deep-frozen, or — under
+/// fixFrozenLPTokenTransfer — an LPToken whose pool asset is frozen for the
+/// holder ([`lp_token_line_unusable`]).
 pub fn account_holds_iou(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset, freeze: FreezeHandling, auth: AuthHandling) -> IouAmount {
     let sb = ps.sandbox();
     let Some(issuer) = asset.issuer else { return IouAmount::ZERO };
-    if freeze == FreezeHandling::ZeroIfFrozen && (is_frozen(sb, account, asset) || is_deep_frozen(sb, account, asset)) {
+    if freeze == FreezeHandling::ZeroIfFrozen
+        && (is_frozen(sb, account, asset) || is_deep_frozen(sb, account, asset) || lp_token_line_unusable(sb, account, &issuer))
+    {
         return IouAmount::ZERO;
     }
     if auth == AuthHandling::ZeroIfUnauthorized && !is_authorized(sb, asset, account) {
@@ -126,14 +194,17 @@ pub fn account_holds_iou(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset,
 
 /// `accountHolds` with its sign: `getTrustLineBalance` (the holder's side
 /// of the line, no opposite limit) through `balanceHook`. A missing line
-/// is zero; `ZeroIfFrozen` drops a frozen or deep-frozen line.
+/// is zero; `ZeroIfFrozen` drops a frozen or deep-frozen line, and under
+/// fixFrozenLPTokenTransfer an LPToken line whose pool asset is frozen.
 pub fn account_holds_signed_iou(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset, freeze: FreezeHandling) -> IouAmount {
     let sb = ps.sandbox();
     let Some(issuer) = asset.issuer else { return IouAmount::ZERO };
     if json_at(sb, &keylet::ripple_state_key(account, &issuer, &asset.currency)).is_none() {
         return ps.balance_hook_iou(account, &issuer, &asset.currency, IouAmount::ZERO);
     }
-    if freeze == FreezeHandling::ZeroIfFrozen && (is_frozen(sb, account, asset) || is_deep_frozen(sb, account, asset)) {
+    if freeze == FreezeHandling::ZeroIfFrozen
+        && (is_frozen(sb, account, asset) || is_deep_frozen(sb, account, asset) || lp_token_line_unusable(sb, account, &issuer))
+    {
         return ps.balance_hook_iou(account, &issuer, &asset.currency, IouAmount::ZERO);
     }
     let bal = line_balance(sb, account, asset);
@@ -214,8 +285,38 @@ pub enum StepCheckError {
 
 /// `checkFreeze(view, src, dst, currency)`: the destination's global
 /// freeze, or its side of the `src`–`dst` line frozen, or either side
-/// deep-frozen → terNO_LINE.
+/// deep-frozen → terNO_LINE. Under fixFrozenLPTokenTransfer also when `dst`
+/// is an AMM account and a pool asset is frozen for `src` (StepChecks.h:50-63
+/// at 3.4.1 and 3.5.0): the hop gives the AMM's LPToken back to its issuer,
+/// whatever `currency` is; an AMM account without its AMM object is
+/// tecINTERNAL.
 pub fn check_freeze(sb: &Sandbox, src: &[u8; 20], dst: &[u8; 20], currency: &[u8; 20]) -> Result<(), StepCheckError> {
+    check_freeze_lines(sb, src, dst, currency)?;
+    check_freeze_lp_token(sb, src, dst)
+}
+
+/// `checkFreeze`'s fixFrozenLPTokenTransfer arm alone (StepChecks.h:50-63 at
+/// 3.4.1 and 3.5.0): `dst` an AMM account whose pool asset is frozen for
+/// `src` → terNO_LINE; an AMM account without its AMM object → tecINTERNAL.
+/// Not an issuer read: a missing `dst` root passes here (getLineIfUsable
+/// fails it closed).
+pub fn check_freeze_lp_token(sb: &Sandbox, src: &[u8; 20], dst: &[u8; 20]) -> Result<(), StepCheckError> {
+    if crate::ledger::amendments::fix_frozen_lp_token_transfer(sb) {
+        match amm_issuer(sb, dst) {
+            AmmIssuer::Missing | AmmIssuer::NotAmm => {}
+            AmmIssuer::NoAmmObject => return Err(StepCheckError::Code(crate::ledger::transactor::TxResult::TecInternal)),
+            AmmIssuer::Pool(a1, a2) => {
+                if is_lp_token_frozen(sb, src, &a1, &a2) {
+                    return Err(StepCheckError::NoLine);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `checkFreeze` before fixFrozenLPTokenTransfer's arm (StepChecks.h:19-48).
+fn check_freeze_lines(sb: &Sandbox, src: &[u8; 20], dst: &[u8; 20], currency: &[u8; 20]) -> Result<(), StepCheckError> {
     if dst != &[0u8; 20] {
         if let Some(root) = json_at(sb, &keylet::account_root_key(dst)) {
             if root["Flags"].as_u64().unwrap_or(0) & LSF_GLOBAL_FREEZE != 0 {

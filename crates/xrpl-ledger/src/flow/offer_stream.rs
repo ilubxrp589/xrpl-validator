@@ -691,7 +691,8 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     }
     // `isFrozen` on the afView: the issuer's global freeze or its side of
     // the line.
-    let global = ps.af_json(&keylet::account_root_key(&issuer)).is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & super::view::LSF_GLOBAL_FREEZE != 0);
+    let issuer_root = ps.af_json(&keylet::account_root_key(&issuer));
+    let global = issuer_root.as_ref().is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & super::view::LSF_GLOBAL_FREEZE != 0);
     if global {
         return IouAmount::ZERO;
     }
@@ -708,6 +709,18 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     // balance here, so the stream took it as "became unfunded" and only
     // stepped over it, where rippled finds it unfunded and removes it for good.
     if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
+        return IouAmount::ZERO;
+    }
+    // getLineIfUsable's fixFrozenLPTokenTransfer arm on the afView (3.4.1
+    // TokenHelpers.cpp:293-312; 3.5.0 :296-315): an LPToken whose pool asset
+    // is frozen for the owner gives nothing, as the live read
+    // (`account_holds_iou`) has it — so an LPToken offer of such an owner is
+    // "found unfunded" and removed for good, not stepped over. Only an AMM
+    // (or missing) issuer pays for the afView copy.
+    if crate::ledger::amendments::fix_frozen_lp_token_transfer(ps.sandbox())
+        && issuer_root.as_ref().is_none_or(|r| r.get("AMMID").is_some())
+        && super::view::lp_token_line_unusable(&ps.af_sandbox(), owner, &issuer)
+    {
         return IouAmount::ZERO;
     }
     let (neg, bal) = signed_value(&line["Balance"]);

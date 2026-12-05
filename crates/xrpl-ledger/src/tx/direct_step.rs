@@ -256,7 +256,12 @@ pub(crate) fn hop_frozen_parts(sandbox: &Sandbox, src: &[u8; 20], dst: &[u8; 20]
             return true;
         }
     }
-    false
+    // fixFrozenLPTokenTransfer (StepChecks.h:50-63 at 3.4.1 and 3.5.0): a hop
+    // into an AMM account — the LPToken going back to its issuer — is
+    // terNO_LINE while a pool asset is frozen for `src` (the port's
+    // `flow::view::check_freeze_lp_token`; its tecINTERNAL for a missing AMM
+    // object drops the strand here too).
+    crate::flow::view::check_freeze_lp_token(sandbox, &hop.src, &hop.dst).is_err()
 }
 
 pub(crate) fn build_direct_strand(

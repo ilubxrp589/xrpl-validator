@@ -1008,6 +1008,18 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
             return (0, 0);
         }
+        // getLineIfUsable's fixFrozenLPTokenTransfer arm (3.4.1
+        // TokenHelpers.cpp:293-312; 3.5.0 :296-315): an AMM's LPToken is
+        // unusable while a pool asset is frozen for the holder (the pool
+        // asset's issuer froze the holder's line, or froze globally). On
+        // mainnet since the amendment: OfferCreate's tecUNFUNDED_OFFER
+        // (OfferCreate.cpp:205), CheckCash's tecPATH_PARTIAL (:173), the NFT
+        // offers' tecUNFUNDED_OFFER / tecINSUFFICIENT_FUNDS
+        // (NFTokenHelpers.cpp:878, NFTokenAcceptOffer.cpp:198, :267),
+        // AMMCreate's tecUNFUNDED_AMM ahead of its LPToken refusal (:159-186).
+        if crate::flow::view::lp_token_line_unusable(sandbox, id, &leg.issuer) {
+            return (0, 0);
+        }
         let (neg, bal) = signed_value(&line["Balance"]);
         let holds = if id < &leg.issuer { !neg } else { neg }; // positive toward the party?
         // Balance is from the LOW account's perspective: positive = high owes

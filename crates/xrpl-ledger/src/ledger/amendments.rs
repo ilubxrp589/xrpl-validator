@@ -172,6 +172,25 @@ pub fn fix_cleanup_3_5_0(sandbox: &Sandbox) -> bool {
     enabled(sandbox, FIX_CLEANUP_3_5_0)
 }
 
+/// fixFrozenLPTokenTransfer — `XRPL_FIX(FrozenLPTokenTransfer, …)`, so the
+/// name hashed is "fixFrozenLPTokenTransfer". ON on mainnet (local xrpld 3.4.1
+/// `feature`, 2026-12-04: enabled). An AMM's LPToken is frozen for a holder
+/// while either pool asset is (`isLPTokenFrozen`, 3.4.1 View.cpp:173-181;
+/// 3.5.0 View.cpp:178-186, unchanged). Read at rippled's two sites:
+/// `getLineIfUsable` (3.4.1 TokenHelpers.cpp:293-312; 3.5.0 :296-315), so
+/// every `accountHolds` / `accountFunds` under ZeroIfFrozen —
+/// `flow::view::lp_token_line_unusable`, called by `account_holds_iou`, the
+/// offer stream's cancelView read, `tx::offer::available` and
+/// `tx::holding::account_holds`; and `checkFreeze` (StepChecks.h:50-63 at
+/// both tags) — `flow::view::check_freeze` and the model's
+/// `tx::direct_step::hop_frozen_parts`.
+pub const FIX_FROZEN_LP_TOKEN_TRANSFER: &str =
+    "83FD6594FF83C1D105BD2B41D7E242D86ECB4A8220BD9AF4DA35CB0F69E39B2A";
+
+pub fn fix_frozen_lp_token_transfer(sandbox: &Sandbox) -> bool {
+    enabled(sandbox, FIX_FROZEN_LP_TOKEN_TRANSFER)
+}
+
 /// MPTokensV1 — on mainnet. VaultCreate needs it (`VaultCreate::checkExtraFeatures`,
 /// VaultCreate.cpp:41-42): a vault's shares are an MPT.
 pub const MPTOKENS_V1: &str =
