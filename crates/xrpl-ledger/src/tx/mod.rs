@@ -21,6 +21,8 @@ pub mod loan;
 pub mod loan_broker;
 pub mod loan_math;
 pub mod lptoken_auth;
+#[cfg(test)]
+mod fix350_lptoken_tests;
 pub mod misc;
 pub mod mpt;
 pub mod nftoken;
