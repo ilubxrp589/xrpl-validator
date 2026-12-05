@@ -256,8 +256,14 @@ fn libxrpl_leg_flags(
     tx_bytes: &[u8],
     flags: u32,
 ) -> Result<(String, String, MutMap, Vec<Key>), String> {
-    libxrpl_leg_fees(ledger, pre, tx_bytes, flags, fees_of(pre)?)
+    // A bundle without a FeeSettings object (a `tx_fuzz` bundle carries only what the transaction read): mainnet's
+    // fees, the reserves our engine also falls back to (`fees::reserves_of_object`).
+    let fees = if pre.contains_key(&keylet::fee_settings_key().0) { fees_of(pre)? } else { MAINNET_FEES };
+    libxrpl_leg_fees(ledger, pre, tx_bytes, flags, fees)
 }
+
+/// Mainnet's fees in drops (base, reserve, increment), as `ffi_engine::NetParams::default()`.
+const MAINNET_FEES: (u64, u64, u64) = (10, 1_000_000, 200_000);
 
 /// As [`libxrpl_leg_flags`], the ledger's fees (base, reserve, increment) given by the caller.
 fn libxrpl_leg_fees(
