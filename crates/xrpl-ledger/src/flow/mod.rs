@@ -36,6 +36,10 @@ pub mod view;
 pub mod xrp_endpoint_step;
 
 #[cfg(test)]
+mod af_view_tests;
+#[cfg(test)]
+mod amm_overflow_tests;
+#[cfg(test)]
 mod ceil_out_tests;
 #[cfg(test)]
 mod overflow_tests;

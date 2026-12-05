@@ -191,8 +191,10 @@ impl AmmLiquidity {
             // (worse than the CLOB) → no offer.
             let s = amm_swap::fib_slice(sb, &self.amm, self.initial_balances, iters, &pays_leg, &gets_leg)?;
             if let Some(clob) = clob_quality {
-                let q = quality_of_me(s.0, s.1, self.asset_in.is_xrp(), self.asset_out.is_xrp());
-                if q.is_none_or(|q| q.0 > clob.0) {
+                // `Quality{amounts}` is getRate, which answers 0 — the best quality there is — where its
+                // divide throws or comes out zero (STAmount.cpp:425-446); 0 is never worse than the CLOB.
+                let q = quality_of_me(s.0, s.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0));
+                if q.0 > clob.0 {
                     return None;
                 }
             }
@@ -214,10 +216,13 @@ impl AmmLiquidity {
         // price — for maxOffer (AMMLiquidity.cpp: `AMMOffer(*this,
         // {swapAssetOut(balances, out), out}, balances, Quality{balances})`).
         let is_max_offer = !multi && clob_quality.is_none();
+        // getRate's 0 where its divide throws or is zero (STAmount.cpp:425-446): AMMLiquidity.cpp still
+        // builds the offer, at Quality(0). Only a computed amount gets there — an offer's XRP in near
+        // int64 overflows `muldiv` (flow/amm_overflow_tests.rs) — so a real pool never sees it.
         let quality = if is_max_offer {
-            quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp())?
+            quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
         } else {
-            quality_of_me(inp, out, self.asset_in.is_xrp(), self.asset_out.is_xrp())?
+            quality_of_me(inp, out, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
         };
         Some(AmmOffer {
             owner: self.amm.account,
@@ -309,6 +314,22 @@ impl AmmOffer {
     pub fn check_invariant(&self, consumed_in: EitherAmount, consumed_out: EitherAmount) -> bool {
         if consumed_in.gt(&self.amount_in) || consumed_out.gt(&self.amount_out) {
             return false;
+        }
+        // R10: with XRP in, `balances_.in + consumed.in` (AMMOffer.cpp:146-147 at tag 3.5.0) is
+        // XRPAmount arithmetic in int64 drops. Past int64 it wrapped negative before fixCleanup3_5_0
+        // — a negative new product, the invariant fails, BookStep's FlowException(tecINVARIANT_FAILED)
+        // fails the strand — and under the fix XRPAmount::operator+= throws std::overflow_error
+        // (XRPAmount.cpp:14-24), which tryConsumeOffer and execOffer rethrow without MPTokensV2
+        // (BookStep.cpp:1118-1129, :1031-1048): the flow is left, tecINTERNAL. A pool holds at most
+        // 1e17 drops, so only an offer whose in is itself near int64 gets here: a single-path offer
+        // anchored to a crafted order-book quality (flow/amm_overflow_tests.rs).
+        if let (EitherAmount::Xrp(b), EitherAmount::Xrp(c)) = (self.balances_in, consumed_in) {
+            if b + c > i64::MAX as i128 {
+                if super::exception::fix_cleanup_3_5_0() {
+                    super::exception::throw();
+                }
+                return false;
+            }
         }
         use amm_swap::{n_add, n_cmp, n_div, n_mul, n_sub, Rnd};
         let (bi, bo) = (me(self.balances_in), me(self.balances_out));

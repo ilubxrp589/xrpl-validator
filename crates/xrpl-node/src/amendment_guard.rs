@@ -57,9 +57,12 @@ pub const KNOWN_GAP: &[&str] = &[];
 
 /// Amendments xrpld 3.4.1 knows that the engine has not built, named only so a page can say which one it is.
 /// fixCleanup3_5_0 (rippled 3.5.0) is here, not in ENGINE_KNOWN, while its final arms are only partly ported.
+/// The last four are new in rippled 3.5.0 as `Supported::No` (features.macro:18-23 at tag 3.5.0): a stock
+/// server never votes for them, so only custom builds could bring them to a majority; named for the page only.
 const OTHER_NAMES: &[&str] = &[
     "ConfidentialTransfer", "CryptoConditionsSuite", "DynamicMPT", "Sponsor", "XChainBridge", "fixXChainRewardRounding",
     "fixCleanup3_5_0",
+    "Cosign", "SmartEscrow", "LendingProtocolV1_2", "ConfidentialMPTKeyRotation",
 ];
 
 /// An amendment's 256-bit ID: SHA-512Half of its name (rippled `Feature.cpp`).
@@ -272,6 +275,26 @@ mod tests {
         assert_eq!((r.enabled, r.status()), (98, "alarm"), "{r:?}");
         assert_eq!(r.unknown_enabled, vec!["fixCleanup3_5_0".to_string()]);
         assert!(!crate::validation::SUPPORTED_AMENDMENT_NAMES.contains(&"fixCleanup3_5_0"));
+    }
+
+    /// rippled 3.5.0's four new `Supported::No` amendments (features.macro:18-23) are not built and not voted
+    /// for: with a majority they warn and enabled they alarm, like any unbuilt rule, but by name, not by ID.
+    #[test]
+    fn the_new_unsupported_350_amendments_are_named_not_known() {
+        let new = ["Cosign", "SmartEscrow", "LendingProtocolV1_2", "ConfidentialMPTKeyRotation"];
+        let mut sle = live();
+        for n in new {
+            assert!(!ENGINE_KNOWN.contains(&n) && !KNOWN_GAP.contains(&n), "{n}");
+            assert!(!crate::validation::SUPPORTED_AMENDMENT_NAMES.contains(&n), "{n}");
+            assert_eq!(name_of(&amendment_id(n)), Some(n));
+            sle["Majorities"].as_array_mut().unwrap().push(json!({"Majority": {"Amendment": amendment_id(n), "CloseTime": 7}}));
+        }
+        let r = assess(1, &sle);
+        assert_eq!(r.status(), "majority", "{r:?}");
+        assert_eq!(r.majority_unknown, new.iter().map(|n| (n.to_string(), 7)).collect::<Vec<_>>());
+        sle["Amendments"].as_array_mut().unwrap().push(json!(amendment_id("Cosign")));
+        let r = assess(1, &sle);
+        assert_eq!((r.status(), r.unknown_enabled.clone()), ("alarm", vec!["Cosign".to_string()]));
     }
 
     #[test]
