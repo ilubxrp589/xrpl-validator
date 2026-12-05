@@ -3250,7 +3250,7 @@ fn lp_token_floor_breached(amount: crate::tx::offer::Me, amount2: crate::tx::off
     n_cmp(n_mul(amount, amount2, Rnd::Near), n_mul(floor_scaled, floor_scaled, Rnd::Near)) == std::cmp::Ordering::Greater
 }
 
-/// `lptAMMBalance - saBurn` as AMMBid stores it (AMMBid.cpp:296): the same subtraction [`bump_lp_balance`] writes,
+/// `lptAMMBalance - saBurn` as AMMBid stores it (AMMBid.cpp:295): the same subtraction [`bump_lp_balance`] writes,
 /// so the floor is judged on the balance of record.
 fn lp_balance_after_burn(lpt_amm: crate::tx::offer::Me, sa_burn: crate::tx::offer::Me) -> crate::tx::offer::Me {
     let (neg, mag) = crate::tx::offer::signed_add(false, lpt_amm, true, sa_burn);
@@ -3260,7 +3260,7 @@ fn lp_balance_after_burn(lpt_amm: crate::tx::offer::Me, sa_burn: crate::tx::offe
     round16_nearest(mag)
 }
 
-/// `STAmount == beast::kZero` for an LPToken amount made from a Number (AMMBid.cpp:233): zero, or below the IOU
+/// `STAmount == beast::kZero` for an LPToken amount made from a Number (AMMBid.cpp:238): zero, or below the IOU
 /// range — STAmount's canonical form zeroes a value whose normalized exponent falls under -96 (1e-81).
 fn lp_token_amount_is_zero(x: crate::tx::offer::Me) -> bool {
     let n = crate::tx::amm_swap::n_norm_pub(x);
@@ -3596,14 +3596,14 @@ impl Transactor for AMMBidTransactor {
             }
             (pay, n_sub(pay, refund, Rnd::Near))
         };
-        // updateSlot (AMMBid.cpp:217-301): rewrite the slot whole (stale
+        // updateSlot (AMMBid.cpp:229-297): rewrite the slot whole (stale
         // AuthAccounts drop), burn the bid from the bidder's line and the
         // pool's LPTokenBalance. The price and the burn are sized first.
         // `toSTAmount(lpTokens.asset(), minPrice)`, ambient ToNearest.
         let price = crate::tx::amm_swap::st_iou(pay_price, Rnd::Near);
         // `adjustLPTokens(lptAMMBalance, toSTAmount(lptAMMBalance.asset(), burn), IsDeposit::No)`.
         let sa_burn = crate::tx::amm_swap::adjust_lp_tokens(lpt_amm, crate::tx::amm_swap::st_iou(burn, Rnd::Near), false);
-        // ── fixCleanup3_5_0, P9 (AMMBid.cpp:227-237; f342fbfbf) ── "Neither
+        // ── fixCleanup3_5_0, P9 (AMMBid.cpp:230-243; f342fbfbf) ── "Neither
         // the price nor the burn may round to zero LPTokens. Pre-fixCleanup3_5_0:
         // the bidder gets the slot for free and nothing is burned.
         // Post-fixCleanup3_5_0: refused." The refund already sent is undone
