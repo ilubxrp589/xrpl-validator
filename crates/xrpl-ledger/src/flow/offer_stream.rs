@@ -492,24 +492,7 @@ impl FlowOfferStream {
     /// opened — "original_funds"). `accountFundsHelper`: an IOU's issuer is
     /// self-funded for the offer's own amount; XRP is `xrpLiquid`.
     fn funds(&self, ps: &PaymentSandbox, offer: &Offer, original: bool) -> EitherAmount {
-        match offer.amount_out {
-            EitherAmount::Xrp(_) => {
-                if original {
-                    // The flow's opening view: xrpLiquid over the base view
-                    // with no owner-count adjustment recorded.
-                    EitherAmount::Xrp(xrp_liquid_original(ps, &offer.owner))
-                } else {
-                    EitherAmount::Xrp(xrp_liquid(ps, &offer.owner, 0))
-                }
-            }
-            EitherAmount::Iou(amt) => {
-                if original {
-                    EitherAmount::Iou(account_funds_iou_original(ps, &offer.owner, &offer.asset_out, amt))
-                } else {
-                    EitherAmount::Iou(account_funds_iou(ps, &offer.owner, &offer.asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
-                }
-            }
-        }
+        offer_owner_funds(ps, &offer.owner, &offer.asset_out, offer.amount_out, original)
     }
 
     /// `TOfferStreamBase::step` — "Modifying the order or logic of these
@@ -602,6 +585,36 @@ impl FlowOfferStream {
             }
             self.offer = Some(offer);
             return true;
+        }
+    }
+}
+
+/// `accountFundsHelper(view, owner, takerGets, asset, ZeroIfFrozen,
+/// ZeroIfUnauthorized)`: what an offer's owner has to deliver its TakerGets
+/// (`amount_out`, the IOU issuer's own default), read through the live view
+/// (`original` false: the stream's `ownerFunds_`) or through the `afView`, the
+/// view as the innermost layer opened (`original` true: the stream's
+/// `cancelView_`). It is also 3.5.0's `offerOwnerFunds` (OfferStream.cpp:152-185,
+/// 4f1af6369), which flow() reads over its base view and over its own:
+/// `flow_strands` calls it with the flow's layer innermost, so the `afView` is
+/// the flow's base view there (see `is_removal_caused_by_prior_passes`).
+pub(crate) fn offer_owner_funds(ps: &PaymentSandbox, owner: &[u8; 20], asset_out: &Asset, amount_out: EitherAmount, original: bool) -> EitherAmount {
+    match amount_out {
+        EitherAmount::Xrp(_) => {
+            if original {
+                // The flow's opening view: xrpLiquid over the base view
+                // with no owner-count adjustment recorded.
+                EitherAmount::Xrp(xrp_liquid_original(ps, owner))
+            } else {
+                EitherAmount::Xrp(xrp_liquid(ps, owner, 0))
+            }
+        }
+        EitherAmount::Iou(amt) => {
+            if original {
+                EitherAmount::Iou(account_funds_iou_original(ps, owner, asset_out, amt))
+            } else {
+                EitherAmount::Iou(account_funds_iou(ps, owner, asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
+            }
         }
     }
 }

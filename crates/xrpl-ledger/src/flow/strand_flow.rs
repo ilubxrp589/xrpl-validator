@@ -278,6 +278,53 @@ fn within_relative_distance_amt(a: EitherAmount, b: EitherAmount) -> bool {
     n_cmp(rel, (1_000_000_000_000_000, -24)).is_lt()
 }
 
+/// P7, `isRemovalCausedByPriorPasses(baseView, view, offerKey, j)` (3.5.0
+/// StrandFlow.h:456-502; 4f1af6369, 0641a6607): "Return true if an offer that a
+/// strand marked for removal may be removable only because of the passes
+/// already taken, which are in view and not in baseView. That is the case if
+/// the owner's funds for the offer's TakerGets differ between the two views. It
+/// is also the case if the owner is authorized for an LPToken's pool assets in
+/// baseView and not in view. [...] An expired offer is removable whatever the
+/// funds are. An offer that is not in baseView reports false."
+///
+/// `ps` has the flow's own layer innermost (`payment_flow::flow` pushes it), so
+/// its `afView` is the flow's base view (rippled's `baseView`) and its live view
+/// is the flow's `sb` after every pass so far.
+pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: &Hash256) -> bool {
+    // "The only caller is already gated, but the check is cheap and makes the
+    // gate obvious without tracing every caller."
+    if !crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()) {
+        return false;
+    }
+    // `baseView.read(keylet::offer(offerKey))`.
+    let base = ps.af_sandbox();
+    let Some(offer) = super::view::read_offer(&base, offer_key) else { return false };
+    // `hasExpired(baseView, Expiration)`: the parent close time at or past
+    // it, the test the offer stream applies (`exp <= expire`).
+    if offer.expiration.is_some_and(|exp| exp <= ps.sandbox().base().header.close_time as u64) {
+        return false;
+    }
+    // `offerOwnerFunds(baseView, …) != offerOwnerFunds(view, …)`.
+    let gets = match offer.asset_out.is_xrp() {
+        true => EitherAmount::Xrp(crate::tx::offer::me_rescale(offer.taker_gets.1, 0, false) as i128),
+        false => EitherAmount::Iou(super::amounts::IouAmount::from_me(offer.taker_gets.0, offer.taker_gets.1)),
+    };
+    let funds = |original: bool| super::offer_stream::offer_owner_funds(ps, &offer.owner, &offer.asset_out, gets, original);
+    if funds(true) != funds(false) {
+        return true;
+    }
+    // 0641a6607: `lostAuth(takerGets) || lostAuth(takerPays)` — authorized for
+    // the LPToken's pool assets in baseView, not in view. A non-IOU side passes
+    // (`!amount.holds<Issue>() || isXRP(amount)`); so does an IOU that is no
+    // AMM's LPToken (`checkLPTokenAuthorization`, View.cpp:237-246).
+    let authorized = |v: &crate::ledger::sandbox::Sandbox, asset: &super::steps::Asset| match asset.issuer {
+        Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::check_lp_token_authorization(v, &offer.owner, &asset.currency, &issuer).is_success(),
+        _ => true,
+    };
+    let lost_auth = |asset: &super::steps::Asset| authorized(&base, asset) && !authorized(ps.sandbox(), asset);
+    lost_auth(&offer.asset_out) || lost_auth(&offer.asset_in)
+}
+
 /// `ActiveStrands` under featureFlowSortStrands.
 pub struct ActiveStrands {
     cur: Vec<usize>,
@@ -507,6 +554,12 @@ pub fn flow_strands(
         // the cap ends the payment there." (`retried` is false without
         // fixCleanup3_5_0: 3.4.1's test.)
         let should_break = !retried && (best.is_none() || offers_considered >= max_offers_to_consider);
+        // P7 (3.5.0 StrandFlow.h:841-845, 4f1af6369): "The strands of this
+        // pass judged offers "found unfunded" against sb. Once a pass was
+        // taken, sb no longer holds the balances the payment started with,
+        // and the offers removed below are checked." Read before this pass's
+        // winner joins savedOuts.
+        let check_funds = !saved_outs.is_empty() && fix350;
         if let Some((bin, bout, _si, _q)) = best {
             saved_ins.push(bin);
             saved_outs.push(bout);
@@ -533,8 +586,18 @@ pub fn flow_strands(
             amm_ctx.borrow_mut().update();
         }
         if !ofrs_to_rm.is_empty() {
-            ofrs_to_rm_on_fail.extend(ofrs_to_rm.iter().copied());
             for o in &ofrs_to_rm {
+                // P7 (3.5.0 StrandFlow.h:883-896): "If a pass changed the
+                // owner's funds, the offer may be unfunded only because of a
+                // pass that a failed payment rolls back, so it is removed only
+                // on success. A PaymentSandbox defers credits, so funds a pass
+                // took are never seen restored and sb can be read at any later
+                // time." Judged in order, after the offers before it in this
+                // loop are deleted, as rippled does. Without fixCleanup3_5_0
+                // every one joins ofrsToRmOnFail (3.4.1 `setUnion`).
+                if !check_funds || !is_removal_caused_by_prior_passes(sb, &Hash256(*o)) {
+                    ofrs_to_rm_on_fail.insert(*o);
+                }
                 offer_delete(sb, &Hash256(*o));
             }
         }
