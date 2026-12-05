@@ -356,9 +356,10 @@ impl BatchTransactor {
     }
 
     /// `Batch::preflight` (rippled 3.4.1 Batch.cpp:219-406) with fixBatchV1_2
-    /// as the ledger's rules have it, behind the construction failures that
-    /// stop rippled from building the transaction at all.
-    fn preflight_rules(tx: &TxFields, fix_batch_v1_2: bool) -> TxResult {
+    /// and fixCleanup3_5_0 as the ledger's rules have them, behind the
+    /// construction failures that stop rippled from building the transaction
+    /// at all.
+    fn preflight_rules(tx: &TxFields, fix_batch_v1_2: bool, fix_cleanup_3_5_0: bool) -> TxResult {
         if tx.tx_type != "Batch" {
             return TxResult::Malformed;
         }
@@ -469,15 +470,42 @@ impl BatchTransactor {
                 None => return TxResult::BadSigner,
             },
         };
-        if signers.windows(2).any(|w| w[0] >= w[1]) {
-            return TxResult::BadSigner;
-        }
-        if signers.contains(&tx.account) {
-            return TxResult::BadSigner;
-        }
+        // rippled's signer loop (Batch::preflightSigValidated, Batch.cpp:536-588
+        // at tag 3.5.0), signer by signer: not the outer account, strictly
+        // ascending, then — fixCleanup3_5_0 — the signer's own keys
+        // (`preflightCheckSigningKeys(signer, rules, j, true)`, :569-571: a
+        // weak Ed25519 key, B-N3, ae2c8c62c; an empty SigningPubKey beside
+        // Signers, B-N5, c2b95e777), then the next required signer; after the
+        // loop every required signer matched (:586-591). Without the
+        // amendment the verdict is the one the whole-array tests gave: sorted,
+        // unique, no outer account, exactly the required signers. (rippled
+        // starts `lastBatchSigner` at the zero account, so a zero signer is a
+        // duplicate there; here the first signer has no predecessor. Only an
+        // inner delegated to the zero account could need such a signer.)
         let mut required = inner_accounts.clone();
         required.sort();
-        if signers != required {
+        let entries = tx.fields.get("BatchSigners").and_then(|v| v.as_array());
+        let mut last: Option<[u8; 20]> = None;
+        let mut matched = 0usize;
+        for (i, signer) in signers.iter().enumerate() {
+            if *signer == tx.account || last.is_some_and(|l| l >= *signer) {
+                return TxResult::BadSigner;
+            }
+            last = Some(*signer);
+            if fix_cleanup_3_5_0 {
+                if let Some(obj) = entries.and_then(|e| e.get(i)).and_then(|e| e.get("BatchSigner")) {
+                    let keys = crate::ledger::preflight::check_signing_keys_350(obj, true);
+                    if !keys.is_success() {
+                        return keys;
+                    }
+                }
+            }
+            if required.get(matched) != Some(signer) {
+                return TxResult::BadSigner;
+            }
+            matched += 1;
+        }
+        if matched != required.len() {
             return TxResult::BadSigner;
         }
         // Finding 331 (devnet 5419046 1455FD412810 / 5419049 6A4D25E0FD9B,
@@ -495,11 +523,12 @@ impl Transactor for BatchTransactor {
     /// a ledger without an Amendments object (amendments.rs). The apply
     /// pipelines call `preflight_in`.
     fn preflight(&self, tx: &TxFields) -> TxResult {
-        Self::preflight_rules(tx, false)
+        Self::preflight_rules(tx, false, false)
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
-        Self::preflight_rules(tx, crate::ledger::amendments::fix_batch_v1_2(rules))
+        use crate::ledger::amendments as am;
+        Self::preflight_rules(tx, am::fix_batch_v1_2(rules), am::fix_cleanup_3_5_0(rules))
     }
 
     fn preclaim(&self, _tx: &TxFields, _sandbox: &Sandbox) -> TxResult {
@@ -1397,5 +1426,108 @@ mod tests {
         let (_sb, _r, inners) = run(&o, &state);
         assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"]);
         assert_eq!(take_inner_results(), Vec::<String>::new(), "already drained by run()'s call");
+    }
+
+    // ---- fixCleanup3_5_0 (rippled 3.5.0 final) ----
+
+    fn with_cleanup_3_5_0(mut state: LedgerState) -> LedgerState {
+        let obj = json!({"LedgerEntryType": "Amendments", "Flags": 0,
+                         "Amendments": [crate::ledger::amendments::FIX_CLEANUP_3_5_0]});
+        state.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+        state
+    }
+
+    const GOOD_ED: &str = "ED9434799226374926EDA3B54B1B461B4ABF7237962EAE18528FEA67595397FA32";
+
+    fn weak_key(i: usize) -> String {
+        hex::encode_upper(crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS[i])
+    }
+
+    /// alice (1) batches her payment and one by `other`, with `signers` as BatchSigners.
+    fn cosigned(other: u8, signers: Vec<Value>) -> Value {
+        let mut o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(other, 2, 1, 6)], None);
+        o["BatchSigners"] = Value::Array(signers.into_iter().map(|s| json!({"BatchSigner": s})).collect());
+        o
+    }
+
+    fn nested(key: &str) -> Value {
+        json!([{"Signer": {"Account": hexa(9), "SigningPubKey": key, "TxnSignature": "00"}}])
+    }
+
+    /// B-N3 / B-N5 on BatchSigners (Batch.cpp:569-571, `preflightCheckSigningKeys(signer, rules,
+    /// j, true)`): a weak Ed25519 key on the signer or on one of its nested Signers, and an empty
+    /// SigningPubKey beside Signers (the shape jtx's batch::msig stopped writing in c2b95e777), are
+    /// temBAD_SIGNATURE; without the amendment all three pass.
+    #[test]
+    fn a_batch_signer_with_a_weak_or_empty_inner_key_is_bad_signature_under_fix_cleanup_3_5_0() {
+        let on = with_cleanup_3_5_0(state_with_accounts(&[]));
+        let off = state_with_accounts(&[]);
+        for (why, signer) in [
+            ("a weak key", json!({"Account": hexa(3), "SigningPubKey": weak_key(1), "TxnSignature": "00"})),
+            ("a weak nested signer", json!({"Account": hexa(3), "Signers": nested(&weak_key(6))})),
+            ("an empty key beside Signers", json!({"Account": hexa(3), "SigningPubKey": "", "Signers": nested(GOOD_ED)})),
+        ] {
+            let o = cosigned(3, vec![signer]);
+            assert_eq!(pf_in(&o, &off), "tesSUCCESS", "{why}: before");
+            assert_eq!(pf_in(&o, &on), "temBAD_SIGNATURE", "{why}");
+        }
+        for (why, signer) in [
+            ("single-signed", json!({"Account": hexa(3), "SigningPubKey": GOOD_ED, "TxnSignature": "00"})),
+            ("multi-signed without the key", json!({"Account": hexa(3), "Signers": nested(GOOD_ED)})),
+        ] {
+            assert_eq!(pf_in(&cosigned(3, vec![signer]), &on), "tesSUCCESS", "{why}");
+        }
+    }
+
+    /// The keys sit inside rippled's signer loop: after the outer-account,
+    /// duplicate and order tests (temBAD_SIGNER), before the required-signer match.
+    #[test]
+    fn a_batch_signers_keys_are_judged_in_the_loops_order() {
+        let on = with_cleanup_3_5_0(state_with_accounts(&[]));
+        let weak = |n: u8| json!({"Account": hexa(n), "SigningPubKey": weak_key(0), "TxnSignature": "00"});
+        let sound = |n: u8| json!({"Account": hexa(n), "SigningPubKey": GOOD_ED, "TxnSignature": "00"});
+        // The outer account as signer: temBAD_SIGNER before its key is read.
+        assert_eq!(pf_in(&cosigned(3, vec![weak(1), sound(3)]), &on), "temBAD_SIGNER");
+        // Out of order: the second signer (2 after 3) fails its order before its key.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(2)]), &on), "temBAD_SIGNER");
+        // A duplicate likewise.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(3)]), &on), "temBAD_SIGNER");
+        // A signer nobody needs, with a weak key: the key first.
+        assert_eq!(pf_in(&cosigned(3, vec![weak(4)]), &on), "temBAD_SIGNATURE");
+        assert_eq!(pf_in(&cosigned(3, vec![sound(4)]), &on), "temBAD_SIGNER");
+        // The first signer sound and required, the second weak and extra: the key.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(4)]), &on), "temBAD_SIGNATURE");
+        // A missing required signer after a sound one: the count after the loop.
+        let three = {
+            let mut o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 6), inner_payment(4, 2, 1, 6)], None);
+            o["BatchSigners"] = json!([{"BatchSigner": sound(3)}]);
+            o
+        };
+        assert_eq!(pf_in(&three, &on), "temBAD_SIGNER");
+    }
+
+    /// B-N8 through the pipeline: the common preflight1 check (ledger::preflight) walks
+    /// RawTransactions into each inner — an inner's Memo in a foreign wrapper fails the whole
+    /// batch temMALFORMED — and refuses a RawTransactions entry under any wrapper but
+    /// RawTransaction even where fixBatchV1_2 is off.
+    #[test]
+    fn a_foreign_array_wrapper_anywhere_in_a_batch_is_malformed_under_fix_cleanup_3_5_0() {
+        let accounts = [(1, 50_000_000, 5), (2, 20_000_000, 1)];
+        let mut memo = inner_payment(1, 2, 1_000_000, 6);
+        memo["RawTransaction"]["Memos"] = json!([{"Signer": {"MemoData": "AB"}}]);
+        let inner_memo = outer(TF_ALL_OR_NOTHING, vec![memo, inner_payment(1, 2, 1_000_000, 7)], None);
+        let poisoned = outer(
+            TF_ALL_OR_NOTHING,
+            vec![wrapped(inner_payment(1, 2, 1_000_000, 6), "Memo"), wrapped(inner_payment(1, 2, 1_000_000, 7), "Memo")],
+            None,
+        );
+        for o in [&inner_memo, &poisoned] {
+            let (_, r, _) = apply_outer(o, &state_with_accounts(&accounts));
+            assert_eq!(r, "tesSUCCESS", "before");
+            let on = with_cleanup_3_5_0(state_with_accounts(&accounts));
+            let (sb, r, _) = apply_outer(o, &on);
+            assert_eq!(r, "temMALFORMED");
+            assert_eq!(balance_seq(&sb, 1), (50_000_000, 5), "nothing applied, no fee");
+        }
     }
 }
