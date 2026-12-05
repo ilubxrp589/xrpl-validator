@@ -315,6 +315,18 @@ fn batch_changes(
     (outer, inners)
 }
 
+/// The length of a Batch inner's record as the transaction tree would file it (rippled 3.5.0's per-inner bound,
+/// `tx::batch::bound_inner_record`): the record [`batch_changes`] builds for the last inner in `q.views`, encoded
+/// with its ParentBatchID (`meta_check::inner_meta`). Its TransactionIndex is a UInt32, as long at any position.
+/// The record files the same bytes once the whole Batch is applied: an inner's record depends only on the outer
+/// and the inners before it.
+pub fn inner_record_len(q: &xrpl_ledger::tx::batch::InnerRecordQuery<'_>) -> Option<usize> {
+    let (_, inners) = batch_changes(q.base, q.outer_hash, q.ledger_seq, q.views, q.ids, q.results);
+    let want = q.ids.get(q.views.inners.len().checked_sub(1)?)?;
+    let last = inners.last().filter(|i| &i.id == want)?;
+    crate::meta_check::encode(&crate::meta_check::inner_meta(last, 0, q.outer_hash)).ok().map(|b| b.len())
+}
+
 /// Whether an inner wrote `k`: its sandbox entry after the inner holds other bytes than before it (or is new).
 fn rewrote(before: &HashMap<Hash256, SandboxEntry>, after: &HashMap<Hash256, SandboxEntry>, k: &Hash256) -> bool {
     fn bytes(e: Option<&SandboxEntry>) -> Option<&Vec<u8>> {
@@ -352,6 +364,8 @@ pub fn native_apply_one_changes_staged(state: &LedgerState, tx: &TxFields, tx_ha
 fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     xrpl_ledger::tx::reset_thread_state();
     xrpl_ledger::ledger::invariants::enforced_begin();
+    // rippled 3.5.0 bounds each Batch inner's record inside the Batch (tx::batch); the record builder is ours.
+    xrpl_ledger::tx::batch::set_inner_record_len(inner_record_len);
     // Number's mantissa scale for this transaction, from the ledger's amendments (rippled's
     // CurrentTransactionRulesGuard, Rules.cpp:35-74): Small unless SingleAssetVault or LendingProtocol is on.
     let _number_scale = xrpl_ledger::ledger::amendments::number_scale_guard(&Sandbox::new(state));
@@ -1407,7 +1421,8 @@ mod batch_attribution_tests {
 }
 
 /// What `Transactor::operator()` does after doApply, through the node's apply (`apply_core`): the 5,200-entry
-/// cap and the invariant step under `XRPL_INVARIANTS=enforce` with its pass decisions.
+/// cap, the invariant step under `XRPL_INVARIANTS=enforce` with its pass decisions, and rippled 3.5.0's bound on
+/// each Batch inner's record (`tx::batch`, measured by [`inner_record_len`]).
 #[cfg(test)]
 mod postapply_tests {
     use super::*;
@@ -1597,5 +1612,54 @@ mod postapply_tests {
 
     fn at_bob(tc: &TxChanges) -> Option<Value> {
         at(&tc.mods, BOB)
+    }
+
+    /// rippled 3.5.0 bounds each Batch inner's record on its own (the inner's own operator(),
+    /// Transactor.cpp:1802-1828; apply.cpp:214-232). Alice's and Bob's roots carry long blobs, which every
+    /// ModifiedNode's FinalFields repeat: the inner Payment's record is over 918,744 bytes, its tecOVERSIZE claim
+    /// (Alice's sequence) fits.
+    #[test]
+    fn a_batch_inner_whose_record_is_too_long_is_a_tecoversize_claim() {
+        let s = state((FUNDS, 300_000), (50_000_000, 700_000));
+        // A Batch carries two inners at least (temARRAY_EMPTY otherwise); the second pays a new account: Alice's
+        // root and a short new one, a record that fits.
+        let carol = [0x0D; 20];
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment(carol, 20_000_000, 9)]);
+        let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+        assert_eq!(tc.result, "tesSUCCESS");
+        let results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(results, vec!["tecOVERSIZE", "tesSUCCESS"], "tfIndependent goes on");
+        let inner = &tc.inners[0];
+        assert_eq!(inner.delivered, None);
+        let len = crate::meta_check::encode(&crate::meta_check::inner_meta(inner, 1, &"B0".repeat(32))).expect("encodes").len();
+        assert!(len > 300_000 && len <= xrpl_ledger::tx::batch::MAX_RECORD_LEN, "{len}");
+        let nodes = xrpl_ledger::ledger::tx_meta::affected_nodes(&inner.changes);
+        assert_eq!(nodes.len(), 1, "Alice's root alone");
+        let alice = at(&tc.mods, ALICE).expect("alice");
+        assert_eq!(alice["Sequence"], json!(10), "the outer's and both inners' sequences");
+        assert_eq!(alice["Balance"], json!((FUNDS - 1000 - 20_000_000).to_string()), "the outer's fee and carol's payment");
+        assert!(at(&tc.mods, BOB).is_none(), "bob is not paid");
+        assert!(at(&tc.mods, carol).is_some());
+
+        // Short records are left alone.
+        let small = state((FUNDS, 16), (50_000_000, 16));
+        let tc = native_apply_one_changes(&small, &tx, &"B0".repeat(32), 200);
+        assert_eq!(tc.inners[0].result, "tesSUCCESS");
+    }
+
+    /// Even the claim's record (Alice's root alone) is too long: tefTOO_BIG, the inner applies nothing
+    /// (Transactor.cpp:1819-1825), its sequence not consumed.
+    #[test]
+    fn a_batch_inner_whose_claim_is_too_long_too_is_teftoo_big() {
+        let s = state((FUNDS, 950_000), (50_000_000, 16));
+        // The second inner then waits on a sequence the first never consumed (terPRE_SEQ, not applied).
+        let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment(BOB, 2_000_000, 9)]);
+        let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
+        let inner_results: Vec<&str> = tc.inners.iter().map(|i| i.result.as_str()).collect();
+        assert_eq!(inner_results[0], "tefTOO_BIG", "{inner_results:?}");
+        assert!(tc.inners[0].changes.is_empty());
+        let alice = at(&tc.mods, ALICE).expect("alice");
+        assert_eq!(alice["Sequence"], json!(8), "the outer's sequence only: the first inner consumed nothing");
+        assert!(at(&tc.mods, BOB).is_none());
     }
 }
