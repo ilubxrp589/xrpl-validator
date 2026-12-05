@@ -190,6 +190,8 @@ impl AmmLiquidity {
         }
         let multi = self.ctx.borrow().multi_path();
         let iters = self.ctx.borrow().cur_iters() as u32;
+        // Whether the offer is `maxOffer`'s: the no-CLOB offer, or fixAMMv1_2's fallback beside a CLOB.
+        let mut is_max_offer = false;
         let amounts: Option<(Me, Me)> = if multi {
             // `generateFibSeqOffer`, then `Quality{amounts} < clobQuality`
             // (worse than the CLOB) → no offer.
@@ -204,12 +206,20 @@ impl AmmLiquidity {
             }
             Some(s)
         } else if clob_quality.is_none() {
+            is_max_offer = true;
             amm_swap::max_offer(sb, &self.amm, &pays_leg, &gets_leg)
         } else {
             // changeSpotPriceQuality, then (fixAMMv1_2, and only when that
             // FAILED rather than came out empty) the largest offer if its
-            // quality beats the CLOB — both inside `anchored_slice`.
-            amm_swap::anchored_slice(sb, &self.amm, &pays_leg, &gets_leg, clob_quality.map(|q| q.0).unwrap_or(0))
+            // quality beats the CLOB — both inside `anchored_slice_kind`.
+            match amm_swap::anchored_slice_kind(sb, &self.amm, &pays_leg, &gets_leg, clob_quality.map(|q| q.0).unwrap_or(0)) {
+                Some(amm_swap::ClobSlice::Anchored(i, o)) => Some((i, o)),
+                Some(amm_swap::ClobSlice::MaxOffer(i, o)) => {
+                    is_max_offer = true;
+                    Some((i, o))
+                }
+                None => None,
+            }
         };
         let (inp, out) = amounts?;
         // "no valid offer" (AMMLiquidity.cpp:206-217 at 3.5.0): `offer->amount().in > 0 && offer->amount().out > 0`,
@@ -223,9 +233,16 @@ impl AmmLiquidity {
         }
         // The offer's quality: `Quality{amounts}` for the Fibonacci and the
         // changeSpotPriceQuality offers, but `Quality{balances}` — the SPOT
-        // price — for maxOffer (AMMLiquidity.cpp: `AMMOffer(*this,
-        // {swapAssetOut(balances, out), out}, balances, Quality{balances})`).
-        let is_max_offer = !multi && clob_quality.is_none();
+        // price — for every maxOffer (AMMLiquidity.cpp:141-142 at 3.4.1,
+        // :118-119 at 3.5.0: `AMMOffer(*this, {swapAssetOut(balances, out),
+        // out}, balances, Quality{balances})`): the no-CLOB offer (:200 /
+        // :177) and fixAMMv1_2's fallback beside a CLOB tip (:207-212 /
+        // :184-189), whose filter alone reads the amounts' quality. Single
+        // path the quality is the book's tip (`tip`, `qualityUpperBound`), and
+        // a crossing skips a strand whose bound is worse than its limit
+        // (StrandFlow.h:708-713 at 3.4.1): filed at its amounts' quality the
+        // fallback could drop a strand rippled fills (overflow_differential
+        // `ammmax_bridged_cross_fallback`).
         // getRate's 0 where its divide throws or is zero (STAmount.cpp:425-446): AMMLiquidity.cpp still
         // builds the offer, at Quality(0). Only a computed amount gets there — an offer's XRP in near
         // int64 overflows `muldiv` (flow/amm_overflow_tests.rs) — so a real pool never sees it.

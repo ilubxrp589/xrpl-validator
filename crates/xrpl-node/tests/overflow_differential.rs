@@ -1298,6 +1298,10 @@ fn review3_scenarios_against_libxrpl() {
 //   is the anchored offer, at its amounts' quality on both sides: the bridge is skipped (contrast).
 // - alice's direct crossing (1 drop for up to 1e8 USD) and a bridged payment (1e-10 EUR to bob, the XRP path
 //   alone): the fallback offer is taken, the quality read nowhere that moves the result (controls).
+// libxrpl 3.4.1 and 3.5.0 (fixCleanup3_5_0 off and on), 2026-12-05: at e812ae8 ammmax_bridged_cross_fallback
+// DIFFERed (libxrpl takes maker4's offer through the pool, ours skipped the strand: the fallback was filed at its
+// amounts' quality, 1e-10 EUR per USD as a bound); the other three AGREE (the payment NOOP). With the fallback
+// filed at the spot (flow/amm.rs), all four AGREE (the payment NOOP) on each.
 
 const TF_NO_RIPPLE_DIRECT: u64 = 0x0001_0000;
 

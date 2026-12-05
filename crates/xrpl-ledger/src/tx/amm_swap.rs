@@ -2147,6 +2147,38 @@ pub(crate) fn anchored_slice(
     gets_leg: &Leg,
     clob: u64,
 ) -> Option<(Me, Me)> {
+    anchored_slice_kind(sandbox, amm, pays_leg, gets_leg, clob).map(ClobSlice::amounts)
+}
+
+/// Which offer `AMMLiquidity::getOffer` answers a single-path CLOB tip with ([`anchored_slice_kind`]). rippled files
+/// the two at different qualities: the anchored `changeSpotPriceQuality` offer at its amounts' quality,
+/// `Quality{*amounts}` (AMMLiquidity.cpp:202-206 at 3.4.1, :179-183 at 3.5.0), fixAMMv1_2's fallback at the pool's
+/// SPOT quality, `Quality{balances}`, because `maxOffer` builds every offer that way (:141-142 at 3.4.1, :118-119
+/// at 3.5.0; the fallback returns it at :207-212 / :184-189).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClobSlice {
+    /// `changeSpotPriceQuality`'s offer.
+    Anchored(Me, Me),
+    /// fixAMMv1_2: `maxOffer`, after `changeSpotPriceQuality` failed, its amounts' quality better than the tip's.
+    MaxOffer(Me, Me),
+}
+
+impl ClobSlice {
+    pub(crate) fn amounts(self) -> (Me, Me) {
+        match self {
+            ClobSlice::Anchored(i, o) | ClobSlice::MaxOffer(i, o) => (i, o),
+        }
+    }
+}
+
+/// [`anchored_slice`], saying which of the two offers it is.
+pub(crate) fn anchored_slice_kind(
+    sandbox: &Sandbox,
+    amm: &Amm,
+    pays_leg: &Leg,
+    gets_leg: &Leg,
+    clob: u64,
+) -> Option<ClobSlice> {
     let pool_in = holds_for_offer(sandbox, &amm.account, gets_leg);
     let pool_out = holds_for_offer(sandbox, &amm.account, pays_leg);
     if pool_in.0 == 0 || pool_out.0 == 0 {
@@ -2176,10 +2208,14 @@ pub(crate) fn anchored_slice(
     if n_cmp(dist, (LO, -22)) == Ordering::Less {
         return None; // within 1e-7 of the book — the pool stands aside
     }
-    anchored_or(pool_in, pool_out, gets_leg.xrp, pays_leg.xrp, clob, amm.tfee, || {
-        max_offer_amounts(pool_in, pool_out, amm.tfee, pays_leg.xrp, gets_leg.xrp)
+    // `anchored_or`, keeping which offer it is.
+    match anchored(pool_in, pool_out, gets_leg.xrp, pays_leg.xrp, clob, amm.tfee) {
+        Anchored::Offer(i, o) => Some(ClobSlice::Anchored(i, o)),
+        Anchored::Empty => None,
+        Anchored::Failed => max_offer_amounts(pool_in, pool_out, amm.tfee, pays_leg.xrp, gets_leg.xrp)
             .filter(|(i, o)| rate_of_legs(*i, *o, gets_leg.xrp, pays_leg.xrp) < clob)
-    })
+            .map(|(i, o)| ClobSlice::MaxOffer(i, o)),
+    }
 }
 
 /// Settle one pool slice: the pool AND the taker, immediately. A slice is
