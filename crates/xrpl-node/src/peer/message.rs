@@ -148,3 +148,47 @@ impl PeerMessage {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D1 (rippled 3.5.0 xrpl.proto:52, 146, 184, 210, 230): the fields 3.5.0 removed are reserved in ours too.
+    /// A 3.4.1 peer's message that still carries one decodes as before (protobuf skips a field it does not know),
+    /// and what we build carries none of them, so a 3.5.0 peer counts no unknown field against us
+    /// (MessageLimits.h:80).
+    #[test]
+    fn messages_with_fields_3_5_0_removed_still_decode() {
+        // TMValidation: validation (1), checkedSignature (2) = true, hops (3) = 0.
+        let v = [0x0A, 0x02, 0xAB, 0xCD, 0x10, 0x01, 0x18, 0x00];
+        let PeerMessage::Validation(m) = PeerMessage::decode(41, &v).expect("decodes") else { panic!() };
+        assert_eq!(m.validation, [0xAB, 0xCD]);
+        assert_eq!(PeerMessage::Validation(m).encode_to_vec(), [0x0A, 0x02, 0xAB, 0xCD], "re-encoded: field 1 only");
+
+        // TMManifests: list (1) with one manifest, history (2) = true.
+        let v = [0x0A, 0x03, 0x0A, 0x01, 0x77, 0x10, 0x01];
+        let PeerMessage::Manifests(m) = PeerMessage::decode(2, &v).expect("decodes") else { panic!() };
+        assert_eq!(m.list.len(), 1);
+        assert_eq!(m.list[0].stobject, [0x77]);
+
+        // TMGetObjectByHash: type (1) = otSTATE_NODE, query (2), seq (3), fat (5), one object with hash (1), nodeID (2),
+        // index (3) and ledgerSeq (5).
+        let mut v = vec![0x08, 0x04, 0x10, 0x01, 0x18, 0x07, 0x28, 0x01, 0x32, 44];
+        v.extend([0x0A, 32]);
+        v.extend([0x11; 32]);
+        v.extend([0x12, 2, 0xAA, 0xBB, 0x1A, 2, 0xCC, 0xDD, 0x28, 0x09]);
+        let PeerMessage::GetObjects(m) = PeerMessage::decode(42, &v).expect("decodes") else { panic!() };
+        assert!(m.query);
+        assert_eq!(m.objects.len(), 1);
+        assert_eq!(m.objects[0].hash.as_deref(), Some(&[0x11; 32][..]));
+        assert_eq!(m.objects[0].ledger_seq, Some(9));
+
+        // TMProposeSet: the six required fields, then checkedSignature (7), addedTransactions (10),
+        // removedTransactions (11) and hops (12).
+        let mut v = vec![0x08, 0x01, 0x12, 0x01, 0x01, 0x1A, 0x01, 0x02, 0x20, 0x05, 0x2A, 0x01, 0x03, 0x32, 0x01, 0x04];
+        v.extend([0x38, 0x01, 0x52, 0x01, 0x05, 0x5A, 0x01, 0x06, 0x60, 0x02]);
+        let PeerMessage::ProposeSet(m) = PeerMessage::decode(33, &v).expect("decodes") else { panic!() };
+        assert_eq!((m.propose_seq, m.close_time), (1, 5));
+        assert_eq!(m.previousledger, [0x04]);
+    }
+}
