@@ -24,7 +24,7 @@ use xrpl_core::types::Hash256;
 /// (include/xrpl/protocol/Serializer.h:118 at 3.5.0). A transaction-tree leaf is `VL(tx) VL(meta)`, so no
 /// transaction and no record longer than this can be filed. Since 3.5.0 (ApplyStateTable.cpp:261-273,
 /// Transactor.cpp:1802-1828, ungated) a transaction whose record would be longer is filed as a `tecOVERSIZE`
-/// fee claim instead (`native_apply::bound_record` in xrpl-node).
+/// fee claim instead (`native_apply::bound_record` in xrpl-node; each Batch inner's in `tx::batch`).
 pub const MAX_VL_LENGTH: usize = 918_744;
 
 /// Encode an XRPL variable-length (VL) length prefix.

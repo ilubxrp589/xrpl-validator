@@ -10,6 +10,7 @@
 use crate::ledger::sandbox::{Sandbox, SandboxEntry, AUX_KEY};
 use crate::ledger::threading::InnerTouch;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
+use crate::shamap::tx_tree::MAX_VL_LENGTH;
 use crate::tx::dispatch::{apply_on_sandbox_at, is_pseudo};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -113,10 +114,6 @@ pub fn discard_inners() {
     }
 }
 
-/// `Serializer::kMaxValueOfLengthFor3ByteHeader` (918,744): the longest metadata a transaction-tree entry can
-/// hold. The same bound as `shamap::tx_tree::MAX_VL_LENGTH` on branch p350/ungated (A1, commit 4c02d21).
-pub const MAX_RECORD_LEN: usize = 918_744;
-
 /// One applied inner whose record length the node is asked for: the last of `views.inners`.
 pub struct InnerRecordQuery<'a> {
     pub base: &'a crate::ledger::state::LedgerState,
@@ -141,26 +138,23 @@ pub fn set_inner_record_len(f: InnerRecordLen) {
     let _ = INNER_RECORD_LEN.set(f);
 }
 
-/// What a record adds per object beyond the object's own fields (the wrapper, LedgerEntryType, LedgerIndex,
-/// threading, section markers) and the record's own fields: the allowance of p350/ungated's `record_bound`.
-const NODE_ALLOWANCE: usize = 512;
-
 /// An upper bound on the length of the record of the inner that moved the sandbox from `before` to `after`
-/// (p350/ungated's `record_bound`, per inner): an object encodes to at most twice its engine JSON, and each
-/// created or deleted object can thread two owner roots the inner did not write.
+/// (`post_apply::record_len_bound`, per inner, as xrpl-node's `native_apply::record_bound` for a lone
+/// transaction): every key the inner wrote, with its length before and after. A key the inner wrote back as it
+/// found it is among them when the snapshots tell it (an entry over the base's bytes), so its threading with
+/// FinalFields is covered too; the snapshots hold no separate unchanged set.
 fn inner_record_bound(base: &crate::ledger::state::LedgerState, before: &HashMap<Hash256, SandboxEntry>, after: &HashMap<Hash256, SandboxEntry>, deleted_final: &HashMap<Hash256, Vec<u8>>) -> usize {
     let len = |m: &HashMap<Hash256, SandboxEntry>, k: &Hash256| match m.get(k) {
         Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => b.len(),
         Some(SandboxEntry::Deleted) => 0,
         None => base.state_map.lookup(k).map_or(0, <[u8]>::len),
     };
-    let mut bound = NODE_ALLOWANCE;
-    for k in crate::ledger::invariants::written_keys(before, after) {
+    let written = crate::ledger::invariants::written_keys(before, after).into_iter().map(|k| {
         let b = len(before, &k);
         let a = if matches!(after.get(&k), Some(SandboxEntry::Deleted) | None) { deleted_final.get(&k).map_or(b, Vec::len) } else { len(after, &k) };
-        bound += 2 * (b + a) + 3 * NODE_ALLOWANCE;
-    }
-    bound
+        (b, a)
+    });
+    crate::ledger::post_apply::record_len_bound(written, std::iter::empty())
 }
 
 /// The per-inner results of the last `do_apply` on this thread, in
@@ -762,7 +756,7 @@ fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, deliver
 }
 
 /// rippled 3.5.0's bound on an applied inner's record (Transactor.cpp:1802-1828, inside the inner's own
-/// `operator()`; ungated): when the record `views.inners.last()` gives is longer than [`MAX_RECORD_LEN`], the
+/// `operator()`; ungated): when the record `views.inners.last()` gives is longer than [`MAX_VL_LENGTH`], the
 /// inner is reset to a tecOVERSIZE fee claim (`resetToFeeClaim`: sequence or ticket only, its fee being 0, then
 /// the ProtocolOnly checks when enforcing), and when even that claim's record does not fit, nothing applies:
 /// tefTOO_BIG. Returns the new result, or None when the record fits (or no measure is installed, or it cannot be
@@ -782,11 +776,11 @@ fn bound_inner_record(
     let last = views.inners.last()?;
     let over = |views: &BatchViews, results: &[String], sandbox: &Sandbox| -> bool {
         let Some(v) = views.inners.last() else { return false };
-        if inner_record_bound(sandbox.base(), &v.before, &v.after, &v.deleted_final) <= MAX_RECORD_LEN {
+        if inner_record_bound(sandbox.base(), &v.before, &v.after, &v.deleted_final) <= MAX_VL_LENGTH {
             return false;
         }
         let q = InnerRecordQuery { base: sandbox.base(), outer_hash, ledger_seq, views, ids, results };
-        measure(&q).is_some_and(|n| n > MAX_RECORD_LEN)
+        measure(&q).is_some_and(|n| n > MAX_VL_LENGTH)
     };
     if !over(views, results, sandbox) {
         return None;

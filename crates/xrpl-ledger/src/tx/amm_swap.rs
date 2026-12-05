@@ -592,6 +592,25 @@ pub(crate) fn amm_lp_tokens(a: Me, b: Me) -> Me {
     st_iou(n_sqrt_rnd(n_mul(a, b, Rnd::Down), Rnd::Down), Rnd::Down)
 }
 
+/// rippled `kLPTokenFloorDivisor` (AMMCore.h:27-29 at 3.5.0; 291be0270): "A bid can't leave the LPToken balance
+/// below sqrt(amount * amount2) / this divisor. At AMM creation the LPToken balance equals sqrt(amount * amount2)."
+pub(crate) const LP_TOKEN_FLOOR_DIVISOR: u128 = 10_000;
+
+/// fixCleanup3_5_0's `checkLPTokenFloor` comparison (AMMHelpers.cpp:444-467 at 3.5.0; 291be0270), on the pool's
+/// holdings `amount`/`amount2` (`ammPoolHolds`, freeze and auth ignored): "newLPTokenBalance >= sqrt(amount *
+/// amount2) / kLPTokenFloorDivisor, compared squared to avoid the square root". Three `Number` products at the
+/// ambient nearest rounding (STAmount converts to `Number` implicitly; no STAmount operator*), at the ledger's
+/// mantissa scale — `floorScaled = Number{newLPTokenBalance} * 10000`, then `amount * amount2` against
+/// `floorScaled * floorScaled` — and a STRICT greater-than: true (tecAMM_FAILED) when the pool's product exceeds
+/// the scaled floor squared. XRP counts in drops, as in [`amm_lp_tokens`].
+///
+/// The one helper both callers of rippled's share: AMMBid's burn check (P10, `tx::amm`) and ValidAMM's AMMBid arm
+/// (P11, `ledger::invariants::amm_nft`, on the post-transaction view).
+pub(crate) fn lp_token_floor_breached(amount: Me, amount2: Me, new_lpt: Me) -> bool {
+    let floor_scaled = n_mul(new_lpt, (LP_TOKEN_FLOOR_DIVISOR, 0), Rnd::Near);
+    n_cmp(n_mul(amount, amount2, Rnd::Near), n_mul(floor_scaled, floor_scaled, Rnd::Near)) == Ordering::Greater
+}
+
 fn n_sqrt_rnd(x: Me, rnd: Rnd) -> Me {
     // rippled's `root2` is a NEWTON ITERATION CARRIED OUT IN 16-DIGIT `Number`
     // ARITHMETIC (Number.cpp), not a correctly-rounded square root:

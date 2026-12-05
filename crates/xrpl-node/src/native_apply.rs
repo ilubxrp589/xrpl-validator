@@ -247,35 +247,20 @@ fn may_reach_bound(state: &LedgerState, tx: &TxFields, code: &str, own: &Sandbox
     tx.tx_type != "Batch" && files_record(code) && record_bound(state, own) > MAX_VL_LENGTH
 }
 
-/// What a record adds per object beyond the object's own fields: the node's wrapper and end marker,
-/// LedgerEntryType, LedgerIndex, the node-level PreviousTxnID/PreviousTxnLgrSeq and the sections' markers
-/// (under 100 bytes), and any required field the encoder fills in. Also the record's own fields
-/// (TransactionIndex, TransactionResult, DeliveredAmount, ParentBatchID, the AffectedNodes array).
-const NODE_ALLOWANCE: usize = 512;
-
-/// An upper bound on the length of the record `own` gives, from the lengths of the objects it is built from:
-/// - Each node's sections are fields of the object before (PreviousFields) and after (FinalFields, NewFields).
-///   An object encodes to no more than twice its engine JSON: every field's JSON spells its name and value at
-///   least half as long as its binary header and value (hex doubles a blob, hash or account; the shortest
-///   numeric JSON, `"Fee":"0"`, is as long as its 9 bytes). A raw (binary) leaf is its own length.
-/// - threadOwners threads up to two owner roots of each created or deleted object (ApplyStateTable.cpp:707-737).
-///   One the transaction did not write is a node with threading only; one it wrote back unchanged is in
-///   `unchanged`, FinalFields included.
+/// An upper bound on the length of the record `own` gives (`post_apply::record_len_bound`, the estimate a Batch
+/// inner's bound uses too): every object the transaction wrote, with its length in the base and after, and every
+/// object it wrote back unchanged (`own.unchanged`: threading gives it FinalFields).
 fn record_bound(state: &LedgerState, own: &SandboxChanges) -> usize {
     let base_len = |k: &Hash256| state.state_map.lookup(k).map_or(0, <[u8]>::len);
-    let mut bound = NODE_ALLOWANCE;
-    for (k, e) in &own.mods {
+    let written = own.mods.iter().map(|(k, e)| {
         let before = base_len(k);
         let after = match e {
             SandboxEntry::Created(b) | SandboxEntry::Modified(b) => b.len(),
             SandboxEntry::Deleted => own.deleted_final.get(k).map_or(before, Vec::len),
         };
-        bound += 2 * (before + after) + 3 * NODE_ALLOWANCE;
-    }
-    for k in &own.unchanged {
-        bound += 4 * base_len(k) + NODE_ALLOWANCE;
-    }
-    bound
+        (before, after)
+    });
+    xrpl_ledger::ledger::post_apply::record_len_bound(written, own.unchanged.iter().map(base_len))
 }
 
 /// What one transaction did, as its metadata will record it (independence tasks 2.2 and 2.4).
@@ -2067,7 +2052,7 @@ mod postapply_tests {
         let inner = &tc.inners[0];
         assert_eq!(inner.delivered, None);
         let len = crate::meta_check::encode(&crate::meta_check::inner_meta(inner, 1, &"B0".repeat(32))).expect("encodes").len();
-        assert!(len > 300_000 && len <= xrpl_ledger::tx::batch::MAX_RECORD_LEN, "{len}");
+        assert!(len > 300_000 && len <= MAX_VL_LENGTH, "{len}");
         let nodes = xrpl_ledger::ledger::tx_meta::affected_nodes(&inner.changes);
         assert_eq!(nodes.len(), 1, "Alice's root alone");
         let alice = at(&tc.mods, ALICE).expect("alice");

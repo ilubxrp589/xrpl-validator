@@ -14,8 +14,9 @@
 //!    (`failInvariantCheck`, InvariantRunner.cpp:27-33). Only a result that is applied gets here: `canApply`
 //!    (tesSUCCESS, or a tec claimed this pass) is decided first (:1601-1636), so a tem/tef/ter is never checked.
 //!
-//! The 3.5.0 metadata bound (`metaDataTooLarge`, :1802-1828) comes after both; the lone-transaction half is on
-//! branch p350/ungated (`xrpl-node` `native_apply::bound_record`), the Batch inner half in `tx::batch`.
+//! The 3.5.0 metadata bound (`metaDataTooLarge`, :1802-1828) comes after both: a lone transaction's in `xrpl-node`
+//! (`native_apply::bound_record`, which owns the record builder), each Batch inner's in `tx::batch`
+//! (`bound_inner_record`). Both reset through [`claim_and_recheck`] and pre-screen with [`record_len_bound`].
 
 use std::collections::HashMap;
 
@@ -214,6 +215,35 @@ pub fn claim_and_recheck(
         return TxResult::TefInvariantFailed;
     }
     result
+}
+
+/// What a record adds per object beyond the object's own fields: the node's wrapper and end marker,
+/// LedgerEntryType, LedgerIndex, the node-level PreviousTxnID/PreviousTxnLgrSeq and the sections' markers (under
+/// 100 bytes), and any required field the encoder fills in. Also the record's own fields (TransactionIndex,
+/// TransactionResult, DeliveredAmount, ParentBatchID, the AffectedNodes array).
+pub const RECORD_NODE_ALLOWANCE: usize = 512;
+
+/// An upper bound on the length of a record, from the lengths of the objects it is built from, so the exact
+/// record (rippled 3.5.0's bound, Transactor.cpp:1802-1828) is built and measured only when it could be over
+/// `shamap::tx_tree::MAX_VL_LENGTH`:
+/// - `written`: each object the transaction wrote, `(length before, length after)` in engine JSON (a deleted
+///   object's after is its content at the erase). Its sections are fields of the object before (PreviousFields)
+///   and after (FinalFields, NewFields); an object encodes to no more than twice its engine JSON (every field's
+///   JSON spells its name and value at least half as long as its binary header and value: hex doubles a blob,
+///   hash or account; the shortest numeric JSON, `"Fee":"0"`, is as long as its 9 bytes). A raw (binary) leaf is
+///   its own length. Each one also allows for threadOwners threading up to two owner roots
+///   (ApplyStateTable.cpp:707-737) the transaction did not write: a node with threading only.
+/// - `unchanged`: each object the transaction wrote back unchanged, by its length: threading gives it a node with
+///   FinalFields.
+pub fn record_len_bound(written: impl IntoIterator<Item = (usize, usize)>, unchanged: impl IntoIterator<Item = usize>) -> usize {
+    let mut bound = RECORD_NODE_ALLOWANCE;
+    for (before, after) in written {
+        bound += 2 * (before + after) + 3 * RECORD_NODE_ALLOWANCE;
+    }
+    for len in unchanged {
+        bound += 4 * len + RECORD_NODE_ALLOWANCE;
+    }
+    bound
 }
 
 /// Whether rippled claims a result that the post-apply steps turned `from` into, under tapRETRY (a pass where a

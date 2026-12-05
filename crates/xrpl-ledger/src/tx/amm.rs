@@ -3234,22 +3234,6 @@ fn amm_precision_lost(mean: crate::tx::offer::Me, new_lpt: crate::tx::offer::Me)
     n_cmp(relative, (1, -11)) != std::cmp::Ordering::Less
 }
 
-/// rippled `kLPTokenFloorDivisor` (AMMCore.h:27-29; 291be0270): "A bid can't leave the LPToken balance below
-/// sqrt(amount * amount2) / this divisor. At AMM creation the LPToken balance equals sqrt(amount * amount2)."
-const LP_TOKEN_FLOOR_DIVISOR: u128 = 10_000;
-
-/// fixCleanup3_5_0's `checkLPTokenFloor` comparison (AMMHelpers.cpp:444-467; 291be0270), on the pool's holdings
-/// `amount`/`amount2` (`ammPoolHolds`, freeze and auth ignored — [`crate::tx::amm_swap::holds`]): "newLPTokenBalance
-/// >= sqrt(amount * amount2) / kLPTokenFloorDivisor, compared squared to avoid the square root". Three Number
-/// products at the ambient nearest rounding — `floorScaled = Number{newLPTokenBalance} * 10000`, then `amount *
-/// amount2` (both STAmounts become Numbers) against `floorScaled * floorScaled` — and a STRICT greater-than: true
-/// (tecAMM_FAILED) when the pool's product exceeds the scaled floor squared.
-fn lp_token_floor_breached(amount: crate::tx::offer::Me, amount2: crate::tx::offer::Me, new_lpt: crate::tx::offer::Me) -> bool {
-    use crate::tx::amm_swap::{n_cmp, n_mul, Rnd};
-    let floor_scaled = n_mul(new_lpt, (LP_TOKEN_FLOOR_DIVISOR, 0), Rnd::Near);
-    n_cmp(n_mul(amount, amount2, Rnd::Near), n_mul(floor_scaled, floor_scaled, Rnd::Near)) == std::cmp::Ordering::Greater
-}
-
 /// `lptAMMBalance - saBurn` as AMMBid stores it (AMMBid.cpp:295): the same subtraction [`bump_lp_balance`] writes,
 /// so the floor is judged on the balance of record.
 fn lp_balance_after_burn(lpt_amm: crate::tx::offer::Me, sa_burn: crate::tx::offer::Me) -> crate::tx::offer::Me {
@@ -3270,6 +3254,7 @@ fn lp_token_amount_is_zero(x: crate::tx::offer::Me) -> bool {
 #[cfg(test)]
 mod lp_token_floor_tests {
     use super::*;
+    use crate::tx::amm_swap::lp_token_floor_breached;
 
     /// `(LPT·10000)² ≥ amount·amount2` passes at equality and fails one unit past it: a 1000/1000 pool (product
     /// 1e6) holds at an LPToken balance of 0.1 (scaled 1000, squared 1e6) and fails at 0.09999999999999999.
@@ -3658,7 +3643,7 @@ impl Transactor for AMMBidTransactor {
                 .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
                 .collect();
             if let [p1, p2] = pools.as_slice() {
-                if lp_token_floor_breached(*p1, *p2, lp_balance_after_burn(lpt_amm, sa_burn)) {
+                if crate::tx::amm_swap::lp_token_floor_breached(*p1, *p2, lp_balance_after_burn(lpt_amm, sa_burn)) {
                     return TxResult::AmmFailed;
                 }
             }

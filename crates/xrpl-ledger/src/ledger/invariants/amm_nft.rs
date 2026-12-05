@@ -178,18 +178,12 @@ fn precision_lost(mean: Me, lpt: &Amt) -> bool {
     sw::n_cmp(relative, (1, -11)) != Ordering::Less
 }
 
-/// `kLPTokenFloorDivisor` (rippled 3.5.0 AMMCore.h:29): a bid can't leave the LP balance below sqrt(a x b) / this.
-const LP_TOKEN_FLOOR_DIVISOR: u128 = 10_000;
-
 /// rippled 3.5.0 `checkLPTokenFloor(view, ammAccount, tx[sfAsset], tx[sfAsset2], lptAMMBalanceAfter_)`
 /// (AMMHelpers.cpp:445-467), as ValidAMM's AMMBid arm calls it: the pool's two sides by `ammPoolHolds`
-/// (IgnoreFreeze, IgnoreAuth: [`pool_holds`]), then `amount * amount2 > floorScaled * floorScaled` with
-/// `floorScaled = Number{lpt} * 10000` is tecAMM_FAILED. Every product is `Number` arithmetic (STAmount converts to
-/// `Number` implicitly; no STAmount operator*) at the ambient rounding, nearest, at the ledger's mantissa scale.
-/// The squared floor is never negative, so a pool product at or below zero always holds.
-///
-/// The engine's AMMBid preclaim check (B-P10, `tx/amm.rs`, the "lptoken" worker's) computes the same floor; this is
-/// the invariant's own copy, as rippled's invariant calls the shared helper on the post-transaction view.
+/// (IgnoreFreeze, IgnoreAuth: [`pool_holds`]), then the comparison AMMBid's own burn check (B-P10, `tx::amm`)
+/// makes too, the one helper `amm_swap::lp_token_floor_breached`: `amount * amount2 > floorScaled * floorScaled`
+/// with `floorScaled = Number{lpt} * 10000` is tecAMM_FAILED, on the post-transaction view. The squared floor is
+/// never negative, so a pool product at or below zero always holds.
 fn lp_token_floor_holds(cx: &Ctx<'_>, amm: &[u8; 20], lpt: &Amt) -> Found {
     let (Some(a1), Some(a2)) = (pool_asset(cx.tx.fields.get("Asset")), pool_asset(cx.tx.fields.get("Asset2"))) else {
         return Found::Throws(format!("{} without a readable Asset/Asset2", cx.tx.tx_type));
@@ -200,10 +194,7 @@ fn lp_token_floor_holds(cx: &Ctx<'_>, amm: &[u8; 20], lpt: &Amt) -> Found {
     if signum(amount.0, amount.1) * signum(amount2.0, amount2.1) <= 0 {
         return Found::Holds;
     }
-    let product = sw::n_mul(amount.1, amount2.1, Rnd::Near);
-    let floor_scaled = sw::n_mul(lpt.mag, (LP_TOKEN_FLOOR_DIVISOR, 0), Rnd::Near);
-    let floor_squared = sw::n_mul(floor_scaled, floor_scaled, Rnd::Near);
-    if sw::n_cmp(product, floor_squared) == Ordering::Greater {
+    if sw::lp_token_floor_breached(amount.1, amount2.1, lpt.mag) {
         return Found::Fails(format!(
             "AMMBid failed, LPToken balance below the floor: pool {} x {} against LPTokenBalance {} on AMM {}",
             ox::me_to_value_string(norm(amount.1)),
