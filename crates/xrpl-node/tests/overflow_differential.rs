@@ -790,6 +790,12 @@ fn payengine_scenarios_against_libxrpl() {
         ("p7_payment_drained", p7_payment_drained),
         ("ioc_dust_after_unfunded", ioc_dust_after_unfunded),
         ("deep_frozen_owner", deep_frozen_owner),
+        ("q0_amm_cross_1000", q0_amm_cross_1000),
+        ("q0_amm_cross_clob_1000", q0_amm_cross_clob_1000),
+        ("q0_amm_cross", q0_amm_cross),
+        ("q0_amm_cross_clob", q0_amm_cross_clob),
+        ("q0_amm_payment", q0_amm_payment),
+        ("q0_amm_payment_clob", q0_amm_payment_clob),
     ];
     let mut failed = Vec::new();
     for (name, build) in scenarios {
@@ -821,6 +827,101 @@ fn payengine_scenarios_against_libxrpl() {
         }
     }
     assert!(failed.is_empty(), "differ: {failed:?}");
+}
+
+// ---- integrator: Quality(0) AMM pools (mainnet today) ------------------------
+//
+// An attacker GW issues FOO and BAR and pools them (MAKER5's AMMCreate, 1000 of
+// each, applied by libxrpl); the pool's lines are then rewritten to 1e-81 FOO
+// and 1e20 BAR. The pool's price, 1e-101 FOO per BAR, is under STAmount's floor:
+// getRate answers 0, `Quality{balances}` is Quality(0) (STAmount.cpp:425-446).
+// alice crosses with an OfferCreate giving 1 FOO for 1000 BAR (the review's case)
+// or 5e19 BAR (the pool's input for that, 1e-81 FOO, is representable), or pays
+// bob 5e19 BAR for up to 1 FOO on the default path alone (one strand).
+// libxrpl 3.4.1 and 3.5.0 (fix off and on), 2026-12-05: the crossings cross
+// nothing. An IOU/IOU crossing has two strands (the XRP bridge), so the pool is
+// ranked in multi-path mode, where its first Fibonacci offer, 0.00025 × 1e-81
+// FOO, is under the IOU floor: "no valid offer", no tip, the strand is dropped.
+// The payment, one strand, single path, takes the pool's Quality(0) maxOffer.
+// - q0_amm_cross (no CLOB offer): the pool's maxOffer is at Quality(0);
+//   `composedQuality` keeps it Quality(0) across the strand (Quality.cpp:150-168),
+//   so the strand's bound is never worse than the crossing's limit and the pool
+//   is crossed. Ours composed it away (the step after the pool) and skipped it.
+// - q0_amm_cross_clob: maker1's offer sells 1 BAR for 1000 FOO on the same book
+//   (placed before the rewrite, when it crosses nothing). The pool's spot,
+//   Quality(0), against that CLOB (AMMLiquidity.cpp:150-158): neither
+//   `spotPriceQ <= clobQuality` nor `withinRelativeDistance`, so the offer is
+//   generated. Ours read the unrepresentable spot's wrapped exponent as worse.
+
+fn q0_world(fix: bool, clob: bool) -> World {
+    let mut w = World::new(fix);
+    w.account(&GW, None);
+    or_flags(&mut w, keylet::account_root_key(&GW).0, LSF_DEFAULT_RIPPLE);
+    for id in [ALICE, MAKER1, MAKER5] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "FOO", "1", "1000", 0);
+    w.line(&ALICE, &GW, "BAR", "0", "1e30", 0);
+    w.line(&MAKER5, &GW, "FOO", "1000", "10000", 0);
+    w.line(&MAKER5, &GW, "BAR", "1000", "10000", 0);
+    let foo = |v: &str| json!({"currency": "FOO", "issuer": addr(&GW), "value": v});
+    let bar = |v: &str| json!({"currency": "BAR", "issuer": addr(&GW), "value": v});
+    let mut tx = w.tx(&MAKER5, json!({"TransactionType": "AMMCreate", "Amount": foo("1000"), "Amount2": bar("1000"), "TradingFee": 0}));
+    tx["Fee"] = json!("200000");
+    w.commit(&MAKER5, tx);
+    if clob {
+        w.line(&MAKER1, &GW, "FOO", "0", "1e30", 0);
+        w.line(&MAKER1, &GW, "BAR", "10", "1000", 0);
+        w.offer(&MAKER1, foo("1000"), bar("1"));
+    }
+    let amm = decode(&w.pre[&keylet::amm_key(&cur20("FOO"), &GW, &cur20("BAR"), &GW).0]);
+    let amm_acct = xrpl_node::native_apply::decode_address(amm["Account"].as_str().unwrap()).unwrap();
+    for (code, held) in [("FOO", "1e-81"), ("BAR", "1e20")] {
+        let v = if amm_acct < GW { held.to_string() } else { format!("-{held}") };
+        w.edit(line_key(&amm_acct, &GW, code), |l| l["Balance"]["value"] = json!(v));
+    }
+    w
+}
+
+fn q0_cross(clob: bool, bar: &str, fix: bool) -> (World, Value) {
+    let mut w = q0_world(fix, clob);
+    let tx = offer_create(&mut w, json!({"currency": "BAR", "issuer": addr(&GW), "value": bar}), json!({"currency": "FOO", "issuer": addr(&GW), "value": "1"}), 0);
+    (w, tx)
+}
+
+/// The review's case: 1 FOO for 1000 BAR. The pool's input for 1000 BAR is 1e-98 FOO, under the IOU floor.
+fn q0_amm_cross_1000(fix: bool) -> (World, Value) {
+    q0_cross(false, "1000", fix)
+}
+
+fn q0_amm_cross_clob_1000(fix: bool) -> (World, Value) {
+    q0_cross(true, "1000", fix)
+}
+
+/// 1 FOO for 5e19 BAR: the pool's input, 1e-81 FOO, is representable.
+fn q0_amm_cross(fix: bool) -> (World, Value) {
+    q0_cross(false, "5e19", fix)
+}
+
+fn q0_amm_cross_clob(fix: bool) -> (World, Value) {
+    q0_cross(true, "5e19", fix)
+}
+
+fn q0_pay(clob: bool, fix: bool) -> (World, Value) {
+    let mut w = q0_world(fix, clob);
+    w.account(&BOB, None);
+    w.line(&BOB, &GW, "BAR", "0", "1e30", 0);
+    let tx = w.tx(&ALICE, json!({"TransactionType": "Payment", "Destination": addr(&BOB), "Amount": {"currency": "BAR", "issuer": addr(&GW), "value": "5e19"},
+                                 "SendMax": {"currency": "FOO", "issuer": addr(&GW), "value": "1"}, "Flags": TF_PARTIAL}));
+    (w, tx)
+}
+
+fn q0_amm_payment(fix: bool) -> (World, Value) {
+    q0_pay(false, fix)
+}
+
+fn q0_amm_payment_clob(fix: bool) -> (World, Value) {
+    q0_pay(true, fix)
 }
 
 // ---- p350/lpfrozen: fixFrozenLPTokenTransfer (mainnet today) -----------------

@@ -408,6 +408,7 @@ fn path_dry(in_xrp: bool, out_xrp: bool, removable_offers: OffersToRemove) -> Fl
 }
 
 /// `Quality{out, in}` of a strand's realised amounts.
+/// `Quality{Amounts{in, out}}`'s getRate, None where getRate answers 0.
 fn quality_of(out: EitherAmount, input: EitherAmount) -> Option<Quality> {
     let (om, im) = (out.mantissa_exp(), input.mantissa_exp());
     crate::ledger::keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
@@ -525,11 +526,11 @@ pub fn flow_strands(
                 strand_index += 1;
                 continue;
             }
-            let Some(q) = quality_of(f.out, f.input) else {
-                sb.discard();
-                strand_index += 1;
-                continue;
-            };
+            // `Quality const q(f.out, f.in)` (StrandFlow.h:813 at 3.5.0): getRate, whose every failure — a
+            // quotient past STAmount's range or under its floor, a `muldiv` past 64 bits — is rate 0, Quality(0),
+            // the best quality there is, which no limit quality rejects. A strand that fills a Quality(0) AMM offer
+            // (1e-81 FOO for 5e19 BAR) gets here; it used to be dropped as if it had no quality.
+            let q = quality_of(f.out, f.input).unwrap_or(Quality(0));
             // limitOut() finds the output for the exact limit quality, but
             // round-off can leave it slightly off.
             if let Some(lq) = limit_quality {

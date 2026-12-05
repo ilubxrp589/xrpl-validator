@@ -717,14 +717,20 @@ pub fn composed_quality(lhs: Quality, rhs: Quality) -> Quality {
 }
 
 /// [`composed_quality`] without the throw: what the product's STAmount threw.
-/// A zero operand (no tip ever has quality 0: a rate-0 offer files at the book
-/// base, which BookTip never returns) keeps the old answer, `rhs`.
+///
+/// A zero operand is Quality(0), as in rippled (Quality.cpp:150-168 at 3.5.0;
+/// its asserts are debug-only): `mulRound` of a zero rate is a zero STAmount,
+/// canonical exponent -100, so the stored exponent is 0 and the mantissa 0.
+/// Quality(0) is a real tip: an AMM offer whose amounts (or, for maxOffer, the
+/// pool's balances) getRate cannot represent is built at Quality(0)
+/// (AMMLiquidity.cpp, `Quality{amounts}`), and composes to Quality(0), the best
+/// quality there is, on either side of the composition.
 pub fn try_composed_quality(lhs: Quality, rhs: Quality) -> Result<Quality, super::st_amount::StError> {
     let l = super::st_amount::rate_amount(lhs.0);
     let r = super::st_amount::rate_amount(rhs.0);
     let p = super::st_amount::mul_round(&l, &r, false, true)?;
     if p.mantissa == 0 {
-        return Ok(rhs);
+        return Ok(Quality(0));
     }
     let stored_exponent = (p.exponent + 100) as u64;
     Ok(Quality((stored_exponent << 56) | p.mantissa))

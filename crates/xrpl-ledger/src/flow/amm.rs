@@ -176,11 +176,15 @@ impl AmmLiquidity {
             return None; // "frozen accounts"
         }
         let (pays_leg, gets_leg) = (leg(&self.asset_out), leg(&self.asset_in));
-        // `Quality{balances}` — the feeless spot price — against the CLOB:
-        // no offer when the spot is worse-or-equal, or within 1e-7 of it.
+        // `Quality{balances}` — the feeless spot price — against the CLOB
+        // (AMMLiquidity.cpp:150-158 at 3.5.0): no offer when the spot is
+        // worse-or-equal (`spotPriceQ <= clobQuality`), or within 1e-7 of it.
+        // The spot is getRate's: Quality(0) when the pool's price cannot be
+        // represented (an exponent past [-96, 80]), the best quality there is,
+        // so neither test holds and the offer is generated.
         if let Some(clob) = clob_quality {
-            let spot = amm_swap::spot_upper_bound(sb, &self.amm, &pays_leg, &gets_leg);
-            if spot == 0 || spot >= clob.0 || within_relative_distance_q(Quality(spot), clob) {
+            let spot = quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0));
+            if spot.0 >= clob.0 || within_relative_distance_q(spot, clob) {
                 return None; // "higher clob quality"
             }
         }
@@ -208,7 +212,13 @@ impl AmmLiquidity {
             amm_swap::anchored_slice(sb, &self.amm, &pays_leg, &gets_leg, clob_quality.map(|q| q.0).unwrap_or(0))
         };
         let (inp, out) = amounts?;
-        if inp.0 == 0 || out.0 == 0 {
+        // "no valid offer" (AMMLiquidity.cpp:206-217 at 3.5.0): `offer->amount().in > 0 && offer->amount().out > 0`,
+        // on the amounts as the offer holds them, IOUAmount / XRPAmount (`toAmount`): an IOU side under the IOU
+        // floor (1e-81) is zero there whatever the rounding, and so is an XRP side under a drop. A pool of 1e-81 FOO
+        // in multi-path mode offers 0.00025 of that (`generateFibSeqOffer`): no offer, so the book has no tip and
+        // `activateNext` drops the strand. Testing the computed numbers instead kept that offer, with an in of 0.
+        let (amount_in, amount_out) = (either(self.asset_in.is_xrp(), inp), either(self.asset_out.is_xrp(), out));
+        if inp.0 == 0 || out.0 == 0 || amount_in.signum() <= 0 || amount_out.signum() <= 0 {
             return None; // "no valid offer"
         }
         // The offer's quality: `Quality{amounts}` for the Fibonacci and the
@@ -228,8 +238,8 @@ impl AmmLiquidity {
             owner: self.amm.account,
             asset_in: self.asset_in,
             asset_out: self.asset_out,
-            amount_in: either(self.asset_in.is_xrp(), inp),
-            amount_out: either(self.asset_out.is_xrp(), out),
+            amount_in,
+            amount_out,
             balances_in: either(self.asset_in.is_xrp(), balances.0),
             balances_out: either(self.asset_out.is_xrp(), balances.1),
             quality,

@@ -1051,6 +1051,16 @@ fn rate_of_me_pair(inp: Me, out: Me) -> Me {
     n_div(inp, out, Rnd::Near)
 }
 
+/// [`rate_of`] for tests outside this module: rippled's `getRate` of `pays` over `gets`.
+#[cfg(test)]
+pub(crate) fn get_rate_pub(pays: Me, gets: Me) -> u64 {
+    rate_of(pays, gets)
+}
+
+/// rippled `getRate(gets, pays)` (STAmount.cpp:425-446 at 3.5.0): the quotient is an STAmount, its exponent in
+/// [-96, 80]; below that `divide` canonicalizes to zero ("offer is too good") and above it throws, and getRate answers
+/// 0 either way: Quality(0), the best quality there is. Encoding such an exponent wrapped it instead (an AMM pool of
+/// 1e-81 FOO against 1e20 BAR prices at 1e-101).
 fn rate_of(pays: Me, gets: Me) -> u64 {
     if pays.0 == 0 || gets.0 == 0 {
         return 0;
@@ -1076,6 +1086,9 @@ fn rate_of(pays: Me, gets: Me) -> u64 {
     if q >= HI {
         q /= 10;
         e += 1;
+    }
+    if !(-96..=80).contains(&e) {
+        return 0;
     }
     encode_rate((q, e))
 }
@@ -2164,8 +2177,13 @@ pub(crate) fn anchored_slice(
     // tip, and the gate here let the tip take all 6 XRP; mainnet's raw
     // spot is 0.5% better, the pool generates its 52-drop anchored slice,
     // and the tip fills the other 5999948.
+    //
+    // The spot is getRate's (`rate_of`): 0 — Quality(0), the best quality there is — when the pool's price cannot be
+    // represented (1e-81 FOO against 1e20 BAR). rippled's `spotPriceQ <= clobQuality` and `withinRelativeDistance`
+    // are then both false (AMMLiquidity.cpp:150-158 at 3.5.0) and the offer is generated, changeSpotPriceQuality first
+    // and fixAMMv1_2's maxOffer when that fails. This used to stand aside on a spot of 0 as well.
     let spot = rate_of(pool_in, pool_out);
-    if spot == 0 || spot >= clob {
+    if spot >= clob {
         return None;
     }
     let (rs, rb) = (decode_rate(spot), decode_rate(clob));

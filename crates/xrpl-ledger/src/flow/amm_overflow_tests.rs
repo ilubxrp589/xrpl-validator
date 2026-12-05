@@ -275,3 +275,156 @@ fn dump_oracle_pre_states() {
         std::fs::write(format!("{dir}/pre_{name}.json"), serde_json::to_vec_pretty(&Value::Object(pre)).unwrap()).unwrap();
     }
 }
+
+/// Quality(0) end to end (mainnet today, both rule states): an AMM whose price getRate cannot represent. The
+/// attacker GW issues FOO and BAR; the pool holds 1e-81 FOO and 1e20 BAR, a price of 1e-101 FOO per BAR, past
+/// the STAmount floor, so `Quality{balances}` is getRate's 0 (STAmount.cpp:425-446 at 3.5.0).
+/// - A Payment on the default path alone (one strand, so the pool is single-path): the pool's maxOffer is at
+///   Quality(0), `composedQuality` keeps the strand's bound at Quality(0) (Quality.cpp:150-168), and the strand's
+///   fill, 1e-81 FOO for 5e19 BAR, is itself Quality(0) (`Quality q(f.out, f.in)`, StrandFlow.h:813), which no
+///   limit rejects: dan is paid. With a CLOB offer on the book, the pool's spot, Quality(0), beats it
+///   (AMMLiquidity.cpp:150-158: neither `spotPriceQ <= clobQuality` nor `withinRelativeDistance`), and the pool
+///   fills first.
+/// - An OfferCreate giving 1 FOO for 5e19 BAR: an IOU/IOU crossing has two strands (the XRP bridge), so the pool is
+///   ranked in multi-path mode, where its first Fibonacci offer is 0.00025 × 1e-81 FOO, under the IOU floor: "no
+///   valid offer" (AMMLiquidity.cpp:206-217), no tip, the strand is dropped and nothing crosses; alice's offer rests.
+/// libxrpl agrees on each (overflow_differential `q0_amm_*`).
+mod q0_amm {
+    use super::*;
+    use crate::flow::amounts::EitherAmount;
+    use crate::flow::steps::Asset;
+
+    const BOB_LP: [u8; 20] = [0x61; 20];
+
+    fn cur(code: &[u8; 3]) -> [u8; 20] {
+        let mut c = [0u8; 20];
+        c[12..15].copy_from_slice(code);
+        c
+    }
+
+    fn amt(code: &str, value: &str) -> Value {
+        json!({"currency": code, "issuer": hex::encode(GW), "value": value})
+    }
+
+    /// `holder` may hold up to 1e30 of `code`.
+    fn open_limit(state: &mut LedgerState, holder: &[u8; 20], code: &[u8; 3]) {
+        let k = keylet::ripple_state_key(holder, &GW, &cur(code));
+        let mut l: Value = serde_json::from_slice(state.state_map.lookup(&k).unwrap()).unwrap();
+        l["LowLimit"]["value"] = json!("1e30");
+        put(state, k, &l);
+    }
+
+    pub(super) fn state(fix: bool, clob: bool) -> LedgerState {
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 100, total_coins: 100_000_000_000_000_000, parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]), account_hash: Hash256([0; 32]),
+            parent_close_time: 0, close_time: 10, close_time_resolution: 10, close_flags: 0,
+        });
+        let mut rules = vec![am::FIX_CLEANUP_3_2_0, am::FIX_CLEANUP_3_3_0, am::FIX_CLEANUP_3_4_0];
+        if fix {
+            rules.push(am::FIX_CLEANUP_3_5_0);
+        }
+        put(&mut state, keylet::amendments_key(), &json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": rules}));
+        for id in [ALICE, CAROL, DAN, GW, BOB_LP] {
+            account(&mut state, &id, FUNDS);
+        }
+        let (foo, bar) = (cur(b"FOO"), cur(b"BAR"));
+        line(&mut state, &ALICE, &GW, foo, "1");
+        line(&mut state, &ALICE, &GW, bar, "0");
+        line(&mut state, &DAN, &GW, bar, "0");
+        open_limit(&mut state, &ALICE, b"BAR");
+        open_limit(&mut state, &DAN, b"BAR");
+        line(&mut state, &CAROL, &GW, foo, "0");
+        line(&mut state, &CAROL, &GW, bar, "10");
+        let amm_key = keylet::amm_key(&foo, &GW, &bar, &GW);
+        put(&mut state, keylet::account_root_key(&AMM), &json!({
+            "LedgerEntryType": "AccountRoot", "Account": hex::encode(AMM), "Balance": "0",
+            "Sequence": 0, "OwnerCount": 1, "Flags": 0x0190_0000u64, "AMMID": hex::encode_upper(amm_key.0),
+            "PreviousTxnID": ZERO_TXN, "PreviousTxnLgrSeq": 0,
+        }));
+        line(&mut state, &AMM, &GW, foo, "1e-81");
+        line(&mut state, &AMM, &GW, bar, "1e20");
+        let lp_cur = keylet::amm_lpt_currency(&foo, &bar);
+        put(&mut state, amm_key, &json!({
+            "LedgerEntryType": "AMM", "Account": hex::encode(AMM), "OwnerNode": "0", "Flags": 0, "TradingFee": 0,
+            "Asset": {"currency": "FOO", "issuer": hex::encode(GW)}, "Asset2": {"currency": "BAR", "issuer": hex::encode(GW)},
+            "LPTokenBalance": {"currency": hex::encode_upper(lp_cur), "issuer": hex::encode(AMM), "value": "1e-30"},
+        }));
+        line(&mut state, &BOB_LP, &AMM, lp_cur, "1e-30");
+        if clob {
+            // carol sells 1 BAR for 1 FOO.
+            let mut sb = Sandbox::new(&state);
+            let carol = TxFields {
+                account: CAROL, tx_type: "OfferCreate".to_string(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+                fields: json!({"TakerPays": amt("FOO", "1"), "TakerGets": amt("BAR", "1")}),
+                inner_batch: false,
+            };
+            assert_eq!(crate::tx::offer::OfferCreateTransactor.do_apply(&carol, &mut sb), TxResult::Success, "carol's offer");
+            let mods = sb.into_modifications();
+            apply_modifications(&mut state, mods).unwrap();
+        }
+        state
+    }
+
+    fn held(sb: &Sandbox, holder: &[u8; 20], code: &[u8; 3]) -> crate::tx::offer::Me {
+        crate::tx::amm_swap::n_norm_pub(crate::tx::amm_swap::holds(sb, holder, &crate::tx::offer::Leg { xrp: false, cur: cur(code), issuer: GW }))
+    }
+
+    #[test]
+    fn a_quality_zero_amm_offer_fills_a_single_strand_payment() {
+        for clob in [false, true] {
+            for fix in [false, true] {
+                let st = state(fix, clob);
+                let pool_bar = held(&Sandbox::new(&st), &AMM, b"BAR");
+                let mut sb = Sandbox::new(&st);
+                let pay = TxFields {
+                    account: ALICE, tx_type: "Payment".to_string(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+                    fields: json!({"Destination": hex::encode(DAN), "Amount": amt("BAR", "5e19"), "SendMax": amt("FOO", "1"), "Flags": 0x0002_0000u64}),
+                    inner_batch: false,
+                };
+                assert_eq!(crate::flow::payment_flow::apply_ripple_payment(&pay, &mut sb), TxResult::Success, "clob {clob} fix {fix}");
+                assert!(held(&sb, &DAN, b"BAR").0 > 0, "clob {clob} fix {fix}: dan is paid");
+                assert!(held(&sb, &AMM, b"BAR") != pool_bar, "clob {clob} fix {fix}: from the pool");
+                if clob {
+                    assert!(sb.exists(&keylet::offer_key(&CAROL, 1)), "fix {fix}: the pool's better price fills it, carol's offer stays");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_iou_crossing_ranks_the_pool_in_multi_path_and_finds_no_offer() {
+        let foo = Asset { currency: cur(b"FOO"), issuer: Some(GW) };
+        let bar = Asset { currency: cur(b"BAR"), issuer: Some(GW) };
+        let iou = |v: &str| {
+            let (m, e) = crate::ledger::keylet::amount_mant_exp(&json!({"currency": "FOO", "issuer": hex::encode(GW), "value": v})).unwrap();
+            EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, (m, e)))
+        };
+        for clob in [false, true] {
+            for fix in [false, true] {
+                for want in ["1000", "5e19"] {
+                    let st = state(fix, clob);
+                    let pool_bar = held(&Sandbox::new(&st), &AMM, b"BAR");
+                    let mut sb = Sandbox::new(&st);
+                    let r = crate::flow::offer_cross::flow_cross(&mut sb, &ALICE, foo, iou("1"), bar, iou(want), 0, None);
+                    assert_eq!(r.actual_out.signum(), 0, "clob {clob} fix {fix} {want}: nothing crosses");
+                    assert_eq!(held(&sb, &AMM, b"BAR"), pool_bar, "clob {clob} fix {fix} {want}: the pool is untouched");
+                }
+            }
+        }
+    }
+    #[test]
+    fn composition_and_get_rate_at_quality_zero() {
+        use crate::flow::book_step::try_composed_quality;
+        use crate::flow::quality_function::Quality;
+        let one = Quality(crate::ledger::keylet::rate_encode_native(1, 0, false, 1, 0, false).unwrap());
+        assert_eq!(try_composed_quality(Quality(0), one), Ok(Quality(0)), "lhs zero");
+        assert_eq!(try_composed_quality(one, Quality(0)), Ok(Quality(0)), "rhs zero");
+        assert_eq!(try_composed_quality(one, one), Ok(one));
+        // getRate's exponent range: the pool's 1e-81 / 1e20 is under the floor (rate 0); in range it encodes.
+        let spot = crate::tx::amm_swap::get_rate_pub((1_000_000_000_000_000, -96), (1_000_000_000_000_000, 5));
+        assert_eq!(spot, 0);
+        assert_eq!(crate::tx::amm_swap::get_rate_pub((1, 0), (1, 0)), one.0);
+        assert_eq!(crate::tx::amm_swap::get_rate_pub((1_000_000_000_000_000, 80), (1, -81)), 0, "over the ceiling");
+    }
+}
