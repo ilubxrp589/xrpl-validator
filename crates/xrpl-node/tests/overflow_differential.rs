@@ -1102,3 +1102,176 @@ fn lpfrozen_scenarios_against_libxrpl() {
     }
     assert!(failed.is_empty(), "differ: {failed:?}");
 }
+
+// ---- p350/review3fix: AccountDelete's 1,000-entry cap, CheckCash's strand checks (both mainnet today) ---------
+//
+// AccountDelete::preclaim walks the owner directory and counts each deletable entry after its type passed: the
+// 1,001st is tefTOO_BIG, and an obligation the walk reaches first is tecHAS_OBLIGATIONS (AccountDelete.cpp:325-348
+// at 3.4.1, :326-349 at 3.5.0; kMaxDeletableDirEntries = 1000). The directories are libxrpl's own: tickets by
+// TicketCreate (250 at a time, the most an account may hold, so the count is cleared between batches and set to the
+// total at the end: only the ticket deleter reads it), checks by CheckCreate, offers by OfferCreate. testTooManyOffers
+// is AccountDelete_test.cpp's (tag 3.5.0, :471-571). CheckCash cashes an IOU through flow(), so its strand's checks
+// are its result (StepChecks.h at 3.4.1): an issuer without lsfDefaultRipple whose side of both lines carries
+// NoRipple is terNO_RIPPLE (checkNoRipple :70-92); a casher that froze its own side of its line is terNO_LINE
+// (checkFreeze :36-41), where the issuer's freeze of it is CheckCash::preclaim's tecFROZEN. Run as `--test
+// overflow_differential review3`; OVERFLOW_DIFF_LIBXRPL as above (OVERFLOW_DIFF_FIX350 changes nothing here).
+
+fn account_seq(w: &World, id: &[u8; 20]) -> u32 {
+    decode(&w.pre[&keylet::account_root_key(id).0])["Sequence"].as_u64().unwrap() as u32
+}
+
+/// `n` more tickets for alice, by TicketCreate.
+fn tickets(w: &mut World, n: u32) {
+    let k = keylet::account_root_key(&ALICE).0;
+    let mut total = decode(&w.pre[&k])["TicketCount"].as_u64().unwrap_or(0);
+    let mut left = n;
+    while left > 0 {
+        let count = left.min(250);
+        w.edit(k, |v| {
+            v.as_object_mut().unwrap().remove("TicketCount");
+        });
+        let tx = w.tx(&ALICE, json!({"TransactionType": "TicketCreate", "TicketCount": count}));
+        w.commit(&ALICE, tx);
+        let seq = account_seq(w, &ALICE);
+        w.seqs.insert(ALICE, seq);
+        left -= count;
+        total += u64::from(count);
+    }
+    w.edit(k, |v| v["TicketCount"] = json!(total));
+}
+
+/// alice writes bob a check for 1 XRP: an obligation (no nonObligationDeleter for ltCHECK).
+fn check_to_bob(w: &mut World) {
+    let tx = w.tx(&ALICE, json!({"TransactionType": "CheckCreate", "Destination": addr(&BOB), "SendMax": "1000000"}));
+    w.commit(&ALICE, tx);
+}
+
+fn ad_world() -> World {
+    let mut w = World::new(false);
+    for id in [GW, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    w
+}
+
+fn account_delete(w: &mut World, to: &[u8; 20]) -> Value {
+    let mut tx = w.tx(&ALICE, json!({"TransactionType": "AccountDelete", "Destination": addr(to)}));
+    tx["Fee"] = json!("200000"); // one owner reserve (AccountDelete::calculateBaseFee)
+    tx
+}
+
+fn ad_tickets(n: u32) -> (World, Value) {
+    let mut w = ad_world();
+    tickets(&mut w, n);
+    let tx = account_delete(&mut w, &BOB);
+    (w, tx)
+}
+
+/// `before` tickets, the check, `after` tickets.
+fn ad_check_among(before: u32, after: u32) -> (World, Value) {
+    let mut w = ad_world();
+    tickets(&mut w, before);
+    check_to_bob(&mut w);
+    tickets(&mut w, after);
+    let tx = account_delete(&mut w, &BOB);
+    (w, tx)
+}
+
+/// testTooManyOffers: 1,001 offers, gw's AAA, BAA, ... for 1 XRP each; `cancel_one`: the first cancelled.
+fn ad_offers(cancel_one: bool) -> (World, Value) {
+    let mut w = ad_world();
+    let seq0 = account_seq(&w, &ALICE);
+    let mut code = *b"AAA";
+    for _ in 0..1001 {
+        let c = std::str::from_utf8(&code).unwrap().to_string();
+        w.offer(&ALICE, json!({"currency": c, "issuer": addr(&GW), "value": "1"}), json!("1000000"));
+        code[0] += 1;
+        if code[0] > b'Z' {
+            code[0] = b'A';
+            code[1] += 1;
+        }
+        if code[1] > b'Z' {
+            code[1] = b'A';
+            code[2] += 1;
+        }
+    }
+    if cancel_one {
+        let tx = w.tx(&ALICE, json!({"TransactionType": "OfferCancel", "OfferSequence": seq0}));
+        w.commit(&ALICE, tx);
+    }
+    let tx = account_delete(&mut w, &GW);
+    (w, tx)
+}
+
+/// gw issues USD (`gw_flags` on its root); alice holds 100 on a line flagged `alice_line`, bob none on one
+/// flagged `bob_line`; alice writes bob a check for 10 USD, and then `after` flags are set on bob's line.
+fn cc_world(gw_flags: u64, alice_line: u64, bob_line: u64, after: u64) -> (World, Value) {
+    let mut w = World::new(false);
+    for id in [GW, ALICE, BOB] {
+        w.account(&id, None);
+    }
+    or_flags(&mut w, keylet::account_root_key(&GW).0, gw_flags);
+    w.line(&ALICE, &GW, "USD", "100", "1000", alice_line);
+    w.line(&BOB, &GW, "USD", "0", "1000", bob_line);
+    let seq = account_seq(&w, &ALICE);
+    let check = w.tx(&ALICE, json!({"TransactionType": "CheckCreate", "Destination": addr(&BOB), "SendMax": usd("10")}));
+    w.commit(&ALICE, check);
+    or_flags(&mut w, line_key(&BOB, &GW, "USD"), after);
+    let id = keylet::check_key(&ALICE, seq);
+    assert!(w.pre.contains_key(&id.0), "alice's check");
+    let tx = w.tx(&BOB, json!({"TransactionType": "CheckCash", "CheckID": hex::encode_upper(id.0), "Amount": usd("10")}));
+    (w, tx)
+}
+
+#[test]
+fn review3_scenarios_against_libxrpl() {
+    std::env::set_var("XRPL_FLOW_ENGINE", "port");
+    let version = xrpl_ffi::libxrpl_version();
+    println!("DIFF libxrpl {version}");
+    if let Ok(want) = std::env::var("OVERFLOW_DIFF_LIBXRPL") {
+        assert!(version.contains(&want), "linked against libxrpl {version}, expected {want}");
+    }
+    type Build = Box<dyn Fn() -> (World, Value)>;
+    let scenarios: Vec<(&str, &str, Build)> = vec![
+        ("ad_tickets_1000", "tesSUCCESS", Box::new(|| ad_tickets(1000))),
+        ("ad_tickets_1001", "tefTOO_BIG", Box::new(|| ad_tickets(1001))),
+        ("ad_check_among_the_first_1000", "tecHAS_OBLIGATIONS", Box::new(|| ad_check_among(990, 11))),
+        ("ad_check_after_1000_tickets", "tecHAS_OBLIGATIONS", Box::new(|| ad_check_among(1000, 0))),
+        ("ad_check_after_1024_tickets", "tefTOO_BIG", Box::new(|| ad_check_among(1024, 0))),
+        ("ad_too_many_offers", "tefTOO_BIG", Box::new(|| ad_offers(false))),
+        ("ad_too_many_offers_one_cancelled", "tesSUCCESS", Box::new(|| ad_offers(true))),
+        ("cc_issuer_no_ripple_both_lines", "terNO_RIPPLE", Box::new(|| cc_world(0, NO_RIPPLE_HIGH, NO_RIPPLE_HIGH, 0))),
+        ("cc_issuer_no_ripple_one_line", "tesSUCCESS", Box::new(|| cc_world(0, NO_RIPPLE_HIGH, 0, 0))),
+        ("cc_casher_froze_own_side", "terNO_LINE", Box::new(|| cc_world(LSF_DEFAULT_RIPPLE, 0, 0, LSF_LOW_FREEZE))),
+        ("cc_issuer_froze_casher", "tecFROZEN", Box::new(|| cc_world(LSF_DEFAULT_RIPPLE, 0, 0, LSF_HIGH_FREEZE))),
+        ("cc_control", "tesSUCCESS", Box::new(|| cc_world(LSF_DEFAULT_RIPPLE, 0, 0, 0))),
+    ];
+    let mut failed = Vec::new();
+    for (name, want, build) in &scenarios {
+        let (w, tx) = build();
+        let (lib_ter, lib, log) = lib_apply(&w.pre, &tx);
+        let (our_ter, ours) = our_apply(&w.pre, &tx);
+        let mut verdict = if lib_ter != our_ter { Err(vec![format!("result: ours {our_ter} / libxrpl {lib_ter}")]) } else { compare(&w.pre, &lib, &ours) };
+        if verdict.is_ok() && lib_ter != *want {
+            verdict = Err(vec![format!("the scenario missed its arm: both {lib_ter}, expected {want}")]);
+        }
+        let deleted = lib.values().filter(|(k, _)| *k == 2).count();
+        match verdict {
+            Ok(class) => println!("DIFF {class} {name} {lib_ter} ({} objects written, {deleted} deleted)", lib.len()),
+            Err(lines) => {
+                println!("DIFF DIFFER {name} ours {our_ter} / libxrpl {lib_ter} (expected {want})");
+                for l in lines.iter().take(20) {
+                    println!("    {l}");
+                }
+                if lines.len() > 20 {
+                    println!("    ... {} more", lines.len() - 20);
+                }
+                if !log.is_empty() {
+                    println!("    libxrpl log: {}", log.chars().take(600).collect::<String>());
+                }
+                failed.push(*name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
