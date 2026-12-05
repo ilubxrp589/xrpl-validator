@@ -207,11 +207,16 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     if result.ter == TxResult::TecInternal {
         return unchanged(TxResult::TecInternal);
     }
-    // `for toRemove in result.removableOffers: offerDelete(psb, …)` — on
-    // success the flow already deleted them in its view; on failure they
-    // are deleted here, and the caller's kill path re-deletes them after
-    // its snapshot restore.
-    let removed: Vec<Hash256> = result.removable_offers.iter().map(|k| Hash256(*k)).collect();
+    // `for toRemove in result.removableOffers: offerDelete(psb, …)` and in
+    // psbCancel — on failure only: `finishFlow` (Flow.cpp:22-41) hands
+    // `removableOffers` out only when the flow failed; on success the flow
+    // already deleted them in its own view, which is applied to psb, and
+    // psbCancel never sees them. So a crossing that succeeds and is then
+    // killed (tfFillOrKill whose sell leaves a remainder, tfImmediateOrCancel
+    // that moved nothing) keeps those offers in the ledger. The caller's kill
+    // path re-deletes `removed` after its snapshot restore; on success it used
+    // to get the flow's dead offers too.
+    let removed: Vec<Hash256> = if result.ter == TxResult::Success { Vec::new() } else { result.removable_offers.iter().map(|k| Hash256(*k)).collect() };
     for k in &removed {
         super::offer_stream::offer_delete(&mut ps, k);
     }
