@@ -218,8 +218,11 @@ pub fn apply_ripple_payment(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
             }
         }
     }
-    // A ter (retry) from the flow is tecPATH_DRY once the ledger closes.
-    if matches!(ter, TxResult::NoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::NoAuth) {
+    // A ter (retry) from the flow is tecPATH_DRY once the ledger closes
+    // (Payment.cpp `isTerRetry`). A tec stays: fixCleanup3_5_0's LPToken
+    // authorization fails a DirectStep with tecNO_LINE / tecNO_AUTH
+    // (DirectStep.cpp:906-922), and those are the payment's result.
+    if matches!(ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth) {
         ter = TxResult::PathDry;
     }
     ter

@@ -327,6 +327,13 @@ pub enum TxResult {
     /// - It read "tefNO_ACCOUNT" until 2026-10-12. That isn't a rippled code, and the passes
     ///   dropped such a transaction as a failure.
     NoAccount,
+    /// terNO_LINE — a payment-engine step's check (`DirectStepI::check`, `checkFreeze`, `checkNoRipple`): the
+    /// flow answers it as tecPATH_DRY (Payment.cpp's `isTerRetry`). Kept apart from [`TxResult::NoLine`]
+    /// (tecNO_LINE) because under fixCleanup3_5_0 a step also returns that tec, which the payment keeps
+    /// (DirectStep.cpp:906-922).
+    TerNoLine,
+    /// terNO_AUTH — a payment-engine step's check, as [`TxResult::TerNoLine`]; tecNO_AUTH is [`TxResult::NoAuth`].
+    TerNoAuth,
     /// Pseudo-transaction internal failure (tefFAILURE).
     Failure,
 
@@ -545,6 +552,8 @@ impl TxResult {
             TxResult::PreTicket => "terPRE_TICKET",
             TxResult::InsufficientFeeBalance => "terINSUF_FEE_B",
             TxResult::NoAccount => "terNO_ACCOUNT",
+            TxResult::TerNoLine => "terNO_LINE",
+            TxResult::TerNoAuth => "terNO_AUTH",
             TxResult::Failure => "tefFAILURE",
             TxResult::FailedProcessing => "telFAILED_PROCESSING",
             TxResult::Unsupported => "tecUNSUPPORTED",

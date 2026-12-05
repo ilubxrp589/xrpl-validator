@@ -433,12 +433,58 @@ pub struct FlowOfferStream {
     owner_funds: Option<EitherAmount>,
     /// `permToRemove_`: keys removed for good, whatever the strand's fate.
     perm_to_remove: Vec<Hash256>,
+    /// fixCleanup3_5_0 (P8): `lpTokenIn_` / `lpTokenOut_`, resolved on the
+    /// first offer the stream judges (see [`LpTokenSide`]).
+    lp_tokens: Option<(LpTokenSide, LpTokenSide)>,
+}
+
+/// One book side's `lpTokenPoolAssets(view, asset)` (OfferStream.cpp:56-62):
+/// `Ok(None)` without fixCleanup3_5_0, for XRP, or for an asset that is not an
+/// AMM's LPToken; else `getLPTokenPoolAssets`. rippled resolves both sides when
+/// it builds the stream (:78-79), "so that each offer only checks its owner's
+/// authorization"; here they are resolved on the first offer — the same
+/// answer, as nothing a flow does moves an AMM's assets or its LPToken issue.
+type LpTokenSide = Result<Option<crate::tx::lptoken_auth::PoolAssets>, crate::ledger::transactor::TxResult>;
+
+fn lp_token_side(sb: &crate::ledger::sandbox::Sandbox, asset: &Asset) -> LpTokenSide {
+    match asset.issuer {
+        Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::lp_token_pool_assets(sb, &asset.currency, &issuer),
+        _ => Ok(None),
+    }
 }
 
 impl FlowOfferStream {
     /// `FlowOfferStream(view, cancelView, book, when, counter, j)`.
     pub fn new(book_in: Asset, book_out: Asset, domain: Option<&Hash256>, expire: u64) -> FlowOfferStream {
-        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, expire, offer: None, owner_funds: None, perm_to_remove: Vec::new() }
+        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, expire, offer: None, owner_funds: None, perm_to_remove: Vec::new(), lp_tokens: None }
+    }
+
+    /// fixCleanup3_5_0, P8 (OfferStream.cpp:317-336; 9660c6069, 0641a6607):
+    /// whether `owner` passes `checkLPTokenAuthorization` for every book side
+    /// that is an AMM's LPToken. A side that failed to resolve (tecINTERNAL)
+    /// fails. The owner is judged on the `cancelView` (0641a6607: "Judge
+    /// LPToken offer authorization before the strand runs"), the strand's
+    /// afView ([`PaymentSandbox::af_sandbox`]).
+    fn lp_token_owner_authorized(&mut self, ps: &PaymentSandbox, owner: &[u8; 20]) -> bool {
+        if self.lp_tokens.is_none() {
+            let sides = if crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()) {
+                (lp_token_side(ps.sandbox(), &self.book_in), lp_token_side(ps.sandbox(), &self.book_out))
+            } else {
+                (Ok(None), Ok(None))
+            };
+            self.lp_tokens = Some(sides);
+        }
+        let Some((lp_in, lp_out)) = &self.lp_tokens else { return true };
+        if matches!((lp_in, lp_out), (Ok(None), Ok(None))) {
+            return true;
+        }
+        let af = ps.af_sandbox();
+        let authorized = |side: &LpTokenSide| match side {
+            Err(_) => false,
+            Ok(None) => true,
+            Ok(Some(pool)) => crate::tx::lptoken_auth::check_pool_authorization(&af, owner, pool).is_success(),
+        };
+        authorized(lp_in) && authorized(lp_out)
     }
 
     pub fn tip(&self) -> Option<&Offer> {
@@ -542,6 +588,16 @@ impl FlowOfferStream {
             // Deep-frozen owner on the IN side: removed.
             if is_deep_frozen(ps.sandbox(), &offer.owner, &offer.asset_in) {
                 if tr { eprintln!("FLOW   stream: {} deep frozen", hex::encode(&index.0[..6])); }
+                self.perm_rm_offer(index);
+                self.offer = None;
+                continue;
+            }
+            // ── fixCleanup3_5_0, P8 (OfferStream.cpp:317-336) ── "The owner
+            // may have placed the offer before the amendment or lost a
+            // pool-asset authorization since. An unauthorized owner may neither
+            // receive the LPToken nor give it": removed for good.
+            if !self.lp_token_owner_authorized(ps, &offer.owner) {
+                if tr { eprintln!("FLOW   stream: {} owner not authorized for the LPToken's pool assets", hex::encode(&index.0[..6])); }
                 self.perm_rm_offer(index);
                 self.offer = None;
                 continue;

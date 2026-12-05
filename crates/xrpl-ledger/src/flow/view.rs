@@ -206,6 +206,10 @@ pub enum StepCheckError {
     PathDry,
     /// tecNO_ISSUER
     NoIssuer,
+    /// Any other TER a check returns as it stands: fixCleanup3_5_0's LPToken
+    /// authorization (DirectStep.cpp:906-922) answers tecNO_LINE, tecNO_AUTH,
+    /// tecNO_ISSUER, … — tec codes the payment keeps, unlike the ter ones above.
+    Code(crate::ledger::transactor::TxResult),
 }
 
 /// `checkFreeze(view, src, dst, currency)`: the destination's global

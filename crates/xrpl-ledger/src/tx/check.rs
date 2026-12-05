@@ -589,6 +589,26 @@ impl Transactor for CheckCashTransactor {
                     inner_batch: false,
                 };
                 let mut delivered = None;
+                // ── fixCleanup3_5_0, P8 (DirectStep.cpp:906-922; 9660c6069) ── rippled cashes an IOU check with
+                // `flow()` (CheckCash.cpp:567-586) and returns its result as it stands; the default path's
+                // DirectSteps — writer → issuer, then issuer → casher, a party that IS the issuer making it one
+                // step — each ask `checkLPTokenAuthorization` of the hop's holder, so an LPToken check reaches
+                // nobody unauthorized for both pool assets (LPTokenTransfer_test.cpp testRequireAuthPayment:
+                // tecNO_AUTH). The direct route below models that flow, so the two checks run here, in strand
+                // order, ahead of it. (Each hop's freeze checks precede its own in rippled; the route below
+                // judges those, so a check failing both ways answers this code where rippled answers the freeze.)
+                if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+                    let hops = [(creator, leg.issuer), (leg.issuer, casher)];
+                    for (src, dst) in hops.into_iter().filter(|(s, d)| s != d) {
+                        let from_amm = ox::json_at(sandbox, &keylet::account_root_key(&src)).is_some_and(|r| r.get("AMMID").is_some());
+                        let (holder, lpt_issuer) = if from_amm { (dst, src) } else { (src, dst) };
+                        let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &holder, &leg.cur, &lpt_issuer);
+                        if ter != TxResult::Success {
+                            // Whatever the code, the transaction's own changes (the line, the lifted limit) go.
+                            return ter;
+                        }
+                    }
+                }
                 let r = crate::tx::payment::PaymentTransactor
                     .apply_iou_direct_out(&synth, sandbox, &flow_amt, &casher, partial, &mut delivered);
                 if let Some(old) = saved_limit {
