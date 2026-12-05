@@ -503,9 +503,106 @@ impl Invariant for ValidClawback {
 /// (AMMID / VaultID / LoanBrokerID), an unchanged Sequence, lsfDisableMaster + lsfDefaultRipple + lsfDepositAuth,
 /// no RegularKey and no sponsorship field. Deleted accounts are skipped. It fails only with SingleAssetVault;
 /// before that rippled logs and passes.
+///
+/// rippled 3.5.0 adds, under fixCleanup3_5_0 (R13, InvariantCheck.cpp:1208-1240): every object newly linked into a
+/// pseudo-account's owner directory must exist and belong to its AMM, Vault or LoanBroker (`isOwnedByPseudoAccount`,
+/// :1019-1090). The additions are collected whatever the rules (:1099-1123); this part fails whatever
+/// SingleAssetVault is.
 #[derive(Default)]
 pub struct ValidPseudoAccounts {
     errors: Vec<String>,
+    /// rippled 3.5.0 `ownerDirAdditions_`: owner -> indexes this transaction added to one of its owner directory
+    /// pages (a new page's every index).
+    owner_dir_additions: std::collections::BTreeMap<[u8; 20], Vec<Hash256>>,
+}
+
+/// A 256-bit hex string as a key.
+fn hash_of(v: &Value) -> Option<Hash256> {
+    let b = hex::decode(v.as_str()?).ok()?;
+    Some(Hash256(b.as_slice().try_into().ok()?))
+}
+
+/// A directory page's `Indexes` (absent = empty, rippled's STVector256 default).
+fn dir_indexes(page: &Value) -> Vec<Hash256> {
+    page.get("Indexes").and_then(Value::as_array).map(|a| a.iter().filter_map(hash_of).collect()).unwrap_or_default()
+}
+
+/// An object of `ty` at `key` in the view after the transaction (rippled's `view.read(keylet::<ty>(key))`, whose
+/// type check gives null for an object of another type).
+fn read_typed(cx: &Ctx<'_>, key: &Hash256, ty: &str) -> Option<Value> {
+    cx.view.read(key).filter(|v| entry_type(v) == Some(ty))
+}
+
+/// rippled 3.5.0 `isHolding(entry, asset, account)` (InvariantCheck.cpp:1019-1031): `entry` (at `key`) is the trust
+/// line or MPToken through which `account` holds `asset`; XRP has none. `Keylet::check` compares type and key.
+fn is_holding(entry: &Value, key: &Hash256, asset: Option<&Value>, account: &[u8; 20]) -> bool {
+    match asset.and_then(crate::tx::mpt::parse_asset) {
+        Some(HeldAsset::Iou { currency, issuer }) => {
+            entry_type(entry) == Some("RippleState") && *key == keylet::ripple_state_key(account, &issuer, &currency)
+        }
+        Some(HeldAsset::Mpt(id)) => {
+            entry_type(entry) == Some("MPToken") && *key == keylet::mptoken_key(&keylet::mpt_issuance_key(&id), account)
+        }
+        Some(HeldAsset::Xrp) | None => false,
+    }
+}
+
+/// rippled 3.5.0 `isOwnedByPseudoAccount(view, pseudo, entry)` (InvariantCheck.cpp:1033-1090): `entry`, linked into
+/// `pseudo`'s owner directory, belongs to the AMM, Vault or LoanBroker the pseudo-account was made for. The
+/// designator fields are tried in rippled's order (AMMID, VaultID, LoanBrokerID).
+fn is_owned_by_pseudo_account(cx: &Ctx<'_>, pseudo: &Value, entry: &Value, key: &Hash256) -> bool {
+    let Some(pseudo_acct) = account_of(pseudo, "Account") else { return false };
+    let id = |v: &Value, f: &str| crate::tx::mpt::key_field(v, f);
+    if present(pseudo, "AMMID") {
+        let amm_id = id(pseudo, "AMMID");
+        if entry_type(entry) == Some("AMM") {
+            return Some(*key) == amm_id;
+        }
+        let Some(amm) = amm_id.and_then(|k| read_typed(cx, &k, "AMM")) else { return false };
+        if is_holding(entry, key, amm.get("Asset"), &pseudo_acct) || is_holding(entry, key, amm.get("Asset2"), &pseudo_acct) {
+            return true;
+        }
+        // The AMM issues LP tokens, so each liquidity provider's trust line links into its directory.
+        if entry_type(entry) != Some("RippleState") {
+            return false;
+        }
+        let low = entry.get("LowLimit").and_then(crate::tx::offer::amount_issuer20);
+        let high = entry.get("HighLimit").and_then(crate::tx::offer::amount_issuer20);
+        let lp_currency = amm.get("LPTokenBalance").and_then(crate::tx::offer::amount_currency20);
+        let (Some(low), Some(high), Some(cur)) = (low, high, lp_currency) else { return false };
+        return (low == pseudo_acct || high == pseudo_acct) && *key == keylet::ripple_state_key(&low, &high, &cur);
+    }
+    if present(pseudo, "VaultID") {
+        let vault_id = id(pseudo, "VaultID");
+        if entry_type(entry) == Some("LoanBroker") {
+            return id(entry, "VaultID") == vault_id;
+        }
+        let Some(vault) = vault_id.and_then(|k| read_typed(cx, &k, "Vault")) else { return false };
+        let share = vault
+            .get("ShareMPTID")
+            .and_then(Value::as_str)
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok());
+        let is_share_issuance =
+            entry_type(entry) == Some("MPTokenIssuance") && share.is_some_and(|sh| *key == keylet::mpt_issuance_key(&sh));
+        return is_share_issuance || is_holding(entry, key, vault.get("Asset"), &pseudo_acct);
+    }
+    if present(pseudo, "LoanBrokerID") {
+        let broker_id = id(pseudo, "LoanBrokerID");
+        if entry_type(entry) == Some("Loan") {
+            return id(entry, "LoanBrokerID") == broker_id;
+        }
+        let Some(broker) = broker_id.and_then(|k| read_typed(cx, &k, "LoanBroker")) else { return false };
+        let vault = id(&broker, "VaultID").and_then(|k| read_typed(cx, &k, "Vault"));
+        return vault.is_some_and(|v| is_holding(entry, key, v.get("Asset"), &pseudo_acct));
+    }
+    // A new pseudo-account kind must say what it owns.
+    false
+}
+
+/// `isFieldPresent` for a designator field (an absent or null key is absent).
+fn present(v: &Value, field: &str) -> bool {
+    !matches!(v.get(field), None | Some(Value::Null))
 }
 
 impl Invariant for ValidPseudoAccounts {
@@ -517,6 +614,24 @@ impl Invariant for ValidPseudoAccounts {
             return;
         }
         let Some(after) = change.after else { return };
+        // rippled 3.5.0 (InvariantCheck.cpp:1099-1123): only owner directory pages carry sfOwner; book directories
+        // don't. Record the indexes this transaction added to one. Data only, whatever the rules.
+        if entry_type(after) == Some("DirectoryNode") && present(after, "Owner") {
+            let after_indexes = dir_indexes(after);
+            let added: Vec<Hash256> = match change.before {
+                None => after_indexes,
+                Some(before) => {
+                    let before_indexes = dir_indexes(before);
+                    after_indexes.into_iter().filter(|i| !before_indexes.contains(i)).collect()
+                }
+            };
+            if !added.is_empty() {
+                if let Some(owner) = account_of(after, "Owner") {
+                    self.owner_dir_additions.entry(owner).or_default().extend(added);
+                }
+            }
+            return;
+        }
         if entry_type(after) != Some("AccountRoot") {
             return;
         }
@@ -551,10 +666,38 @@ impl Invariant for ValidPseudoAccounts {
     }
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
-        if self.errors.is_empty() || !cx.view.enabled("SingleAssetVault") {
+        if !self.errors.is_empty() && cx.view.enabled("SingleAssetVault") {
+            return Err(self.errors.join("; "));
+        }
+        // rippled 3.5.0 InvariantCheck.cpp:1208-1240: before fixCleanup3_5_0 what a pseudo-account owns is not
+        // checked; after it, only what belongs to its AMM, Vault or LoanBroker. Not gated on SingleAssetVault.
+        if !cx.view.enabled("fixCleanup3_5_0") {
             return Ok(());
         }
-        Err(self.errors.join("; "))
+        for (owner, indexes) in &self.owner_dir_additions {
+            let Some(root) = cx.view.read(&keylet::account_root_key(owner)) else { continue };
+            if !is_pseudo_account(&root) {
+                continue;
+            }
+            for index in indexes {
+                let Some(sle) = cx.view.read(index) else {
+                    return Err(format!(
+                        "pseudo-account {} owner directory links a missing object {}",
+                        acct_hex(owner),
+                        key_hex(index)
+                    ));
+                };
+                if !is_owned_by_pseudo_account(cx, &root, &sle, index) {
+                    return Err(format!(
+                        "pseudo-account {} may not own {} {}",
+                        acct_hex(owner),
+                        entry_type(&sle).unwrap_or("?"),
+                        key_hex(index)
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1357,6 +1500,193 @@ mod tests {
         }
         // Deletion is ignored.
         assert!(run::<ValidPseudoAccounts>(&s, &[deleted(h(2), root(0, json!({})))], &account_set(), "tesSUCCESS", 10).is_ok());
+    }
+
+    // ---- ValidPseudoAccounts: fixCleanup3_5_0 ownership (R13) ------------------------------------------------
+
+    /// The pseudo-accounts of rippled 3.5.0's InvariantsPseudoAccount_test.cpp (testVaultOwnership,
+    /// testLoanBrokerOwnership, testAMMOwnership, testOwnEntriesAllowed), built by hand: a vault V (pseudo PV, an
+    /// IOU asset USD/ISSUER, share issuance SHARE), a loan broker B on V (pseudo PB) with a loan, another broker B2
+    /// with its own loan, and an AMM (pseudo PA) of XRP / USD.ISSUER.
+    const PV: [u8; 20] = [0x51; 20];
+    const PB: [u8; 20] = [0x52; 20];
+    const PA: [u8; 20] = [0x53; 20];
+    const LP: [u8; 20] = [0x54; 20];
+    const LPT_CUR: &str = "03930D02208264E2E40EC1B0C09E4DB96EE197B1";
+    const SHARE: &str = "000000025151515151515151515151515151515151515151";
+
+    fn k(b: u8) -> Hash256 {
+        Hash256([b; 32])
+    }
+
+    fn pseudo_root(acct: &[u8; 20], field: &str, id: Hash256) -> Value {
+        json!({"LedgerEntryType": "AccountRoot", "Account": a(acct), "Balance": "0", "Flags": PSEUDO_FLAGS,
+               "OwnerCount": 1, "Sequence": 0, field: key_hex(&id)})
+    }
+
+    fn ownership_state(amendments: &[&str]) -> crate::ledger::state::LedgerState {
+        let mut s = state_with(amendments);
+        let put = super::super::testkit::put;
+        put(&mut s, keylet::account_root_key(&PV), &pseudo_root(&PV, "VaultID", k(0xA1)));
+        put(&mut s, keylet::account_root_key(&PB), &pseudo_root(&PB, "LoanBrokerID", k(0xB1)));
+        put(&mut s, keylet::account_root_key(&PA), &pseudo_root(&PA, "AMMID", k(0xC1)));
+        put(&mut s, keylet::account_root_key(&HOLDER), &root(5, json!({"Account": a(&HOLDER)})));
+        put(&mut s, k(0xA1), &json!({"LedgerEntryType": "Vault", "Account": a(&PV), "Owner": a(&HOLDER),
+                                     "Asset": {"currency": "USD", "issuer": a(&ISSUER)}, "ShareMPTID": SHARE}));
+        put(&mut s, k(0xB1), &json!({"LedgerEntryType": "LoanBroker", "Account": a(&PB), "Owner": a(&HOLDER),
+                                     "VaultID": key_hex(&k(0xA1))}));
+        put(&mut s, k(0xB2), &json!({"LedgerEntryType": "LoanBroker", "Account": a(&OTHER), "Owner": a(&HOLDER),
+                                     "VaultID": key_hex(&k(0xA2))}));
+        put(&mut s, k(0xD1), &json!({"LedgerEntryType": "Loan", "LoanBrokerID": key_hex(&k(0xB1))}));
+        put(&mut s, k(0xD2), &json!({"LedgerEntryType": "Loan", "LoanBrokerID": key_hex(&k(0xB2))}));
+        put(&mut s, k(0xC1), &json!({"LedgerEntryType": "AMM", "Account": a(&PA),
+                                     "Asset": {"currency": "XRP"}, "Asset2": {"currency": "USD", "issuer": a(&ISSUER)},
+                                     "LPTokenBalance": {"currency": LPT_CUR, "issuer": a(&PA), "value": "100"}}));
+        put(&mut s, k(0xE1), &json!({"LedgerEntryType": "Credential", "Subject": a(&PV), "Issuer": a(&HOLDER)}));
+        s
+    }
+
+    /// `owner`'s root directory page gaining `added` (the page existed with one unrelated entry, or is new).
+    fn link(owner: &[u8; 20], added: &[Hash256], new_page: bool) -> Touch {
+        let dir = keylet::owner_dir_key(owner);
+        let page = |ix: Vec<String>| json!({"LedgerEntryType": "DirectoryNode", "Flags": 0, "Owner": a(owner),
+                                            "RootIndex": key_hex(&dir), "Indexes": ix});
+        let mut after: Vec<String> = vec![key_hex(&k(0x01))];
+        after.extend(added.iter().map(key_hex));
+        if new_page {
+            created(dir, page(after[1..].to_vec()))
+        } else {
+            modified(dir, page(vec![key_hex(&k(0x01))]), page(after))
+        }
+    }
+
+    /// Run with fixCleanup3_5_0 on and off: off always passes (pre-3.5.0), on gives `on`.
+    fn owned(touches: &[Touch], on: Result<(), &str>) {
+        let off = run::<ValidPseudoAccounts>(&ownership_state(&["SingleAssetVault"]), touches, &account_set(), "tesSUCCESS", 10);
+        assert_eq!(off, Ok(()), "without fixCleanup3_5_0 nothing a pseudo-account owns is checked");
+        for amendments in [&["fixCleanup3_5_0"][..], &["fixCleanup3_5_0", "SingleAssetVault"][..]] {
+            let r = run::<ValidPseudoAccounts>(&ownership_state(amendments), touches, &account_set(), "tesSUCCESS", 10);
+            match on {
+                Ok(()) => assert_eq!(r, Ok(()), "{amendments:?}"),
+                Err(needle) => expect_err(r, needle),
+            }
+        }
+    }
+
+    fn trust_line_key(x: &[u8; 20], y: &[u8; 20], cur: &str) -> Hash256 {
+        keylet::ripple_state_key(x, y, &crate::tx::offer::amount_currency20(&json!({"currency": cur})).expect("cur"))
+    }
+
+    fn put_line(s: &mut crate::ledger::state::LedgerState, x: &[u8; 20], y: &[u8; 20], cur: &str) -> Hash256 {
+        let (lo, hi) = if x < y { (x, y) } else { (y, x) };
+        let key = trust_line_key(x, y, cur);
+        super::super::testkit::put(s, key, &json!({"LedgerEntryType": "RippleState", "Flags": 0,
+            "Balance": {"currency": cur, "issuer": "0000000000000000000000000000000000000001", "value": "0"},
+            "LowLimit": {"currency": cur, "issuer": a(lo), "value": "0"},
+            "HighLimit": {"currency": cur, "issuer": a(hi), "value": "0"}}));
+        key
+    }
+
+    #[test]
+    fn a_pseudo_account_may_not_be_pinned_under_fix_cleanup_3_5_0() {
+        // A credential naming the vault's pseudo-account, linked into its directory (testVaultOwnership).
+        owned(&[link(&PV, &[k(0xE1)], false)], Err("may not own Credential"));
+        // The same for the broker's and the AMM's pseudo-accounts.
+        owned(&[link(&PB, &[k(0xE1)], false)], Err("may not own Credential"));
+        owned(&[link(&PA, &[k(0xE1)], true)], Err("may not own Credential"));
+        // A key with no ledger entry behind it.
+        owned(&[link(&PV, &[k(0x99)], false)], Err("links a missing object"));
+        // Another vault's broker; another broker's loan.
+        owned(&[link(&PV, &[k(0xB2)], false)], Err("may not own LoanBroker"));
+        owned(&[link(&PB, &[k(0xD2)], false)], Err("may not own Loan"));
+    }
+
+    #[test]
+    fn unrelated_trust_lines_may_not_be_linked_to_a_pseudo_account() {
+        let mut s = ownership_state(&["fixCleanup3_5_0"]);
+        let eur = put_line(&mut s, &HOLDER, &OTHER, "EUR");
+        for owner in [PV, PA] {
+            expect_err(
+                run::<ValidPseudoAccounts>(&s, &[link(&owner, &[eur], false)], &account_set(), "tesSUCCESS", 10),
+                "may not own RippleState",
+            );
+        }
+        // The AMM's LP-token currency, but a line the AMM account is not on.
+        let stray = put_line(&mut s, &HOLDER, &OTHER, LPT_CUR);
+        expect_err(run::<ValidPseudoAccounts>(&s, &[link(&PA, &[stray], false)], &account_set(), "tesSUCCESS", 10), "RippleState");
+    }
+
+    /// testOwnEntriesAllowed: what real transactions link is the pseudo-account's own.
+    #[test]
+    fn a_pseudo_accounts_own_entries_are_allowed() {
+        let mut s = ownership_state(&["fixCleanup3_5_0", "SingleAssetVault"]);
+        // Vault: its share issuance, its USD holding, a broker on it.
+        let mut share = [0u8; 24];
+        share.copy_from_slice(&hex::decode(SHARE).expect("hex"));
+        let share_key = keylet::mpt_issuance_key(&share);
+        super::super::testkit::put(&mut s, share_key, &json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": a(&PV), "Sequence": 2}));
+        let vault_usd = put_line(&mut s, &PV, &ISSUER, "USD");
+        // Broker: its loan and its vault-asset holding.
+        let broker_usd = put_line(&mut s, &PB, &ISSUER, "USD");
+        // AMM: the AMM object, the USD pool line, an LP's LP-token line.
+        let pool_usd = put_line(&mut s, &PA, &ISSUER, "USD");
+        let lp_line = put_line(&mut s, &LP, &PA, LPT_CUR);
+        let touches = [
+            link(&PV, &[share_key, vault_usd, k(0xB1)], false),
+            link(&PB, &[k(0xD1), broker_usd], false),
+            link(&PA, &[k(0xC1), pool_usd, lp_line], true),
+        ];
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &touches, &account_set(), "tesSUCCESS", 10), Ok(()));
+        // A holding of an MPT vault asset: the pseudo-account's MPToken.
+        let mut mpt_vault = ownership_state(&["fixCleanup3_5_0"]);
+        let mpt = "000000071111111111111111111111111111111111111111";
+        let mut id = [0u8; 24];
+        id.copy_from_slice(&hex::decode(mpt).expect("hex"));
+        super::super::testkit::put(&mut mpt_vault, k(0xA1), &json!({"LedgerEntryType": "Vault", "Account": a(&PV),
+            "Asset": {"mpt_issuance_id": mpt}, "ShareMPTID": SHARE}));
+        let tok = keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &PV);
+        super::super::testkit::put(&mut mpt_vault, tok, &json!({"LedgerEntryType": "MPToken", "Account": a(&PV),
+            "MPTokenIssuanceID": mpt}));
+        assert_eq!(run::<ValidPseudoAccounts>(&mpt_vault, &[link(&PV, &[tok], false)], &account_set(), "tesSUCCESS", 10), Ok(()));
+        // Someone else's MPToken of the same issuance is not the vault's holding.
+        let theirs = keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &HOLDER);
+        super::super::testkit::put(&mut mpt_vault, theirs, &json!({"LedgerEntryType": "MPToken", "Account": a(&HOLDER),
+            "MPTokenIssuanceID": mpt}));
+        expect_err(run::<ValidPseudoAccounts>(&mpt_vault, &[link(&PV, &[theirs], false)], &account_set(), "tesSUCCESS", 10), "MPToken");
+    }
+
+    #[test]
+    fn only_added_entries_of_pseudo_owners_are_judged() {
+        let s = ownership_state(&["fixCleanup3_5_0"]);
+        // An ordinary account's directory: not judged.
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &[link(&HOLDER, &[k(0xE1)], false)], &account_set(), "tesSUCCESS", 10), Ok(()));
+        // An entry already on the page before the transaction: not an addition.
+        let dir = keylet::owner_dir_key(&PV);
+        let page = json!({"LedgerEntryType": "DirectoryNode", "Flags": 0, "Owner": a(&PV), "RootIndex": key_hex(&dir),
+                          "Indexes": [key_hex(&k(0xE1))]});
+        let mut moved = page.clone();
+        moved["IndexNext"] = json!("1");
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &[modified(dir, page.clone(), moved)], &account_set(), "tesSUCCESS", 10), Ok(()));
+        // A deleted page is ignored; a book directory (no Owner) is not an owner directory.
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &[deleted(dir, page)], &account_set(), "tesSUCCESS", 10), Ok(()));
+        let book = json!({"LedgerEntryType": "DirectoryNode", "Flags": 0, "RootIndex": key_hex(&k(0x77)),
+                          "Indexes": [key_hex(&k(0xE1))], "TakerPaysCurrency": "00".repeat(20)});
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &[created(k(0x77), book)], &account_set(), "tesSUCCESS", 10), Ok(()));
+        // Not gated on the result: a failed transaction's fee claim never links anything, but the check runs.
+        expect_err(run::<ValidPseudoAccounts>(&s, &[link(&PV, &[k(0xE1)], false)], &account_set(), "tecNO_PERMISSION", 10), "Credential");
+    }
+
+    /// The SingleAssetVault-gated field errors come first: with SAV on they fail before the ownership check, and
+    /// with SAV off they are only logged and the ownership check still runs (rippled's finalize order).
+    #[test]
+    fn pseudo_field_errors_then_ownership() {
+        let s = ownership_state(&["fixCleanup3_5_0"]);
+        let bad_root = modified(keylet::account_root_key(&PV), pseudo_root(&PV, "VaultID", k(0xA1)),
+            { let mut r = pseudo_root(&PV, "VaultID", k(0xA1)); r["Flags"] = json!(0); r });
+        expect_err(run::<ValidPseudoAccounts>(&s, &[bad_root.clone(), link(&PV, &[k(0xE1)], false)], &account_set(), "tesSUCCESS", 10), "may not own Credential");
+        assert_eq!(run::<ValidPseudoAccounts>(&s, &[bad_root.clone()], &account_set(), "tesSUCCESS", 10), Ok(()));
+        let s = ownership_state(&["fixCleanup3_5_0", "SingleAssetVault"]);
+        expect_err(run::<ValidPseudoAccounts>(&s, &[bad_root, link(&PV, &[k(0xE1)], false)], &account_set(), "tesSUCCESS", 10), "flags are not set");
     }
 
     // ---- NoModifiedUnmodifiableFields ------------------------------------------------------------------------
