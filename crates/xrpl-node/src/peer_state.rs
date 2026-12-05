@@ -14,7 +14,8 @@
 //! - Batches are sized the way a peer answers (`PeerImp::processLedgerRequest`, `SHAMap::getNodeFat`): each
 //!   position asked for comes back with up to `queryDepth` levels below it (at most 3, the overlay's
 //!   `Tuning::maxQueryDepth`), a reply takes no new position once it holds 8,192 nodes (`softMaxReplyNodes`), and it
-//!   stops outright at 12,288 (`hardMaxReplyNodes`). Positions go out shallowest first, one depth per request, with
+//!   stops outright at 12,288 (`hardMaxReplyNodes`); a 3.5.0 peer also stops at 8 MiB of node data
+//!   (`kSoftMaxReplyBytes`, [`SOFT_MAX_REPLY_BYTES`]). Positions go out shallowest first, one depth per request, with
 //!   the query depth that ends each reply on a level 3 below a multiple of 4, so the next positions sit at depth 4,
 //!   then 8: for a ~20 M object state the frontier stays near 16^4 = 65,536 positions, not 16^5.
 //! - A peer that lacks the ledger, or every node a request names, sends nothing at all (`processLedgerRequest`
@@ -46,6 +47,10 @@ pub const MAX_QUERY_DEPTH: u32 = 3;
 pub const SOFT_MAX_REPLY_NODES: usize = 8192;
 /// rippled's `Tuning::hardMaxReplyNodes`: a reply stops here, even in the middle of a position.
 pub const HARD_MAX_REPLY_NODES: usize = 12288;
+/// rippled 3.5.0's `Tuning::kSoftMaxReplyBytes` (src/xrpld/overlay/detail/Tuning.h:42, `megabytes(8)`): a reply
+/// also stops, between positions or in the middle of one, once its nodes' data reaches 8 MiB, so it passes it by
+/// at most one node (`Budget`, PeerImp.cpp:4590-4615). 3.4.1 peers cap by node count only.
+pub const SOFT_MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// Positions in one request at most (33 bytes each on the wire).
 pub const MAX_IDS: usize = 512;
 /// Misses after which a position is asked on its own terms: query depth 0.
@@ -54,6 +59,12 @@ pub const STUBBORN: u8 = 3;
 const STUBBORN_IDS: usize = 64;
 /// Ask for a little more than a reply holds: positions a full reply skipped go back without a miss.
 const OVERASK: f64 = 1.25;
+
+/// The node data a ledger-data reply holds: what rippled 3.5.0's reply budget counts (`budget.spend(d.data.size())`,
+/// PeerImp.cpp:4614), for [`StateTreeFetch::settle`].
+pub fn node_data_bytes(d: &TmLedgerData) -> usize {
+    d.nodes.iter().map(|n| n.nodedata.len()).sum()
+}
 
 /// The position at `depth` a key sits under: its first `depth` nibbles, the rest zero.
 pub fn position_of(key: &[u8; 32], depth: u8) -> NodeId {
@@ -374,6 +385,8 @@ pub struct StateTreeFetch {
     seen: Vec<(u64, u64)>,
     /// The nodes a reply holds before the peer stops taking positions ([`SOFT_MAX_REPLY_NODES`]).
     reply_cap: usize,
+    /// The node data a reply holds before the peer stops taking nodes ([`SOFT_MAX_REPLY_BYTES`]).
+    reply_bytes_cap: usize,
     /// Positions in one request at most ([`MAX_IDS`]; `XRPL_COLD_STATE_IDS`, [`crate::fast_cold`]).
     max_ids: usize,
     pub counts: Counts,
@@ -393,6 +406,7 @@ impl StateTreeFetch {
             next_ticket: 1,
             seen: vec![(0, 0); LEAF_DEPTH as usize + 1],
             reply_cap: SOFT_MAX_REPLY_NODES,
+            reply_bytes_cap: SOFT_MAX_REPLY_BYTES,
             max_ids: MAX_IDS,
             counts: Counts::default(),
         };
@@ -420,6 +434,11 @@ impl StateTreeFetch {
     /// A peer that stops taking positions at another count than rippled's (tests).
     pub fn set_reply_cap(&mut self, nodes: usize) {
         self.reply_cap = nodes.max(1);
+    }
+
+    /// A peer that stops at another size of node data than 3.5.0's (tests).
+    pub fn set_reply_bytes_cap(&mut self, bytes: usize) {
+        self.reply_bytes_cap = bytes.max(1);
     }
 
     /// Positions in one request at most, up to rippled's soft cap ([`SOFT_MAX_REPLY_NODES`]: past it a request is
@@ -516,12 +535,15 @@ impl StateTreeFetch {
         Some(Batch { ticket, ids, query_depth: q })
     }
 
-    /// The reply to `ticket` (`reply_nodes` nodes) has been offered. Positions it left unanswered go back to be
-    /// asked again; when the reply had room (fewer than [`SOFT_MAX_REPLY_NODES`] nodes, so the peer looked at
-    /// every position and found nothing), each counts a miss.
-    pub fn settle(&mut self, ticket: u64, reply_nodes: usize) {
+    /// The reply to `ticket` (`reply_nodes` nodes holding `reply_bytes` bytes of node data) has been offered.
+    /// Positions it left unanswered go back to be asked again; when the reply had room, so the peer looked at
+    /// every position and found nothing, each counts a miss. A reply is full, and its unanswered positions no
+    /// misses, at [`SOFT_MAX_REPLY_NODES`] nodes, or (rippled 3.5.0) at [`SOFT_MAX_REPLY_BYTES`] of node data: a
+    /// 3.5.0 peer stops there whatever the count, and a reply of a few thousand large leaves is not a peer that
+    /// lacks the rest.
+    pub fn settle(&mut self, ticket: u64, reply_nodes: usize, reply_bytes: usize) {
         let Some(t) = self.tickets.remove(&ticket) else { return };
-        let full = reply_nodes >= self.reply_cap;
+        let full = reply_nodes >= self.reply_cap || reply_bytes >= self.reply_bytes_cap;
         let mut answered = 0u64;
         for pos in t.ids {
             if self.inflight.get(&pos) == Some(&ticket) {
@@ -925,12 +947,14 @@ pub(crate) mod tests {
         pub(crate) lacks: HashSet<NodeId>,
         soft: usize,
         hard: usize,
+        /// 3.5.0's reply budget in node data ([`SOFT_MAX_REPLY_BYTES`]); None is a 3.4.1 peer (node counts only).
+        bytes: Option<usize>,
         asked: usize,
     }
 
     impl<'t> Peer<'t> {
         pub(crate) fn new(tree: &'t HashMap<NodeId, Vec<u8>>) -> Self {
-            Peer { tree, lacks: HashSet::new(), soft: SOFT_MAX_REPLY_NODES, hard: HARD_MAX_REPLY_NODES, asked: 0 }
+            Peer { tree, lacks: HashSet::new(), soft: SOFT_MAX_REPLY_NODES, hard: HARD_MAX_REPLY_NODES, bytes: Some(SOFT_MAX_REPLY_BYTES), asked: 0 }
         }
 
         fn node_fat(&self, wanted: NodeId, depth: u32) -> Option<Vec<(NodeId, Vec<u8>)>> {
@@ -974,15 +998,20 @@ pub(crate) mod tests {
             assert_eq!(req.itype, TmLedgerInfoType::LiAsNode as i32);
             assert!(req.query_depth.unwrap() <= MAX_QUERY_DEPTH);
             let mut nodes = Vec::new();
+            // PeerImp.cpp:4590-4615 (3.5.0): the budget is spent per node and checked before each position and
+            // each node.
+            let mut spent = 0usize;
+            let exhausted = |spent: usize| self.bytes.is_some_and(|cap| spent >= cap);
             for raw in &req.node_i_ds {
-                if nodes.len() >= self.soft {
+                if nodes.len() >= self.soft || exhausted(spent) {
                     break;
                 }
                 let id = NodeId::from_raw(raw).expect("a well-formed node id");
                 for (nid, data) in self.node_fat(id, req.query_depth.unwrap()).unwrap_or_default() {
-                    if nodes.len() >= self.hard {
+                    if nodes.len() >= self.hard || exhausted(spent) {
                         break;
                     }
+                    spent += data.len();
                     nodes.push(TmLedgerNode { nodedata: data, nodeid: Some(nid.to_raw()) });
                 }
             }
@@ -1014,7 +1043,7 @@ pub(crate) mod tests {
                 Some(d) => {
                     let o = offer_reply(f, &d, &mut got);
                     assert_eq!(o.rejected, 0);
-                    f.settle(b.ticket, d.nodes.len());
+                    f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
                 }
                 None => f.release(b.ticket),
             }
@@ -1206,13 +1235,13 @@ pub(crate) mod tests {
         assert!(req.node_i_ds.iter().all(|r| r.len() == 33));
         let d = Peer::new(&tree).serve(&req, &root).unwrap();
         offer_reply(&mut f, &d, &mut Vec::new());
-        f.settle(b.ticket, d.nodes.len());
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         let mut f2 = f;
         while f2.available.first().is_some_and(|k| k.0 < 4) {
             let b = f2.next_batch().unwrap();
             let d = Peer::new(&tree).serve(&b.request(&root), &root).unwrap();
             offer_reply(&mut f2, &d, &mut Vec::new());
-            f2.settle(b.ticket, d.nodes.len());
+            f2.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         }
         let b = f2.next_batch().unwrap();
         assert_eq!((b.ids[0].depth, b.query_depth), (4, 3), "the frontier sits at depth 4");
@@ -1253,6 +1282,53 @@ pub(crate) mod tests {
         assert_eq!(sorted(got), sorted(l));
     }
 
+    /// D8 (rippled 3.5.0, Tuning.h:42, PeerImp.cpp:4590-4615): a reply also stops at 8 MiB of node data, long
+    /// before 8,192 nodes when the leaves are large. Scaled down here: a peer that stops at 4 KB of data, and a fetch
+    /// that knows it. Every reply cut at the budget is full: the fetch finishes with no misses and never falls back
+    /// to depth-0 asks.
+    #[test]
+    fn a_reply_cut_at_the_byte_budget_is_full_not_misses() {
+        let l = leaves(6000);
+        let (tree, root) = state_tree(&l);
+        let mut p = Peer::new(&tree);
+        p.bytes = Some(4096);
+        let mut f = StateTreeFetch::new(root);
+        f.set_reply_bytes_cap(4096);
+        let (got, requests) = run(&mut f, std::slice::from_mut(&mut p), root);
+        assert!(f.is_complete(), "replies cut at the byte budget still finish the tree");
+        assert_eq!(f.counts.misses, 0, "positions a reply cut at the budget skipped are not misses");
+        assert_eq!(sorted(got), sorted(l.clone()));
+        let data: usize = tree.values().map(Vec::len).sum();
+        assert!(requests > data / 4096, "{requests} requests for {data} bytes: the budget did cut replies");
+
+        // The same peer read by the node count alone, as before this change: its cut replies count misses.
+        let mut old = StateTreeFetch::new(root);
+        old.set_reply_bytes_cap(usize::MAX);
+        let mut p = Peer::new(&tree);
+        p.bytes = Some(4096);
+        let (got, _) = run(&mut old, std::slice::from_mut(&mut p), root);
+        assert!(old.is_complete());
+        assert_eq!(sorted(got), sorted(l.clone()));
+        assert!(old.counts.misses > 0, "a node-count-only reading takes the cut replies for misses");
+    }
+
+    /// The real budget: 8 MiB of node data, rippled 3.5.0's `megabytes(8)`; a reply just under it with room left
+    /// is still read as having looked at every position.
+    #[test]
+    fn the_byte_budget_is_rippleds_8_mib() {
+        assert_eq!(SOFT_MAX_REPLY_BYTES, 8_388_608);
+        let l = leaves(500);
+        let (_, root) = state_tree(&l);
+        for (bytes, misses) in [(SOFT_MAX_REPLY_BYTES, 0), (SOFT_MAX_REPLY_BYTES - 1, 1)] {
+            let mut f = StateTreeFetch::new(root);
+            let b = f.next_batch().unwrap();
+            assert_eq!(b.ids, vec![NodeId::ROOT]);
+            f.settle(b.ticket, 1, bytes);
+            assert_eq!(f.counts.misses, misses, "{bytes} bytes");
+            assert!(f.expected.contains_key(&NodeId::ROOT), "unanswered: wanted again");
+        }
+    }
+
     #[test]
     fn a_forged_node_is_refused_and_its_position_asked_again() {
         let l = leaves(500);
@@ -1267,7 +1343,7 @@ pub(crate) mod tests {
         let o = offer_reply(&mut f, &d, &mut got);
         assert_eq!(o.rejected, 1);
         assert_eq!(f.counts.rejected, 1);
-        f.settle(b.ticket, d.nodes.len());
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         assert!(f.expected.contains_key(&forged), "the forged leaf's position is still wanted");
         assert!(got.iter().all(|(k, _)| position_of(k, forged.depth) != forged), "and nothing was written for it");
         let (rest, _) = run(&mut f, &mut [Peer::new(&tree)], root);
@@ -1305,19 +1381,19 @@ pub(crate) mod tests {
         lacking.lacks.insert(x);
         let d = lacking.serve(&b.request(&root), &root).unwrap();
         offer_reply(&mut f, &d, &mut Vec::new());
-        f.settle(b.ticket, d.nodes.len());
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         assert_eq!(f.misses[&x], 1, "a reply with room left it out");
         for _ in 1..STUBBORN {
             let b = f.next_batch().unwrap();
             assert_eq!((b.query_depth, b.ids.as_slice()), (2, [x].as_slice()), "still the shallowest");
-            f.settle(b.ticket, 10);
+            f.settle(b.ticket, 10, 0);
         }
         assert_eq!((f.misses[&x], f.stubborn()), (STUBBORN, 1));
         let b = f.next_batch().unwrap();
         assert_eq!((b.query_depth, b.ids.as_slice()), (0, [x].as_slice()), "asked on its own, depth 0");
         let d = Peer::new(&tree).serve(&b.request(&root), &root).unwrap();
         offer_reply(&mut f, &d, &mut Vec::new());
-        f.settle(b.ticket, d.nodes.len());
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         assert!(!f.expected.contains_key(&x));
         assert_eq!(f.stubborn(), 0, "its children start afresh");
         let next = f.next_batch().unwrap();
@@ -1340,8 +1416,8 @@ pub(crate) mod tests {
         assert_eq!(first.accepted, d.nodes.len());
         let again = offer_reply(&mut f, &d, &mut got);
         assert_eq!((again.accepted, again.unasked), (0, d.nodes.len()));
-        f.settle(b.ticket, d.nodes.len());
-        f.settle(b.ticket, d.nodes.len()); // a ticket settles once
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
+        f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d)); // a ticket settles once
         assert_eq!(f.counts.misses, 0);
         let (rest, _) = run(&mut f, &mut [Peer::new(&tree)], root);
         got.extend(rest);
@@ -1382,7 +1458,7 @@ pub(crate) mod tests {
             let d = p.serve(&b.request(&root), &root).unwrap();
             let nodes = d.nodes.iter().filter_map(|n| Some((NodeId::from_raw(n.nodeid.as_deref()?)?, n.nodedata.as_slice())));
             f.offer(nodes, &mut |k, item| file.append(k, item).unwrap());
-            f.settle(b.ticket, d.nodes.len());
+            f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         }
         let len = file.sync().unwrap();
         Checkpoint { header, leaves_len: len, counts: f.counts, frontier: f.frontier() }.save(&cp).unwrap();
@@ -1403,7 +1479,7 @@ pub(crate) mod tests {
             let d = p.serve(&b.request(&root), &root).unwrap();
             let nodes = d.nodes.iter().filter_map(|n| Some((NodeId::from_raw(n.nodeid.as_deref()?)?, n.nodedata.as_slice())));
             f.offer(nodes, &mut |k, item| file.append(k, item).unwrap());
-            f.settle(b.ticket, d.nodes.len());
+            f.settle(b.ticket, d.nodes.len(), node_data_bytes(&d));
         }
         file.sync().unwrap();
         assert!(f.is_complete());

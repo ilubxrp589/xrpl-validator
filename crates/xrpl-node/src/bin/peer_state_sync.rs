@@ -53,7 +53,7 @@ use xrpl_node::peer::identity::NodeIdentity;
 use xrpl_node::peer::message::PeerMessage;
 use xrpl_node::peer::protocol::{TmLedgerData, TmLedgerInfoType};
 use xrpl_node::peer_fetch::frame;
-use xrpl_node::peer_state::{self, Checkpoint, LeafFile, StateTreeFetch, SOFT_MAX_REPLY_NODES};
+use xrpl_node::peer_state::{self, Checkpoint, LeafFile, StateTreeFetch, SOFT_MAX_REPLY_BYTES, SOFT_MAX_REPLY_NODES};
 
 /// live_viewer's bootstrap peers (`MAINNET_PEERS`).
 const BOOTSTRAP: &[&str] = &["s1.ripple.com:51235", "s2.ripple.com:51235"];
@@ -668,7 +668,7 @@ impl Run {
         if let Some((Ask::State(_), at)) = self.peers.get(addr).and_then(|s| s.asked) {
             ps.latency_ms += now.duration_since(at).as_millis() as u64;
         }
-        if k >= SOFT_MAX_REPLY_NODES {
+        if k >= SOFT_MAX_REPLY_NODES || bytes >= SOFT_MAX_REPLY_BYTES as u64 {
             self.t.full_replies += 1;
         }
         let io_err = &mut self.io_err;
@@ -684,7 +684,7 @@ impl Run {
         }
         if let Some(s) = self.peers.get_mut(addr) {
             if let Some(Ask::State(tk)) = asked {
-                fetch.settle(tk, k);
+                fetch.settle(tk, k, bytes as usize);
                 s.asked = None;
                 s.strikes = 0;
                 s.replies += 1;
@@ -1039,7 +1039,7 @@ impl Run {
             self.t.dropped_stalled, self.t.dropped_bad, self.t.dropped_range, self.t.closed, self.t.closed_while_asked
         );
         println!(
-            "requests      {} state + {} header{}; {} state replies ({} at the {}-node cap), {} timeouts, {} peer errors",
+            "requests      {} state + {} header{}; {} state replies ({} at the {}-node or 8 MiB cap), {} timeouts, {} peer errors",
             n(self.t.req_state),
             self.t.req_base,
             if self.t.walk_steps > 0 { format!(" ({} walked back)", self.t.walk_steps) } else { String::new() },
