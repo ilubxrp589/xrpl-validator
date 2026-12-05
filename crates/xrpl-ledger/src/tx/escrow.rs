@@ -857,21 +857,27 @@ impl Transactor for EscrowFinishTransactor {
         TxResult::Success
     }
 
-    /// fixCleanup3_5_0 (3.5.0-rc1 EscrowFinish.cpp:137-153,
+    /// fixCleanup3_5_0 (EscrowFinish.cpp:141-163 at tag 3.5.0,
     /// `preflightSigValidated`): with both fields present, a pair that fails
     /// `checkCondition` is temMALFORMED when the Condition itself does not
-    /// deserialize — only a parsed condition reaches doApply's
-    /// tecCRYPTOCONDITION_ERROR (:331). A condition that fails to parse
-    /// always fails the check, so the parse alone decides.
+    /// deserialize (rc1, :147-152), or — new in final (B-N1, 89ebe442c,
+    /// :154-162) — when the Fulfillment does not (`Fulfillment::deserialize`,
+    /// which also refuses a payload over kMaxSerializedFulfillment, 256
+    /// bytes). Only a parsed pair reaches doApply's tecCRYPTOCONDITION_ERROR.
+    /// A condition or fulfillment that fails to parse always fails the
+    /// check, so the parses alone decide.
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
         let basic = self.preflight(tx);
         if basic != TxResult::Success {
             return basic;
         }
         if crate::ledger::amendments::fix_cleanup_3_5_0(rules) {
-            if let (Some(c), Some(_)) = (tx.fields.get("Condition"), tx.fields.get("Fulfillment")) {
-                let parsed = c.as_str().and_then(|h| hex::decode(h).ok()).and_then(|b| parse_preimage_condition(&b));
-                if parsed.is_none() {
+            if let (Some(c), Some(f)) = (tx.fields.get("Condition"), tx.fields.get("Fulfillment")) {
+                let blob = |v: &serde_json::Value| v.as_str().and_then(|h| hex::decode(h).ok());
+                if blob(c).and_then(|b| parse_preimage_condition(&b)).is_none() {
+                    return TxResult::Malformed;
+                }
+                if blob(f).and_then(|b| parse_preimage_fulfillment(&b)).is_none() {
                     return TxResult::Malformed;
                 }
             }

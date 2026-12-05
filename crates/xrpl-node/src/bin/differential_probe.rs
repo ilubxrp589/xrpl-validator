@@ -2636,7 +2636,8 @@ fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash
         return (applied.code_str().to_string(), HashMap::new());
     }
     // Phase 1: preflight (the ledger's rules only)
-    let preflight = transactor.preflight_in(tx, &Sandbox::new(state));
+    // fixCleanup3_5_0's common preflight1 checks join the type's own here (ledger::preflight).
+    let preflight = xrpl_ledger::ledger::preflight::run_preflight(&*transactor, tx, &Sandbox::new(state));
     if !preflight.is_success() {
         if preflight.is_claimed() {
             let mut sb = Sandbox::new(state);

@@ -115,6 +115,75 @@ fn a_well_formed_condition_still_fails_in_do_apply_under_fixcleanup350() {
     }
 }
 
+/// B-N1 (3.5.0 final, 89ebe442c, EscrowFinish.cpp:154-162): with a
+/// well-formed Condition, a Fulfillment that `Fulfillment::deserialize`
+/// refuses is temMALFORMED (not applied, no fee) instead of doApply's
+/// tecCRYPTOCONDITION_ERROR. Escrow_test.cpp (tag 3.5.0)
+/// `testEscrowConditions`' `badFulfillmentTer` cases, in order.
+#[test]
+fn a_fulfillment_that_does_not_deserialize_is_malformed_under_fixcleanup350() {
+    // jtx escrow.h:58-87.
+    let cb1 = condition();
+    let fb2: Vec<u8> = vec![0xA0, 0x05, 0x80, 0x03, 0x61, 0x61, 0x61];
+    let cb2 = {
+        let fp: [u8; 32] = Sha256::digest(b"aaa").into();
+        let mut c = vec![0xA0, 0x25, 0x80, 0x20];
+        c.extend_from_slice(&fp);
+        c.extend_from_slice(&[0x81, 0x01, 0x03]);
+        c
+    };
+    let cb3 = {
+        let fp: [u8; 32] = Sha256::digest(b"nikb").into();
+        let mut c = vec![0xA0, 0x25, 0x80, 0x20];
+        c.extend_from_slice(&fp);
+        c.extend_from_slice(&[0x81, 0x01, 0x04]);
+        c
+    };
+    assert_eq!(hex::encode_upper(&cb2[4..36]), "9834876DCFB05CB167A5C24953EBA58C4AC89B1ADF57F28F2F9D09AF107EE8F0");
+    assert_eq!(hex::encode_upper(&cb3[4..36]), "6E4C714530C0A4268B3FA63B1B606F2D264A2D857BE8A09C1DFD570D15858BD4");
+    // :735-752: a condition passed as the fulfillment.
+    let mut cases: Vec<(String, Vec<u8>, Vec<u8>)> = vec![
+        ("cb1 as fulfillment".into(), cb1.clone(), cb1.clone()),
+        ("cb2 as fulfillment".into(), cb1.clone(), cb2.clone()),
+        ("cb3 as fulfillment".into(), cb1.clone(), cb3.clone()),
+    ];
+    // :987-1023 (condition cv[1..] = kCb2): fv = 0x13 ‖ kFb2 ‖ 0x13, every slice but [1, 8) (kFb2 itself).
+    let mut fv = vec![0x13u8; fb2.len() + 2];
+    fv[1..1 + fb2.len()].copy_from_slice(&fb2);
+    let fs = fv.len();
+    for (start, len) in [(0, fs), (0, fs - 1), (0, fs - 2), (1, fs - 1), (1, fs - 3), (2, fs - 2), (2, fs - 3)] {
+        cases.push((format!("fv[{start}..+{len}]"), cb2.clone(), fv[start..start + len].to_vec()));
+    }
+    // :1056-1060: an empty fulfillment.
+    cases.push(("empty fulfillment".into(), cb3.clone(), Vec::new()));
+    // :1156-1177: a consistent header over a 257-byte payload (kMaxSerializedFulfillment + 1),
+    // and 2000 bytes of 0xA0 whose header does not match its length.
+    let payload = 257usize;
+    let mut consistent = vec![0xA0, 0x82, (payload >> 8) as u8, (payload & 0xFF) as u8];
+    consistent.resize(4 + payload, 0x80);
+    cases.push(("oversized consistent".into(), cb1.clone(), consistent));
+    cases.push(("oversized mismatched".into(), cb1.clone(), vec![0xA0; 2000]));
+    for (name, c, f) in &cases {
+        let tx = finish(c, f);
+        assert_eq!(apply(&escrow_state(false), &tx), (TxResult::CryptoConditionError, true), "{name}: 3.4.1");
+        assert_eq!(apply(&escrow_state(true), &tx), (TxResult::Malformed, false), "{name}: fixCleanup3_5_0");
+    }
+    // :1179-1185: an oversized condition is the condition arm's (rc1) temMALFORMED.
+    let tx = finish(&[0xA0; 1000], &[0xA0, 0x02, 0x80, 0x00]);
+    assert_eq!(apply(&escrow_state(true), &tx), (TxResult::Malformed, false));
+    assert_eq!(apply(&escrow_state(false), &tx), (TxResult::CryptoConditionError, true));
+    // :754-772: both parse but do not match — still doApply's tec under the fix.
+    for f in [fulfillment(), fb2.clone(), vec![0xA0, 0x06, 0x80, 0x04, 0x6E, 0x69, 0x6B, 0x62]] {
+        let tx = finish(&cb2, &f);
+        for fix in [false, true] {
+            assert_eq!(apply(&escrow_state(fix), &tx), (TxResult::CryptoConditionError, true), "fix {fix}");
+        }
+    }
+    // The parse helpers agree with the cases: kFb2 is the one good slice of fv.
+    assert!(parse_preimage_fulfillment(&fv[1..fs - 1]).is_some());
+    assert!(check_condition(&fv[1..fs - 1], &cb2));
+}
+
 /// 73 units escrowed at a 1.25% fee. The legacy divRound's
 /// canonicalizeRound delivers 72 (finding 371); Number's quotient,
 /// 72.0987…, rounded up delivers 73 — no fee. fixCleanup3_4_0's floor

@@ -69,6 +69,26 @@ impl Transactor for AccountSetTransactor {
         TxResult::Success
     }
 
+    /// fixCleanup3_5_0 (B-N3, ae2c8c62c, AccountSet.cpp:143-155 at tag 3.5.0):
+    /// a non-empty `MessageKey` that is a weak Ed25519 key is temMALFORMED.
+    /// rippled checks it after TransferRate / TickSize and before the
+    /// NFTokenMinter rules; every check of ours that can fail with it is
+    /// either earlier (temBAD_TRANSFER_RATE) or the same code (the minter
+    /// rules' temMALFORMED), so it can follow ours.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules) {
+            let mk = tx.fields.get("MessageKey").and_then(|v| v.as_str()).and_then(|h| hex::decode(h).ok());
+            if mk.is_some_and(|k| crate::ledger::preflight::is_weak_ed25519_key(&k)) {
+                return TxResult::Malformed;
+            }
+        }
+        TxResult::Success
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         let Some(acct) = crate::tx::offer::json_at(sandbox, &acct_key) else {
@@ -1019,6 +1039,100 @@ mod tests {
         kept.write(page6, serde_json::to_vec(&full).unwrap());
         assert!(!crate::ledger::directory::empty_dir_delete(&mut kept, &dir), "an entry on the last page: rippled's false");
         assert!(kept.exists(&dir) && kept.exists(&page6));
+    }
+
+    /// fixCleanup3_5_0 through the whole pipeline (`apply_on_sandbox`):
+    /// AccountSet's weak MessageKey (B-N3, AccountSet.cpp:143-155), and
+    /// preflight1's common checks on an ordinary transaction — a weak
+    /// SigningPubKey / Signers key (B-N3, Transactor.cpp:126-171) and a
+    /// foreign array wrapper (B-N8, Transactor.cpp:348-355).
+    mod cleanup350 {
+        use super::*;
+        use crate::ledger::amendments as am;
+        use crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS;
+
+        const ALICE: [u8; 20] = [0x01; 20];
+        const GOOD_ED: &str = "ED9434799226374926EDA3B54B1B461B4ABF7237962EAE18528FEA67595397FA32";
+
+        fn state(fix: bool) -> LedgerState {
+            let mut st = make_state(&ALICE, 50_000_000);
+            let ids: Vec<&str> = if fix { vec![am::FIX_CLEANUP_3_5_0] } else { vec![] };
+            let obj = serde_json::json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": ids});
+            st.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+            st
+        }
+
+        fn account_set(fields: serde_json::Value) -> TxFields {
+            TxFields {
+                account: ALICE,
+                tx_type: "AccountSet".to_string(),
+                fee: 12,
+                sequence: 1,
+                ticket_seq: None,
+                last_ledger_seq: None,
+                fields,
+                inner_batch: false,
+            }
+        }
+
+        fn apply(fix: bool, t: &TxFields) -> (TxResult, bool) {
+            let st = state(fix);
+            let mut sb = Sandbox::new(&st);
+            crate::tx::dispatch::apply_on_sandbox(t, &mut sb)
+        }
+
+        fn weak(i: usize) -> String {
+            hex::encode_upper(ED25519_SMALL_ORDER_POINTS[i])
+        }
+
+        #[test]
+        fn a_weak_message_key_is_malformed() {
+            for i in [0, 1, 4, 8] {
+                let t = account_set(serde_json::json!({"MessageKey": weak(i)}));
+                assert_eq!(apply(false, &t), (TxResult::Success, true), "point {i}: before");
+                assert_eq!(apply(true, &t), (TxResult::Malformed, false), "point {i}");
+            }
+            // A sound key and the empty (clearing) key are fine.
+            for mk in [GOOD_ED, ""] {
+                let t = account_set(serde_json::json!({"MessageKey": mk}));
+                assert_eq!(apply(true, &t), (TxResult::Success, true), "{mk:?}");
+            }
+            // TransferRate is checked first (AccountSet.cpp:114-129 before :143).
+            let both = account_set(serde_json::json!({"MessageKey": weak(0), "TransferRate": 1}));
+            assert_eq!(apply(true, &both), (TxResult::BadTransferRate, false));
+        }
+
+        #[test]
+        fn a_weak_signing_key_or_signer_key_is_bad_signature() {
+            let single = account_set(serde_json::json!({"SigningPubKey": weak(5)}));
+            assert_eq!(apply(false, &single), (TxResult::Success, true));
+            assert_eq!(apply(true, &single), (TxResult::BadSignature, false));
+            let multi = account_set(serde_json::json!({"SigningPubKey": "", "Signers": [
+                {"Signer": {"Account": hex::encode([0x09u8; 20]), "SigningPubKey": GOOD_ED, "TxnSignature": "00"}},
+                {"Signer": {"Account": hex::encode([0x0Au8; 20]), "SigningPubKey": weak(3), "TxnSignature": "00"}},
+            ]}));
+            assert_eq!(apply(false, &multi), (TxResult::Success, true));
+            assert_eq!(apply(true, &multi), (TxResult::BadSignature, false));
+            // preflight1's signing keys come before the type's own checks
+            // (Transactor.h:713 before :719): a weak key AND a bad TransferRate.
+            let both = account_set(serde_json::json!({"SigningPubKey": weak(5), "TransferRate": 1}));
+            assert_eq!(apply(true, &both), (TxResult::BadSignature, false));
+            assert_eq!(apply(false, &both), (TxResult::BadTransferRate, false));
+            let sound = account_set(serde_json::json!({"SigningPubKey": GOOD_ED}));
+            assert_eq!(apply(true, &sound), (TxResult::Success, true));
+        }
+
+        #[test]
+        fn a_memo_in_a_foreign_wrapper_is_malformed() {
+            let t = account_set(serde_json::json!({"Memos": [{"Memo": {"MemoData": "AB"}}, {"Signer": {"MemoData": "CD"}}]}));
+            assert_eq!(apply(false, &t), (TxResult::Success, true));
+            assert_eq!(apply(true, &t), (TxResult::Malformed, false));
+            let ok = account_set(serde_json::json!({"Memos": [{"Memo": {"MemoData": "AB"}}]}));
+            assert_eq!(apply(true, &ok), (TxResult::Success, true));
+            // Signing keys first (Transactor.cpp:323 before :348).
+            let both = account_set(serde_json::json!({"SigningPubKey": weak(0), "Memos": [{"Signer": {}}]}));
+            assert_eq!(apply(true, &both), (TxResult::BadSignature, false));
+        }
     }
 }
 

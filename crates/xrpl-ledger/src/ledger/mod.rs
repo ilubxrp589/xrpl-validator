@@ -18,6 +18,7 @@ pub mod invariants;
 pub mod keylet;
 pub mod nftpage;
 pub mod objects;
+pub mod preflight;
 pub mod sandbox;
 pub mod state;
 pub mod threading;

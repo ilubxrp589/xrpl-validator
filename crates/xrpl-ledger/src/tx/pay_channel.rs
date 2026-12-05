@@ -47,6 +47,15 @@ fn parse_drops(val: &serde_json::Value) -> Option<u64> {
     }
 }
 
+/// Whether `obj[field]` holds a weak Ed25519 key (`isWeakEd25519Key`,
+/// PublicKey.cpp:213-241); false when absent or not hex.
+fn weak_key(obj: &serde_json::Value, field: &str) -> bool {
+    obj.get(field)
+        .and_then(|v| v.as_str())
+        .and_then(|h| hex::decode(h).ok())
+        .is_some_and(|k| crate::ledger::preflight::is_weak_ed25519_key(&k))
+}
+
 /// A u64 directory hint stored as a JSON number or (rippled's format) an
 /// unpadded hex string.
 fn parse_hint(v: Option<&serde_json::Value>) -> Option<u64> {
@@ -125,6 +134,21 @@ impl Transactor for PaymentChannelCreateTransactor {
         };
         if amount == 0 {
             return TxResult::BadAmount;
+        }
+        TxResult::Success
+    }
+
+    /// fixCleanup3_5_0 (B-N3, ae2c8c62c, PaymentChannelCreate.cpp:69-70 at
+    /// tag 3.5.0): a weak Ed25519 `PublicKey` is temMALFORMED. It is the
+    /// last check of rippled's preflight (after `publicKeyType`, :66-67), so
+    /// it follows ours.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules) && weak_key(&tx.fields, "PublicKey") {
+            return TxResult::Malformed;
         }
         TxResult::Success
     }
@@ -362,10 +386,61 @@ impl Transactor for PaymentChannelClaimTransactor {
         TxResult::Success
     }
 
+    /// fixCleanup3_5_0's two preflight arms (PaymentChannelClaim.cpp at tag
+    /// 3.5.0), both temMALFORMED:
+    /// - B-N2 (1ab0d4220, :64-66): a `PublicKey` without a `Signature` —
+    ///   before, the key was ignored;
+    /// - B-N3 (ae2c8c62c, :87-88): with a `Signature`, a weak Ed25519
+    ///   `PublicKey` (after `publicKeyType`, before the signature check).
+    ///
+    /// rippled runs them after the tfClose/tfRenew check and inside the
+    /// Signature branch; every check of ours comes earlier in rippled's order
+    /// or is the Signature branch's own temMALFORMED, which cannot fail
+    /// together with B-N2 (one needs a Signature, the other its absence).
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules) {
+            let has_sig = tx.fields.get("Signature").is_some();
+            if tx.fields.get("PublicKey").is_some() && !has_sig {
+                return TxResult::Malformed;
+            }
+            if has_sig && weak_key(&tx.fields, "PublicKey") {
+                return TxResult::Malformed;
+            }
+        }
+        TxResult::Success
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
+        }
+        // fixCleanup3_5_0 (B-N4, ae2c8c62c, PaymentChannelClaim.cpp:106-120 at
+        // tag 3.5.0), ahead of the Credentials checks: with a `Signature`, a
+        // channel that is not there is tecNO_TARGET (before: doApply's
+        // tecNO_TARGET, or a credentials tec first), and a channel whose stored
+        // `PublicKey` is a weak Ed25519 key is tecNO_PERMISSION — a claim on a
+        // channel made with a weak key before the amendment is refused.
+        // `view.read(Keylet(ltPAYCHAN, …))`: another entry type reads as absent.
+        if tx.fields.get("Signature").is_some() && crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+            let channel = tx
+                .fields
+                .get("Channel")
+                .and_then(|v| v.as_str())
+                .and_then(|h| hex::decode(h).ok())
+                .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+                .and_then(|k| sandbox.read(&xrpl_core::types::Hash256(k)))
+                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+                .filter(|c| c.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("PayChannel"));
+            match channel {
+                None => return TxResult::NoTarget,
+                Some(c) if weak_key(&c, "PublicKey") => return TxResult::NoPermission,
+                Some(_) => {}
+            }
         }
         // Finding 349: `credentials::valid` (PaymentChannelClaim.cpp:97-104).
         let cv = crate::tx::credential::credentials_valid(sandbox, tx, &tx.account);
@@ -1033,5 +1108,185 @@ mod tests {
             PaymentChannelFundTransactor.do_apply(&fund_tx, &mut sandbox),
             TxResult::NoPermission
         );
+    }
+
+    /// fixCleanup3_5_0's payment-channel arms (3.5.0 final): B-N2, B-N3 on
+    /// both transactors, B-N4. The whole pipeline (`apply_on_sandbox`):
+    /// (result, applied).
+    mod cleanup350 {
+        use super::*;
+        use crate::ledger::amendments as am;
+        use crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS;
+
+        const SRC: [u8; 20] = [0x01; 20];
+        const DST: [u8; 20] = [0x02; 20];
+        const GOOD: &str = "030FBA552C9626B1DECA8CFAD9F2121DCA55C1066928210397EDCF4F625F6E272C";
+
+        fn weak(i: usize) -> String {
+            hex::encode_upper(ED25519_SMALL_ORDER_POINTS[i])
+        }
+
+        /// y = p (2^255 − 19): not listed, not reduced.
+        fn unreduced() -> String {
+            let mut k = [0xFFu8; 33];
+            k[0] = 0xED;
+            k[1] = 0xED;
+            k[32] = 0x7F;
+            hex::encode_upper(k)
+        }
+
+        /// Mainnet's fixCleanup3_2_0 and Credentials, plus fixCleanup3_5_0 when `fix`.
+        fn state(fix: bool) -> LedgerState {
+            let mut st = make_state_with_accounts(&[(&SRC, 50_000_000), (&DST, 10_000_000)]);
+            let mut ids = vec![am::FIX_CLEANUP_3_2_0, am::CREDENTIALS];
+            if fix {
+                ids.push(am::FIX_CLEANUP_3_5_0);
+            }
+            let obj = serde_json::json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": ids});
+            st.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+            st
+        }
+
+        /// SRC's 10 XRP channel to DST, made with `pk` (as a channel created
+        /// before the amendment may have been).
+        fn with_channel(st: &mut LedgerState, pk: &str) -> Hash256 {
+            let key = keylet::pay_channel_key(&SRC, &DST, 1);
+            let ch = serde_json::json!({
+                "LedgerEntryType": "PayChannel", "Flags": 0, "Account": hex::encode(SRC),
+                "Destination": hex::encode(DST), "Amount": "10000000", "Balance": "0", "Sequence": 1,
+                "SettleDelay": 100, "PublicKey": pk, "OwnerNode": "0", "DestinationNode": "0",
+            });
+            st.state_map.insert(key, serde_json::to_vec(&ch).unwrap()).unwrap();
+            key
+        }
+
+        fn tx(account: [u8; 20], tx_type: &str, fields: serde_json::Value) -> TxFields {
+            TxFields {
+                account,
+                tx_type: tx_type.to_string(),
+                fee: 12,
+                sequence: 1,
+                ticket_seq: None,
+                last_ledger_seq: None,
+                fields,
+                inner_batch: false,
+            }
+        }
+
+        /// DST claims 3 XRP with a channel authorization signed by `pk`.
+        fn signed_claim(channel: &Hash256, pk: &str) -> TxFields {
+            tx(DST, "PaymentChannelClaim", serde_json::json!({
+                "Channel": hex::encode_upper(channel.0), "Balance": "3000000", "PublicKey": pk, "Signature": "DEADBEEF",
+            }))
+        }
+
+        fn apply(st: &LedgerState, t: &TxFields) -> (TxResult, bool) {
+            let mut sb = Sandbox::new(st);
+            crate::tx::dispatch::apply_on_sandbox(t, &mut sb)
+        }
+
+        /// B-N3: PaymentChannelCreate with a weak `PublicKey` (PaymentChannelCreate.cpp:69-70).
+        #[test]
+        fn a_channel_created_with_a_weak_key_is_malformed() {
+            let create = |pk: &str| {
+                tx(SRC, "PaymentChannelCreate", serde_json::json!({
+                    "Destination": hex::encode(DST), "Amount": "10000000", "SettleDelay": 100, "PublicKey": pk,
+                }))
+            };
+            for pk in (0..10).map(weak).chain([unreduced()]) {
+                assert_eq!(apply(&state(false), &create(&pk)), (TxResult::Success, true), "{pk}: before");
+                assert_eq!(apply(&state(true), &create(&pk)), (TxResult::Malformed, false), "{pk}: fixCleanup3_5_0");
+            }
+            for fix in [false, true] {
+                assert_eq!(apply(&state(fix), &create(GOOD)), (TxResult::Success, true), "fix {fix}");
+            }
+        }
+
+        /// B-N2: a `PublicKey` without a `Signature` (PaymentChannelClaim.cpp:64-66).
+        /// AccountDelete_test.cpp (tag 3.5.0, 1ab0d4220) dropped the key from
+        /// its tfClose claim for this reason.
+        #[test]
+        fn a_claim_with_a_public_key_but_no_signature_is_malformed() {
+            let mut st0 = state(false);
+            let mut st1 = state(true);
+            let ch = with_channel(&mut st0, GOOD);
+            with_channel(&mut st1, GOOD);
+            let close = |pk: Option<&str>| {
+                let mut f = serde_json::json!({"Channel": hex::encode_upper(ch.0), "Flags": 0x0002_0000u32});
+                if let Some(pk) = pk {
+                    f["PublicKey"] = serde_json::json!(pk);
+                }
+                tx(SRC, "PaymentChannelClaim", f)
+            };
+            assert_eq!(apply(&st0, &close(Some(GOOD))), (TxResult::Success, true), "before: the key is ignored");
+            assert_eq!(apply(&st1, &close(Some(GOOD))), (TxResult::Malformed, false));
+            for st in [&st0, &st1] {
+                assert_eq!(apply(st, &close(None)), (TxResult::Success, true));
+            }
+        }
+
+        /// B-N3: a signed claim naming a weak `PublicKey` (PaymentChannelClaim.cpp:87-88).
+        /// Before the amendment it pays when the channel holds that key.
+        #[test]
+        fn a_signed_claim_with_a_weak_key_is_malformed() {
+            for pk in [weak(0), weak(7), unreduced()] {
+                let mut st0 = state(false);
+                let mut st1 = state(true);
+                let ch = with_channel(&mut st0, &pk);
+                with_channel(&mut st1, &pk);
+                assert_eq!(apply(&st0, &signed_claim(&ch, &pk)), (TxResult::Success, true), "{pk}: before");
+                assert_eq!(apply(&st1, &signed_claim(&ch, &pk)), (TxResult::Malformed, false), "{pk}");
+            }
+        }
+
+        /// B-N4, the missing channel (PaymentChannelClaim.cpp:117-120): judged
+        /// in preclaim AHEAD of the Credentials checks — a claim naming a
+        /// missing channel and an unknown credential was tecBAD_CREDENTIALS
+        /// and is tecNO_TARGET.
+        #[test]
+        fn a_signed_claim_on_a_missing_channel_is_no_target_before_credentials() {
+            let missing = Hash256([0xAB; 32]);
+            let mut with_creds = signed_claim(&missing, GOOD);
+            with_creds.fields["CredentialIDs"] = serde_json::json!([hex::encode_upper([0xCD; 32])]);
+            assert_eq!(apply(&state(false), &with_creds), (TxResult::BadCredentials, true));
+            assert_eq!(apply(&state(true), &with_creds), (TxResult::NoTarget, true));
+            // Without credentials the code is doApply's tecNO_TARGET either way; the stage moves.
+            let plain = signed_claim(&missing, GOOD);
+            for fix in [false, true] {
+                assert_eq!(apply(&state(fix), &plain), (TxResult::NoTarget, true), "fix {fix}");
+            }
+            assert_eq!(PaymentChannelClaimTransactor.preclaim(&plain, &Sandbox::new(&state(false))), TxResult::Success);
+            assert_eq!(PaymentChannelClaimTransactor.preclaim(&plain, &Sandbox::new(&state(true))), TxResult::NoTarget);
+            // `read(Keylet(ltPAYCHAN, k))`: another entry type at the key is no channel.
+            let not_a_channel = signed_claim(&keylet::account_root_key(&SRC), GOOD);
+            assert_eq!(PaymentChannelClaimTransactor.preclaim(&not_a_channel, &Sandbox::new(&state(true))), TxResult::NoTarget);
+            // Unsigned, the arm does not run.
+            let unsigned = tx(SRC, "PaymentChannelClaim", serde_json::json!({"Channel": hex::encode_upper(missing.0), "Flags": 0x0002_0000u32}));
+            assert_eq!(PaymentChannelClaimTransactor.preclaim(&unsigned, &Sandbox::new(&state(true))), TxResult::Success);
+        }
+
+        /// B-N4, the weak stored key (PaymentChannelClaim.cpp:109-116): a signed
+        /// claim on a channel whose stored `PublicKey` is weak is refused in
+        /// preclaim (tecNO_PERMISSION, fee claimed). An unsigned claim by the
+        /// owner still works.
+        #[test]
+        fn a_signed_claim_on_a_channel_with_a_weak_stored_key_is_refused() {
+            for pk in [weak(2), weak(9), unreduced()] {
+                let mut st0 = state(false);
+                let mut st1 = state(true);
+                let ch = with_channel(&mut st0, &pk);
+                with_channel(&mut st1, &pk);
+                let claim = signed_claim(&ch, GOOD);
+                assert_eq!(PaymentChannelClaimTransactor.preclaim(&claim, &Sandbox::new(&st0)), TxResult::Success, "{pk}");
+                assert_eq!(PaymentChannelClaimTransactor.preclaim(&claim, &Sandbox::new(&st1)), TxResult::NoPermission, "{pk}");
+                assert_eq!(apply(&st1, &claim), (TxResult::NoPermission, true), "{pk}");
+                let owner = tx(SRC, "PaymentChannelClaim", serde_json::json!({"Channel": hex::encode_upper(ch.0), "Balance": "1000000"}));
+                assert_eq!(apply(&st1, &owner), (TxResult::Success, true), "{pk}: unsigned owner claim");
+            }
+            // A sound stored key passes preclaim.
+            let mut st1 = state(true);
+            let ch = with_channel(&mut st1, GOOD);
+            assert_eq!(apply(&st1, &signed_claim(&ch, GOOD)), (TxResult::Success, true));
+        }
     }
 }
