@@ -9,11 +9,14 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
 use xrpl_core::types::Hash256;
 use xrpl_ledger::ledger::keylet;
-use xrpl_ledger::ledger::sandbox::{Sandbox, SandboxEntry};
+use xrpl_ledger::ledger::sandbox::{Sandbox, SandboxChanges, SandboxEntry};
 use xrpl_ledger::ledger::state::LedgerState;
 use xrpl_ledger::ledger::transactor::{apply_common, TxFields, TxResult};
 use xrpl_ledger::shamap::hash::{sha512_half, sha512_half_prefixed, HASH_PREFIX_TRANSACTION_ID};
 use xrpl_ledger::tx::dispatch::get_transactor;
+
+/// The longest record the transaction tree can file: rippled's `Serializer::kMaxValueOfLengthFor3ByteHeader`.
+pub use xrpl_ledger::shamap::tx_tree::MAX_VL_LENGTH;
 
 pub fn decode_address(addr: &str) -> Option<[u8; 20]> {
     const ALPHABET: &[u8] = b"rpshnaf39wBUDNEGHJKLM4PQRST7VWXYZ2bcdeCg65jkm8oFqi1tuvAxyz";
@@ -77,8 +80,127 @@ fn with_changes(code: String, sb: Sandbox) -> Applied {
 }
 
 pub fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>) {
-    let (code, c) = apply_core(state, tx);
-    (code, c.mods)
+    apply_bounded(state, tx)
+}
+
+/// [`apply_core`] with 3.5.0's bound on the record ([`bound_record`]), for the callers that keep no record:
+/// the exact record is built only for a transaction whose changes could reach the bound ([`record_bound`]).
+fn apply_bounded(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>) {
+    let (code, own) = apply_core(state, tx);
+    if !may_reach_bound(state, tx, &code, &own) {
+        return (code, own.mods);
+    }
+    // The threading stamps the record carries are as long whatever the id; the ledger built is the state's next.
+    let hash = tx.fields.get("hash").and_then(Value::as_str).map_or_else(|| "0".repeat(64), str::to_uppercase);
+    let seq = state.header.sequence + 1;
+    let tc = changes_of(state, tx, &hash, seq, code, own);
+    let tc = bound_record(state, tx, &hash, seq, tc);
+    (tc.result, tc.mods)
+}
+
+/// rippled 3.5.0's bound on a transaction's record (A1 in ~/xrpl-ops/port350/final-vs-rc1.md; ungated, so it
+/// holds on mainnet whatever the amendments once the network runs 3.5.0):
+/// - `ApplyStateTable::apply` (src/libxrpl/ledger/ApplyStateTable.cpp:261-273) serializes the metadata
+///   (`meta.addRaw(*sMeta, ter, to.txCount())`) before writing anything. Longer than
+///   `Serializer::kMaxValueOfLengthFor3ByteHeader` (918,744 bytes, [`MAX_VL_LENGTH`]): nothing is written, and
+///   the outcome says `metaDataTooLarge`.
+/// - `Transactor::operator()` (src/libxrpl/tx/Transactor.cpp:1802-1828) then makes it a `tecOVERSIZE` fee claim
+///   with `resetToFeeClaim` (:1485-1500): `reset` discards every change and charges the fee and consumes the
+///   sequence or ticket again on a fresh view (:1399-1483, ours [`apply_common`]), with no
+///   processPersistentChanges; the protocol invariants run again (ours only watch, invariant_watch); the fee is
+///   destroyed again. Its record is built like any claim's: no DeliveredAmount, the same TransactionIndex (the
+///   first apply wrote nothing, so `to.txCount()` did not move).
+/// - If even the fee claim's record is too long: `tefTOO_BIG`, nothing applied.
+///
+/// Only a transaction that would have been applied gets here (rippled builds the record after `canApply`).
+/// The length is the exact encoded record's, the bytes the transaction tree files: [`record_len`]. A Batch
+/// outer's own record is its fee and sequence only; each inner is bounded on its own inside
+/// `applyBatchTransactions` (apply.cpp:214-232), which our Batch transactor does not do yet: an inner's record
+/// over the bound is refused at the records (native_meta::record) instead of being filed wrong.
+///
+/// The first application's REACHED_DO_APPLY is replaced by whether rippled would claim the tecOVERSIZE under
+/// tapRETRY: always after a tesSUCCESS (the bound is checked after `canApply`); after a claimed tec, exactly
+/// when that tec was claimed under tapRETRY (doApply's tecOVERSIZE/tecKILLED/tecINCOMPLETE/tecEXPIRED, `close::
+/// ALWAYS_CLAIMED`). So `native_order::classify` keeps rippled's pass decisions.
+fn bound_record(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32, tc: TxChanges) -> TxChanges {
+    if tx.tx_type == "Batch" || !files_record(&tc.result) || !record_len(&tc).is_some_and(|n| n > MAX_VL_LENGTH) {
+        return tc;
+    }
+    let claimed_under_retry = tc.result.starts_with("tes")
+        || (REACHED_DO_APPLY.with(|r| r.get()) && xrpl_ledger::ledger::close::ALWAYS_CLAIMED.contains(&tc.result.as_str()));
+    REACHED_DO_APPLY.with(|r| r.set(claimed_under_retry));
+    let mut sb = Sandbox::new(state);
+    // Transactor::reset: no account to charge is tefINTERNAL (Transactor.cpp:1403-1408).
+    if !apply_common(tx, &mut sb).is_success() {
+        return not_applied("tefINTERNAL");
+    }
+    let claim = changes_of(state, tx, tx_hash_hex, ledger_seq, "tecOVERSIZE".to_string(), sb.into_changes());
+    if record_len(&claim).is_some_and(|n| n > MAX_VL_LENGTH) {
+        // Transactor.cpp:1819-1825: the fee claim's record does not fit either: nothing is charged or applied.
+        return not_applied("tefTOO_BIG");
+    }
+    claim
+}
+
+/// A result whose transaction is filed with a record: tesSUCCESS or a claimed tec.
+fn files_record(code: &str) -> bool {
+    code.starts_with("tes") || code.starts_with("tec")
+}
+
+/// A result that applies nothing and files nothing.
+fn not_applied(code: &str) -> TxChanges {
+    TxChanges {
+        result: code.to_string(),
+        mods: HashMap::new(),
+        changes: Vec::new(),
+        delivered: None,
+        inners: Vec::new(),
+        unchanged: Vec::new(),
+    }
+}
+
+/// The length of `tc`'s record as the transaction tree files it (rippled's `sMeta->getDataLength()`): the
+/// encoded metadata object. Its TransactionIndex is a UInt32, as long whatever the position, so any index
+/// measures it. None when the record does not encode (it is then refused at native_meta::record).
+pub fn record_len(tc: &TxChanges) -> Option<usize> {
+    crate::meta_check::encode(&crate::meta_check::our_meta(tc, 0)).ok().map(|b| b.len())
+}
+
+/// Whether `own`, what [`apply_core`] left for `code`, could give a record longer than the bound: the exact
+/// record is built only then.
+fn may_reach_bound(state: &LedgerState, tx: &TxFields, code: &str, own: &SandboxChanges) -> bool {
+    tx.tx_type != "Batch" && files_record(code) && record_bound(state, own) > MAX_VL_LENGTH
+}
+
+/// What a record adds per object beyond the object's own fields: the node's wrapper and end marker,
+/// LedgerEntryType, LedgerIndex, the node-level PreviousTxnID/PreviousTxnLgrSeq and the sections' markers
+/// (under 100 bytes), and any required field the encoder fills in. Also the record's own fields
+/// (TransactionIndex, TransactionResult, DeliveredAmount, ParentBatchID, the AffectedNodes array).
+const NODE_ALLOWANCE: usize = 512;
+
+/// An upper bound on the length of the record `own` gives, from the lengths of the objects it is built from:
+/// - Each node's sections are fields of the object before (PreviousFields) and after (FinalFields, NewFields).
+///   An object encodes to no more than twice its engine JSON: every field's JSON spells its name and value at
+///   least half as long as its binary header and value (hex doubles a blob, hash or account; the shortest
+///   numeric JSON, `"Fee":"0"`, is as long as its 9 bytes). A raw (binary) leaf is its own length.
+/// - threadOwners threads up to two owner roots of each created or deleted object (ApplyStateTable.cpp:707-737).
+///   One the transaction did not write is a node with threading only; one it wrote back unchanged is in
+///   `unchanged`, FinalFields included.
+fn record_bound(state: &LedgerState, own: &SandboxChanges) -> usize {
+    let base_len = |k: &Hash256| state.state_map.lookup(k).map_or(0, <[u8]>::len);
+    let mut bound = NODE_ALLOWANCE;
+    for (k, e) in &own.mods {
+        let before = base_len(k);
+        let after = match e {
+            SandboxEntry::Created(b) | SandboxEntry::Modified(b) => b.len(),
+            SandboxEntry::Deleted => own.deleted_final.get(k).map_or(before, Vec::len),
+        };
+        bound += 2 * (before + after) + 3 * NODE_ALLOWANCE;
+    }
+    for k in &own.unchanged {
+        bound += 4 * base_len(k) + NODE_ALLOWANCE;
+    }
+    bound
 }
 
 /// What one transaction did, as its metadata will record it (independence tasks 2.2 and 2.4).
@@ -115,8 +237,21 @@ pub struct InnerChanges {
 /// [`native_apply_one`], plus what the transaction changed object by object, each with its content before
 /// and after, and what it delivered: the inputs of its metadata. `tx_hash_hex` and `ledger_seq` (the ledger
 /// being built) stamp the threading. A Batch outer comes back with its own changes and each applied inner's.
+/// Bounded as rippled 3.5.0 bounds a record ([`bound_record`]).
 pub fn native_apply_one_changes(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32) -> TxChanges {
     let (result, own) = apply_core(state, tx);
+    let check = may_reach_bound(state, tx, &result, &own);
+    let tc = changes_of(state, tx, tx_hash_hex, ledger_seq, result, own);
+    if check {
+        bound_record(state, tx, tx_hash_hex, ledger_seq, tc)
+    } else {
+        tc
+    }
+}
+
+/// The record inputs of what [`apply_core`] gave (`result`, `own`): the body of [`native_apply_one_changes`].
+/// Reads this thread's delivered amount and, for a Batch, its views.
+fn changes_of(state: &LedgerState, tx: &TxFields, tx_hash_hex: &str, ledger_seq: u32, result: String, own: SandboxChanges) -> TxChanges {
     let delivered = xrpl_ledger::tx::take_delivered()
         .filter(|_| result == "tesSUCCESS" && matches!(tx.tx_type.as_str(), "Payment" | "CheckCash" | "AccountDelete"));
     if tx.tx_type == "Batch" {
@@ -147,7 +282,7 @@ fn batch_changes(
     ids: &[String],
     results: &[String],
 ) -> (Vec<xrpl_ledger::ledger::tx_meta::NodeChange>, Vec<InnerChanges>) {
-    use xrpl_ledger::ledger::sandbox::{SandboxChanges, AUX_KEY};
+    use xrpl_ledger::ledger::sandbox::AUX_KEY;
     use xrpl_ledger::ledger::threading::{semantically_equal, stamp_threading};
     use xrpl_ledger::ledger::tx_meta::node_changes_over;
     let base = |k: &Hash256| state.read_json(k);
@@ -280,8 +415,8 @@ thread_local! {
 /// tecEXPIRED even while a retry is certain, and the same codes from preclaim wait (ledger::close).
 pub fn native_apply_one_staged(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash256, SandboxEntry>, bool) {
     REACHED_DO_APPLY.with(|r| r.set(false));
-    let (code, c) = apply_core(state, tx);
-    (code, c.mods, REACHED_DO_APPLY.with(|r| r.get()))
+    let (code, mods) = apply_bounded(state, tx);
+    (code, mods, REACHED_DO_APPLY.with(|r| r.get()))
 }
 
 /// [`native_apply_one_changes`], plus whether its result came from doApply, as [`native_apply_one_staged`]
@@ -458,6 +593,212 @@ pub fn batch_attribution(ordered: &[&Value]) -> BatchAttribution {
         inners_of.entry(parent.to_uppercase()).or_default().push(hash);
     }
     BatchAttribution { skip, inners_of }
+}
+
+/// A1, rippled 3.5.0's bound on a transaction's record ([`bound_record`]). A synthetic state makes the record
+/// long the simple way: the two accounts of an XRP Payment carry long blobs (Domain, MessageKey), which every
+/// ModifiedNode's FinalFields repeat. On mainnet it takes a transaction touching about a thousand objects (an
+/// offer crossing, unfunded offers removed); the bound reads only the record's length, whatever makes it.
+#[cfg(test)]
+mod oversize_tests {
+    use super::*;
+    use xrpl_ledger::ledger::close::ApplyOutcome;
+    use xrpl_ledger::ledger::header::LedgerHeader;
+
+    const ALICE: [u8; 20] = [0x0A; 20];
+    const BOB: [u8; 20] = [0x0B; 20];
+    const FEE: u64 = 12;
+    const PAID: u64 = 1_000_000;
+
+    /// An account root carrying `domain` and `message_key` bytes of blob.
+    fn root(account: [u8; 20], balance: u64, seq: u32, domain: usize, message_key: usize) -> Value {
+        let mut v = json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode_upper(account), "Balance": balance.to_string(),
+                           "Flags": 0, "OwnerCount": 0, "Sequence": seq, "PreviousTxnID": "5A".repeat(32), "PreviousTxnLgrSeq": 150});
+        if domain > 0 {
+            v["Domain"] = json!("AB".repeat(domain));
+        }
+        if message_key > 0 {
+            v["MessageKey"] = json!("CD".repeat(message_key));
+        }
+        v
+    }
+
+    /// Ledger #200 is being built on #199, which holds Alice's and Bob's roots with blobs of the lengths given.
+    fn state(alice: (usize, usize), bob: usize) -> LedgerState {
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 199,
+            total_coins: 0,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        for (account, v) in [(ALICE, root(ALICE, 100_000_000_000, 7, alice.0, alice.1)), (BOB, root(BOB, 50_000_000, 1, bob, 0))] {
+            state.state_map.insert(keylet::account_root_key(&account), v.to_string().into_bytes()).expect("insert");
+        }
+        state
+    }
+
+    fn payment() -> TxFields {
+        TxFields {
+            account: ALICE,
+            tx_type: "Payment".to_string(),
+            fee: FEE,
+            sequence: 7,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields: json!({"TransactionType": "Payment", "Account": hex::encode_upper(ALICE), "Destination": hex::encode_upper(BOB),
+                           "Amount": PAID.to_string(), "Fee": FEE.to_string(), "Sequence": 7, "Flags": 0, "hash": "C1".repeat(32)}),
+            inner_batch: false,
+        }
+    }
+
+    fn at(mods: &HashMap<Hash256, SandboxEntry>, account: [u8; 20]) -> Option<Value> {
+        match mods.get(&keylet::account_root_key(&account))? {
+            SandboxEntry::Modified(b) | SandboxEntry::Created(b) => serde_json::from_slice(b).ok(),
+            SandboxEntry::Deleted => None,
+        }
+    }
+
+    /// Every way the engine applies one transaction, with its record when it keeps one: the staged apply without
+    /// a record (the shadow with the records off), the staged one with (the live writer), and the plain ones.
+    fn every_way(state: &LedgerState) -> (TxChanges, bool) {
+        let tx = payment();
+        let (code, mods, from_do_apply) = native_apply_one_staged(state, &tx);
+        let (tc, from_do_apply_rec) = native_apply_one_changes_staged(state, &tx, &"C1".repeat(32), 200);
+        assert_eq!((code.as_str(), from_do_apply), (tc.result.as_str(), from_do_apply_rec), "with and without the record");
+        assert_eq!(writes(&mods), writes(&tc.mods), "with and without the record: the same writes");
+        let (plain, plain_mods) = native_apply_one(state, &tx);
+        assert_eq!((plain, writes(&plain_mods)), (code, writes(&mods)));
+        (tc, from_do_apply)
+    }
+
+    /// Writes in a comparable form: key, kind, bytes, in key order.
+    fn writes(mods: &HashMap<Hash256, SandboxEntry>) -> Vec<([u8; 32], u8, Vec<u8>)> {
+        let mut v: Vec<_> = mods
+            .iter()
+            .map(|(k, e)| match e {
+                SandboxEntry::Created(b) => (k.0, 0, b.clone()),
+                SandboxEntry::Modified(b) => (k.0, 1, b.clone()),
+                SandboxEntry::Deleted => (k.0, 2, Vec::new()),
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The exact record before the bound, and the bound's cheap estimate of it.
+    fn unbounded(state: &LedgerState) -> (TxChanges, usize) {
+        let tx = payment();
+        let (code, own) = apply_core(state, &tx);
+        let estimate = record_bound(state, &own);
+        (changes_of(state, &tx, &"C1".repeat(32), 200, code, own), estimate)
+    }
+
+    fn encoded(tc: &TxChanges) -> Value {
+        let bytes = crate::meta_check::encode(&crate::meta_check::our_meta(tc, 3)).expect("record encodes");
+        xrpl_core::codec::decode::decode_transaction_binary(&bytes).expect("record decodes")
+    }
+
+    #[test]
+    fn a_short_record_is_filed_as_it_is() {
+        let s = state((16, 0), 16);
+        let (raw, estimate) = unbounded(&s);
+        assert!(estimate < MAX_VL_LENGTH, "the estimate leaves a short record alone: {estimate}");
+        assert!(estimate >= record_len(&raw).expect("encodes"));
+        let (tc, from_do_apply) = every_way(&s);
+        assert_eq!(tc.result, "tesSUCCESS");
+        assert!(from_do_apply);
+        assert_eq!(at(&tc.mods, BOB).expect("Bob paid")["Balance"], json!((50_000_000 + PAID).to_string()));
+        assert_eq!(tc.delivered, None, "a direct XRP payment records no DeliveredAmount (no ctx_.deliver)");
+    }
+
+    /// Measured, because it could be long, and under the bound: filed as it is.
+    #[test]
+    fn a_long_record_under_the_bound_is_filed_as_it_is() {
+        let s = state((200_000, 0), 200_000);
+        let (raw, estimate) = unbounded(&s);
+        let len = record_len(&raw).expect("encodes");
+        assert!(len > 400_000 && len <= MAX_VL_LENGTH, "{len}");
+        assert!(estimate > MAX_VL_LENGTH && estimate >= len, "measured exactly: {estimate} vs {len}");
+        let (tc, _) = every_way(&s);
+        assert_eq!(tc.result, "tesSUCCESS");
+        assert_eq!(record_len(&tc), Some(len));
+        assert!(at(&tc.mods, BOB).is_some());
+    }
+
+    /// The record of the Payment is over 918,744 bytes: rippled 3.5.0 files a tecOVERSIZE fee claim, Alice's fee
+    /// and sequence only, with its own short record; Bob is not paid.
+    #[test]
+    fn a_record_over_the_bound_is_a_tecoversize_fee_claim() {
+        let s = state((300_000, 0), 700_000);
+        let (raw, estimate) = unbounded(&s);
+        assert_eq!(raw.result, "tesSUCCESS");
+        let len = record_len(&raw).expect("encodes");
+        assert!(len > MAX_VL_LENGTH && estimate >= len, "{len} {estimate}");
+
+        let (tc, from_do_apply) = every_way(&s);
+        assert_eq!(tc.result, "tecOVERSIZE");
+        assert_eq!(tc.mods.len(), 1, "the fee claim alone: {:?}", tc.mods.keys().collect::<Vec<_>>());
+        let alice = at(&tc.mods, ALICE).expect("Alice charged");
+        assert_eq!(alice["Balance"], json!((100_000_000_000 - FEE).to_string()));
+        assert_eq!(alice["Sequence"], json!(8));
+        assert!(at(&tc.mods, BOB).is_none(), "Bob is not paid");
+        assert_eq!(tc.delivered, None, "a claim records no DeliveredAmount");
+
+        // The record is the claim's: it fits, names tecOVERSIZE and one node, Alice's.
+        let len = record_len(&tc).expect("encodes");
+        assert!(len > 300_000 && len <= MAX_VL_LENGTH, "{len}");
+        let meta = encoded(&tc);
+        let result = &meta["TransactionResult"];
+        assert!(*result == json!("tecOVERSIZE") || *result == json!(145), "{result}");
+        assert_eq!(crate::meta_check::result_code("tecOVERSIZE"), Some(145));
+        assert_eq!(meta["TransactionIndex"], json!(3));
+        assert!(meta.get("DeliveredAmount").is_none());
+        assert_eq!(meta["AffectedNodes"].as_array().map(Vec::len), Some(1));
+
+        // Claimed in every pass, as rippled claims it after canApply (a tesSUCCESS is always applicable).
+        assert!(from_do_apply);
+        for certain_retry in [true, false] {
+            assert_eq!(crate::native_order::classify(&tc.result, certain_retry, from_do_apply), ApplyOutcome::Success);
+        }
+    }
+
+    /// The fee claim's own record is over the bound too (Alice's root alone is longer): tefTOO_BIG, nothing
+    /// charged, nothing applied.
+    #[test]
+    fn a_fee_claim_over_the_bound_is_tef_too_big() {
+        let s = state((500_000, 450_000), 16);
+        let (tc, from_do_apply) = every_way(&s);
+        assert_eq!(tc.result, "tefTOO_BIG");
+        assert!(tc.mods.is_empty() && tc.changes.is_empty());
+        assert_eq!(crate::native_order::classify(&tc.result, false, from_do_apply), ApplyOutcome::Fail);
+    }
+
+    /// A claimed tec is bounded only when rippled would have applied it, so the pass decision stays rippled's: a
+    /// tec that waits under tapRETRY keeps waiting.
+    #[test]
+    fn the_pass_decision_after_a_bound_is_the_original_results() {
+        let s = state((300_000, 0), 700_000);
+        let tx = payment();
+        for (code, reached, claimed_under_retry) in
+            [("tecKILLED", true, true), ("tecPATH_DRY", true, false), ("tecEXPIRED", false, false), ("tecNO_DST", true, false)]
+        {
+            REACHED_DO_APPLY.with(|r| r.set(reached));
+            let (_, own) = apply_core(&s, &tx);
+            REACHED_DO_APPLY.with(|r| r.set(reached));
+            let tc = changes_of(&s, &tx, &"C1".repeat(32), 200, code.to_string(), own);
+            let out = bound_record(&s, &tx, &"C1".repeat(32), 200, tc);
+            assert_eq!(out.result, "tecOVERSIZE");
+            let fda = REACHED_DO_APPLY.with(|r| r.get());
+            let expect = if claimed_under_retry { ApplyOutcome::Success } else { ApplyOutcome::Retry };
+            assert_eq!(crate::native_order::classify(&out.result, true, fda), expect, "{code}");
+            assert_eq!(crate::native_order::classify(&out.result, false, fda), ApplyOutcome::Success, "{code}");
+        }
+    }
 }
 
 #[cfg(test)]

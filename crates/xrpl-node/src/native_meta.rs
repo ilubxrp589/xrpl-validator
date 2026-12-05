@@ -64,15 +64,30 @@ pub fn record(
     }
     let h = tx_hash.to_uppercase();
     if let Some((idx, _)) = index_of(&h) {
-        map.insert(h.clone(), crate::meta_check::encode(&crate::meta_check::our_meta(tc, idx)));
+        map.insert(h.clone(), fileable(crate::meta_check::encode(&crate::meta_check::our_meta(tc, idx))));
     }
     for inner in &tc.inners {
         let id = inner.id.to_uppercase();
         if let Some((idx, Some(parent))) = index_of(&id) {
             if parent.eq_ignore_ascii_case(&h) {
-                map.insert(id, crate::meta_check::encode(&crate::meta_check::inner_meta(inner, idx, &h)));
+                map.insert(id, fileable(crate::meta_check::encode(&crate::meta_check::inner_meta(inner, idx, &h))));
             }
         }
+    }
+}
+
+/// No record longer than the transaction tree's VL prefix can carry is ever filed (rippled 3.5.0: a longer one
+/// becomes a tecOVERSIZE fee claim, ApplyStateTable.cpp:261-273 and Transactor.cpp:1802-1828; 3.4.1: the
+/// ledger fails to build). `native_apply::bound_record` makes a transaction's own record fit; a Batch inner's
+/// is not bounded yet (rippled bounds each inner in applyBatchTransactions, apply.cpp:214-232), so one that
+/// does not fit is refused here: the tree is then incomplete and nothing is built from a record rippled would
+/// not file. `tx_tree::vl_prefix` would otherwise clamp its length and hash a wrong tree.
+fn fileable(rec: Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
+    match rec {
+        Ok(b) if b.len() > crate::native_apply::MAX_VL_LENGTH => {
+            Err(format!("record of {} bytes is over the {}-byte bound (a Batch inner's tecOVERSIZE is not ported)", b.len(), crate::native_apply::MAX_VL_LENGTH))
+        }
+        other => other,
     }
 }
 
@@ -212,5 +227,13 @@ mod tests {
     fn an_empty_ledgers_tree_is_the_empty_root_and_ours() {
         assert_eq!(check_ledger(9, &[], &[0; 32]), Some([0; 32]));
         assert_eq!(check_ledger(9, &[], &[7; 32]), None);
+    }
+
+    #[test]
+    fn a_record_over_the_vl_bound_is_never_filed() {
+        let max = crate::native_apply::MAX_VL_LENGTH;
+        assert_eq!(fileable(Ok(vec![0; max])).map(|b| b.len()), Ok(max), "the bound itself fits (rippled: `>`)");
+        assert!(fileable(Ok(vec![0; max + 1])).is_err());
+        assert_eq!(fileable(Err("encode".into())), Err("encode".into()));
     }
 }
