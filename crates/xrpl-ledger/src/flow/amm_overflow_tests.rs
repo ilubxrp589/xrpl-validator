@@ -1,0 +1,277 @@
+//! R10 at AMMOffer::checkInvariant (AMMOffer.cpp:144-148 at tag 3.5.0):
+//! `balances_.in + consumed.in` is XRPAmount arithmetic when the pool's IN
+//! side is XRP.
+//!
+//! The pool holds 1,000,000 XRP (I = 1e12 drops) and 1,000,000 USD, no
+//! trading fee. carol's order-book offer sells 0.001 USD for 85070600953606903
+//! drops: a quality so poor that the single-path AMM offer anchored to it
+//! (`changeSpotPriceQuality` → `getAMMOfferStartWithTakerPays`,
+//! AMMHelpers.h:267-310) takes in i = sqrt(I·O·rate) − I ≈ 9.2233715e18
+//! drops — representable, but I + i passes int64 by about 5e11. alice pays
+//! dan 2,000,000 USD (partial) for up to 10,000 XRP; the reverse pass of the
+//! XRP → USD book consumes that AMM offer whole and checks the pool's
+//! product on `{I + i, O − o}`.
+//!
+//! - fixCleanup3_5_0 off (rippled 3.4.1, and 3.5.0 without the fix): the
+//!   int64 sum wraps negative, the new product is negative, the invariant
+//!   fails, BookStep throws FlowException(tecINVARIANT_FAILED)
+//!   (BookStep.cpp:1140-1147), and the strand fails (StrandFlow.h:307-310):
+//!   tecPATH_DRY, nothing moves.
+//! - fixCleanup3_5_0 on: XRPAmount::operator+= throws std::overflow_error
+//!   (XRPAmount.cpp:14-24); tryConsumeOffer rethrows it without MPTokensV2
+//!   (BookStep.cpp:1118-1129), as does execOffer once the callback ran
+//!   (:1031-1048); flow() is left and RippleCalc answers tecINTERNAL
+//!   (RippleCalc.cpp:95-103), nothing applied.
+use crate::ledger::amendments as am;
+use crate::ledger::header::LedgerHeader;
+use crate::ledger::keylet;
+use crate::ledger::sandbox::{apply_modifications, Sandbox};
+use crate::ledger::state::LedgerState;
+use crate::ledger::transactor::{Transactor, TxFields, TxResult};
+use serde_json::{json, Value};
+use xrpl_core::types::Hash256;
+
+const ALICE: [u8; 20] = [0x11; 20];
+const CAROL: [u8; 20] = [0x13; 20];
+const DAN: [u8; 20] = [0x14; 20];
+const AMM: [u8; 20] = [0x50; 20];
+const LP: [u8; 20] = [0x60; 20];
+const GW: [u8; 20] = [0xA0; 20];
+/// 10,000 XRP.
+const FUNDS: u64 = 10_000_000_000;
+/// The pool's XRP: 1,000,000 XRP.
+const POOL_XRP: u64 = 1_000_000_000_000;
+const POOL_USD: &str = "1000000";
+/// carol's TakerPays for 0.001 USD.
+const CAROL_PAYS: &str = "85070600953606903";
+
+fn usd() -> [u8; 20] {
+    let mut c = [0u8; 20];
+    c[12..15].copy_from_slice(b"USD");
+    c
+}
+
+fn usd_amount(value: &str) -> Value {
+    json!({"currency": "USD", "issuer": hex::encode(GW), "value": value})
+}
+
+fn put(state: &mut LedgerState, key: Hash256, v: &Value) {
+    state.state_map.insert(key, serde_json::to_vec(v).unwrap()).unwrap();
+}
+
+const ZERO_TXN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+fn account(state: &mut LedgerState, id: &[u8; 20], drops: u64) {
+    put(state, keylet::account_root_key(id), &json!({
+        "LedgerEntryType": "AccountRoot", "Account": hex::encode(id), "Balance": drops.to_string(),
+        "Sequence": 1, "OwnerCount": 1, "Flags": 0, "PreviousTxnID": ZERO_TXN, "PreviousTxnLgrSeq": 0,
+    }));
+}
+
+/// `holder`'s line for `cur` to `issuer`, holding `held` (from the holder's side). The Balance's issuer is
+/// rippled's noAccount (…01), as on mainnet: libxrpl does not load a line whose Balance names the all-zero
+/// account (the oracle bundles are this ledger, binary).
+fn line(state: &mut LedgerState, holder: &[u8; 20], issuer: &[u8; 20], cur: [u8; 20], held: &str) {
+    let (lo, hi) = if holder < issuer { (holder, issuer) } else { (issuer, holder) };
+    let bal = if holder < issuer || held == "0" { held.to_string() } else { format!("-{held}") };
+    let code = hex::encode_upper(cur);
+    let (low_limit, high_limit) = if holder < issuer { ("100000000", "0") } else { ("0", "100000000") };
+    put(state, keylet::ripple_state_key(holder, issuer, &cur), &json!({
+        "LedgerEntryType": "RippleState", "Flags": 0,
+        "Balance": {"currency": code, "issuer": "0000000000000000000000000000000000000001", "value": bal},
+        "LowLimit": {"currency": code, "issuer": hex::encode(lo), "value": low_limit},
+        "HighLimit": {"currency": code, "issuer": hex::encode(hi), "value": high_limit},
+        "LowNode": "0", "HighNode": "0", "PreviousTxnID": ZERO_TXN, "PreviousTxnLgrSeq": 0,
+    }));
+}
+
+/// carol's TakerPays for 0.001 USD: the order-book quality the AMM offer is anchored to.
+/// - OVERFLOW: in ≈ 9.2233715e18, I + in past int64 by ~5e11;
+/// - BELOW: in + I = int64 max − 1e12, the largest anchored offer clear of the overflow — its quality
+///   still overflows getRate's `muldiv` (rate 0), and the payment goes ahead;
+/// - CONTROL: 2 XRP a USD, an ordinary anchored slice.
+const OVERFLOW: &str = CAROL_PAYS;
+const BELOW: &str = "85070573283491542";
+const CONTROL: &str = "2000";
+
+fn setup(extra: &[&str]) -> LedgerState {
+    setup_with(extra, OVERFLOW)
+}
+
+fn setup_with(extra: &[&str], carol_pays: &str) -> LedgerState {
+    let mut state = LedgerState::new_unverified(LedgerHeader {
+        sequence: 100, total_coins: 100_000_000_000_000_000, parent_hash: Hash256([0; 32]),
+        transaction_hash: Hash256([0; 32]), account_hash: Hash256([0; 32]),
+        parent_close_time: 0, close_time: 10, close_time_resolution: 10, close_flags: 0,
+    });
+    let mut rules = vec![am::FIX_CLEANUP_3_2_0, am::FIX_CLEANUP_3_3_0, am::FIX_CLEANUP_3_4_0];
+    rules.extend(extra);
+    put(&mut state, keylet::amendments_key(), &json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": rules}));
+    for id in [ALICE, CAROL, DAN, GW, LP] {
+        account(&mut state, &id, FUNDS);
+    }
+    line(&mut state, &ALICE, &GW, usd(), "0");
+    line(&mut state, &CAROL, &GW, usd(), "1");
+    line(&mut state, &DAN, &GW, usd(), "0");
+    // The pool: its XRP on the AMM account (a pseudo-account: AMMID, lsfDisableMaster | lsfDefaultRipple
+    // | lsfDepositAuth), its USD on the AMM's line.
+    let amm_key = keylet::amm_key(&[0; 20], &[0; 20], &usd(), &GW);
+    put(&mut state, keylet::account_root_key(&AMM), &json!({
+        "LedgerEntryType": "AccountRoot", "Account": hex::encode(AMM), "Balance": POOL_XRP.to_string(),
+        "Sequence": 0, "OwnerCount": 1, "Flags": 0x0190_0000u64, "AMMID": hex::encode_upper(amm_key.0),
+        "PreviousTxnID": ZERO_TXN, "PreviousTxnLgrSeq": 0,
+    }));
+    line(&mut state, &AMM, &GW, usd(), POOL_USD);
+    let lp_cur = keylet::amm_lpt_currency(&[0; 20], &usd());
+    put(&mut state, amm_key, &json!({
+        "LedgerEntryType": "AMM", "Account": hex::encode(AMM), "OwnerNode": "0", "Flags": 0,
+        "Asset": {"currency": "XRP"}, "Asset2": {"currency": "USD", "issuer": hex::encode(GW)},
+        "LPTokenBalance": {"currency": hex::encode_upper(lp_cur), "issuer": hex::encode(AMM), "value": "1000000000"},
+    }));
+    line(&mut state, &LP, &AMM, lp_cur, "1000000000");
+    let mut sb = Sandbox::new(&state);
+    let offer = crate::tx::offer::OfferCreateTransactor;
+    let carol = TxFields {
+        account: CAROL, tx_type: "OfferCreate".to_string(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+        fields: json!({"TakerPays": carol_pays, "TakerGets": usd_amount("0.001")}),
+        inner_batch: false,
+    };
+    assert_eq!(offer.do_apply(&carol, &mut sb), TxResult::Success, "carol's offer");
+    let mods = sb.into_modifications();
+    apply_modifications(&mut state, mods).unwrap();
+    assert!(Sandbox::new(&state).exists(&keylet::offer_key(&CAROL, 1)), "carol's offer rests");
+    state
+}
+
+fn payment() -> TxFields {
+    TxFields {
+        account: ALICE, tx_type: "Payment".to_string(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+        fields: json!({
+            "Destination": hex::encode(DAN),
+            "Amount": usd_amount("2000000"),
+            "SendMax": FUNDS.to_string(),
+            "Paths": [[{"currency": "USD", "issuer": hex::encode(GW)}]],
+            "Flags": 0x0002_0000u64,
+        }),
+        inner_batch: false,
+    }
+}
+
+fn usd_held(sb: &Sandbox, holder: &[u8; 20]) -> String {
+    let l: Value = serde_json::from_slice(&sb.read(&keylet::ripple_state_key(holder, &GW, &usd())).unwrap()).unwrap();
+    l["Balance"]["value"].as_str().unwrap().to_string()
+}
+
+fn xrp_of(sb: &Sandbox, id: &[u8; 20]) -> String {
+    let r: Value = serde_json::from_slice(&sb.read(&keylet::account_root_key(id)).unwrap()).unwrap();
+    r["Balance"].as_str().unwrap().to_string()
+}
+
+/// The overflow variant, both rule states: nothing moves. libxrpl 3.4.1 and 3.5.0 (off) answer tecPATH_DRY,
+/// 3.5.0 (on) tecINTERNAL, on the same ledger (~/xrpl-ops/port350/audits/bundles/r10_amm_xrp_overflow.json);
+/// before this port the engine took the offer and delivered 9899.8 USD.
+#[test]
+fn an_amm_offer_whose_xrp_in_passes_int64_with_the_pool() {
+    for (fix, want) in [(false, TxResult::PathDry), (true, TxResult::TecInternal)] {
+        let extra: Vec<&str> = if fix { vec![am::FIX_CLEANUP_3_5_0] } else { vec![] };
+        let state = setup(&extra);
+        let mut sb = Sandbox::new(&state);
+        assert_eq!(crate::flow::payment_flow::apply_ripple_payment(&payment(), &mut sb), want, "fixCleanup3_5_0 {fix}");
+        assert_eq!(usd_held(&sb, &DAN), "0", "fix {fix}");
+        assert_eq!(xrp_of(&sb, &AMM), POOL_XRP.to_string(), "fix {fix}: the pool is untouched");
+        assert_eq!(xrp_of(&sb, &ALICE), FUNDS.to_string(), "fix {fix}");
+        assert!(sb.exists(&keylet::offer_key(&CAROL, 1)), "fix {fix}");
+    }
+}
+
+/// Clear of the overflow — the anchored offer's quality still overflows getRate (rate 0, offer kept), and an
+/// ordinary anchored slice: the payment fills from the pool, alike in both rule states (libxrpl agrees, NOOP).
+#[test]
+fn an_amm_offer_clear_of_the_overflow_fills() {
+    for pays in [BELOW, CONTROL] {
+        for fix in [false, true] {
+            let extra: Vec<&str> = if fix { vec![am::FIX_CLEANUP_3_5_0] } else { vec![] };
+            let state = setup_with(&extra, pays);
+            let mut sb = Sandbox::new(&state);
+            assert_eq!(crate::flow::payment_flow::apply_ripple_payment(&payment(), &mut sb), TxResult::Success, "{pays} fix {fix}");
+            assert_eq!(usd_held(&sb, &DAN), "9899.8137423529", "{pays} fix {fix}");
+            assert_eq!(xrp_of(&sb, &AMM), "1009998800000", "{pays} fix {fix}");
+            assert!(sb.exists(&keylet::offer_key(&CAROL, 1)), "{pays} fix {fix}: the pool alone fills it");
+        }
+    }
+}
+
+/// `AMMOffer::checkInvariant` alone: an XRP-in offer whose in plus the pool passes int64 fails it (the wrap
+/// rippled had before the fix), and under the fix also throws; one drop less passes.
+#[test]
+fn check_invariant_on_the_int64_edge() {
+    use crate::flow::amm::AmmOffer;
+    use crate::flow::amounts::{EitherAmount, IouAmount};
+    use crate::flow::steps::Asset;
+    use crate::flow::quality_function::Quality;
+    let pool = 1_000_000_000_000i128;
+    let edge = i64::MAX as i128 - pool;
+    let usd_out = IouAmount { negative: false, mantissa: 9_999_998_915_797_886, exponent: -10 };
+    let offer = |amount_in: i128| AmmOffer {
+        owner: AMM, asset_in: Asset::XRP, asset_out: Asset { currency: usd(), issuer: Some(GW) },
+        amount_in: EitherAmount::Xrp(amount_in), amount_out: EitherAmount::Iou(usd_out),
+        balances_in: EitherAmount::Xrp(pool),
+        balances_out: EitherAmount::Iou(IouAmount { negative: false, mantissa: 1_000_000_000_000_000, exponent: -9 }),
+        quality: Quality(0), tfee: 0, multi_path: false, consumed: false,
+    };
+    for fix in [false, true] {
+        let _g = super::exception::FlowGuard::enter(fix);
+        let o = offer(edge);
+        assert!(o.check_invariant(EitherAmount::Xrp(edge), EitherAmount::Iou(usd_out)), "fix {fix}: at int64 max");
+        assert!(!super::exception::thrown());
+        let o = offer(edge + 1);
+        assert!(!o.check_invariant(EitherAmount::Xrp(edge + 1), EitherAmount::Iou(usd_out)), "fix {fix}: one past");
+        assert_eq!(super::exception::thrown(), fix, "only the fix throws");
+    }
+}
+
+/// getRate (STAmount.cpp:425-446) on a native numerator whose `muldiv` passes 64 bits files rate 0:
+/// `rate_encode_native` answers None there, where it used to underflow (a panic in a debug build).
+#[test]
+fn a_rate_whose_muldiv_passes_64_bits_is_none() {
+    use crate::ledger::keylet::rate_encode_native;
+    // 9223371536854776000 drops for 999999.8915797886 USD: muldiv ≈ 9.2e19 > 2^64.
+    assert_eq!(rate_encode_native(9_223_371_536_854_776_000, 0, true, 9_999_998_915_797_886, -10, false), None);
+    // 1e17 drops (a ledger amount's ceiling) for the smallest normalised USD mantissa stays in range.
+    assert!(rate_encode_native(100_000_000_000_000_000, 0, true, 1_000_000_000_000_000, -15, false).is_some());
+    // Finding 276 is unchanged: 1e17 drops for 1e11 of an IOU, muldiv 1e19 + 5 in [2^63, 2^64), filed at
+    // 8446744073709552e-10 (#106963823).
+    assert_eq!(
+        rate_encode_native(100_000_000_000_000_000, 0, true, 1_000_000_000_000_000, -4, false),
+        Some((90u64 << 56) | 8_446_744_073_709_552)
+    );
+}
+
+/// The oracle's pre-state: every object of each variant's ledger, binary, written to
+/// `$AUDIT_BUNDLE_DIR/pre_<variant>.json` (the Amendments object is left out: the bundle carries mainnet's).
+#[test]
+#[ignore]
+fn dump_oracle_pre_states() {
+    let Ok(dir) = std::env::var("AUDIT_BUNDLE_DIR") else { return };
+    for (name, pays) in [("overflow", OVERFLOW), ("below", BELOW), ("control", CONTROL)] {
+        let state = setup_with(&[], pays);
+        let mut pre = serde_json::Map::new();
+        for k in state.state_map.keys_with_prefix(&[]) {
+            if k == keylet::amendments_key() {
+                continue;
+            }
+            let mut v: Value = serde_json::from_slice(state.state_map.lookup(&k).unwrap()).unwrap();
+            if let Some(o) = v.as_object_mut() {
+                o.remove("index");
+                if matches!(o.get("LedgerEntryType").and_then(|t| t.as_str()), Some("Offer")) {
+                    o.entry("PreviousTxnID").or_insert(json!(ZERO_TXN));
+                    o.entry("PreviousTxnLgrSeq").or_insert(json!(0));
+                }
+            }
+            crate::ledger::canon::canon_for_encode(&mut v);
+            let bytes = xrpl_core::codec::encode::encode_transaction_json(&v, false).unwrap_or_else(|e| panic!("{name} {k:?}: {e:?} {v}"));
+            pre.insert(hex::encode_upper(k.0), json!(hex::encode_upper(bytes)));
+        }
+        std::fs::write(format!("{dir}/pre_{name}.json"), serde_json::to_vec_pretty(&Value::Object(pre)).unwrap()).unwrap();
+    }
+}
