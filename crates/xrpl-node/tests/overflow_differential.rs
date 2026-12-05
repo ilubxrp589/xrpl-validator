@@ -1275,3 +1275,129 @@ fn review3_scenarios_against_libxrpl() {
     }
     assert!(failed.is_empty(), "differ: {failed:?}");
 }
+
+// ---- p350/ammmax: the quality of fixAMMv1_2's maxOffer fallback (mainnet today) ----------------------------
+//
+// rippled builds every `maxOffer` at the pool's SPOT quality, `Quality{balances}` (AMMLiquidity.cpp:141-142 at
+// 3.4.1, :118-119 at 3.5.0), the one fixAMMv1_2 returns when `changeSpotPriceQuality` fails beside a CLOB tip
+// (:207-212 at 3.4.1, :184-189 at 3.5.0) included. Single path, the AMM offer's quality is read only as the book
+// step's tip (`tip`, `qualityUpperBound`), and a single-path `qualityUpperBound` only by flow()'s offer-crossing
+// check of each strand against the crossing's limit (StrandFlow.h:708-713 at 3.4.1, :776-781 at 3.5.0): a strand
+// whose bound is worse than the limit is skipped.
+//
+// The fallback is reached only where changeSpotPriceQuality's quadratic fails: XRP out (getAMMOfferStartWithTakerGets)
+// and a CLOB tip so far below the pool's spot (here 1e-17 of it) that b² and 4c are both 4·O² to sixteen digits,
+// and their roundings leave d = b² − 4c below zero (AMMHelpers.h:215-217 at 3.4.1, solveQuadraticEqSmallest).
+// gw (DefaultRipple) issues USD, egw EUR. maker5 pools 1000 USD and 1000 XRP (TradingFee 0); the pool is then
+// rewritten to 1 USD and `pool_drops`. maker1 offers 1 drop for 1e8 USD (the USD→XRP book's tip, placed by
+// libxrpl), maker4 1e-10 EUR for 10 XRP (the XRP→EUR book). There is no USD→EUR liquidity.
+// - pool 1000000023 drops: d = 4000000184000002e3 − 4000000184000004e3 < 0, the fallback. alice's crossing,
+//   0.4 USD for 2e-9 EUR (limit 5e-9 EUR per USD), has the XRP bridge alone once ranked; its bound is the pool's
+//   spot × maker4's price, 1e-8 per USD, past the limit, at the fallback's own amounts' quality it is 1e-10.
+// - pool 1000000000 drops: c rounds to O², d = 0, the root is the whole pool and the reduced retry (0.9999 of it)
+//   is the anchored offer, at its amounts' quality on both sides: the bridge is skipped (contrast).
+// - alice's direct crossing (1 drop for up to 1e8 USD) and a bridged payment (1e-10 EUR to bob, the XRP path
+//   alone): the fallback offer is taken, the quality read nowhere that moves the result (controls).
+
+const TF_NO_RIPPLE_DIRECT: u64 = 0x0001_0000;
+
+fn ammmax_world(fix: bool, pool_drops: &str) -> World {
+    let mut w = World::new(fix);
+    for id in [GW, EGW] {
+        w.account(&id, None);
+        or_flags(&mut w, keylet::account_root_key(&id).0, LSF_DEFAULT_RIPPLE);
+    }
+    for id in [ALICE, BOB, MAKER1, MAKER4, MAKER5] {
+        w.account(&id, None);
+    }
+    w.line(&ALICE, &GW, "USD", "100", "1000", 0);
+    w.line(&ALICE, &EGW, "EUR", "0", "1000", 0);
+    w.line(&BOB, &EGW, "EUR", "0", "1000", 0);
+    w.line(&MAKER1, &GW, "USD", "0", "1e30", 0);
+    w.line(&MAKER4, &EGW, "EUR", "1", "1000", 0);
+    w.line(&MAKER5, &GW, "USD", "1000", "10000", 0);
+    let mut tx = w.tx(&MAKER5, json!({"TransactionType": "AMMCreate", "Amount": usd("1000"), "Amount2": "1000000000", "TradingFee": 0}));
+    tx["Fee"] = json!("200000");
+    w.commit(&MAKER5, tx);
+    w.offer(&MAKER1, usd("1e8"), json!("1"));
+    w.offer(&MAKER4, json!("10000000"), eur("1e-10"));
+    let amm = decode(&w.pre[&keylet::amm_key(&cur20("USD"), &GW, &[0; 20], &[0; 20]).0]);
+    let amm_acct = xrpl_node::native_apply::decode_address(amm["Account"].as_str().unwrap()).unwrap();
+    let held = if amm_acct < GW { "1".to_string() } else { "-1".to_string() };
+    w.edit(line_key(&amm_acct, &GW, "USD"), |l| l["Balance"]["value"] = json!(held));
+    let drops = pool_drops.to_string();
+    w.edit(keylet::account_root_key(&amm_acct).0, |a| a["Balance"] = json!(drops));
+    w
+}
+
+fn ammmax_bridged_cross(fix: bool, pool_drops: &str) -> (World, Value) {
+    let mut w = ammmax_world(fix, pool_drops);
+    let tx = offer_create(&mut w, eur("2e-9"), usd("0.4"), 0);
+    (w, tx)
+}
+
+fn ammmax_direct_cross(fix: bool) -> (World, Value) {
+    let mut w = ammmax_world(fix, "1000000023");
+    let tx = offer_create(&mut w, json!("1"), usd("1e8"), 0);
+    (w, tx)
+}
+
+fn ammmax_bridged_payment(fix: bool) -> (World, Value) {
+    let mut w = ammmax_world(fix, "1000000023");
+    let tx = payment(&mut w, eur("1e-10"), usd("1"), json!([[{"currency": "XRP"}]]), TF_NO_RIPPLE_DIRECT);
+    (w, tx)
+}
+
+#[test]
+fn ammmax_scenarios_against_libxrpl() {
+    std::env::set_var("XRPL_FLOW_ENGINE", "port");
+    let version = xrpl_ffi::libxrpl_version();
+    println!("DIFF libxrpl {version}");
+    if let Ok(want) = std::env::var("OVERFLOW_DIFF_LIBXRPL") {
+        assert!(version.contains(&want), "linked against libxrpl {version}, expected {want}");
+    }
+    let fix = std::env::var("OVERFLOW_DIFF_FIX350").is_ok_and(|v| v == "1");
+    let maker4_offer = keylet::offer_key(&MAKER4, 1).0;
+    type Build = Box<dyn Fn(bool) -> (World, Value)>;
+    // (name, build, does libxrpl take maker4's offer?)
+    let scenarios: Vec<(&str, Build, bool)> = vec![
+        ("ammmax_bridged_cross_fallback", Box::new(|f| ammmax_bridged_cross(f, "1000000023")), true),
+        ("ammmax_bridged_cross_whole_pool", Box::new(|f| ammmax_bridged_cross(f, "1000000000")), false),
+        ("ammmax_direct_cross_fallback", Box::new(ammmax_direct_cross), false),
+        ("ammmax_bridged_payment_fallback", Box::new(ammmax_bridged_payment), true),
+    ];
+    let mut failed = Vec::new();
+    for (name, build, takes_maker4) in &scenarios {
+        let (w, tx) = build(fix);
+        assert!(w.pre.contains_key(&maker4_offer), "maker4's offer");
+        let (lib_ter, lib, log) = lib_apply(&w.pre, &tx);
+        let (our_ter, ours) = our_apply(&w.pre, &tx);
+        let mut verdict = if lib_ter != our_ter { Err(vec![format!("result: ours {our_ter} / libxrpl {lib_ter}")]) } else { compare(&w.pre, &lib, &ours) };
+        let took = lib.get(&maker4_offer).is_some_and(|(k, _)| *k == 2);
+        if verdict.is_ok() && took != *takes_maker4 {
+            verdict = Err(vec![format!("the scenario missed its arm: libxrpl took maker4's offer: {took}, expected {takes_maker4}")]);
+        }
+        let summary: Vec<String> = lib
+            .iter()
+            .filter_map(|(k, (kind, b))| {
+                let v = if *kind == 2 { decode(&w.pre[k]) } else { decode(b) };
+                let t = v["LedgerEntryType"].as_str().unwrap_or("?").to_string();
+                matches!(t.as_str(), "Offer" | "RippleState" | "AccountRoot").then(|| format!("{}{}:{}", ["+", "~", "-"][*kind as usize], t, &hex::encode_upper(k)[..8]))
+            })
+            .collect();
+        match verdict {
+            Ok(class) => println!("DIFF {class} {name} fix350={fix} {lib_ter} took_maker4={took} [{}]", summary.join(" ")),
+            Err(lines) => {
+                println!("DIFF DIFFER {name} fix350={fix} ours {our_ter} / libxrpl {lib_ter} took_maker4={took} [{}]", summary.join(" "));
+                for l in &lines {
+                    println!("    {l}");
+                }
+                if !log.is_empty() {
+                    println!("    libxrpl log: {}", log.chars().take(600).collect::<String>());
+                }
+                failed.push(*name);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "differ: {failed:?}");
+}
