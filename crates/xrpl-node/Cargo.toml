@@ -92,6 +92,10 @@ tempfile = "3"
 name = "pq_peer_listen"
 required-features = ["pq"]
 
+[[example]]
+name = "pq_mempool_check"
+required-features = ["pq"]
+
 [[bin]]
 name = "peer_state_sync"
 path = "src/bin/peer_state_sync.rs"

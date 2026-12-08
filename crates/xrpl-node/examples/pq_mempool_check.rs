@@ -1,0 +1,262 @@
+//! The engine's mempool check (`mempool::validate_transaction`, feature `pq`) on transactions a live `xrpld` network is
+//! judging, against that network's state at that moment (test branch `pq/algorithms`).
+//!
+//! The mempool resolves account references (`F1`), prices a `SetManifest` envelope and reads the amendments from the
+//! state the engine holds: `live_viewer` gives it the engine's RocksDB, which follows mainnet only. This tool gives it
+//! another network's state instead, read over that network's admin JSON-RPC:
+//! - **state**: every key the mempool asks for (`pq::set_state_reader`) is read with `ledger_entry {"index", "binary":
+//!   true}` from the ledger named for the check, and handed over as the entry's binary bytes, exactly what the
+//!   RocksDB reader hands over. An entry the ledger does not hold is "not found", as in RocksDB;
+//! - **amendments**: the ledger's `Amendments` object is read (JSON) and given to `amendment_guard::observe`, as the
+//!   native shadow gives it the object of each ledger it reads; so `Quantum`, `QuantumUOV`, `QuantumFalcon` and
+//!   `OnChainManifests` are on exactly when that ledger enables them. No `XRPL_FEATURE_*` variable may be set (each
+//!   would force its amendment on), and the tool refuses to start if one is;
+//! - **the network**: `pq::set_network_id` from `--network-id` (else the server's `network_id`), and the profile from
+//!   `--profile alphanet|quantum` (`pq::force_profile`) or `XRPL_PQ_PROFILE`. A private network of AlphaNet's code runs
+//!   under its own ID (24199 here), which names no profile, so the drill says it explicitly.
+//!
+//! Nothing else differs from the mempool's own path: `validate_transaction` reads through `pq::read_state` as it does
+//! in `live_viewer`. The tool submits nothing and changes nothing; it only reads, from 127.0.0.1 or wherever `--rpc`
+//! points.
+//!
+//! Input: one JSON object per line on stdin, `{"id": "<label>", "blob": "<hex>", "ledgers": ["validated", "current"]}`
+//! (`ledgers` optional, default `["validated"]`; `"validated"` is the newest validated ledger, the closest thing to the
+//! state the engine holds; `"current"` is xrpld's open ledger, which the engine does not have, recorded only to show
+//! what an open ledger would change; a number names that ledger). Output: one JSON object per line on stdout, with the
+//! verdict per ledger and every state read the mempool made. `--blob <hex>` checks one blob and exits.
+//!
+//!   cargo build -p xrpl-node --features pq --example pq_mempool_check
+//!   pq_mempool_check --rpc http://127.0.0.1:15921 --network-id 24199 --profile alphanet < requests.jsonl
+
+use std::io::{BufRead, Write};
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+use xrpl_node::mempool::{validate_transaction, ValidationResult};
+use xrpl_node::{amendment_guard, pq};
+
+/// The `Amendments` object's ledger key (`keylet::amendments`, SHA-512Half of `00 66`).
+const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
+
+/// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
+const NAMES: [&str; 6] = ["Quantum", "QuantumUOV", "QuantumFalcon", "OnChainManifests", "BatchV1_1", "WitnessSeparation"];
+
+/// The ledger the current check reads ("validated" resolved to its number, or "current"), and what it read.
+static LEDGER: Mutex<String> = Mutex::new(String::new());
+static READS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+
+struct Rpc {
+    url: String,
+    client: reqwest::blocking::Client,
+}
+
+impl Rpc {
+    fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let body = json!({"method": method, "params": [params]});
+        let answer: Value = self
+            .client
+            .post(&self.url)
+            .json(&body)
+            .send()
+            .and_then(|r| r.json())
+            .map_err(|e| format!("{method}: {e}"))?;
+        Ok(answer.get("result").cloned().unwrap_or(answer))
+    }
+
+    /// An entry's binary bytes in `ledger`, None when the ledger holds none (or the answer is not one).
+    fn entry_binary(&self, key: &str, ledger: &str) -> Result<Option<Vec<u8>>, String> {
+        let r = self.call("ledger_entry", json!({"index": key, "binary": true, "ledger_index": ledger_param(ledger)}))?;
+        if r.get("error").and_then(Value::as_str) == Some("entryNotFound") {
+            return Ok(None);
+        }
+        match r.get("node_binary").and_then(Value::as_str) {
+            Some(h) => hex::decode(h).map(Some).map_err(|e| format!("node_binary: {e}")),
+            None => Err(format!("ledger_entry {key} in {ledger}: {}", short(&r))),
+        }
+    }
+}
+
+fn short(v: &Value) -> String {
+    let s = v.to_string();
+    s.chars().take(300).collect()
+}
+
+/// A ledger named as JSON-RPC takes it: a number, or "current"/"validated"/"closed".
+fn ledger_param(ledger: &str) -> Value {
+    ledger.parse::<u64>().map_or_else(|_| json!(ledger), |n| json!(n))
+}
+
+fn verdict(r: &ValidationResult) -> (&'static str, String) {
+    match r {
+        ValidationResult::Valid => ("Valid", String::new()),
+        ValidationResult::Invalid(why) => ("Invalid", why.clone()),
+        ValidationResult::Held(why) => ("Held", why.clone()),
+    }
+}
+
+/// One check of `blob` against `spec` ("validated", "current" or a number).
+fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
+    // Pin the ledger first, so every read of this check sees one state.
+    let ledger = match spec {
+        "validated" | "closed" => {
+            let r = rpc.call("ledger", json!({"ledger_index": spec}))?;
+            let n = r
+                .get("ledger_index")
+                .or_else(|| r.pointer("/ledger/ledger_index"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                .ok_or_else(|| format!("no {spec} ledger: {}", short(&r)))?;
+            n.to_string()
+        }
+        other => other.to_string(),
+    };
+    let ledger_seq: u32 = match ledger.parse() {
+        Ok(n) => n,
+        Err(_) => rpc
+            .call("ledger_current", json!({}))?
+            .get("ledger_current_index")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0),
+    };
+    // The ledger's amendments, as the native shadow observes them (an empty object when it has none).
+    let amendments = rpc.call("ledger_entry", json!({"index": AMENDMENTS_KEY, "ledger_index": ledger_param(&ledger)}))?;
+    let node = amendments.get("node").cloned().unwrap_or_else(|| json!({"Amendments": []}));
+    let sle = serde_json::to_vec(&node).map_err(|e| e.to_string())?;
+    amendment_guard::observe(ledger_seq, Some(&sle));
+    let enabled: Vec<String> = amendment_guard::enabled().map(|(_, ids)| ids.iter().map(hex::encode_upper).collect()).unwrap_or_default();
+    let named: serde_json::Map<String, Value> = NAMES
+        .iter()
+        .map(|n| (n.to_string(), json!(enabled.contains(&amendment_guard::amendment_id(n)))))
+        .collect();
+
+    *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = ledger.clone();
+    READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let (result, hash, fields) = validate_transaction(blob);
+    let reads = std::mem::take(&mut *READS.lock().unwrap_or_else(|e| e.into_inner()));
+    let (name, reason) = verdict(&result);
+    Ok(json!({
+        "ledger": spec,
+        "ledger_index": ledger_seq,
+        "amendments": named,
+        "engine_flags": {
+            "quantum": pq::quantum_enabled(),
+            "quantum_uov": pq::quantum_uov_enabled(),
+            "quantum_falcon": pq::quantum_falcon_enabled(),
+            "on_chain_manifests": pq::on_chain_manifests_enabled(),
+        },
+        "verdict": name,
+        "reason": reason,
+        "hash": hex::encode_upper(hash.0),
+        "fields": fields.map(|f| json!({"account": f.account, "fee": f.fee, "sequence": f.sequence,
+                                         "last_ledger_seq": f.last_ledger_seq})),
+        "state_reads": reads,
+    }))
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut rpc_url = "http://127.0.0.1:15921".to_string();
+    let (mut network_id, mut profile, mut one) = (None, None, None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().unwrap_or_else(|| die(&format!("{a} needs a value")));
+        match a.as_str() {
+            "--rpc" => rpc_url = value(),
+            "--network-id" => network_id = Some(value().parse::<u32>().unwrap_or_else(|e| die(&e.to_string()))),
+            "--profile" => profile = Some(value()),
+            "--blob" => one = Some(value()),
+            other => die(&format!("unknown argument {other}")),
+        }
+    }
+    for v in ["XRPL_FEATURE_QUANTUM", "XRPL_FEATURE_QUANTUM_UOV", "XRPL_FEATURE_QUANTUM_FALCON", "XRPL_FEATURE_ON_CHAIN_MANIFESTS"] {
+        if std::env::var_os(v).is_some() {
+            die(&format!("{v} is set: it would force its amendment on; the ledger's Amendments object decides here"));
+        }
+    }
+    match profile.as_deref() {
+        Some("alphanet") => pq::force_profile(Some(pq::Profile::AlphaNet)),
+        Some("quantum") => pq::force_profile(Some(pq::Profile::Quantum)),
+        Some(other) => die(&format!("--profile is alphanet or quantum, got {other}")),
+        None => {}
+    }
+    let rpc = Rpc {
+        url: rpc_url,
+        client: reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|e| die(&e.to_string())),
+    };
+    let server = rpc.call("server_info", json!({})).unwrap_or_else(|e| die(&e));
+    let info = server.get("info").cloned().unwrap_or_default();
+    let network_id = network_id.unwrap_or_else(|| info.get("network_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0));
+    pq::set_network_id(network_id);
+
+    // The mempool's state reader: the ledger this check pinned, over RPC, every read recorded.
+    let reader = Rpc { url: rpc.url.clone(), client: rpc.client.clone() };
+    pq::set_state_reader(Some(Box::new(move |key: &[u8; 32]| {
+        let ledger = LEDGER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let k = hex::encode_upper(key);
+        let got = reader.entry_binary(&k, &ledger);
+        let entry_type = got.as_ref().ok().and_then(|b| b.as_ref()).and_then(|b| match b.as_slice() {
+            [0x11, x, y, ..] => Some(format!("{:04X}", u16::from_be_bytes([*x, *y]))),
+            _ => None,
+        });
+        READS.lock().unwrap_or_else(|e| e.into_inner()).push(json!({
+            "key": k,
+            "found": matches!(got, Ok(Some(_))),
+            "entry_type": entry_type,
+            "bytes": got.as_ref().ok().and_then(|b| b.as_ref()).map(Vec::len),
+            "error": got.as_ref().err(),
+        }));
+        got.ok().flatten()
+    })));
+
+    let header = json!({
+        "tool": "pq_mempool_check",
+        "profile": format!("{:?}", pq::profile()),
+        "network_id": network_id,
+        "server": info.get("build_version"),
+    });
+    eprintln!("{header}");
+    let run = |id: Value, blob_hex: &str, ledgers: Vec<String>| -> Value {
+        let blob = match hex::decode(blob_hex.trim()) {
+            Ok(b) => b,
+            Err(e) => return json!({"id": id, "error": format!("blob: {e}")}),
+        };
+        let checks: Vec<Value> = ledgers
+            .iter()
+            .map(|l| check(&rpc, &blob, l).unwrap_or_else(|e| json!({"ledger": l, "error": e})))
+            .collect();
+        json!({"id": id, "profile": format!("{:?}", pq::profile()), "network_id": pq::network_id(), "checks": checks})
+    };
+    if let Some(b) = one {
+        println!("{}", run(Value::Null, &b, vec!["validated".into()]));
+        return;
+    }
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let line = line.unwrap_or_else(|e| die(&e.to_string()));
+        if line.trim().is_empty() {
+            continue;
+        }
+        let answer = match serde_json::from_str::<Value>(&line) {
+            Ok(req) => {
+                let ledgers = req
+                    .get("ledgers")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned).or_else(|| v.as_u64().map(|n| n.to_string()))).collect())
+                    .unwrap_or_else(|| vec!["validated".to_string()]);
+                run(req.get("id").cloned().unwrap_or(Value::Null), req.get("blob").and_then(Value::as_str).unwrap_or(""), ledgers)
+            }
+            Err(e) => json!({"error": format!("request: {e}")}),
+        };
+        let _ = writeln!(out, "{answer}");
+        let _ = out.flush();
+    }
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("pq_mempool_check: {msg}");
+    std::process::exit(2)
+}
