@@ -53,8 +53,12 @@ pub const ENGINE_KNOWN: &[&str] = &[
 pub const KNOWN_GAP: &[&str] = &[];
 
 /// Amendments xrpld 3.4.1 knows that the engine has not built, named only so a page can say which one it is.
+/// The last three are XRPLF's `xrplf/quantum` (683bd971f0, `features.macro:18-20`): the test branch
+/// `pq/verify-dilithium` checks Quantum's ML-DSA-44 signatures (feature `pq`), but no ledger rule of the three is
+/// built, so switched on they are still an alarm, now named.
 const OTHER_NAMES: &[&str] = &[
     "ConfidentialTransfer", "CryptoConditionsSuite", "DynamicMPT", "Sponsor", "XChainBridge", "fixXChainRewardRounding",
+    "Quantum", "OnChainManifests", "WitnessSeparation",
 ];
 
 /// An amendment's 256-bit ID: SHA-512Half of its name (rippled `Feature.cpp`).
@@ -285,6 +289,30 @@ mod tests {
         }
         assert!(KNOWN_GAP.iter().all(|g| !ENGINE_KNOWN.contains(g)), "a gap is by definition not built");
         assert!(OTHER_NAMES.iter().all(|o| !ENGINE_KNOWN.contains(o)));
+    }
+
+    /// XRPLF's `xrplf/quantum` (683bd971f0) adds three amendments the engine has not built (features.macro:18-20).
+    /// Switched on, each is an alarm that names it; with a majority, a warning that names it.
+    #[test]
+    fn the_quantum_branch_amendments_alarm_by_name() {
+        let new = [
+            ("WitnessSeparation", "83902CE3DEB63188704CA216B1B9FE5B1BE8399C472D5B529BA81EF89532BE28"),
+            ("OnChainManifests", "68348F3451254D4AB206603B962241ADCFC1B22E945B59B5474F5DFBE3A5DE7C"),
+            ("Quantum", "8BDE7A46A94C208C968B694659D99F89D5552A1F89F1879B7315AF2ADB3F390B"),
+        ];
+        let (mut enabled, mut majority) = (live(), live());
+        for (name, id) in new {
+            assert_eq!(amendment_id(name), id, "{name}");
+            assert!(!ENGINE_KNOWN.contains(&name) && !KNOWN_GAP.contains(&name), "{name} is not built");
+            enabled["Amendments"].as_array_mut().unwrap().push(json!(id));
+            majority["Majorities"].as_array_mut().unwrap().push(json!({"Majority": {"Amendment": id, "CloseTime": 7}}));
+        }
+        let names: Vec<String> = new.iter().map(|(n, _)| n.to_string()).collect();
+        let r = assess(1, &enabled);
+        assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &names), "{r:?}");
+        let r = assess(1, &majority);
+        assert_eq!(r.status(), "majority", "{r:?}");
+        assert_eq!(r.majority_unknown, names.iter().map(|n| (n.clone(), 7)).collect::<Vec<_>>());
     }
 
     #[test]
