@@ -35,6 +35,25 @@
 //!                             the record is written and the exit is 0 only then
 //!   --expect-no-falcon        require that no Falcon proposal or validation arrives (xrpld's validators do not sign
 //!                             with a Falcon key before QuantumFalcon)
+//!
+//! UOV (branch `pq/algorithms`; the same AUF branch, amendment QuantumUOV): a UOV validator signs proposals and
+//! validations by its 33-byte reference `F2 ‖ SHA-512Half(F0 01 ‖ key)`, which on AlphaNet's rules is its identity;
+//! the key form comes from its manifest (`--manifests`: UOV manifests are 46,841 to 93,474 bytes, and no list carries
+//! one), and the engine checks the 135-byte signature over the 32-byte signing hash.
+//!   --algo uov                require UOV validator references, resolved through `--manifests`
+//!   --profile alphanet|quantum (default alphanet with --algo uov, else quantum) the engine's post-quantum profile
+//!                             (`pq::force_profile`): which branch's rules name what an F2 reference is
+//!   --quantum-uov on|off      (default on) the engine's QuantumUOV, as `[features] QuantumUOV` would set it.
+//!                             on: every UOV proposal and validation Valid, from `--want-keys` validators; a flipped
+//!                             signature byte Invalid; a proposal's signature cut to 134 bytes Invalid; a flipped byte
+//!                             inside a validation's reference Unsupported; the same message with its validator's
+//!                             manifest left out of the map Unsupported (xrpld drops it without a charge); judged with
+//!                             QuantumUOV off, or under the quantum profile (where an F2 names an ML-DSA-44 key),
+//!                             Unsupported.
+//!                             off: every UOV proposal and validation Unsupported (xrpld refuses them before
+//!                             QuantumUOV), a flipped byte too
+//!   --expect-no-uov           require that no UOV proposal or validation arrives (xrpld's validators do not sign with a
+//!                             UOV key before QuantumUOV)
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -55,8 +74,10 @@ enum Form {
     Full,
     /// An 897-byte Falcon-512 key (always written in full: Falcon has no reference form).
     Falcon,
-    /// A 33-byte validator reference that the manifests we hold resolve.
+    /// A 33-byte validator reference that the manifests we hold resolve to an ML-DSA-44 key.
     Reference,
+    /// A 33-byte validator reference that the manifests we hold resolve to a UOV key form (AlphaNet's rules).
+    Uov,
     /// A 33-byte validator reference that they do not resolve.
     Unresolved,
     /// Any other key (secp256k1, Ed25519, malformed).
@@ -66,10 +87,10 @@ enum Form {
 impl Form {
     fn of(key: &[u8]) -> Self {
         if pq::is_validator_reference(key) {
-            if pq::resolve_validator_reference(key).is_some() {
-                Form::Reference
-            } else {
-                Form::Unresolved
+            match pq::resolve_validator_reference(key) {
+                Some(k) if pq::is_uov_key_form(&k) => Form::Uov,
+                Some(_) => Form::Reference,
+                None => Form::Unresolved,
             }
         } else if pq::is_dilithium_key(key) {
             Form::Full
@@ -84,6 +105,7 @@ impl Form {
             Form::Full => "full key",
             Form::Falcon => "Falcon-512",
             Form::Reference => "F2 reference",
+            Form::Uov => "UOV F2 reference",
             Form::Unresolved => "F2 unresolved",
             Form::Classic => "classic",
         }
@@ -99,11 +121,13 @@ fn key_label(key: &[u8]) -> (Form, String) {
     let form = Form::of(key);
     let named = match form {
         Form::Reference => pq::resolve_validator_reference(key).unwrap_or_default(),
-        Form::Unresolved => key.get(1..).unwrap_or_default().to_vec(),
+        // A UOV validator is named by its reference (its key forms all start F0 01).
+        Form::Unresolved | Form::Uov => key.get(1..).unwrap_or_default().to_vec(),
         _ => key.to_vec(),
     };
     let kind = match form {
         Form::Full | Form::Reference => "ML-DSA-44",
+        Form::Uov => "UOV",
         Form::Falcon => "Falcon-512",
         Form::Unresolved => "ref",
         Form::Classic => "classic",
@@ -136,6 +160,16 @@ fn flip_validation_signature(blob: &[u8]) -> Vec<u8> {
 /// verifier takes it; xrpld (and the engine) must not.
 fn compressed(sig: &[u8]) -> Vec<u8> {
     sig[..sig.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec()
+}
+
+/// Judge `check` again with QuantumUOV forced to `uov_on` and the profile to `profile`, then put both back.
+fn judged_uov(uov_on: bool, profile: pq::Profile, uov_was: bool, profile_was: pq::Profile, check: impl FnOnce() -> SigOutcome) -> SigOutcome {
+    pq::force_quantum_uov(Some(uov_on));
+    pq::force_profile(Some(profile));
+    let o = check();
+    pq::force_quantum_uov(Some(uov_was));
+    pq::force_profile(Some(profile_was));
+    o
 }
 
 /// Judge `check` again with QuantumFalcon forced to `falcon` and Quantum to `quantum`, then put both back.
@@ -175,9 +209,12 @@ fn load_manifests(path: &str) -> Result<(Vec<Vec<u8>>, Vec<String>), Box<dyn std
         match xrpl_node::unl_verify::verify_manifest(&bytes) {
             Ok(m) => {
                 let signing = m.signing_key.clone().unwrap_or_default();
+                // A UOV master is named by its reference (its key form starts F0 01 like every other).
+                let master_name = pq::manifest_key_name(&m.master_key);
                 log.push(format!(
-                    "manifest verified: master {} ({} bytes), sequence {}, signing key {} ({} bytes), reference {}",
-                    hex::encode_upper(&m.master_key[..m.master_key.len().min(6)]),
+                    "manifest verified ({} bytes): master {} ({} bytes), sequence {}, signing key {} ({} bytes), reference {}",
+                    bytes.len(),
+                    hex::encode_upper(&master_name[..master_name.len().min(7)]),
                     m.master_key.len(),
                     m.sequence,
                     hex::encode_upper(&signing[..signing.len().min(6)]),
@@ -212,12 +249,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifests_path = arg("--manifests", "");
     let stop_file = arg("--stop-file", "");
     let algo = arg("--algo", "ml-dsa");
-    if !["ml-dsa", "falcon"].contains(&algo.as_str()) {
-        return Err(format!("--algo is ml-dsa or falcon, not {algo}").into());
+    if !["ml-dsa", "falcon", "uov"].contains(&algo.as_str()) {
+        return Err(format!("--algo is ml-dsa, falcon or uov, not {algo}").into());
     }
     let falcon = algo == "falcon";
+    let uov = algo == "uov";
     let expect_refused = args.iter().any(|a| a == "--expect-refused");
     let expect_no_falcon = args.iter().any(|a| a == "--expect-no-falcon");
+    let expect_no_uov = args.iter().any(|a| a == "--expect-no-uov");
+    // The post-quantum profile (which branch's rules and numbers): AlphaNet's for UOV, the only branch that has it.
+    let profile = match arg("--profile", if uov { "alphanet" } else { "quantum" }).as_str() {
+        "alphanet" => pq::Profile::AlphaNet,
+        "quantum" => pq::Profile::Quantum,
+        other => return Err(format!("--profile is alphanet or quantum, not {other}").into()),
+    };
+    pq::force_profile(Some(profile));
 
     // This listener holds no ledger, so it cannot read Quantum from an Amendments object. Like rippled's
     // `[features] Quantum` (or XRPL_FEATURE_QUANTUM=1 here), it is told Quantum is on.
@@ -227,6 +273,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The same for QuantumFalcon (`[features] QuantumFalcon`): `--quantum-falcon off` shows the engine before it.
     let falcon_on = arg("--quantum-falcon", "on") != "off";
     pq::force_quantum_falcon(Some(falcon_on));
+    // And QuantumUOV (`[features] QuantumUOV`). The manifests below are verified with it as set: a UOV manifest
+    // verifies only with it, as xrpld takes none before it.
+    let uov_on = arg("--quantum-uov", "on") != "off";
+    pq::force_quantum_uov(Some(uov_on));
 
     // The manifests we hold (verified with Quantum as set above: an ML-DSA-44 manifest verifies only with it).
     let (signing_keys, manifest_log) =
@@ -292,6 +342,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut forged_falcon_proposal, mut forged_falcon_validation, mut compressed_falcon_proposal) = (None, None, None);
     let (mut falcon_off_proposal, mut falcon_off_validation) = (None, None);
     let (mut quantum_only_proposal, mut quantum_only_validation) = (None, None);
+    // UOV: a flipped signature byte, a signature cut to 134 bytes, a flipped reference byte, the manifest left out,
+    // QuantumUOV off, the quantum profile.
+    let (mut forged_uov_proposal, mut forged_uov_validation, mut short_uov_proposal) = (None, None, None);
+    let (mut uov_ref_byte_flipped, mut uov_missing_proposal, mut uov_missing_validation) = (None, None, None);
+    let (mut uov_off_proposal, mut uov_off_validation) = (None, None);
+    let (mut uov_quantum_profile_proposal, mut uov_quantum_profile_validation) = (None, None);
     // (resolved key label) -> (ledger seq, form) of each distinct full validation.
     let mut timeline: BTreeMap<String, BTreeMap<u32, Form>> = BTreeMap::new();
     let mut stopped_by_file = false;
@@ -345,6 +401,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     quantum_only_proposal =
                         Some(judged_with(false, true, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
                 }
+                if uov && pq::is_validator_reference(&p.node_pub_key) && forged_uov_proposal.is_none() {
+                    // QuantumUOV on: the forgery must be Invalid; off: Unsupported like the message itself.
+                    forged_uov_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                    short_uov_proposal = Some(check(&p.node_pub_key, &p.signature[..p.signature.len().saturating_sub(1)]));
+                    uov_off_proposal = Some(judged_uov(false, profile, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
+                    uov_quantum_profile_proposal =
+                        Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
+                    let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
+                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
+                    uov_missing_proposal = Some(check(&p.node_pub_key, &p.signature));
+                    pq::set_validator_references(&signing_keys);
+                }
                 if o == SigOutcome::Valid && form == Form::Reference && forged_ref_proposal.is_none() {
                     forged_ref_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
                     let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
@@ -379,6 +447,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Some(judged_with(false, false, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
                     quantum_only_validation =
                         Some(judged_with(false, true, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
+                }
+                if uov && pq::is_validator_reference(&key) && forged_uov_validation.is_none() {
+                    forged_uov_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                    if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
+                        let mut bad = v.validation.clone();
+                        bad[at + 5] ^= 0x01;
+                        uov_ref_byte_flipped = Some(verify_validation_blob(&bad));
+                    }
+                    uov_off_validation = Some(judged_uov(false, profile, uov_on, profile, || verify_validation_blob(&v.validation)));
+                    uov_quantum_profile_validation =
+                        Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || verify_validation_blob(&v.validation)));
+                    let resolved = signing_key_of(&key).map(|k| k.into_owned()).unwrap_or_default();
+                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
+                    uov_missing_validation = Some(verify_validation_blob(&v.validation));
+                    pq::set_validator_references(&signing_keys);
                 }
                 if o == SigOutcome::Valid && form == Form::Reference && forged_ref_validation.is_none() {
                     forged_ref_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
@@ -440,7 +523,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let seen_form = |form: Form| counts.keys().any(|(_, f, _, _)| *f == form);
     let n_ref = counts.iter().filter(|((_, f, _, _), _)| matches!(f, Form::Reference | Form::Unresolved)).map(|(_, n)| n).sum::<u64>();
     let mut checks = Vec::new();
-    if falcon && expect_no_falcon {
+    // UOV references: every message by an F2 key, resolved or not.
+    let is_uov_form = |f: &Form| matches!(f, Form::Uov | Form::Unresolved);
+    if uov && expect_no_uov {
+        let n_uov = counts.iter().filter(|((_, f, _, _), _)| is_uov_form(f)).map(|(_, n)| n).sum::<u64>();
+        let classic = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Classic).map(|(_, n)| n).sum::<u64>();
+        checks.push((n_uov == 0, format!("no UOV proposal or validation arrived ({n_uov} did; {classic} classic messages did)")));
+    } else if uov {
+        let n_uov = counts.iter().filter(|((_, f, _, _), _)| is_uov_form(f)).map(|(_, n)| n).sum::<u64>();
+        let want = if uov_on { "Valid" } else { "Unsupported" };
+        let forged_want = if uov_on { SigOutcome::Invalid } else { SigOutcome::Unsupported };
+        let not_want = counts.iter().filter(|((_, f, _, o), _)| is_uov_form(f) && *o != want).map(|(_, n)| n).sum::<u64>();
+        let unresolved = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Unresolved).map(|(_, n)| n).sum::<u64>();
+        let forms: &[Form] = &[Form::Uov, Form::Unresolved];
+        let (p, v) = (keys_with("proposal", forms, want), keys_with("validation", forms, want));
+        checks.push((n_uov > 0 && not_want == 0, format!("every UOV proposal and validation {want} ({n_uov} arrived, {not_want} were not)")));
+        checks.push((p >= want_keys, format!("proposals from {p} UOV validators, {want} (want {want_keys})")));
+        checks.push((v >= want_keys, format!("validations from {v} UOV validators, {want} (want {want_keys})")));
+        if uov_on {
+            checks.push((unresolved == 0, format!("every reference resolved through the manifests we hold ({unresolved} did not)")));
+        }
+        checks.push((forged_uov_proposal == Some(forged_want), format!("a UOV proposal with one signature byte flipped: {forged_uov_proposal:?}")));
+        checks.push((forged_uov_validation == Some(forged_want), format!("a UOV validation with one signature byte flipped: {forged_uov_validation:?}")));
+        checks.push((short_uov_proposal == Some(forged_want), format!("a UOV proposal with its signature cut to 134 bytes: {short_uov_proposal:?}")));
+        checks.push((uov_ref_byte_flipped == Some(SigOutcome::Unsupported), format!("a UOV validation with one byte of its reference flipped (names no manifest we hold): {uov_ref_byte_flipped:?}")));
+        checks.push((uov_missing_proposal == Some(SigOutcome::Unsupported), format!("a UOV proposal with its validator's manifest left out: {uov_missing_proposal:?}")));
+        checks.push((uov_missing_validation == Some(SigOutcome::Unsupported), format!("a UOV validation with its validator's manifest left out: {uov_missing_validation:?}")));
+        checks.push((uov_off_proposal == Some(SigOutcome::Unsupported), format!("the same UOV proposal judged with QuantumUOV off: {uov_off_proposal:?}")));
+        checks.push((uov_off_validation == Some(SigOutcome::Unsupported), format!("the same UOV validation judged with QuantumUOV off: {uov_off_validation:?}")));
+        checks.push((uov_quantum_profile_proposal == Some(SigOutcome::Unsupported), format!("the same UOV proposal under the quantum profile (an F2 names an ML-DSA-44 key there): {uov_quantum_profile_proposal:?}")));
+        checks.push((uov_quantum_profile_validation == Some(SigOutcome::Unsupported), format!("the same UOV validation under the quantum profile: {uov_quantum_profile_validation:?}")));
+        // A UOV key is never a node identity (no base58 form): the peer's is classic.
+        checks.push((peer_identity.len() == 33, format!("the peer's own identity is a 33-byte classic key ({})", key_label(&peer_identity).1)));
+    } else if falcon && expect_no_falcon {
         let n_falcon = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Falcon).map(|(_, n)| n).sum::<u64>();
         let classic = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Classic).map(|(_, n)| n).sum::<u64>();
         checks.push((n_falcon == 0, format!("no Falcon-512 proposal or validation arrived ({n_falcon} did; {classic} classic messages did)")));
@@ -467,7 +582,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checks.push((validators_with("proposal", &pq_forms) >= want_keys, format!("proposals from {} ML-DSA-44 keys (want {want_keys})", validators_with("proposal", &pq_forms))));
         checks.push((validators_with("validation", &pq_forms) >= want_keys, format!("validations from {} ML-DSA-44 keys (want {want_keys})", validators_with("validation", &pq_forms))));
     }
-    if !falcon && (expect_f2 != "yes" || seen_form(Form::Full)) {
+    if !falcon && !uov && (expect_f2 != "yes" || seen_form(Form::Full)) {
         checks.push((forged_proposal == Some(SigOutcome::Invalid), format!("a full-key proposal with one signature byte flipped: {forged_proposal:?}")));
         checks.push((forged_validation == Some(SigOutcome::Invalid), format!("a full-key validation with one signature byte flipped: {forged_validation:?}")));
     }
@@ -503,13 +618,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let opt = |o: Option<SigOutcome>| o.map(outcome);
     let record = json!({
-        "what": if falcon {
+        "what": if uov {
+            "UOV proposals and validations (by 33-byte validator references) received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
+        } else if falcon {
             "Falcon-512 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
         } else {
             "ML-DSA-44 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/quantum @683bd971f0) on the private network, full keys and 33-byte validator references (F2)"
         },
         "peer": peer, "network_id": network_id, "secs": secs, "ran_secs": ran, "stopped_by_file": stopped_by_file,
         "expect_f2": expect_f2, "algo": algo, "quantum": quantum_on, "quantum_falcon": falcon_on,
+        "quantum_uov": uov_on, "profile": format!("{profile:?}"),
         "peer_identity": hex::encode_upper(&peer_identity),
         "manifests": manifest_log, "references_held": held,
         "counts": counts.iter().map(|((k, f, key, o), n)| json!({"kind": k, "form": f.name(), "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
@@ -528,6 +646,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "falcon_validation_quantum_falcon_off": opt(falcon_off_validation),
             "falcon_proposal_only_quantum_on": opt(quantum_only_proposal),
             "falcon_validation_only_quantum_on": opt(quantum_only_validation),
+            "uov_proposal_signature_flipped": opt(forged_uov_proposal),
+            "uov_validation_signature_flipped": opt(forged_uov_validation),
+            "uov_proposal_signature_134_bytes": opt(short_uov_proposal),
+            "uov_validation_reference_byte_flipped": opt(uov_ref_byte_flipped),
+            "uov_proposal_manifest_missing": opt(uov_missing_proposal),
+            "uov_validation_manifest_missing": opt(uov_missing_validation),
+            "uov_proposal_quantum_uov_off": opt(uov_off_proposal),
+            "uov_validation_quantum_uov_off": opt(uov_off_validation),
+            "uov_proposal_quantum_profile": opt(uov_quantum_profile_proposal),
+            "uov_validation_quantum_profile": opt(uov_quantum_profile_validation),
         },
         "validator_runs": runs_json,
         "checks": checks.iter().map(|(ok, what)| json!({"ok": ok, "what": what})).collect::<Vec<_>>(),
