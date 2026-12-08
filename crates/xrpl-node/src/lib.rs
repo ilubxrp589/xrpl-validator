@@ -23,6 +23,8 @@ pub mod own_hash;
 pub mod own_validated;
 #[cfg(feature = "pq")]
 pub mod pq;
+#[cfg(feature = "pq")]
+pub mod manifests;
 pub mod ledger_source;
 pub mod peer_fetch;
 pub mod peer_ledgers;

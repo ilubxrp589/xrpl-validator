@@ -383,6 +383,11 @@ pub async fn start_ws_sync(
                                         crate::own_validated::network_validated(process_seq, ledger_header.ledger_hash);
                                     }
                                 }
+                                // Feature pq (catch-up 2's item 5): the trusted validators' manifests stored on the
+                                // ledger (OnChainManifests), read from the state the engine holds, as xrpld reads them
+                                // each round (NetworkOPs.cpp:2434-2446). Reads nothing unless OnChainManifests is on.
+                                #[cfg(feature = "pq")]
+                                crate::manifests::on_validated_ledger(process_seq, &|k: &[u8; 32]| db.get(k).ok().flatten());
                                 #[cfg(feature = "ffi")]
                                 { sorted_txs = _txs; }
                                 // From peers a ledger is held more often after its records are in (a keyed fetch

@@ -148,14 +148,54 @@ impl Tally {
     }
 
     pub fn quorum(&self) -> usize {
-        let effective = self.masters.len() - self.negative_size();
-        crate::consensus::quorum::quorum(self.masters.len(), effective)
+        // Feature pq: a master whose manifest the engine holds revoked is no longer trusted, as xrpld drops it from its
+        // trusted keys (`ValidatorList::updateTrusted`, ValidatorList.cpp:2283-2321 in xrplf/alphanet-uov-falcon), so
+        // the quorum is counted without it.
+        let trusted = self.masters.iter().filter(|m| !Self::revoked(m)).count();
+        let effective = self.masters.iter().filter(|m| !Self::revoked(m) && !self.negative.contains(*m)).count();
+        crate::consensus::quorum::quorum(trusted, effective)
     }
 
-    /// Trusted, full validations for `hash` at `seq`, less the negative UNL's.
+    /// Feature pq: whether the engine's manifest cache holds a revocation for this master. Always false without pq.
+    fn revoked(_master: &[u8]) -> bool {
+        #[cfg(feature = "pq")]
+        return crate::manifests::revoked(_master);
+        #[cfg(not(feature = "pq"))]
+        false
+    }
+
+    /// Whether a master's votes are left out of the count: on the negative UNL, or (pq) revoked.
+    fn excluded(&self, master: &[u8]) -> bool {
+        self.negative.contains(master) || Self::revoked(master)
+    }
+
+    /// The master a validation's signing key counts for, or None (not trusted).
+    ///
+    /// Without pq: the list's pairing (`set_unl`). With pq, xrpld's `getMasterKey` from the manifests the engine holds
+    /// first ([`crate::manifests`]: the list's, the ledger's and peers' manifests, the newest of each master), so a
+    /// validator that rotated its signing key on the ledger or by gossip counts under its new key, and its old key, which
+    /// xrpld erases (`Manifest.cpp:872-881`), no longer counts; a revoked master counts for nothing. A key the engine's
+    /// manifests do not know falls back to the list's pairing, as before.
+    fn master_of(&self, signing_key: &[u8]) -> Option<Vec<u8>> {
+        #[cfg(feature = "pq")]
+        {
+            if let Some(m) = crate::manifests::master_of(signing_key) {
+                return (self.masters.contains(&m) && !Self::revoked(&m)).then_some(m);
+            }
+            let m = self.signer.get(signing_key)?;
+            if Self::revoked(m) || (m.as_slice() != signing_key && crate::manifests::supersedes(m, signing_key)) {
+                return None;
+            }
+            Some(m.clone())
+        }
+        #[cfg(not(feature = "pq"))]
+        self.signer.get(signing_key).cloned()
+    }
+
+    /// Trusted, full validations for `hash` at `seq`, less the negative UNL's (and with pq, revoked masters').
     pub fn count(&self, seq: u32, hash: &[u8; 32]) -> usize {
         self.seqs.get(&seq).map_or(0, |s| {
-            s.votes.iter().filter(|(m, (h, _))| h == hash && !self.negative.contains(*m)).count()
+            s.votes.iter().filter(|(m, (h, _))| h == hash && !self.excluded(m)).count()
         })
     }
 
@@ -167,7 +207,7 @@ impl Tally {
             st.partial.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
         }
-        let Some(master) = self.signer.get(signing_key).cloned() else {
+        let Some(master) = self.master_of(signing_key) else {
             st.untrusted.fetch_add(1, Ordering::Relaxed);
             return Vec::new();
         };
@@ -179,10 +219,11 @@ impl Tally {
         self.first_seq.get_or_insert(seq);
         let q = self.quorum();
         let negative = self.negative.contains(&master);
+        let excluded: HashSet<Vec<u8>> = self.masters.iter().filter(|m| self.excluded(m)).cloned().collect();
         let s = self.seqs.entry(seq).or_default();
         s.votes.insert(master, (hash, now_ms));
         if !negative && !s.reached.contains_key(&hash) {
-            let n = s.votes.iter().filter(|(m, (h, _))| *h == hash && !self.negative.contains(*m)).count();
+            let n = s.votes.iter().filter(|(m, (h, _))| *h == hash && !excluded.contains(*m)).count();
             if q > 0 && n >= q {
                 s.reached.insert(hash, now_ms);
             }
@@ -208,7 +249,7 @@ impl Tally {
     /// The transaction set a full, trusted validation for `seq` says its validator accepted (`sfConsensusHash`).
     /// Kept beside the vote [`Self::vote`] just recorded, so only for a sequence the tally holds.
     pub fn note_set(&mut self, signing_key: &[u8], seq: u32, set: [u8; 32]) {
-        let Some(master) = self.signer.get(signing_key).cloned() else { return };
+        let Some(master) = self.master_of(signing_key) else { return };
         if let Some(s) = self.seqs.get_mut(&seq) {
             s.sets.insert(master, set);
         }

@@ -1116,8 +1116,8 @@ async fn main() {
                         // keys resolve the 33-byte validator references in proposals and validations.
                         #[cfg(feature = "pq")]
                         eprintln!(
-                            "[pq] validator references held: {} (the list's ML-DSA-44 signing keys)",
-                            xrpl_node::pq::note_validator_list(&entries)
+                            "[pq] validator references held: {} (the manifests the engine holds: the list's, then the ledger's and peers')",
+                            xrpl_node::manifests::note_entries(&entries)
                         );
                         let mut eng = consensus_for_unl.lock();
                         // TMProposeSet messages are signed with EPHEMERAL signing keys, not master keys.
@@ -2664,6 +2664,17 @@ async fn run_peer_connection(
                             } else {
                                 sig_verify::PROPOSALS_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
+                        }
+                    }
+
+                    // Feature pq (catch-up 2's item 5): a peer's manifests, kept as xrpld keeps them
+                    // (OverlayImpl::onManifests); nothing is relayed. XRPL_MANIFEST_GOSSIP=0 stands for [manifest_gossip] 0.
+                    #[cfg(feature = "pq")]
+                    if let PeerMessage::Manifests(m) = &msg {
+                        let list: Vec<Vec<u8>> = m.list.iter().map(|x| x.stobject.clone()).collect();
+                        let r = xrpl_node::manifests::on_gossip(&list);
+                        if r.accepted > 0 {
+                            eprintln!("[pq] manifests from a peer: {} of {} accepted {:?}", r.accepted, r.received, r.results);
                         }
                     }
 

@@ -55,6 +55,11 @@ pub struct VerifiedUnl {
     /// with its signing key withheld.)
     #[cfg(feature = "pq")]
     pub masters_waiting: u32,
+    /// Feature `pq`: the listed validators' manifests that verified and name their entry's master key, as received.
+    /// xrpld applies a list's manifests to its manifest cache, `Uncapped` (`ValidatorList.cpp:1114-1134` in AUF);
+    /// [`crate::manifests`] does the same with these.
+    #[cfg(feature = "pq")]
+    pub manifests: Vec<Vec<u8>>,
 }
 
 /// A manifest STObject split for verification.
@@ -183,6 +188,39 @@ pub fn verify_manifest(bytes: &[u8]) -> Result<SplitManifest, String> {
     }
     if !verify_key_sig(sk, &m.preimage, esig) {
         return Err("manifest: ephemeral signature invalid".into());
+    }
+    Ok(m)
+}
+
+/// A manifest as a manifest cache takes it (feature `pq`): [`verify_manifest`]'s checks, under the same amendments,
+/// except that a **revocation** (sequence 2^32-1) is accepted on its master signature alone, and must then carry no
+/// signing key and no ephemeral signature (`deserializeManifest`, `Manifest.cpp:163-172` in AUF). xrpld's
+/// `ManifestCache::applyManifest` keeps a revocation as the master key's final manifest (`Manifest.cpp:693-703`).
+/// Also refused, as `deserializeManifest` refuses them: a `Version` other than 0 (`:133-135`) and a signing key equal
+/// to the master key (`:191-193`).
+#[cfg(feature = "pq")]
+pub fn verify_manifest_or_revocation(bytes: &[u8]) -> Result<SplitManifest, String> {
+    let m = split_manifest(bytes).ok_or("manifest: malformed STObject")?;
+    let mut i = 0;
+    while i < bytes.len() {
+        let (t, f, hdr) = read_field_header(bytes, i).ok_or("manifest: malformed STObject")?;
+        let (vlen, pfx) = field_value_len(bytes, i + hdr, t).ok_or("manifest: malformed STObject")?;
+        if (t, f) == (1, 16) && bytes.get(i + hdr..i + hdr + vlen) != Some(&[0, 0][..]) {
+            return Err("manifest: version is not 0".into());
+        }
+        i += hdr + pfx + vlen;
+    }
+    if m.sequence != u32::MAX {
+        if m.signing_key.as_deref() == Some(m.master_key.as_slice()) {
+            return Err("manifest: the signing key is the master key".into());
+        }
+        return verify_manifest(bytes);
+    }
+    if m.signing_key.is_some() || m.sig.is_some() {
+        return Err("manifest: a revocation names a signing key or carries its signature".into());
+    }
+    if !verify_key_sig(&m.master_key, &m.preimage, &m.master_sig) {
+        return Err("manifest: master signature invalid".into());
     }
     Ok(m)
 }
@@ -347,6 +385,8 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
     let mut manifests_rejected = 0u32;
     #[cfg(feature = "pq")]
     let mut masters_waiting = 0u32;
+    #[cfg(feature = "pq")]
+    let mut manifests = Vec::new();
     for v in validators {
         let Some(master_hex) = v.get("validation_public_key").and_then(|k| k.as_str()) else {
             continue;
@@ -366,6 +406,8 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
             .and_then(decode_b64)
             .and_then(|b| match listed_manifest(&b) {
                 Ok(vm) if hex::encode_upper(listed_master_name(&vm.master_key)) == master_hex => {
+                    #[cfg(feature = "pq")]
+                    manifests.push(b.clone());
                     vm.signing_key.map(|k| hex::encode_upper(&k))
                 }
                 _ => {
@@ -384,6 +426,8 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
         manifests_rejected,
         #[cfg(feature = "pq")]
         masters_waiting,
+        #[cfg(feature = "pq")]
+        manifests,
     })
 }
 

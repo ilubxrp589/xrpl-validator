@@ -526,6 +526,14 @@ pub struct Numbers {
     pub key_form_type: u8,
     /// `terNO_PQ_KEY`'s message (`TER.cpp:237`).
     pub no_pq_key_message: &'static str,
+    /// The `Manifest` ledger entry type (`ltMANIFEST`, a validator manifest `SetManifest` stored): 0x004D / 0x021A
+    /// (`ledger_entries.macro:643` at `xrplf/quantum` @683bd971f0; `:633` in AUF).
+    pub manifest_entry: u16,
+    /// Its keylet space (`LedgerNameSpace::Manifest`): 'M' / '&' (`Indexes.cpp:119` in both).
+    pub manifest_space: u8,
+    /// `ManifestID`, UInt256, the field each copy of a stored manifest names the other copy by: 43 / 239
+    /// (`sfields.macro:226` in both).
+    pub manifest_id: (u8, u8),
 }
 
 /// `xrplf/quantum` @683bd971f0's numbers (develop's).
@@ -543,6 +551,9 @@ pub const QUANTUM_NUMBERS: Numbers = Numbers {
     ter_no_pq_key: -80,
     key_form_type: ML_DSA_44_TYPE,
     no_pq_key_message: "The key that the signature references is not in the ledger.",
+    manifest_entry: 0x004D,
+    manifest_space: b'M',
+    manifest_id: (5, 43),
 };
 
 /// AlphaNet's numbers (AUF; AlphaNet's live `server_definitions` gives the same, `research/rippled-uov-spec.md` H).
@@ -560,6 +571,9 @@ pub const ALPHANET_NUMBERS: Numbers = Numbers {
     ter_no_pq_key: -1,
     key_form_type: UOV_TYPE,
     no_pq_key_message: "The UOV key that the signature references is not in the ledger.",
+    manifest_entry: 0x021A,
+    manifest_space: b'&',
+    manifest_id: (5, 239),
 };
 
 /// The numbers of the current [`profile`].
@@ -701,6 +715,20 @@ pub fn max_listed_validator_manifest_bytes() -> usize {
     }
 }
 
+/// The largest manifest a peer may send (`TMManifests`) under the validated rules: 96,000 bytes with `QuantumUOV`, 7,616
+/// with `Quantum`, else 358, whatever `QuantumFalcon` says (`maxManifestBytes`, AUF `Manifest.cpp:276-282`,
+/// `Manifest.h:221, 249, 302`; read by `OverlayImpl::onManifests`, `OverlayImpl.cpp:705-711`). `xrplf/quantum` has the
+/// same 7,616 and 358 (`maxManifestBytes(EnabledAlgorithms)`, its `Manifest.h:239-250`).
+pub fn max_manifest_bytes() -> usize {
+    if uov_enabled() {
+        96_000
+    } else if quantum_enabled() {
+        7616
+    } else {
+        358
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +867,9 @@ mod tests {
         assert_eq!((QUANTUM_NUMBERS.pq_public_key_space, ALPHANET_NUMBERS.pq_public_key_space), (0x6B, 0x38));
         assert_eq!((QUANTUM_NUMBERS.ter_no_pq_key, ALPHANET_NUMBERS.ter_no_pq_key), (-80, -1));
         assert_eq!((QUANTUM_NUMBERS.key_form_type, ALPHANET_NUMBERS.key_form_type), (0x02, 0x01));
+        assert_eq!((QUANTUM_NUMBERS.manifest_entry, ALPHANET_NUMBERS.manifest_entry), (0x004D, 0x021A));
+        assert_eq!((QUANTUM_NUMBERS.manifest_space, ALPHANET_NUMBERS.manifest_space), (b'M', b'&'));
+        assert_eq!((QUANTUM_NUMBERS.manifest_id, ALPHANET_NUMBERS.manifest_id), ((5, 43), (5, 239)));
         // Each set lists its own PQKeySignature as unsigned, and nothing else differs there.
         let differ: Vec<_> =
             QUANTUM_NUMBERS.not_signing.iter().zip(ALPHANET_NUMBERS.not_signing.iter()).filter(|(a, b)| a != b).collect();

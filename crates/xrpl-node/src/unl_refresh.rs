@@ -64,10 +64,10 @@ pub fn engine_keys(entries: &[UnlEntry]) -> Vec<String> {
 fn apply(consensus: &parking_lot::Mutex<ConsensusEngine>, entries: &[UnlEntry]) {
     crate::consensus_record::record_unl(entries);
     crate::own_validated::set_unl(entries);
-    // Feature pq: the new list's manifests replace the validator references we hold (a rotated key's old reference
-    // stops resolving, as xrpld erases it, Manifest.cpp:841-846).
+    // Feature pq: the new list's manifests were applied to the engine's manifest cache when it verified (a rotated key's
+    // old reference stops resolving, as xrpld erases it, Manifest.cpp:841-846); the references are the cache's.
     #[cfg(feature = "pq")]
-    crate::pq::note_validator_list(entries);
+    crate::manifests::note_entries(entries);
     consensus.lock().unl.set_trusted(engine_keys(entries));
 }
 

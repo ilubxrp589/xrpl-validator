@@ -303,6 +303,10 @@ async fn fetch_first_verified(pinned: Option<&str>, state_path: &str) -> Result<
                     v.entries.len(),
                     v.manifests_rejected
                 );
+                // Feature pq: the list's manifests go to the engine's manifest cache, `Uncapped`, as xrpld applies a
+                // list's manifests (ValidatorList.cpp:1114-1134), and its masters become the trusted ones.
+                #[cfg(feature = "pq")]
+                crate::manifests::note_list(&v);
                 #[cfg(feature = "pq")]
                 if v.masters_waiting > 0 {
                     eprintln!(
@@ -347,6 +351,8 @@ pub fn last_good_list(state_path: &str, pinned: Option<&str>) -> Result<Vec<UnlE
     if !crate::unl_verify::sequence_acceptable(last, v.sequence) {
         return Err(format!("stored list sequence {} is older than last-good {}", v.sequence, last.unwrap_or(0)));
     }
+    #[cfg(feature = "pq")]
+    crate::manifests::note_list(&v);
     Ok(v.entries)
 }
 
