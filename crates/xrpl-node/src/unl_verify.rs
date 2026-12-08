@@ -154,6 +154,60 @@ pub fn verify_manifest(bytes: &[u8]) -> Result<SplitManifest, String> {
     Ok(m)
 }
 
+/// The manifest a `SetManifest` carries (feature `pq`), checked as xrpld's `checkManifestAuthority` does
+/// (`apply.cpp:83-94`): `deserializeManifest` with every compiled algorithm and no amendment read
+/// (`Manifest.cpp:66-72`), then `Manifest::verify` (`Manifest.cpp:217-234`). Unlike [`verify_manifest`]:
+/// - an ML-DSA-44 key verifies whatever Quantum's state (a SetManifest that needs Quantum is refused at preflight,
+///   `temDISABLED`, which the mempool does not run);
+/// - a revocation (sequence 2^32-1, no signing key, no ephemeral signature) verifies on its master signature alone.
+///
+/// The `Domain` format check (`isProperlyFormedTomlDomain`) is not repeated here.
+#[cfg(feature = "pq")]
+pub fn verify_set_manifest_manifest(bytes: &[u8]) -> Result<SplitManifest, String> {
+    let m = split_manifest(bytes).ok_or("manifest: malformed STObject")?;
+    // Version (UInt16 16): absent or 0 (Manifest.cpp:111-113). split_manifest has walked the fields already.
+    let mut i = 0;
+    while i < bytes.len() {
+        let (t, f, hdr) = read_field_header(bytes, i).ok_or("manifest: malformed STObject")?;
+        let (vlen, pfx) = field_value_len(bytes, i + hdr, t).ok_or("manifest: malformed STObject")?;
+        if (t, f) == (1, 16) && bytes[i + hdr..i + hdr + vlen] != [0, 0] {
+            return Err("manifest: version is not 0".into());
+        }
+        i += hdr + pfx + vlen;
+    }
+    // Keys any compiled algorithm accepts in the role: master ValidatorMaster|PublisherKey, signing
+    // ValidatorSigning|PublisherKey, so secp256k1, Ed25519 (PublisherKey) and ML-DSA-44 (key_algorithms.macro:35-68).
+    let known = |k: &[u8]| (k.len() == 33 && matches!(k[0], 0x02 | 0x03 | 0xED)) || crate::pq::is_dilithium_key(k);
+    if !known(&m.master_key) {
+        return Err("manifest: master key of no known type".into());
+    }
+    if !verify_key_sig_compiled(&m.master_key, &m.preimage, &m.master_sig) {
+        return Err("manifest: master signature invalid".into());
+    }
+    if m.sequence == u32::MAX {
+        // A revocation names no signing key and carries no ephemeral signature (Manifest.cpp:140-148).
+        return if m.signing_key.is_none() && m.sig.is_none() { Ok(m) } else { Err("manifest: malformed revocation".into()) };
+    }
+    let sk = m.signing_key.as_deref().ok_or("manifest: no SigningPubKey")?;
+    let esig = m.sig.as_deref().ok_or("manifest: no ephemeral Signature")?;
+    if !known(sk) || sk == m.master_key.as_slice() {
+        return Err("manifest: signing key of no known type, or the master key".into());
+    }
+    if !verify_key_sig_compiled(sk, &m.preimage, esig) {
+        return Err("manifest: ephemeral signature invalid".into());
+    }
+    Ok(m)
+}
+
+/// [`verify_key_sig`] with every compiled algorithm and no amendment read (feature `pq`).
+#[cfg(feature = "pq")]
+fn verify_key_sig_compiled(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    if crate::pq::is_dilithium_key(key) {
+        return crate::pq::verify(key, msg, sig);
+    }
+    verify_key_sig(key, msg, sig)
+}
+
 /// Verify one fetched validator-list document end to end (checks 1-5 above).
 /// `pinned_master_hex` = the operator's pin, one publisher master key or several
 /// separated by commas (vl.ripple.com and unl.xrplf.org sign with different

@@ -91,6 +91,27 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
                 "tx_hash": hash_hex,
             })
         }
+        // Feature pq: not added and not relayed. An unresolved key reference is what xrpld's apply answers with
+        // terNO_PQ_KEY (Transactor.cpp:989-1020); a SetManifest envelope it cannot take yet is what its submit
+        // refuses as "fails local checks" (Submit.cpp:177-185).
+        #[cfg(feature = "pq")]
+        ValidationResult::Held(reason) => match reason.strip_prefix("terNO_PQ_KEY: ") {
+            Some(message) => json!({
+                "status": "success",
+                "engine_result": "terNO_PQ_KEY",
+                "engine_result_code": -80,
+                "engine_result_message": message,
+                "applied": false,
+                "tx_blob": tx_blob_hex,
+                "tx_hash": hash_hex,
+            }),
+            None => json!({
+                "status": "error",
+                "error": "invalidTransaction",
+                "error_exception": format!("fails local checks: {reason}"),
+                "tx_hash": hash_hex,
+            }),
+        },
     }
 }
 

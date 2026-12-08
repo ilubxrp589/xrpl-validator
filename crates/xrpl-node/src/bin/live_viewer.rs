@@ -557,6 +557,16 @@ async fn main() {
         }
     ));
 
+    // Feature pq: the mempool resolves account references (F1) in the state the engine holds. try_lock: a busy
+    // engine reads as "not found", which holds the transaction for now instead of blocking the peer loop.
+    #[cfg(feature = "pq")]
+    {
+        let engine = live_engine.clone();
+        xrpl_node::pq::set_state_reader(Some(Box::new(move |key: &[u8; 32]| {
+            engine.try_lock().and_then(|g| g.as_ref().and_then(|e| e.get(key)))
+        })));
+    }
+
     // Spawn connections to seed peers
     for peer in MAINNET_PEERS {
         spawn_peer_connection(
@@ -2939,7 +2949,13 @@ fn format_message(msg: &PeerMessage) -> (String, String, Option<u32>, Option<Str
             });
 
             let detail = if let Some(ref info) = tx_info {
-                let sig_icon = if info.sig_verified { "OK" } else { "FAIL" };
+                #[allow(unused_mut)]
+                let mut sig_icon = if info.sig_verified { "OK" } else { "FAIL" };
+                // Feature pq: held for a key reference the state cannot resolve yet, not a failed signature.
+                #[cfg(feature = "pq")]
+                if matches!(result, ValidationResult::Held(_)) {
+                    sig_icon = "HELD";
+                }
                 format!("{} from {} fee={} sig={sig_icon}", info.tx_type, &info.account[..8], info.fee)
             } else {
                 format!("{}B undecoded", t.raw_transaction.len())

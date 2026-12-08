@@ -11,6 +11,11 @@ pub enum ValidationResult {
     Valid,
     /// Transaction is invalid — reason provided.
     Invalid(String),
+    /// Feature `pq`: not judged for good. The same blob may be valid later (a key reference the current state
+    /// cannot resolve, a `SetManifest` envelope before OnChainManifests or priced for another fee), so it is neither
+    /// added nor relayed, and not called invalid. xrpld neither applies nor relays such a peer transaction.
+    #[cfg(feature = "pq")]
+    Held(String),
 }
 
 /// Fields extracted from a decoded transaction.
@@ -25,8 +30,30 @@ pub struct TxFields {
 
 /// Validate a raw transaction blob: decode, verify signature, extract fields.
 ///
-/// Returns the validation result and extracted fields (if decodable).
+/// Returns the validation result and extracted fields (if decodable). With the `pq` feature, key references are
+/// resolved in the state [`crate::pq::read_state`] reads.
 pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Option<TxFields>) {
+    #[cfg(feature = "pq")]
+    return validate_transaction_with_state(tx_blob, &crate::pq::read_state);
+    #[cfg(not(feature = "pq"))]
+    validate(tx_blob)
+}
+
+/// The state reader the `pq` paths take.
+#[cfg(feature = "pq")]
+type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
+
+/// Feature `pq`: [`validate_transaction`], reading `PQPublicKey` entries (and a `SetManifest` envelope's fee settings
+/// and account) from `state`: an entry's binary bytes by its key.
+#[cfg(feature = "pq")]
+pub fn validate_transaction_with_state(
+    tx_blob: &[u8],
+    state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+) -> (ValidationResult, Hash256, Option<TxFields>) {
+    validate(tx_blob, state)
+}
+
+fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (ValidationResult, Hash256, Option<TxFields>) {
     // Compute transaction hash: SHA512Half(TXN\0 || blob)
     let tx_hash = transaction_hash(tx_blob);
 
@@ -37,6 +64,13 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
     // SECURITY(3.4): Reduced from 1MB to 250KB to match rippled's practical limit.
     if tx_blob.len() > 250_000 {
         return (ValidationResult::Invalid("transaction too large".into()), tx_hash, None);
+    }
+
+    // Feature pq: PQKeySet (96) and SetManifest (97), which this engine's codec cannot decode, are read from their
+    // bytes (pq_tx).
+    #[cfg(feature = "pq")]
+    if matches!(super::pq_tx::transaction_type(tx_blob), Some(96 | 97)) {
+        return super::pq_tx::validate(tx_blob, tx_hash, state);
     }
 
     // Decode via xrpl-core binary codec
@@ -96,6 +130,10 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
             Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
         );
     }
+
+    // Feature pq: set when a key reference cannot be resolved in current state (the signature is not checked).
+    #[cfg(feature = "pq")]
+    let mut held = false;
 
     // Verify signature if both fields present
     if let (Some(pubkey_hex), Some(sig_hex)) = (signing_pub_key, txn_signature) {
@@ -161,6 +199,30 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
                         }
                         ok = crate::pq::verify(&pubkey, &prefixed, &signature);
                     }
+                    // Quantum is on here (the gate above refused references before it). A validator reference names
+                    // no account (PQPublicKey.h:136-147): xrpld's preflight says temBAD_SIGNATURE
+                    // (Transactor.cpp:125-133), its ingress signature check "Invalid signature.".
+                    #[cfg(feature = "pq")]
+                    if crate::pq::is_validator_reference(&pubkey) {
+                        return (
+                            ValidationResult::Invalid(super::pq_tx::F2_SIGNS_NOTHING.into()),
+                            tx_hash,
+                            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+                        );
+                    }
+                    // An account reference signs with the key of the PQPublicKey entry its key id names in current
+                    // state (verifyAnyKey, STTx.cpp:452-488); no entry: not checked, held.
+                    #[cfg(feature = "pq")]
+                    if crate::pq::is_account_reference(&pubkey) {
+                        match super::pq_tx::verify_any_key(&pubkey, &prefixed, &signature, None, state) {
+                            super::pq_tx::KeyCheck::Good => ok = true,
+                            super::pq_tx::KeyCheck::Deferred => {
+                                held = true;
+                                ok = true;
+                            }
+                            super::pq_tx::KeyCheck::Bad => {}
+                        }
+                    }
                     ok
                 };
 
@@ -195,12 +257,26 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
         last_ledger_seq,
     };
 
+    // Feature pq: an account reference in any signature object (the multi-signers, a counterparty, a batch signer)
+    // must name an entry that holds its key; one the state cannot resolve holds the transaction, as xrpld neither
+    // applies nor relays it (hasUnresolvedPQKeyReference, apply.cpp:262-269; PeerImp.cpp:3252-3261). Their signatures
+    // are not verified here, for any key type (only the transaction's own signature is).
+    #[cfg(feature = "pq")]
+    match super::pq_tx::check_json_references(&decoded, state) {
+        Err(reason) => return (ValidationResult::Invalid(reason), tx_hash, Some(fields)),
+        Ok(unresolved) if unresolved || held => {
+            return (ValidationResult::Held(super::pq_tx::HELD_NO_PQ_KEY.into()), tx_hash, Some(fields));
+        }
+        Ok(_) => {}
+    }
+
     (ValidationResult::Valid, tx_hash, Some(fields))
 }
 
 /// rippled `quantumGatesSignature` (`src/libxrpl/tx/apply.cpp`, xrplf/quantum @d3b91dc310, commits 5c919aaa4a,
 /// 268a1a6ec6 and 681fa6b1b8 of 12-03): while Quantum is not enabled, whether any signature object of `tx` signs
-/// with a Dilithium (ML-DSA-44, 1312-byte) key. A signature object signs with its own `SigningPubKey` or through
+/// with a Dilithium (ML-DSA-44, 1312-byte) key or, since @683bd971f0, a 21-byte account or 33-byte validator
+/// reference. A signature object signs with its own `SigningPubKey` or through
 /// its `Signers`; the objects are the transaction itself, its `CounterpartySignature` and `SponsorSignature`, and
 /// each `BatchSigner`. Such a transaction is refused because the amendment is off, not because a signature is
 /// bad, so nothing here is cached: once Quantum is on the same blob is judged again (this mempool keeps no
@@ -208,32 +284,10 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
 /// transaction already fails to decode; it is read here for when it is.
 #[cfg(feature = "pq")]
 fn quantum_gates_signature(tx: &serde_json::Value) -> bool {
-    if crate::pq::quantum_enabled() {
-        return false;
-    }
-    fn has_dilithium_key(o: &serde_json::Value) -> bool {
-        o.get("SigningPubKey")
-            .and_then(|v| v.as_str())
-            .is_some_and(|h| h.len() == 2 * crate::pq::PUBLIC_KEY_LEN)
-    }
-    // The decoder writes an array member as {"Signer": {...}} / {"BatchSigner": {...}}.
-    fn member<'a>(o: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
-        o.get(name).unwrap_or(o)
-    }
-    fn signs_with_dilithium(o: &serde_json::Value) -> bool {
-        has_dilithium_key(o)
-            || o.get("Signers")
-                .and_then(|v| v.as_array())
-                .is_some_and(|a| a.iter().any(|s| has_dilithium_key(member(s, "Signer"))))
-    }
-    signs_with_dilithium(tx)
-        || ["CounterpartySignature", "SponsorSignature"]
-            .iter()
-            .any(|f| tx.get(*f).is_some_and(signs_with_dilithium))
-        || tx
-            .get("BatchSigners")
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| a.iter().any(|b| signs_with_dilithium(member(b, "BatchSigner"))))
+    // xrplf/quantum @683bd971f0 (apply.cpp:227-260) asks the rules-free publicKeyType, which also calls a 21-byte
+    // account reference or a 33-byte validator reference Dilithium (PublicKey.cpp:186-198).
+    !crate::pq::quantum_enabled()
+        && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::is_dilithium_or_reference(k))
 }
 
 /// Compute the transaction hash from a raw blob.

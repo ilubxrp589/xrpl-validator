@@ -196,6 +196,119 @@ pub fn resolve_validator_reference(reference: &[u8]) -> Option<Vec<u8>> {
     references().read().unwrap_or_else(|e| e.into_inner()).get(&r).cloned()
 }
 
+// ---- account references (xrplf/quantum @683bd971f0, commits 63dcffd and 890a770) --------------------------------
+
+/// First byte of an account reference, `0xF1 ‖ key id` (`PQPublicKey.h:40`).
+pub const ACCOUNT_REFERENCE_PREFIX: u8 = 0xF1;
+
+/// An account reference: `0xF1` and the 20-byte key id (`PQPublicKey.h:58`).
+pub const ACCOUNT_REFERENCE_LEN: usize = 21;
+
+/// A key form: `0xF0 ‖ 0x02 ‖` the 1312-byte key.
+pub const KEY_FORM_LEN: usize = 2 + PUBLIC_KEY_LEN;
+
+/// Whether `key` is an account reference: exactly 21 bytes, the first `0xF1` (`PQPublicKey.cpp:33-37`).
+pub fn is_account_reference(key: &[u8]) -> bool {
+    key.len() == ACCOUNT_REFERENCE_LEN && key[0] == ACCOUNT_REFERENCE_PREFIX
+}
+
+/// Whether xrpld's rules-free `publicKeyType` calls `key` Dilithium: a 1312-byte key, or an account or validator
+/// reference (`PublicKey.cpp:186-198`). This is what its `quantumGatesSignature` counts (`apply.cpp:232-235`).
+pub fn is_dilithium_or_reference(key: &[u8]) -> bool {
+    is_dilithium_key(key) || is_account_reference(key) || is_validator_reference(key)
+}
+
+/// The key id of an ML-DSA-44 public key: RIPEMD-160(SHA-256(the 1312 bytes)), without the key form's prefix: the
+/// account ID of an account whose master key it is (`PQPublicKey.cpp:66-75`).
+pub fn key_id(key: &[u8]) -> [u8; 20] {
+    xrpl_core::crypto::signing::public_key_to_account_id(key)
+}
+
+/// The 1312 bytes of a well-formed ML-DSA-44 key form (`0xF0 ‖ 0x02 ‖ key`), None for anything else
+/// (`pq::keyFormParameterSet`, `PQPublicKey.cpp:23-30`).
+pub fn raw_key_of_key_form(form: &[u8]) -> Option<&[u8]> {
+    (form.len() == KEY_FORM_LEN && form[0] == KEY_FORM_PREFIX && form[1] == ML_DSA_44_TYPE).then(|| &form[2..])
+}
+
+/// The state key of the `PQPublicKey` entry for `key_id`: SHA-512Half(`0x00 0x6B` ‖ key id), `0x6B` = 'k'
+/// (`keylet::pqPublicKey`, `Indexes.cpp:120`, `:605-609`).
+pub fn pq_public_key_keylet(key_id: &[u8; 20]) -> [u8; 32] {
+    let mut b = [0u8; 22];
+    b[1] = 0x6B;
+    b[2..].copy_from_slice(key_id);
+    xrpl_core::crypto::signing::sha512_half(&b)
+}
+
+/// The `OnChainManifests` amendment's ID: SHA-512Half("OnChainManifests").
+pub const ON_CHAIN_MANIFESTS_ID: [u8; 32] = [
+    0x68, 0x34, 0x8F, 0x34, 0x51, 0x25, 0x4D, 0x4A, 0xB2, 0x06, 0x60, 0x3B, 0x96, 0x22, 0x41, 0xAD, 0xCF, 0xC1,
+    0xB2, 0x2E, 0x94, 0x5B, 0x59, 0xB5, 0x47, 0x4F, 0x5D, 0xFB, 0xE3, 0xA5, 0xDE, 0x7C,
+];
+
+/// 0 = follow the ledger (and `XRPL_FEATURE_ON_CHAIN_MANIFESTS`), 1 = forced off, 2 = forced on.
+static FORCE_OCM: AtomicU8 = AtomicU8::new(0);
+
+/// Force [`on_chain_manifests_enabled`] for a test or a tool with no ledger state (`None` = follow the ledger).
+pub fn force_on_chain_manifests(on: Option<bool>) {
+    FORCE_OCM.store(
+        match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether `OnChainManifests` is enabled, as [`quantum_enabled`] reads `Quantum`: the Amendments object the native
+/// shadow read last, or `XRPL_FEATURE_ON_CHAIN_MANIFESTS=1`.
+pub fn on_chain_manifests_enabled() -> bool {
+    match FORCE_OCM.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static FEATURE: OnceLock<bool> = OnceLock::new();
+    if *FEATURE.get_or_init(|| std::env::var("XRPL_FEATURE_ON_CHAIN_MANIFESTS").is_ok_and(|v| v == "1")) {
+        return true;
+    }
+    crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(&ON_CHAIN_MANIFESTS_ID))
+}
+
+/// A reader of current ledger state: an entry's bytes (binary STObject) by its 32-byte key.
+pub type StateReader = dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync;
+
+fn state_reader() -> &'static RwLock<Option<Box<StateReader>>> {
+    static READER: OnceLock<RwLock<Option<Box<StateReader>>>> = OnceLock::new();
+    READER.get_or_init(|| RwLock::new(None))
+}
+
+/// Where the mempool reads `PQPublicKey` entries (and, for a `SetManifest` envelope, the fee settings and the
+/// account's sequence): `live_viewer` gives it the state the engine holds. xrpld reads its open ledger
+/// (`PeerImp.cpp:3194-3196`); the engine has none, so a key published since the newest ledger it holds is not found
+/// yet, and the transaction is held, not refused. `None` (the default) finds nothing.
+pub fn set_state_reader(reader: Option<Box<StateReader>>) {
+    *state_reader().write().unwrap_or_else(|e| e.into_inner()) = reader;
+}
+
+/// One read through the reader [`set_state_reader`] installed (None without one).
+pub fn read_state(key: &[u8; 32]) -> Option<Vec<u8>> {
+    state_reader().read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r(key))
+}
+
+static NETWORK_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The network this node is on, for the `SetManifest` envelope's `NetworkID` rule (present only above 1024,
+/// `SetManifest.cpp:87-97`). 0 (mainnet) unless set.
+pub fn set_network_id(id: u32) {
+    NETWORK_ID.store(id, Ordering::Relaxed);
+}
+
+/// See [`set_network_id`].
+pub fn network_id() -> u32 {
+    NETWORK_ID.load(Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

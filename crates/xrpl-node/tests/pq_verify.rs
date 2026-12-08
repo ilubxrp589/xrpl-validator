@@ -692,3 +692,322 @@ fn validator_references_wait_for_quantum_and_nothing_else() {
     assert_eq!(prop(&r, &sig), SigOutcome::Unsupported);
     println!("before Quantum: no reference held (manifest refused) or the named key waits: Unsupported; Quantum alone in the ledger's Amendments (no OnChainManifests): Valid");
 }
+
+// ---- engine item 3 (12-08): account references (F1), PQKeySet and the SetManifest envelope in the mempool ------
+//
+// Real data: tests/vectors/pq_references_683bd97.json, transactions an xrpld of xrplf/quantum @683bd971f0 applied
+// (the SDK's referee run, checks f, g, i, k). The PQPublicKey entries are rebuilt as xrpld stores them: the fields
+// its metadata gives (Owner, PQPublicKeyType 2, at the LedgerIndex it reports) and the raw key the PQKeySet carried.
+
+use xrpl_node::mempool::pq_tx::{BEFORE_QUANTUM, F2_SIGNS_NOTHING, HELD_NO_PQ_KEY};
+use xrpl_node::mempool::validate::validate_transaction_with_state;
+
+fn refs() -> Value {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/pq_references_683bd97.json");
+    serde_json::from_str(&std::fs::read_to_string(p).expect("reference vectors")).expect("json")
+}
+
+fn named(v: &Value, name: &str) -> Value {
+    v["transactions"].as_array().unwrap().iter().find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("{name}"))
+}
+
+fn blob(v: &Value, name: &str) -> Vec<u8> {
+    hex::decode(named(v, name)["tx_blob"].as_str().unwrap()).unwrap()
+}
+
+fn h32(s: &str) -> [u8; 32] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+fn h20(s: &str) -> [u8; 20] {
+    hex::decode(s).unwrap().try_into().unwrap()
+}
+
+/// The raw key of the key form a PQKeySet carries: PQPublicKey (VL 52, `70 34`), 1314 bytes (`C5 61`), `F0 02`.
+fn published_key(tx: &[u8]) -> Vec<u8> {
+    let at = tx.windows(6).position(|w| w == [0x70, 0x34, 0xC5, 0x61, 0xF0, 0x02]).expect("a key form") + 6;
+    tx[at..at + pq::PUBLIC_KEY_LEN].to_vec()
+}
+
+fn amount(drops: u64) -> [u8; 8] {
+    (0x4000_0000_0000_0000u64 | drops).to_be_bytes()
+}
+
+/// A PQPublicKey entry (0x0092), fields in canonical order: LedgerEntryType, Flags, PreviousTxnLgrSeq, OwnerNode,
+/// PreviousTxnID, PQPublicKeyData (VL 51), Owner, PQPublicKeyType (UInt8 23).
+fn pq_entry(entry_type: u16, kind: u8, key: &[u8], owner: &[u8; 20], prev_txn: &[u8; 32], prev_seq: u32) -> Vec<u8> {
+    let mut e = vec![0x11];
+    e.extend_from_slice(&entry_type.to_be_bytes());
+    e.extend_from_slice(&[0x22, 0, 0, 0, 0, 0x25]);
+    e.extend_from_slice(&prev_seq.to_be_bytes());
+    e.extend_from_slice(&[0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0x55]);
+    e.extend_from_slice(prev_txn);
+    e.extend_from_slice(&[0x70, 0x33]);
+    e.extend(vl(key.len()));
+    e.extend_from_slice(key);
+    e.extend_from_slice(&[0x82, 0x14]);
+    e.extend_from_slice(owner);
+    e.extend_from_slice(&[0x00, 0x10, 0x17, kind]);
+    e
+}
+
+/// FeeSettings (0x0073): with XRPFees, BaseFeeDrops (Amount 22) and the reserves; without, BaseFee (UInt64 5).
+fn fee_settings(base: u64, xrp_fees: bool) -> Vec<u8> {
+    let mut e = vec![0x11, 0x00, 0x73, 0x22, 0, 0, 0, 0];
+    if xrp_fees {
+        for (f, d) in [(0x16, base), (0x17, 1_000_000), (0x18, 200_000)] {
+            e.extend_from_slice(&[0x60, f]);
+            e.extend_from_slice(&amount(d));
+        }
+    } else {
+        e.extend_from_slice(&[0x20, 0x1E, 0, 0, 0, 10, 0x20, 0x1F, 0, 0x0F, 0x42, 0x40, 0x20, 0x20, 0, 0x03, 0x0D, 0x40, 0x35]);
+        e.extend_from_slice(&base.to_be_bytes());
+    }
+    e
+}
+
+/// AccountRoot (0x0061): LedgerEntryType, Flags, Sequence, OwnerCount, Balance, Account.
+fn account_root(account: &[u8; 20], sequence: u32) -> Vec<u8> {
+    let mut e = vec![0x11, 0x00, 0x61, 0x22, 0, 0, 0, 0, 0x24];
+    e.extend_from_slice(&sequence.to_be_bytes());
+    e.extend_from_slice(&[0x20, 0x13, 0, 0, 0, 0, 0x62]);
+    e.extend_from_slice(&amount(100_000_000));
+    e.extend_from_slice(&[0x81, 0x14]);
+    e.extend_from_slice(account);
+    e
+}
+
+/// Keylets, written out here apart from the engine's code: SHA-512Half(space ‖ id).
+fn keylet(space: u8, id: &[u8]) -> [u8; 32] {
+    sha512_half(&[&[0x00, space][..], id].concat())
+}
+
+type State = std::collections::HashMap<[u8; 32], Vec<u8>>;
+
+fn judge(tx: &[u8], state: &State) -> ValidationResult {
+    validate_transaction_with_state(tx, &|k: &[u8; 32]| state.get(k).cloned()).0
+}
+
+/// The two keys the referee's run published, as entries at xrpld's own LedgerIndex.
+fn published(v: &Value) -> (State, Vec<([u8; 20], Vec<u8>)>) {
+    let mut state = State::new();
+    let mut keys = Vec::new();
+    for e in v["pq_public_key_entries"].as_array().unwrap() {
+        let by = v["transactions"].as_array().unwrap().iter().find(|t| t["hash"] == e["published_by"]).unwrap();
+        let key = published_key(&hex::decode(by["tx_blob"].as_str().unwrap()).unwrap());
+        let id = h20(e["key_id"].as_str().unwrap());
+        assert_eq!(xrpl_core::crypto::signing::public_key_to_account_id(&key), id, "key id = RIPEMD-160(SHA-256(key))");
+        assert_eq!(keylet(0x6B, &id), h32(e["xrpld_ledger_index_key"].as_str().unwrap()), "SHA-512Half(00 6B ‖ key id) is xrpld's LedgerIndex");
+        assert_eq!(pq::pq_public_key_keylet(&id), keylet(0x6B, &id));
+        let owner = h20(e["owner"].as_str().unwrap());
+        let prev = h32(e["published_by"].as_str().unwrap());
+        state.insert(keylet(0x6B, &id), pq_entry(0x0092, 2, &key, &owner, &prev, e["ledger_index"].as_u64().unwrap() as u32));
+        keys.push((id, key));
+    }
+    (state, keys)
+}
+
+/// `at` is the first byte of the value of the field whose header (and VL length) is `head`.
+fn value_at(tx: &[u8], head: &[u8]) -> usize {
+    tx.windows(head.len()).position(|w| w == head).expect("field") + head.len()
+}
+
+fn held() -> ValidationResult {
+    ValidationResult::Held(HELD_NO_PQ_KEY.into())
+}
+
+fn gated() -> ValidationResult {
+    ValidationResult::Invalid(BEFORE_QUANTUM.into())
+}
+
+fn is_invalid(r: &ValidationResult, starts: &str) -> bool {
+    matches!(r, ValidationResult::Invalid(m) if m.starts_with(starts))
+}
+
+#[test]
+fn account_references_resolve_in_current_state() {
+    let _g = serial();
+    let v = refs();
+    let (state, keys) = published(&v);
+    let ((ida, ka), (idb, kb)) = (keys[0].clone(), keys[1].clone());
+    pq::force_quantum(Some(true));
+    for (name, id, other) in [("payment_f1_master", ida, &kb), ("payment_f1_regular_key", idb, &ka)] {
+        let tx = blob(&v, name);
+        assert_eq!(judge(&tx, &state), ValidationResult::Valid, "{name}: signed by reference, the entry in state");
+        let (r, h, f) = validate_transaction_with_state(&tx, &|k: &[u8; 32]| state.get(k).cloned());
+        assert_eq!((hex::encode_upper(h.0), r), (named(&v, name)["hash"].as_str().unwrap().to_string(), ValidationResult::Valid));
+        assert!(f.is_some());
+        // TxnSignature (VL 4, 2420 bytes: `74 C9 B3`): one byte flipped.
+        let sig = value_at(&tx, &[0x74, 0xC9, 0xB3]);
+        assert!(is_invalid(&judge(&flip(&tx, sig + 100), &state), "signature verification failed"), "{name}: forged");
+        // No entry: held, not refused (xrpld: not applied, not relayed; submit says terNO_PQ_KEY).
+        assert_eq!(judge(&tx, &State::new()), held(), "{name}: no entry");
+        // An entry that does not hold the key its id names, or of another key type: the signature is bad.
+        let mut wrong = State::new();
+        wrong.insert(keylet(0x6B, &id), pq_entry(0x0092, 2, other, &id, &[0; 32], 1));
+        assert!(is_invalid(&judge(&tx, &wrong), "signature verification failed"), "{name}: another key at the keylet");
+        let right_key = if id == ida { &ka } else { &kb };
+        wrong.insert(keylet(0x6B, &id), pq_entry(0x0092, 1, right_key, &id, &[0; 32], 1));
+        assert!(is_invalid(&judge(&tx, &wrong), "signature verification failed"), "{name}: type 1");
+        // An entry of another ledger type at the keylet is not a PQPublicKey entry (xrpld's read returns nothing).
+        wrong.insert(keylet(0x6B, &id), pq_entry(0x0061, 2, right_key, &id, &[0; 32], 1));
+        assert_eq!(judge(&tx, &wrong), held(), "{name}: another ledger type");
+    }
+    pq::force_quantum(Some(false));
+    for name in ["payment_f1_master", "payment_f1_regular_key"] {
+        assert_eq!(judge(&blob(&v, name), &state), gated(), "{name}: before Quantum");
+    }
+    pq::force_quantum(None);
+    println!("F1 payments (xrpld-applied, as master key and as regular key): Valid with the entry, Held without, Invalid with a flipped signature or an entry that does not bind; refused before Quantum");
+}
+
+#[test]
+fn pq_key_set_proofs_verify_from_the_bytes() {
+    let _g = serial();
+    let v = refs();
+    let (state, _) = published(&v);
+    let none = State::new();
+    pq::force_quantum(Some(true));
+    // Proof (a): signed by its own reference, so no entry is needed. Proof (b): PQKeySignature. The two deletes.
+    for name in ["pqkeyset_self_reference", "pqkeyset_pq_key_signature", "pqkeyset_delete_by_mldsa", "pqkeyset_delete_by_secp"] {
+        assert_eq!(judge(&blob(&v, name), &none), ValidationResult::Valid, "{name}");
+    }
+    let a = blob(&v, "pqkeyset_self_reference");
+    let (_, _, f) = validate_transaction_with_state(&a, &|_: &[u8; 32]| None);
+    let f = f.expect("fields");
+    assert_eq!(f.fee, 1324, "base + floor(base x 1314 / 10) at the 10-drop base");
+    assert_eq!(xrpl_core::address::decode_account_id(&f.account).unwrap(), h20("8EE16E55C3CAD11349301C355A119A37244346FF"));
+    // A flipped TxnSignature byte; a flipped PQKeySignature byte (`70 35 C9 B3`).
+    assert!(is_invalid(&judge(&flip(&a, value_at(&a, &[0x74, 0xC9, 0xB3]) + 100), &none), "signature verification failed"));
+    let b = blob(&v, "pqkeyset_pq_key_signature");
+    assert_eq!(judge(&flip(&b, value_at(&b, &[0x70, 0x35, 0xC9, 0xB3]) + 50), &none), ValidationResult::Invalid("PQKeySignature: Invalid signature.".into()));
+    // A byte of the published key flipped: the key id changes, so the reference no longer names the key the
+    // transaction carries. With no entry it is held; with the entry of the old key, that key's signature no longer
+    // covers the transaction.
+    let changed = flip(&a, value_at(&a, &[0x70, 0x34, 0xC5, 0x61, 0xF0, 0x02]) + 500);
+    assert_eq!(judge(&changed, &none), held());
+    assert!(is_invalid(&judge(&changed, &state), "signature verification failed"));
+    // Before Quantum: a reference or a 1312-byte key is refused at once. Proof (b) is signed by secp256k1 and passes
+    // the signature checks, as in xrpld's checkValidity; PQKeySet itself is temDISABLED at preflight, which this
+    // mempool does not run.
+    pq::force_quantum(Some(false));
+    assert_eq!(judge(&a, &none), gated());
+    assert_eq!(judge(&blob(&v, "pqkeyset_delete_by_mldsa"), &none), gated());
+    assert_eq!(judge(&b, &none), ValidationResult::Valid);
+    pq::force_quantum(None);
+    println!("PQKeySet (xrpld-applied): self-reference, PQKeySignature and both deletes Valid; flipped TxnSignature or PQKeySignature Invalid; a changed key held or Invalid; before Quantum the reference and the 1312-byte key refused");
+}
+
+#[test]
+fn a_multisigned_reference_signer_resolves_or_is_held() {
+    let _g = serial();
+    let v = refs();
+    let (state, keys) = published(&v);
+    let tx = blob(&v, "payment_multisigned_f1_signer");
+    pq::force_quantum(Some(true));
+    assert_eq!(judge(&tx, &state), ValidationResult::Valid);
+    assert_eq!(judge(&tx, &State::new()), held());
+    let mut wrong = State::new();
+    wrong.insert(keylet(0x6B, &keys[0].0), pq_entry(0x0092, 2, &keys[1].1, &keys[0].0, &[0; 32], 1));
+    assert!(is_invalid(&judge(&tx, &wrong), "signature verification failed"));
+    pq::force_quantum(Some(false));
+    assert_eq!(judge(&tx, &state), gated());
+    pq::force_quantum(None);
+    println!("multi-signed by a reference (xrpld-applied): Valid with the entry, Held without, Invalid with a wrong entry, refused before Quantum");
+}
+
+#[test]
+fn the_set_manifest_envelope_is_recognised() {
+    let _g = serial();
+    let v = refs();
+    let tx = blob(&v, "set_manifest_envelope");
+    let s = &v["set_manifest_state"];
+    let (base, seq) = (s["base_fee_drops"].as_u64().unwrap(), s["account_sequence"].as_u64().unwrap() as u32);
+    // The envelope's Account follows its empty SigningPubKey and TxnSignature: `73 00 74 00 81 14`.
+    let acct: [u8; 20] = tx[value_at(&tx, &[0x73, 0x00, 0x74, 0x00, 0x81, 0x14])..][..20].try_into().unwrap();
+    let state_with = |fees: Option<Vec<u8>>, account_seq: Option<u32>| {
+        let mut st = State::new();
+        if let Some(f) = fees {
+            st.insert(keylet(0x65, &[]), f);
+        }
+        if let Some(n) = account_seq {
+            st.insert(keylet(0x61, &acct), account_root(&acct, n));
+        }
+        st
+    };
+    let good = state_with(Some(fee_settings(base, true)), Some(seq));
+    pq::set_network_id(0);
+    pq::force_quantum(Some(true));
+    pq::force_on_chain_manifests(Some(true));
+    let (r, _, f) = validate_transaction_with_state(&tx, &|k: &[u8; 32]| good.get(k).cloned());
+    assert_eq!(r, ValidationResult::Valid, "the canonical envelope, its manifest's two ML-DSA-44 signatures good");
+    let f = f.expect("fields");
+    assert_eq!((f.fee, f.sequence), (749_200, 27), "base x (100 + 10 x 7,482)");
+    assert_eq!(judge(&tx, &state_with(Some(fee_settings(base, false)), Some(seq))), ValidationResult::Valid, "BaseFee, before XRPFees");
+    // Not final: no ledger to price it, another fee, another sequence (no account: 0).
+    let held_for = |st: &State| matches!(judge(&tx, st), ValidationResult::Held(_));
+    assert!(held_for(&State::new()));
+    assert!(held_for(&state_with(Some(fee_settings(base + 2, true)), Some(seq))));
+    assert!(held_for(&state_with(Some(fee_settings(base, true)), Some(seq - 1))));
+    assert!(held_for(&state_with(Some(fee_settings(base, true)), None)));
+    // Final: the manifest's master signature (its last field) forged; a changed Account; another network's shape.
+    assert_eq!(judge(&flip(&tx, tx.len() - 50), &good), ValidationResult::Invalid("Manifest signature is bad".into()));
+    let acct_at = value_at(&tx, &[0x73, 0x00, 0x74, 0x00, 0x81, 0x14]);
+    assert_eq!(judge(&flip(&tx, acct_at + 3), &good), ValidationResult::Invalid("Manifest-authorized envelope is not canonical".into()));
+    pq::set_network_id(21_337);
+    assert_eq!(judge(&tx, &good), ValidationResult::Invalid("Manifest-authorized envelope is not canonical".into()), "NetworkID missing above 1024");
+    pq::set_network_id(0);
+    // OnChainManifests off: the canonical envelope is refused for now; anything else is a bad empty signature.
+    pq::force_on_chain_manifests(Some(false));
+    assert_eq!(judge(&tx, &good), ValidationResult::Held("OnChainManifests is not enabled.".into()));
+    assert_eq!(judge(&flip(&tx, acct_at + 3), &good), ValidationResult::Invalid("Empty SigningPubKey.".into()));
+    pq::force_on_chain_manifests(None);
+    pq::force_quantum(None);
+    println!("SetManifest envelope (xrpld-applied, 7,482-byte manifest): Valid; held without a ledger, at another fee or sequence, or before OnChainManifests; a forged manifest, a changed Account or a missing NetworkID Invalid");
+}
+
+#[test]
+fn references_count_for_the_quantum_gate_and_a_validator_reference_signs_nothing() {
+    let _g = serial();
+    let v = refs();
+    let (state, keys) = published(&v);
+    let none = State::new();
+    let secp_payment = blob(&v, "payment_secp");
+    let base = xrpl_core::codec::decode_transaction_binary(&secp_payment).expect("decode");
+    let f1 = |id: &[u8; 20]| hex::encode_upper([&[0xF1u8][..], id].concat());
+    let with = |field: &str, val: Value| {
+        let mut t = base.clone();
+        t.as_object_mut().unwrap().insert(field.into(), val);
+        xrpl_core::codec::encode_transaction_json(&t, false).expect("encode")
+    };
+    let junk = hex::encode_upper(vec![0xA5u8; pq::SIGNATURE_LEN]);
+    let f2_key = hex::encode_upper(pq::validator_reference(&keys[0].1).unwrap());
+    let f2 = with("SigningPubKey", json!(f2_key));
+    let f1_missing = with("SigningPubKey", json!(f1(&[0x77; 20])));
+    let form = with("SigningPubKey", json!(hex::encode_upper([&[0xF0u8, 0x02][..], &keys[0].1].concat())));
+    let counterparty = with("CounterpartySignature", json!({"SigningPubKey": f1(&keys[0].0), "TxnSignature": junk}));
+    let batch = with(
+        "BatchSigners",
+        json!([{"BatchSigner": {"Account": "rU6JPyxc6JJfEVCvSrp7xdhPSCv1crZz6a", "SigningPubKey": f1(&keys[1].0), "TxnSignature": junk}}]),
+    );
+    pq::force_quantum(Some(true));
+    assert_eq!(judge(&f2, &state), ValidationResult::Invalid(F2_SIGNS_NOTHING.into()));
+    assert_eq!(judge(&f1_missing, &state), held());
+    assert!(is_invalid(&judge(&form, &state), "signature verification failed"), "a 1314-byte key form is no SigningPubKey");
+    // A reference in the counterparty's or a batch signer's object: resolved (or held); like every signature object
+    // but the transaction's own, its signature is not verified by this mempool, for any key type.
+    for (label, tx) in [("counterparty", &counterparty), ("batch signer", &batch)] {
+        assert_eq!(judge(tx, &state), ValidationResult::Valid, "{label}: the entry in state");
+        assert_eq!(judge(tx, &none), held(), "{label}: no entry");
+    }
+    assert_eq!(judge(&secp_payment, &none), ValidationResult::Valid, "control: secp256k1");
+    assert_eq!(judge(&blob(&v, "payment_mldsa"), &none), ValidationResult::Valid, "control: a 1312-byte key");
+    // Before Quantum, xrpld's rules-free publicKeyType calls an F1 or F2 key Dilithium, so the gate refuses them all.
+    pq::force_quantum(Some(false));
+    for (label, tx) in [("F2", &f2), ("F1", &f1_missing), ("counterparty F1", &counterparty), ("batch signer F1", &batch)] {
+        assert_eq!(judge(tx, &state), gated(), "{label}");
+    }
+    assert_eq!(judge(&secp_payment, &none), ValidationResult::Valid, "control: secp256k1");
+    pq::force_quantum(None);
+    println!("F2 as SigningPubKey: temBAD_SIGNATURE; F1 to an unpublished key: held; a key form: Invalid; F1 in a counterparty or batch signer object: resolved or held; before Quantum every F1/F2 refused");
+}
