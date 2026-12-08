@@ -66,8 +66,22 @@ pub fn amendment_id(name: &str) -> String {
     hex::encode_upper(xrpl_core::crypto::signing::sha512_half(name.as_bytes()))
 }
 
+/// Feature `pq` (branch `pq/algorithms`): XRPLF's `QuantumFalcon` (`xrplf/alphanet-uov-falcon` @8b755aec22,
+/// `features.macro:18`). The branch checks its Falcon-512 signatures but builds no ledger rule for it, so switched on it
+/// is still an alarm, named. Without `pq` the guard names exactly what it named before.
+#[cfg(feature = "pq")]
+const PQ_NAMES: &[&str] = &["QuantumFalcon"];
+#[cfg(not(feature = "pq"))]
+const PQ_NAMES: &[&str] = &[];
+
 fn name_of(id: &str) -> Option<&'static str> {
-    ENGINE_KNOWN.iter().chain(KNOWN_GAP).chain(OTHER_NAMES).copied().find(|n| amendment_id(n).eq_ignore_ascii_case(id))
+    ENGINE_KNOWN
+        .iter()
+        .chain(KNOWN_GAP)
+        .chain(OTHER_NAMES)
+        .chain(PQ_NAMES)
+        .copied()
+        .find(|n| amendment_id(n).eq_ignore_ascii_case(id))
 }
 
 /// What one ledger's Amendments object says against a known list and a gap list.
@@ -313,6 +327,20 @@ mod tests {
         let r = assess(1, &majority);
         assert_eq!(r.status(), "majority", "{r:?}");
         assert_eq!(r.majority_unknown, names.iter().map(|n| (n.clone(), 7)).collect::<Vec<_>>());
+    }
+
+    /// Feature `pq`: `QuantumFalcon` (8D0892BD…A72D) is named too, and still alarms: no ledger rule of it is built.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn quantum_falcon_alarms_by_name() {
+        let id = "8D0892BD662880DCB4ADA5A4B5D42C8CB6773E9C2A88FBBE63CBAC55B8CDA72D";
+        assert_eq!(amendment_id("QuantumFalcon"), id);
+        assert!(!ENGINE_KNOWN.contains(&"QuantumFalcon") && !KNOWN_GAP.contains(&"QuantumFalcon"));
+        let mut enabled = live();
+        enabled["Amendments"].as_array_mut().unwrap().push(json!(id));
+        let r = assess(1, &enabled);
+        assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &vec!["QuantumFalcon".to_string()]), "{r:?}");
+        assert!(enabled_ids(&enabled).contains(&crate::pq::QUANTUM_FALCON_ID));
     }
 
     #[test]

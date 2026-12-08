@@ -31,8 +31,9 @@ pub enum SigOutcome {
     /// Malformed key/hash fields, a key that may not sign this message (ed25519, in a proposal or a validation), or
     /// a signature that fails verification.
     Invalid,
-    /// Not checked, and not evidence of forgery. With the `pq` feature only: an ML-DSA-44 key before Quantum, or a
-    /// validator reference that names no key in the manifests we hold (xrpld drops it without a charge).
+    /// Not checked, and not evidence of forgery. With the `pq` feature only: an ML-DSA-44 key before Quantum, a
+    /// Falcon-512 key before QuantumFalcon, or a validator reference that names no key in the manifests we hold
+    /// (xrpld drops it without a charge).
     Unsupported,
 }
 
@@ -122,9 +123,9 @@ pub fn signing_key_of(key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
 /// Verify a TMProposeSet's signature (fields exactly as they arrive on the wire).
 /// Counts into [`PROPOSAL_SIG`]; returns the outcome so the caller can enforce or observe.
 ///
-/// Only secp256k1 (and, with the `pq` feature, ML-DSA-44 once Quantum is on) may sign proposals. An Ed25519
-/// `nodepubkey` is `Invalid`: rippled 3.5.0 calls any non-secp256k1 key "Proposal: malformed" and charges the peer
-/// (`PeerImp.cpp:2576-2582`); `xrplf/quantum` @683bd971f0 does the same through `proposalKeyAndSignatureValid`, as
+/// Only secp256k1 (and, with the `pq` feature, ML-DSA-44 once Quantum is on and Falcon-512 once QuantumFalcon is
+/// on) may sign proposals. An Ed25519 `nodepubkey` is `Invalid`: rippled 3.5.0 calls any non-secp256k1 key
+/// "Proposal: malformed" and charges the peer (`PeerImp.cpp:2576-2582`); `xrplf/quantum` @683bd971f0 does the same through `proposalKeyAndSignatureValid`, as
 /// the key table gives Ed25519 no `ValidatorSigning` role (`PeerImp.cpp:119-124`, `:1958-1965`).
 ///
 /// A `nodepubkey` that is a validator reference (feature `pq`) is verified with the key it names; the signing hash
@@ -179,6 +180,30 @@ fn verify_proposal_inner(
         };
         let digest = proposal_signing_hash(propose_seq, close_time, prev, set);
         return if crate::pq::verify_digest(node_pub_key, &digest, signature) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        };
+    }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_falcon_key(node_pub_key) {
+        // xrpld (xrplf/alphanet-uov-falcon @8b755aec22): `proposalKeyAndSignatureValid` asks `enabledPublicKeyType(key,
+        // validated rules)` (PeerImp.cpp:119-135). Before QuantumFalcon that is none: "Proposal: malformed", the peer
+        // charged kFeeInvalidSignature, nothing verified (:1974-1980). Here Unsupported, as an ML-DSA-44 key before
+        // Quantum: refused for the current rules, not a forgery.
+        if !crate::pq::quantum_falcon_enabled() {
+            return SigOutcome::Unsupported;
+        }
+        // With it: exactly 666 bytes or malformed (:130-131), then `checkSign` → `verifyDigest` → `verifyFalcon` over
+        // the 32-byte signing hash (PublicKey.cpp:386-387), for a cluster peer too (PeerImp.cpp:3347-3352).
+        let (Ok(prev), Ok(set)) = (
+            <&[u8; 32]>::try_from(prev_ledger),
+            <&[u8; 32]>::try_from(tx_set_hash),
+        ) else {
+            return SigOutcome::Invalid;
+        };
+        let digest = proposal_signing_hash(propose_seq, close_time, prev, set);
+        return if crate::pq::falcon_verify_digest(node_pub_key, &digest, signature) {
             SigOutcome::Valid
         } else {
             SigOutcome::Invalid
@@ -318,8 +343,8 @@ pub fn split_validation_blob(blob: &[u8]) -> Option<SplitValidation> {
 
 /// Verify an incoming STValidation blob's signature (rippled: `STValidation::isValid` → `verifyDigest` over
 /// the signing hash SHA-512Half('VAL\0' ‖ fields)). Only a key that may sign validations counts: secp256k1, and
-/// with the `pq` feature ML-DSA-44 once Quantum is on. Counts into [`VALIDATION_SIG`]; returns the outcome so the
-/// caller can enforce or observe.
+/// with the `pq` feature ML-DSA-44 once Quantum is on and Falcon-512 once QuantumFalcon is on. Counts into
+/// [`VALIDATION_SIG`]; returns the outcome so the caller can enforce or observe.
 ///
 /// An Ed25519 key is `Invalid`, however good its signature: xrpld's key table gives Ed25519 no
 /// `ValidatorSigning` role (`key_algorithms.macro:47-56`), so the STValidation constructor throws "Invalid public
@@ -369,8 +394,33 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
             SigOutcome::Invalid
         };
     }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_falcon_key(key) {
+        // xrpld (xrplf/alphanet-uov-falcon @8b755aec22): the STValidation constructor takes a Falcon key under any rules
+        // (STValidation.h:271-273); PeerImp then asks `enabledPublicKeyType(signer, validated rules)` and, before
+        // QuantumFalcon, drops the validation unverified, charging kFeeInvalidData under the ML-DSA-44 label
+        // ("Dilithium key before featureQuantum", "dilithium validation", PeerImp.cpp:2633-2637). Here Unsupported, as
+        // an ML-DSA-44 key before Quantum. With it, `isValid` → `verifyDigest` → `verifyFalcon` over the 32-byte
+        // signing hash SHA-512Half('VAL\0' ‖ fields) (PublicKey.cpp:386-387), exactly 666 bytes.
+        if !crate::pq::quantum_falcon_enabled() {
+            return SigOutcome::Unsupported;
+        }
+        let digest = sha512_half(&split.signing_preimage);
+        return if crate::pq::falcon_verify_digest(key, &digest, &split.signature) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        };
+    }
     SigOutcome::Invalid
 }
+
+/// The help line of `xrpl_proposal_sig_unsupported_total`: what `Unsupported` can mean in this build. Without `pq`
+/// it is the text it always was.
+#[cfg(feature = "pq")]
+const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, a Falcon-512 key before QuantumFalcon, or an unresolved validator reference (feature pq).";
+#[cfg(not(feature = "pq"))]
+const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, or an unresolved validator reference (feature pq).";
 
 /// Extra /metrics lines (appended after `render_prometheus` output).
 pub fn metrics_text() -> String {
@@ -384,7 +434,7 @@ pub fn metrics_text() -> String {
          # HELP xrpl_proposal_sig_fail_total Peer proposals failing signature verification.\n\
          # TYPE xrpl_proposal_sig_fail_total counter\n\
          xrpl_proposal_sig_fail_total {p_fail}\n\
-         # HELP xrpl_proposal_sig_unsupported_total Proposals not checked: an ML-DSA-44 key before Quantum, or an unresolved validator reference (feature pq).\n\
+         # HELP xrpl_proposal_sig_unsupported_total {PROPOSAL_UNSUPPORTED_HELP}\n\
          # TYPE xrpl_proposal_sig_unsupported_total counter\n\
          xrpl_proposal_sig_unsupported_total {p_unsup}\n\
          # HELP xrpl_validation_sig_ok_total Peer validations whose signature verified.\n\

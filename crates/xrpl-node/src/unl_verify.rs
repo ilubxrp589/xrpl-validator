@@ -45,6 +45,13 @@ pub struct VerifiedUnl {
     /// Validator entries whose own manifest failed verification (their
     /// signing key was withheld; the master key is still listed).
     pub manifests_rejected: u32,
+    /// Feature `pq`: validator entries left out of `entries` because their master key is a Falcon-512 key and
+    /// QuantumFalcon is off. xrpld leaves such a key out of a list ("Invalid node identity", `parseListEntries`,
+    /// ValidatorList.cpp:82-110) and out of its trusted keys (`updateTrusted`, :2275-2292) until QuantumFalcon, so its
+    /// quorum is counted without them; it re-parses the stored lists in the first round with QuantumFalcon
+    /// (:2182-2187). Here a list verified again later (`XRPL_UNL_REFRESH=1`) picks them up.
+    #[cfg(feature = "pq")]
+    pub masters_waiting: u32,
 }
 
 /// A manifest STObject split for verification.
@@ -74,6 +81,14 @@ fn verify_key_sig(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         // fields, or the list blob), as Ed25519. Only once Quantum is enabled (ValidatorList.cpp:1130
         // manifestKeysEnabled; before it the manifest or list is Invalid).
         return crate::pq::quantum_enabled() && crate::pq::verify(key, msg, sig);
+    }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_falcon_key(key) {
+        // xrpld (xrplf/alphanet-uov-falcon @8b755aec22): Manifest::verify and the list's blob check call `verify`,
+        // which runs `verifyFalcon` over the raw message ('MAN\0' ‖ fields, or the list blob), exactly 666 bytes
+        // (PublicKey.cpp:456-457). A manifest or publisher manifest with a Falcon key counts only once QuantumFalcon
+        // is enabled (`manifestKeysEnabled`, Manifest.cpp:211-232; ValidatorList.cpp:1170-1208).
+        return crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(key, msg, sig);
     }
     false
 }
@@ -266,11 +281,20 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
         .ok_or("vl: no validators array")?;
     let mut entries = Vec::with_capacity(validators.len());
     let mut manifests_rejected = 0u32;
+    #[cfg(feature = "pq")]
+    let mut masters_waiting = 0u32;
     for v in validators {
         let Some(master_hex) = v.get("validation_public_key").and_then(|k| k.as_str()) else {
             continue;
         };
         let master_hex = master_hex.to_uppercase();
+        // Feature pq: a Falcon-512 master key waits for QuantumFalcon, entry and manifest alike (see
+        // `VerifiedUnl::masters_waiting`).
+        #[cfg(feature = "pq")]
+        if hex::decode(&master_hex).is_ok_and(|k| crate::pq::falcon_key_waits(&k)) {
+            masters_waiting += 1;
+            continue;
+        }
         let signing = v
             .get("manifest")
             .and_then(|s| s.as_str())
@@ -287,7 +311,15 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
         entries.push(UnlEntry { public_key: master_hex, signing_key: signing });
     }
 
-    Ok(VerifiedUnl { publisher, sequence, expiration, entries, manifests_rejected })
+    Ok(VerifiedUnl {
+        publisher,
+        sequence,
+        expiration,
+        entries,
+        manifests_rejected,
+        #[cfg(feature = "pq")]
+        masters_waiting,
+    })
 }
 
 /// Sequence gate for a publisher's successive lists: accept an equal or

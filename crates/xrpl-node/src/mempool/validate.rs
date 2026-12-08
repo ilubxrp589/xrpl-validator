@@ -130,6 +130,15 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
             Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
         );
     }
+    // The same for a Falcon-512 key before QuantumFalcon (xrpld checks it right after the Quantum gate).
+    #[cfg(feature = "pq")]
+    if falcon_gates_signature(&decoded) {
+        return (
+            ValidationResult::Invalid(crate::pq::BEFORE_QUANTUM_FALCON.into()),
+            tx_hash,
+            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+        );
+    }
 
     // Feature pq: set when a key reference cannot be resolved in current state (the signature is not checked).
     #[cfg(feature = "pq")]
@@ -198,6 +207,13 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                             );
                         }
                         ok = crate::pq::verify(&pubkey, &prefixed, &signature);
+                    }
+                    // A Falcon-512 key (the gate above refused it before QuantumFalcon): STTx::checkSign → verify →
+                    // verifyFalcon over the raw 'STX\0' ‖ fields, exactly 666 bytes (xrplf/alphanet-uov-falcon
+                    // PublicKey.cpp:456-457).
+                    #[cfg(feature = "pq")]
+                    if crate::pq::is_falcon_key(&pubkey) {
+                        ok = crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(&pubkey, &prefixed, &signature);
                     }
                     // Quantum is on here (the gate above refused references before it). A validator reference names
                     // no account (PQPublicKey.h:136-147): xrpld's preflight says temBAD_SIGNATURE
@@ -288,6 +304,19 @@ fn quantum_gates_signature(tx: &serde_json::Value) -> bool {
     // account reference or a 33-byte validator reference Dilithium (PublicKey.cpp:186-198).
     !crate::pq::quantum_enabled()
         && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::is_dilithium_or_reference(k))
+}
+
+/// xrpld's `falconGatesSignature` (XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, `apply.cpp:299-334`, called from
+/// `checkValidity` at `:153-157` right after the Quantum gate): while QuantumFalcon is not enabled, whether any
+/// signature object of `tx` signs with a Falcon-512 key: the transaction itself, its `Signers`, its
+/// `CounterpartySignature` and `SponsorSignature` (and their `Signers`), and each `BatchSigner` (and its `Signers`).
+/// xrpld answers "Invalid signature." without verifying anything and caches no verdict, so the same blob is judged
+/// again once the amendment is on; this mempool keeps no verdicts either. A peer that relays such a transaction is
+/// charged but the transaction is not marked bad (`PeerImp.cpp`, `NetworkOPs.cpp`).
+#[cfg(feature = "pq")]
+fn falcon_gates_signature(tx: &serde_json::Value) -> bool {
+    !crate::pq::quantum_falcon_enabled()
+        && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::is_falcon_key(k))
 }
 
 /// Compute the transaction hash from a raw blob.

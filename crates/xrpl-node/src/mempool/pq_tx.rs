@@ -231,6 +231,10 @@ pub(crate) fn verify_any_key(
     if pq::is_dilithium_key(key) {
         return check(pq::quantum_enabled() && pq::verify(key, data, signature));
     }
+    // A Falcon-512 key signs in full (Falcon has no account reference), over the raw data, once QuantumFalcon is on.
+    if pq::is_falcon_key(key) {
+        return check(pq::quantum_falcon_enabled() && pq::falcon_verify(key, data, signature));
+    }
     if !pq::quantum_enabled() || !pq::is_account_reference(key) {
         return KeyCheck::Bad; // a key form, a validator reference, or anything else names no signer
     }
@@ -352,6 +356,11 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
     // transaction without checking anything (apply.cpp:123-124, :227-260).
     if !pq::quantum_enabled() && keys.iter().any(|k| pq::is_dilithium_or_reference(k)) {
         return invalid(BEFORE_QUANTUM.into(), Some(tf));
+    }
+    // falconGatesSignature (xrplf/alphanet-uov-falcon @8b755aec22, apply.cpp:153-157, :299-334): the same for a
+    // Falcon-512 key before QuantumFalcon.
+    if keys.iter().any(|k| pq::falcon_key_waits(k)) {
+        return invalid(pq::BEFORE_QUANTUM_FALCON.into(), Some(tf));
     }
 
     let tt = get(&top, 1, 2).and_then(|x| <[u8; 2]>::try_from(x.value).ok()).map(u16::from_be_bytes);

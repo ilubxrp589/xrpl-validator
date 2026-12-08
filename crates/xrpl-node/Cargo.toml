@@ -18,15 +18,19 @@ live-tests = []
 # Link against libxrpl via xrpl-ffi for authoritative tx application.
 # Requires ffi/build/libxrpl_shim.a to be built first (see ffi/README).
 ffi = ["dep:xrpl-ffi"]
-# TEST BRANCH pq/verify-dilithium: verify ML-DSA-44 ("dilithium", amendment Quantum) signatures on
-# proposals, validations, manifests, validator lists and transactions. Off by default: without it the
-# engine is unchanged. See src/pq.rs.
-pq = ["dep:ml-dsa"]
+# TEST BRANCH pq/verify-dilithium, then pq/algorithms: verify ML-DSA-44 ("dilithium", amendment Quantum) and
+# Falcon-512 ("falcon", amendment QuantumFalcon) signatures on proposals, validations, manifests, validator
+# lists, peer identities and transactions. Off by default: without it the engine is unchanged. See src/pq.rs.
+pq = ["dep:ml-dsa", "dep:xrpl-falcon"]
 
 [dependencies]
 # The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
 # XRPLF's xrpld; verification only, so no randomness or key handling is pulled in.
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
+# Falcon-512 (feature `pq`): the SDK branch pq/falcon's crate `halcyon-xrpl-falcon`, which compiles the very C files
+# xrpld compiles (see the workspace Cargo.toml for where it lives). The engine only calls `verify`; the tests also
+# make keys and signatures with it.
+xrpl-falcon = { workspace = true, optional = true }
 xrpl-core = { workspace = true }
 xrpl-ledger = { path = "../xrpl-ledger" }
 xrpl-ffi = { path = "../xrpl-ffi", optional = true }

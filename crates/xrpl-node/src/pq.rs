@@ -35,6 +35,13 @@
 //! manifests it holds ([`resolve_validator_reference`], xrpld's `ManifestCache::getSigningKeyForm`); here those are
 //! the manifests of the verified validator list ([`note_validator_list`]). See
 //! [`crate::consensus::sig_verify::signing_key_of`] for what each site does with it.
+//!
+//! **Falcon-512** (branch `pq/algorithms`; XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, the branch AlphaNet
+//! runs, amendment `QuantumFalcon`). Round-3 Falcon-512 with padded signatures, from the C code xrpld compiles
+//! (crate `halcyon-xrpl-falcon`). A key is 897 bytes starting `0x09` and travels in full everywhere: Falcon has no
+//! key form, account reference or validator reference. A signature is exactly 666 bytes. The same sites check it,
+//! with the same messages as ML-DSA-44 (the 32-byte digest for proposals, validations and the handshake; the raw
+//! data for manifests, lists and transactions), once [`quantum_falcon_enabled`]. See the section below.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -309,6 +316,91 @@ pub fn network_id() -> u32 {
     NETWORK_ID.load(Ordering::Relaxed)
 }
 
+// ---- Falcon-512 (xrplf/alphanet-uov-falcon @8b755aec22, amendment QuantumFalcon) ------------------------------
+//
+// Line numbers below are AUF's (XRPLF/rippled `xrplf/alphanet-uov-falcon` @8b755aec22), the rules AlphaNet runs.
+
+/// A Falcon-512 public key: 897 bytes, the header `0x09` (`0x00` + logn) and `h` (512 coefficients × 14 bits).
+pub const FALCON_PUBLIC_KEY_LEN: usize = xrpl_falcon::PUBLIC_KEY_LEN;
+
+/// The first byte of every Falcon-512 public key (`kFalconPublicKeyHeader`).
+pub const FALCON_PUBLIC_KEY_HEADER: u8 = xrpl_falcon::PUBLIC_KEY_HEADER;
+
+/// A Falcon-512 signature as xrpld takes it: exactly 666 bytes, the padded form (`0x39` ‖ nonce ‖ `s2` ‖ zeros).
+pub const FALCON_SIGNATURE_LEN: usize = xrpl_falcon::SIGNATURE_LEN;
+
+/// The `QuantumFalcon` amendment's ID: SHA-512Half("QuantumFalcon") (`features.macro:18`).
+pub const QUANTUM_FALCON_ID: [u8; 32] = [
+    0x8D, 0x08, 0x92, 0xBD, 0x66, 0x28, 0x80, 0xDC, 0xB4, 0xAD, 0xA5, 0xA4, 0xB5, 0xD4, 0x2C, 0x8C, 0xB6, 0x77,
+    0x3E, 0x9C, 0x2A, 0x88, 0xFB, 0xBE, 0x63, 0xCB, 0xAC, 0x55, 0xB8, 0xCD, 0xA7, 0x2D,
+];
+
+/// What the mempool answers for a transaction refused because `QuantumFalcon` is off. xrpld says "Invalid
+/// signature." without verifying anything and caches no verdict (`falconGatesSignature`, `apply.cpp:153-157`,
+/// `:300-334`); this text names the reason, as [`crate::mempool::pq_tx::BEFORE_QUANTUM`] does for ML-DSA-44.
+pub const BEFORE_QUANTUM_FALCON: &str = "Falcon-512 (falcon) key before QuantumFalcon";
+
+/// Whether `key` is a Falcon-512 public key, as xrpld's `publicKeyType` decides it: exactly 897 bytes **and** the
+/// first byte `0x09` (`PublicKey.cpp:293-294`). 897 bytes starting with anything else is no key at all.
+pub fn is_falcon_key(key: &[u8]) -> bool {
+    key.len() == FALCON_PUBLIC_KEY_LEN && key[0] == FALCON_PUBLIC_KEY_HEADER
+}
+
+/// xrpld's `verifyFalcon` (`PublicKey.cpp:352-362`): `signature` must be exactly 666 bytes (the padded form; PQClean's
+/// own verifier would also take the unpadded compressed form, "a second encoding would let anyone change a
+/// transaction's ID"), then PQClean's `crypto_sign_verify` must accept it over `message` as given. False for a key
+/// that is not a Falcon-512 key, and for any malformed signature (another header, nonzero padding, a non-canonical
+/// `s2`). Never panics.
+pub fn falcon_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    is_falcon_key(key) && xrpl_falcon::verify(key, message, signature)
+}
+
+/// xrpld's `verifyDigest` for a Falcon key (validations, proposals, the handshake): the 32 digest bytes are the
+/// Falcon message (`PublicKey.cpp:386-387`), which Falcon hashes again with its nonce.
+pub fn falcon_verify_digest(key: &[u8], digest: &[u8; 32], signature: &[u8]) -> bool {
+    falcon_verify(key, digest, signature)
+}
+
+/// 0 = follow the ledger (and `XRPL_FEATURE_QUANTUM_FALCON`), 1 = forced off, 2 = forced on.
+static FORCE_FALCON: AtomicU8 = AtomicU8::new(0);
+
+/// Force [`quantum_falcon_enabled`] for a test or a tool that has no ledger state (`None` = follow the ledger).
+pub fn force_quantum_falcon(on: Option<bool>) {
+    FORCE_FALCON.store(
+        match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// Whether Falcon keys count now, as xrpld's `rules.enabled(featureQuantumFalcon)` in its validated rules:
+/// `QuantumFalcon` is in the Amendments object the native shadow read last, or `XRPL_FEATURE_QUANTUM_FALCON=1` stands
+/// in for `[features] QuantumFalcon` (with no validated ledger, xrpld judges by its config's features). It is
+/// independent of `Quantum`: neither amendment enables the other's keys (`enabledPublicKeyType`,
+/// `PublicKey.cpp:299-308`).
+pub fn quantum_falcon_enabled() -> bool {
+    match FORCE_FALCON.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static FEATURE: OnceLock<bool> = OnceLock::new();
+    if *FEATURE.get_or_init(|| std::env::var("XRPL_FEATURE_QUANTUM_FALCON").is_ok_and(|v| v == "1")) {
+        return true;
+    }
+    crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(&QUANTUM_FALCON_ID))
+}
+
+/// Whether a key's algorithm waits for an amendment that is off: a Falcon-512 key before `QuantumFalcon`. xrpld's
+/// `validatorMasterKeyEnabled(key, …, falconEnabled)` (`PublicKey.cpp:331-340`), for the Falcon case only; an
+/// ML-DSA-44 key keeps the rules it had on `pq/verify-dilithium`.
+pub fn falcon_key_waits(key: &[u8]) -> bool {
+    is_falcon_key(key) && !quantum_falcon_enabled()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +446,39 @@ mod tests {
         // Resolving never answers for something that is not a reference, whatever the map holds.
         assert_eq!(resolve_validator_reference(&key), None);
         assert_eq!(resolve_validator_reference(&f1), None);
+    }
+
+    #[test]
+    fn quantum_falcon_id_is_sha512_half_of_its_name() {
+        assert_eq!(QUANTUM_FALCON_ID, xrpl_core::crypto::signing::sha512_half(b"QuantumFalcon"));
+        assert_eq!(
+            hex::encode_upper(QUANTUM_FALCON_ID),
+            "8D0892BD662880DCB4ADA5A4B5D42C8CB6773E9C2A88FBBE63CBAC55B8CDA72D"
+        );
+        assert_eq!(crate::amendment_guard::amendment_id("QuantumFalcon"), hex::encode_upper(QUANTUM_FALCON_ID));
+    }
+
+    /// No forcing here (the flag is process-wide and other lib tests read it): only what holds whatever its state.
+    #[test]
+    fn a_falcon_key_is_897_bytes_starting_09_and_has_no_reference() {
+        let (_, pk) = xrpl_falcon::keypair_from_xrpl_seed(&[0x33; 16]).expect("keygen");
+        assert_eq!((pk.len(), pk[0]), (FALCON_PUBLIC_KEY_LEN, 0x09));
+        assert!(is_falcon_key(&pk));
+        let mut other = pk;
+        other[0] = 0x0A; // xrpld: 897 bytes starting 0x0A is no key (Falcon.cpp:240-246 of xrplf/falcon)
+        assert!(!is_falcon_key(&other));
+        assert!(!is_falcon_key(&pk[..896]) && !is_falcon_key(&[pk.to_vec(), vec![0]].concat()));
+        // Not an ML-DSA-44 key, not a reference, and no reference of its own (no F0/F1/F2 form for Falcon).
+        assert!(!is_dilithium_key(&pk) && !is_dilithium_or_reference(&pk));
+        assert_eq!((key_form(&pk), validator_reference(&pk)), (None, None));
+        // Wrong lengths never verify and never panic, whatever the flag says.
+        let sig = xrpl_falcon::sign(&*xrpl_falcon::keypair_from_xrpl_seed(&[0x33; 16]).unwrap().0, b"m", &[1; 40], &[2; 48])
+            .expect("sign");
+        assert!(falcon_verify(&pk, b"m", &sig));
+        assert!(!falcon_verify(&pk, b"m", &sig[..665]));
+        assert!(!falcon_verify(&pk, b"m", &[sig.to_vec(), vec![0]].concat()));
+        assert!(!falcon_verify(&other, b"m", &sig));
+        assert!(!falcon_verify(&[], b"m", &[]));
+        assert!(!verify(&pk, b"m", &sig), "the ML-DSA-44 verifier never takes a Falcon key");
     }
 }

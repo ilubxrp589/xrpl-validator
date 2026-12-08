@@ -303,6 +303,13 @@ async fn fetch_first_verified(pinned: Option<&str>, state_path: &str) -> Result<
                     v.entries.len(),
                     v.manifests_rejected
                 );
+                #[cfg(feature = "pq")]
+                if v.masters_waiting > 0 {
+                    eprintln!(
+                        "[pq] {} Falcon-512 master key(s) left out of the list until QuantumFalcon is enabled (as xrpld leaves them out of its trusted keys)",
+                        v.masters_waiting
+                    );
+                }
                 let refresh_interval_min = body
                     .get("refresh_interval")
                     .and_then(|r| r.as_u64().or_else(|| r.as_f64().map(|f| f.max(0.0) as u64)));

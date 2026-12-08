@@ -268,7 +268,8 @@ pub async fn outbound_handshake(
 
 /// Whether `sig_bytes` is the peer's session signature over the TLS `shared_value`, under the node identity it
 /// sent in `Public-Key` (rippled `verifyHandshake`: `verifyDigest(publicKey, sharedValue, sig)`). With feature `pq`,
-/// an ML-DSA-44 identity is an error until Quantum is enabled, as rippled refuses it.
+/// an ML-DSA-44 identity is an error until Quantum is enabled, and a Falcon-512 identity until QuantumFalcon is, as
+/// rippled refuses them.
 fn session_signature_valid(peer_public_key: &[u8], shared_value: &[u8; 32], sig_bytes: &[u8]) -> Result<bool, NodeError> {
     let valid = if peer_public_key.len() == 33 {
         if peer_public_key[0] == 0x02 || peer_public_key[0] == 0x03 {
@@ -298,6 +299,20 @@ fn session_signature_valid(peer_public_key: &[u8], shared_value: &[u8; 32], sig_
                 ));
             }
             ok = crate::pq::verify_digest(peer_public_key, shared_value, sig_bytes);
+        }
+        #[cfg(feature = "pq")]
+        if crate::pq::is_falcon_key(peer_public_key) {
+            // xrpld (xrplf/alphanet-uov-falcon @8b755aec22) `verifyHandshake`: a Falcon node key is accepted once
+            // QuantumFalcon is enabled in the validated rules, else "Unsupported public key type" (Handshake.cpp:
+            // 288-307). Its session signature is `signDigest` over the 32-byte shared value, checked with
+            // `verifyDigest` (:326): Falcon with the shared value as the message, exactly 666 bytes (888 base64
+            // characters).
+            if !crate::pq::quantum_falcon_enabled() {
+                return Err(NodeError::HandshakeFailed(
+                    "Falcon-512 (falcon) node identity before QuantumFalcon".to_string(),
+                ));
+            }
+            ok = crate::pq::falcon_verify_digest(peer_public_key, shared_value, sig_bytes);
         }
         ok
     };
@@ -449,6 +464,19 @@ fn decode_node_public_key(encoded: &str) -> Option<Vec<u8>> {
             return None;
         }
         return Some(payload[1..].to_vec());
+    }
+    // A Falcon-512 node identity (xrplf/alphanet-uov-falcon): 0x1C ‖ the 897-byte key ‖ checksum, always 1232
+    // characters starting `hf`. A node first started with `[validator_key_type] falcon` gets one (NodeIdentity.cpp:
+    // 46-63). xrpld's `PublicKey` takes 897 bytes only with the header 0x09 (PublicKey.cpp:293-294), so anything else
+    // is no key.
+    #[cfg(feature = "pq")]
+    if result.len() == 1 + crate::pq::FALCON_PUBLIC_KEY_LEN + 4 {
+        let (payload, checksum) = result.split_at(result.len() - 4);
+        use sha2::{Digest as _, Sha256};
+        if payload[0] != 0x1C || &Sha256::digest(Sha256::digest(payload))[..4] != checksum {
+            return None;
+        }
+        return crate::pq::is_falcon_key(&payload[1..]).then(|| payload[1..].to_vec());
     }
 
     // result = 1 byte prefix (0x1C) + 33 bytes key + 4 bytes checksum
@@ -630,6 +658,92 @@ mod pq_identity_tests {
         crate::pq::force_quantum(Some(false));
         assert!(session_signature_valid(&pk, &shared, &sig).is_err(), "refused before Quantum, as rippled does");
         crate::pq::force_quantum(None);
+        // secp256k1 identities are unaffected
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).unwrap();
+        let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
+        assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
+    }
+}
+
+/// Feature `pq`: Falcon-512 node identities, as XRPLF's `xrplf/alphanet-uov-falcon` (@8b755aec22) makes and checks
+/// them: a 1232-character `hf…` NodePublic token, and a 666-byte session signature over the shared value.
+#[cfg(all(test, feature = "pq"))]
+mod falcon_identity_tests {
+    use super::*;
+
+    /// A Falcon key pair from xrpld's seeded key generation: (secret key, public key bytes).
+    fn falcon(seed: u8) -> (xrpl_falcon::Keypair, Vec<u8>) {
+        let pair = xrpl_falcon::keypair_from_xrpl_seed(&[seed; 16]).expect("keygen");
+        let pk = pair.1.to_vec();
+        (pair, pk)
+    }
+
+    #[test]
+    fn a_falcon_node_key_round_trips_as_an_hf_token() {
+        let (_, pk) = falcon(3);
+        let b58 = encode_node_public_key(&pk);
+        assert_eq!((b58.len(), &b58[..2]), (1232, "hf"));
+        assert_eq!(decode_node_public_key(&b58), Some(pk.clone()));
+        // one character changed: the checksum refuses it
+        let mut bad = b58.clone().into_bytes();
+        bad[600] = if bad[600] == b'a' { b'b' } else { b'a' };
+        assert_eq!(decode_node_public_key(std::str::from_utf8(&bad).unwrap()), None);
+        // 897 bytes that do not start 0x09 are no key, with a good checksum or not
+        let mut other = pk;
+        other[0] = 0x0A;
+        assert_eq!(decode_node_public_key(&encode_node_public_key(&other)), None);
+    }
+
+    /// The tokens xrpld's `validation_create` printed with `key_type: falcon` (the SDK branch pq/falcon recorded
+    /// them), and the six AlphaNet validators' keys from its status feed: each decodes, and xrpld's own
+    /// `wallet_propose` gave the same 897 bytes for the same seed.
+    #[test]
+    fn real_xrpld_falcon_node_tokens_decode() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/vectors/pq_falcon_2026-12-08.json")).unwrap();
+        let keys = v["xrpld"]["keys"].as_array().unwrap();
+        assert_eq!(keys.len(), 8);
+        for k in keys {
+            let want = hex::decode(k["public_key_hex"].as_str().unwrap()).unwrap();
+            let token = k["validation_public_key"].as_str().unwrap();
+            assert_eq!(decode_node_public_key(token), Some(want.clone()));
+            assert_eq!(encode_node_public_key(&want), token);
+        }
+        let alphanet = v["alphanet"]["validator_keys"].as_object().unwrap();
+        assert_eq!(alphanet.len(), 6);
+        for token in alphanet.values() {
+            let key = decode_node_public_key(token.as_str().unwrap()).expect("an AlphaNet validator key decodes");
+            assert!(crate::pq::is_falcon_key(&key));
+        }
+    }
+
+    /// One test, because `pq::force_quantum_falcon` is process-wide (no other lib test reads it).
+    #[test]
+    fn the_session_signature_of_a_falcon_identity() {
+        let (sk, pk) = falcon(4);
+        let shared = [0x5Au8; 32];
+        let sig = xrpl_falcon::sign(&*sk.0, &shared, &[1; 40], &[2; 48]).unwrap();
+        assert_eq!(base64_encode(&sig).len(), 888, "the Session-Signature header");
+        crate::pq::force_quantum_falcon(Some(true));
+        assert!(session_signature_valid(&pk, &shared, &sig).unwrap());
+        assert_eq!(base64_decode(&base64_encode(&sig)).unwrap(), sig.to_vec());
+        let mut other = shared;
+        other[0] ^= 1;
+        assert!(!session_signature_valid(&pk, &other, &sig).unwrap(), "another TLS session's value");
+        let mut forged = sig;
+        forged[300] ^= 1;
+        assert!(!session_signature_valid(&pk, &shared, &forged).unwrap(), "a forged signature");
+        // the shared value itself is the Falcon message, not a hash of it
+        let hashed = xrpl_falcon::sign(&*sk.0, &xrpl_core::crypto::signing::sha512_half(&shared), &[1; 40], &[2; 48]).unwrap();
+        assert!(!session_signature_valid(&pk, &shared, &hashed).unwrap());
+        // only the padded 666 bytes: the unpadded (compressed) form that PQClean alone accepts is refused
+        let compressed = &sig[..sig.iter().rposition(|&b| b != 0).unwrap() + 1];
+        assert!(compressed.len() < 666 && xrpl_falcon::test_support::pqclean_verify(&pk, &shared, compressed));
+        assert!(!session_signature_valid(&pk, &shared, compressed).unwrap());
+        crate::pq::force_quantum_falcon(Some(false));
+        let err = session_signature_valid(&pk, &shared, &sig).expect_err("refused before QuantumFalcon, as xrpld does");
+        assert!(err.to_string().contains("before QuantumFalcon"), "{err}");
+        crate::pq::force_quantum_falcon(None);
         // secp256k1 identities are unaffected
         let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).unwrap();
         let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
