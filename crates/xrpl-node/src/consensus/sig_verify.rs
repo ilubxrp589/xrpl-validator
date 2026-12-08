@@ -6,9 +6,10 @@
 //! `basic_sha512_half_hasher` declares `endian::big`, so `hash_append` byte-reverses every integral
 //! — the 'PRP\0' HashPrefix (0x50525000) travels through the same u32 path as the sequence and
 //! close time. The signature is ECDSA over the DIGEST; rippled's `verifyDigest` hard-rejects
-//! ed25519 ("secp256k1 required for digest signing"), so 0xED proposal keys are counted
-//! `Unsupported` and never treated as forgeries. A validation signed by an 0xED key is `Invalid`:
-//! xrpld refuses the key itself when it reads the validation ([`verify_validation_blob`]).
+//! ed25519 ("secp256k1 required for digest signing"). An 0xED key never gets that far: xrpld
+//! refuses it on arrival, in a proposal ([`verify_proposal`]) and in a validation
+//! ([`verify_validation_blob`]), so both are `Invalid` (until 2026-12-08 an 0xED proposal key was
+//! counted `Unsupported`, and an 0xED validation was verified and counted `Valid`).
 //!
 //! OBSERVE-MODE by default: callers count (and sample-log) failures but still forward the message,
 //! so a preimage regression can never silence consensus telemetry. `XRPL_SIG_ENFORCE=1` drops
@@ -27,12 +28,11 @@ const HASH_PREFIX_PROPOSAL: [u8; 4] = [0x50, 0x52, 0x50, 0x00];
 pub enum SigOutcome {
     /// Signature verified against the embedded key.
     Valid,
-    /// Malformed key/hash fields, a key that may not sign this message (a validation signed with ed25519), or a
-    /// signature that fails verification.
+    /// Malformed key/hash fields, a key that may not sign this message (ed25519, in a proposal or a validation), or
+    /// a signature that fails verification.
     Invalid,
-    /// Not checked, and not evidence of forgery: a key type the wire protocol cannot digest-sign proposals with
-    /// (ed25519); with the `pq` feature, an ML-DSA-44 key before Quantum, or a validator reference that names no key
-    /// in the manifests we hold (xrpld drops it without a charge).
+    /// Not checked, and not evidence of forgery. With the `pq` feature only: an ML-DSA-44 key before Quantum, or a
+    /// validator reference that names no key in the manifests we hold (xrpld drops it without a charge).
     Unsupported,
 }
 
@@ -122,6 +122,11 @@ pub fn signing_key_of(key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
 /// Verify a TMProposeSet's signature (fields exactly as they arrive on the wire).
 /// Counts into [`PROPOSAL_SIG`]; returns the outcome so the caller can enforce or observe.
 ///
+/// Only secp256k1 (and, with the `pq` feature, ML-DSA-44 once Quantum is on) may sign proposals. An Ed25519
+/// `nodepubkey` is `Invalid`: rippled 3.5.0 calls any non-secp256k1 key "Proposal: malformed" and charges the peer
+/// (`PeerImp.cpp:2576-2582`); `xrplf/quantum` @683bd971f0 does the same through `proposalKeyAndSignatureValid`, as
+/// the key table gives Ed25519 no `ValidatorSigning` role (`PeerImp.cpp:119-124`, `:1958-1965`).
+///
 /// A `nodepubkey` that is a validator reference (feature `pq`) is verified with the key it names; the signing hash
 /// does not include the key (`RCLConsensus.cpp:249-255`). One we cannot resolve is `Unsupported`, never `Invalid`:
 /// xrpld drops it without a charge, unverified, as its manifest may not have reached it yet (`PeerImp.cpp:1943-1956`).
@@ -157,9 +162,8 @@ fn verify_proposal_inner(
         return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
     };
     let node_pub_key: &[u8] = &node_pub_key;
-    if node_pub_key.len() == 33 && node_pub_key[0] == 0xED {
-        return SigOutcome::Unsupported; // rippled cannot digest-sign proposals with ed25519
-    }
+    // No Ed25519 branch: an 0xED key falls through to the secp256k1 check below and is `Invalid`, as xrpld calls it
+    // malformed and charges the peer (rippled 3.5.0 PeerImp.cpp:2576-2582; xrplf/quantum PeerImp.cpp:1958-1965).
     #[cfg(feature = "pq")]
     if crate::pq::is_dilithium_key(node_pub_key) {
         // rippled RCLCxPeerPos::checkSign → verifyDigest: the 32-byte signing hash is the ML-DSA message.
@@ -380,7 +384,7 @@ pub fn metrics_text() -> String {
          # HELP xrpl_proposal_sig_fail_total Peer proposals failing signature verification.\n\
          # TYPE xrpl_proposal_sig_fail_total counter\n\
          xrpl_proposal_sig_fail_total {p_fail}\n\
-         # HELP xrpl_proposal_sig_unsupported_total Proposals with non-digest-signable key types (ed25519).\n\
+         # HELP xrpl_proposal_sig_unsupported_total Proposals not checked: an ML-DSA-44 key before Quantum, or an unresolved validator reference (feature pq).\n\
          # TYPE xrpl_proposal_sig_unsupported_total counter\n\
          xrpl_proposal_sig_unsupported_total {p_unsup}\n\
          # HELP xrpl_validation_sig_ok_total Peer validations whose signature verified.\n\
@@ -458,14 +462,27 @@ mod tests {
         );
     }
 
+    /// xrpld refuses a proposal whose `nodepubkey` is an Ed25519 key, however it is signed: "Proposal: malformed",
+    /// and the peer is charged `kFeeInvalidSignature`. rippled 3.5.0 (mainnet): `PeerImp.cpp:2576-2582`, any key whose
+    /// type is not secp256k1. `xrplf/quantum` @683bd971f0: `PeerImp.cpp:1958-1965`, through
+    /// `proposalKeyAndSignatureValid` (`:119-124`), as the key table gives Ed25519 no `ValidatorSigning` role. The same
+    /// line refuses any other key that may not sign proposals, which the engine already called `Invalid`. Until
+    /// 2026-12-08 this test asserted `Unsupported`.
     #[test]
-    fn ed25519_keys_are_unsupported_not_forged() {
-        let mut key = vec![0xED_u8];
-        key.extend_from_slice(&[9_u8; 32]);
-        assert_eq!(
-            verify_proposal(&key, &[0_u8; 70], 1, 2, &[0_u8; 32], &[0_u8; 32]),
-            SigOutcome::Unsupported
-        );
+    fn ed25519_proposal_key_is_invalid_as_xrpld_refuses_it() {
+        let (private_key, public_key) =
+            xrpl_core::crypto::ed25519::derive_keypair(&[9_u8; 16]).expect("test keypair");
+        assert_eq!(public_key[0], 0xED);
+        let (prev, set) = ([0x11_u8; 32], [0x22_u8; 32]);
+        let digest = proposal_signing_hash(42, 800_000_000, &prev, &set);
+        // A genuine Ed25519 signature, over the digest or over the 76-byte preimage: the key is refused either way.
+        let over_digest = xrpl_core::crypto::ed25519::sign(&private_key, &digest).expect("sign");
+        assert_eq!(verify_proposal(&public_key, &over_digest, 42, 800_000_000, &prev, &set), SigOutcome::Invalid);
+        assert_eq!(verify_proposal(&public_key, &[0_u8; 70], 42, 800_000_000, &prev, &set), SigOutcome::Invalid);
+        // The same answer as any other 33-byte key that may not sign proposals.
+        let mut other = public_key.clone();
+        other[0] = 0x04;
+        assert_eq!(verify_proposal(&other, &over_digest, 42, 800_000_000, &prev, &set), SigOutcome::Invalid);
     }
 
     #[test]
@@ -576,7 +593,7 @@ mod tests {
         }
         assert_eq!(t.count(105_368_524, &[0x42; 32]), 0);
 
-        // Proposals are unchanged: an Ed25519 proposal key stays Unsupported (ed25519_keys_are_unsupported_not_forged).
+        // Proposals: an Ed25519 key is Invalid too (ed25519_proposal_key_is_invalid_as_xrpld_refuses_it).
     }
 
     #[test]
@@ -617,8 +634,9 @@ mod tests {
         key.extend_from_slice(&[1_u8; 32]);
         verify_proposal(&key, &[], 1, 2, &[0_u8; 32], &[0_u8; 32]);
         let after = PROPOSAL_SIG.snapshot();
-        // The counters are process-wide and the other tests run beside this one: at least ours landed.
-        assert!(after.2 > before.2, "{before:?} -> {after:?}");
+        // The counters are process-wide and the other tests run beside this one: at least ours landed. An Ed25519
+        // proposal key is a failure (`Invalid`) since 2026-12-08; it was counted as unsupported before.
+        assert!(after.1 > before.1, "{before:?} -> {after:?}");
         assert!(metrics_text().contains("xrpl_proposal_sig_unsupported_total"));
     }
 }
