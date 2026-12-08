@@ -190,3 +190,11 @@ Falcon-512 at every verify site (amendment `QuantumFalcon`, the rules of XRPLF's
 ## 11. UOV (branch `pq/algorithms`, 2026-12-08)
 
 UOV at every verify site (amendment `QuantumUOV`, the same AlphaNet rules; a post-quantum profile for AlphaNet's numbers), two corrections that match xrpld (an ML-DSA-44 master left out of a list before Quantum; an Ed25519 node identity refused), tested offline and on a private network of XRPLF validators whose signing keys are UOV: see [uov-2026-12-08.md](uov-2026-12-08.md).
+
+## 12. XRPLF's AlphaNet, heard live (branch `pq/algorithms`, 2026-12-08)
+
+The engine's own peer code on the public AlphaNet for 45 minutes, listen-only: 10,798 Falcon-512 proposals and validations from the six validators, all `Valid`, and the engine's tally on 883 ledgers, every one the hash AlphaNet's RPC calls validated: see [alphanet-live-2026-12-08.md](alphanet-live-2026-12-08.md).
+
+## 13. Validator manifests from the ledger and from peers (branch `pq/algorithms`, 2026-12-08)
+
+Catch-up 2's item 5: one manifest cache by xrpld's rules for the list, peers (`TMManifests`) and the ledger (`Manifest` entries), so a UOV validator resolves without any list, and rotations and revocations are followed; tested on real entries and live with no manifest file: see [ledger-manifests-2026-12-08.md](ledger-manifests-2026-12-08.md).
