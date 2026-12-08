@@ -178,3 +178,7 @@ Every commit that changes non-test code in an area this branch copies was read a
 - Full log, transcripts and captures: `referee/catchup-2026-12-04.md` in [ilubxrp589/xrpl-pq-lab](https://github.com/ilubxrp589/xrpl-pq-lab).
 
 To repeat a catch-up: read every non-test change in `gh api repos/XRPLF/rippled/compare/<old>...xrplf/quantum` against this branch, then rebuild xrpld at the new head and re-run `pq_verify` and the two live runs.
+
+## 9. Catch-up 2 with `xrplf/quantum` @683bd971f0 (2026-12-08)
+
+Validator references (`F2`) in proposals and validations, Ed25519-signed validations now `Invalid` as xrpld refuses them, and the amendment guard naming `Quantum`, `OnChainManifests` and `WitnessSeparation`: see [catchup-2-2026-12-08.md](catchup-2-2026-12-08.md).
