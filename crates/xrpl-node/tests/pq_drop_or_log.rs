@@ -261,3 +261,62 @@ fn falcon_without_pq_is_judged_as_before() {
     assert_eq!((n, vals), (8, 30));
     println!("without pq: AlphaNet's Falcon list refused, {n} xrpld Falcon Payments Invalid, {vals} real Falcon validations Invalid and never counted");
 }
+
+/// Branch `pq/algorithms`: without `pq`, UOV changes nothing. Real UOV data from `tests/vectors/pq_uov_2026-12-08.json`
+/// is judged as any key of no known type was before: the validations and proposals that xrpld validators with UOV signing
+/// keys sent on the private network (by their 33-byte F2 references) are `Invalid` and never counted, a payment xrpld
+/// applied on AlphaNet's numbers (signed by a UOV F1 reference) fails its signature check, and the `PQKeySet` 242 and
+/// `SetManifest` 253 xrpld applied are refused.
+#[test]
+fn uov_without_pq_is_judged_as_before() {
+    use xrpl_node::mempool::validate::{validate_transaction, ValidationResult};
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/pq_uov_2026-12-08.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).expect("vectors")).expect("json");
+    let hx = |x: &serde_json::Value| hex::decode(x.as_str().expect("hex")).expect("hex");
+    let net = &v["privnet"];
+    let mut t = Tally::default();
+    let unl: Vec<(String, Option<String>)> =
+        net["validators"].as_array().expect("validators").iter().map(|x| (x["master_name"].as_str().unwrap().to_string(), None)).collect();
+    t.set_unl(&unl);
+    let mut vals = 0;
+    for x in net["validations"].as_array().expect("validations") {
+        let blob = hx(&x["data"]);
+        let s = split_validation_blob(&blob).expect("a UOV validation parses");
+        assert_eq!((s.signing_pub_key.len(), s.signing_pub_key[0], s.signature.len()), (33, 0xF2, 135));
+        assert_eq!(verify_validation_blob(&blob), SigOutcome::Invalid);
+        assert_eq!(gate(&mut t, &blob), SigOutcome::Invalid);
+        vals += 1;
+    }
+    for l in net["validated_ledgers"].as_array().expect("ledgers") {
+        let hash: [u8; 32] = hx(&l["ledger_hash"]).try_into().unwrap();
+        assert_eq!(t.count(l["ledger_index"].as_u64().unwrap() as u32, &hash), 0);
+    }
+    let mut props = 0;
+    for x in net["proposals"].as_array().expect("proposals") {
+        let o = xrpl_node::consensus::sig_verify::verify_proposal(
+            &hx(&x["node_pub_key"]),
+            &hx(&x["signature"]),
+            x["propose_seq"].as_u64().unwrap() as u32,
+            x["close_time"].as_u64().unwrap() as u32,
+            &hx(&x["previous_ledger"]),
+            &hx(&x["tx_set_hash"]),
+        );
+        assert_eq!(o, SigOutcome::Invalid);
+        props += 1;
+    }
+    let tx = |name: &str| hx(&v["referee"]["transactions"][name]["tx_blob"]);
+    assert_eq!(
+        validate_transaction(&tx("payment_master")).0,
+        ValidationResult::Invalid("signature verification failed".into())
+    );
+    for name in ["pqkeyset_a", "setmanifest_uov_uov"] {
+        let r = validate_transaction(&tx(name)).0;
+        println!("without pq, {name}: {r:?}");
+        assert!(matches!(r, ValidationResult::Invalid(_)), "{name}: {r:?}");
+    }
+    for x in net["validators"].as_array().expect("validators") {
+        assert!(matches!(validate_transaction(&hx(&x["set_manifest"]["tx_blob"])).0, ValidationResult::Invalid(_)));
+    }
+    assert_eq!((vals, props), (30, 30));
+    println!("without pq: {vals} real UOV validations and {props} proposals Invalid and never counted; a UOV F1-signed payment, a PQKeySet 242 and SetManifest 253 envelopes refused");
+}

@@ -395,6 +395,62 @@ fn dilithium_manifests_and_a_dilithium_signed_validator_list() {
     println!("validator list: Dilithium publisher key + 10 Dilithium validator keys verify with Quantum on; refused before");
 }
 
+/// Branch `pq/algorithms`, 2026-12-08: an ML-DSA-44 **master** key is left out of a validator list before Quantum, as
+/// xrpld leaves it out ("Invalid node identity": `parseListEntries` asks `validatorMasterKeyEnabled`, xrplf/quantum
+/// @683bd971f0 ValidatorList.cpp:65-81; xrplf/alphanet-uov-falcon @8b755aec22 ValidatorList.cpp:82-110 and
+/// PublicKey.cpp:322-344) and so out of its trusted keys, which makes its quorum count without it. Until this change
+/// the engine kept the master in `entries` with its signing key withheld (`pq/verify-dilithium` still does).
+#[test]
+fn an_ml_dsa_44_master_is_left_out_of_a_list_before_quantum() {
+    let _g = serial();
+    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[201u8; 16]).unwrap();
+    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[202u8; 16]).unwrap();
+    let pub_manifest = manifest(
+        1,
+        &pub_mpk,
+        &pub_spk,
+        |m| ed25519::sign(&pub_msk, m).unwrap(),
+        |m| secp256k1::sign(&pub_ssk, &sha512_half(m)).unwrap(),
+    );
+    // An ML-DSA-44 master with an ML-DSA-44 signing key (7,482 bytes, inside the 7,616-byte bound of a listed
+    // manifest with Quantum); an Ed25519 master with an ML-DSA-44 signing key; an Ed25519 master with a secp256k1 one.
+    let (m1, s1) = (mldsa(203), mldsa(204));
+    let (e2sk, e2pk) = ed25519::derive_keypair(&[205u8; 16]).unwrap();
+    let s2 = mldsa(206);
+    let (e3sk, e3pk) = ed25519::derive_keypair(&[207u8; 16]).unwrap();
+    let (s3sk, s3pk) = secp256k1::derive_keypair(&[208u8; 16]).unwrap();
+    let man1 = manifest(1, &m1.pk, &s1.pk, |p| m1.sign(p), |p| s1.sign(p));
+    assert_eq!(man1.len(), 7482);
+    let man2 = manifest(1, &e2pk, &s2.pk, |p| ed25519::sign(&e2sk, p).unwrap(), |p| s2.sign(p));
+    let man3 = manifest(1, &e3pk, &s3pk, |p| ed25519::sign(&e3sk, p).unwrap(), |p| secp256k1::sign(&s3sk, &sha512_half(p)).unwrap());
+    let listed: Vec<Value> = [(&m1.pk, &man1), (&e2pk, &man2), (&e3pk, &man3)]
+        .iter()
+        .map(|(k, m)| json!({"validation_public_key": hex::encode_upper(k), "manifest": b64(m)}))
+        .collect();
+    let blob = serde_json::to_vec(&json!({"sequence": 9, "expiration": 900_000_000u64, "validators": listed})).unwrap();
+    let body = json!({
+        "public_key": hex::encode_upper(&pub_mpk),
+        "manifest": b64(&pub_manifest),
+        "blob": b64(&blob),
+        "signature": hex::encode_upper(secp256k1::sign(&pub_ssk, &sha512_half(&blob)).unwrap()),
+    });
+    let pin = hex::encode_upper(&pub_mpk);
+    let rows = |q: bool| {
+        pq::force_quantum(Some(q));
+        let v = verify_vl_at(&body, Some(&pin), 800_000_000).expect("a classic list verifies");
+        let rows: Vec<(String, Option<String>)> = v.entries.iter().map(|e| (e.public_key.clone(), e.signing_key.clone())).collect();
+        (rows, v.masters_waiting, v.manifests_rejected)
+    };
+    let h = |k: &[u8]| hex::encode_upper(k);
+    // Before Quantum: the ML-DSA-44 master is left out (it was listed, signing key withheld, until this change); the
+    // Ed25519 master's ML-DSA-44 manifest is refused, so its signing key is withheld; the classic one is untouched.
+    assert_eq!(rows(false), (vec![(h(&e2pk), None), (h(&e3pk), Some(h(&s3pk)))], 1, 1));
+    // With Quantum: all three, each with its signing key.
+    assert_eq!(rows(true), (vec![(h(&m1.pk), Some(h(&s1.pk))), (h(&e2pk), Some(h(&s2.pk))), (h(&e3pk), Some(h(&s3pk)))], 0, 0));
+    pq::force_quantum(None);
+    println!("correction (a): before Quantum an ML-DSA-44 master is left out of the list (1 waiting), as xrpld leaves it out of its trusted keys; with Quantum it is listed with its signing key");
+}
+
 // ---- catch-up with XRPLF xrplf/quantum ee54310ad4..d3b91dc310 (12-03/04) ----------------------------------
 
 /// rippled `quantumGatesSignature` (5c919aaa4a, 268a1a6ec6, 681fa6b1b8): before Quantum a Dilithium key in ANY
