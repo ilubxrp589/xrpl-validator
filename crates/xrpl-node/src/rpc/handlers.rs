@@ -92,14 +92,15 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
             })
         }
         // Feature pq: not added and not relayed. An unresolved key reference is what xrpld's apply answers with
-        // terNO_PQ_KEY (Transactor.cpp:989-1020); a SetManifest envelope it cannot take yet is what its submit
-        // refuses as "fails local checks" (Submit.cpp:177-185).
+        // terNO_PQ_KEY (Transactor.cpp:989-1020), whose code is the profile's: -80 under xrplf/quantum, -1 on
+        // AlphaNet's numbers (TER.h:241 there); a SetManifest envelope it cannot take yet is what its submit refuses as
+        // "fails local checks" (Submit.cpp:177-185).
         #[cfg(feature = "pq")]
         ValidationResult::Held(reason) => match reason.strip_prefix("terNO_PQ_KEY: ") {
             Some(message) => json!({
                 "status": "success",
                 "engine_result": "terNO_PQ_KEY",
-                "engine_result_code": -80,
+                "engine_result_code": crate::pq::numbers().ter_no_pq_key,
                 "engine_result_message": message,
                 "applied": false,
                 "tx_blob": tx_blob_hex,

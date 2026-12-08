@@ -66,11 +66,11 @@ pub fn amendment_id(name: &str) -> String {
     hex::encode_upper(xrpl_core::crypto::signing::sha512_half(name.as_bytes()))
 }
 
-/// Feature `pq` (branch `pq/algorithms`): XRPLF's `QuantumFalcon` (`xrplf/alphanet-uov-falcon` @8b755aec22,
-/// `features.macro:18`). The branch checks its Falcon-512 signatures but builds no ledger rule for it, so switched on it
-/// is still an alarm, named. Without `pq` the guard names exactly what it named before.
+/// Feature `pq` (branch `pq/algorithms`): XRPLF's `QuantumFalcon` and `QuantumUOV` (`xrplf/alphanet-uov-falcon`
+/// @8b755aec22, `features.macro:18-19`). The branch checks their Falcon-512 and UOV signatures but builds no ledger rule
+/// for either, so switched on each is still an alarm, named. Without `pq` the guard names exactly what it named before.
 #[cfg(feature = "pq")]
-const PQ_NAMES: &[&str] = &["QuantumFalcon"];
+const PQ_NAMES: &[&str] = &["QuantumFalcon", "QuantumUOV"];
 #[cfg(not(feature = "pq"))]
 const PQ_NAMES: &[&str] = &[];
 
@@ -341,6 +341,20 @@ mod tests {
         let r = assess(1, &enabled);
         assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &vec!["QuantumFalcon".to_string()]), "{r:?}");
         assert!(enabled_ids(&enabled).contains(&crate::pq::QUANTUM_FALCON_ID));
+    }
+
+    /// Feature `pq`: `QuantumUOV` (B397C96A…542C) is named too, and still alarms: no ledger rule of it is built.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn quantum_uov_alarms_by_name() {
+        let id = "B397C96A6B1C48824278F0D850D0A8C28CFDCFB0C6CB1225E29B2853674D542C";
+        assert_eq!(amendment_id("QuantumUOV"), id);
+        assert!(!ENGINE_KNOWN.contains(&"QuantumUOV") && !KNOWN_GAP.contains(&"QuantumUOV"));
+        let mut enabled = live();
+        enabled["Amendments"].as_array_mut().unwrap().push(json!(id));
+        let r = assess(1, &enabled);
+        assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &vec!["QuantumUOV".to_string()]), "{r:?}");
+        assert!(enabled_ids(&enabled).contains(&crate::pq::QUANTUM_UOV_ID));
     }
 
     #[test]

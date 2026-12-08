@@ -45,11 +45,14 @@ pub struct VerifiedUnl {
     /// Validator entries whose own manifest failed verification (their
     /// signing key was withheld; the master key is still listed).
     pub manifests_rejected: u32,
-    /// Feature `pq`: validator entries left out of `entries` because their master key is a Falcon-512 key and
-    /// QuantumFalcon is off. xrpld leaves such a key out of a list ("Invalid node identity", `parseListEntries`,
-    /// ValidatorList.cpp:82-110) and out of its trusted keys (`updateTrusted`, :2275-2292) until QuantumFalcon, so its
-    /// quorum is counted without them; it re-parses the stored lists in the first round with QuantumFalcon
-    /// (:2182-2187). Here a list verified again later (`XRPL_UNL_REFRESH=1`) picks them up.
+    /// Feature `pq`: validator entries left out of `entries` because their master key's algorithm waits for an
+    /// amendment that is off: a Falcon-512 key before QuantumFalcon, an ML-DSA-44 key before Quantum, and on AlphaNet's
+    /// rules a UOV validator reference before QuantumUOV ([`crate::pq::master_key_waits`]). xrpld leaves such a key out
+    /// of a list ("Invalid node identity", `parseListEntries`, ValidatorList.cpp:82-110) and out of its trusted keys
+    /// (`updateTrusted`, :2275-2292) until the amendment, so its quorum is counted without them; it re-parses the
+    /// stored lists in the first round with the amendment (:2182-2187). Here a list verified again later
+    /// (`XRPL_UNL_REFRESH=1`) picks them up. (Until 2026-12-08 an ML-DSA-44 master stayed in `entries` before Quantum,
+    /// with its signing key withheld.)
     #[cfg(feature = "pq")]
     pub masters_waiting: u32,
 }
@@ -89,6 +92,15 @@ fn verify_key_sig(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         // (PublicKey.cpp:456-457). A manifest or publisher manifest with a Falcon key counts only once QuantumFalcon
         // is enabled (`manifestKeysEnabled`, Manifest.cpp:211-232; ValidatorList.cpp:1170-1208).
         return crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(key, msg, sig);
+    }
+    #[cfg(feature = "pq")]
+    if crate::pq::is_uov_key_form(key) {
+        // xrpld (xrplf/alphanet-uov-falcon @8b755aec22): a manifest holds a UOV key as its 46,593-byte key form, and
+        // Manifest::verify and the list's blob check run `pq::verify` with that form over the raw message ('MAN\0' ‖
+        // fields, or the list blob), exactly 135 bytes (Manifest.cpp:318-340; ValidatorList.cpp:66-76). A UOV key counts
+        // only once QuantumUOV is enabled (`manifestKeysEnabled`, Manifest.cpp:212-237), and only on AlphaNet's rules:
+        // `xrplf/quantum` has no UOV.
+        return crate::pq::uov_enabled() && crate::pq::uov_verify(key, msg, sig);
     }
     false
 }
@@ -163,6 +175,12 @@ pub fn verify_manifest(bytes: &[u8]) -> Result<SplitManifest, String> {
     }
     let sk = m.signing_key.as_deref().ok_or("manifest: no SigningPubKey")?;
     let esig = m.sig.as_deref().ok_or("manifest: no ephemeral Signature")?;
+    // Feature pq: a UOV master key signs only for a UOV signing key (`manifestKeysEnabled`: a master held as a key form
+    // needs a signing key held as one, xrplf/alphanet-uov-falcon Manifest.cpp:212-237).
+    #[cfg(feature = "pq")]
+    if crate::pq::is_uov_key_form(&m.master_key) && !crate::pq::is_uov_key_form(sk) {
+        return Err("manifest: a UOV master key signs only for a UOV signing key".into());
+    }
     if !verify_key_sig(sk, &m.preimage, esig) {
         return Err("manifest: ephemeral signature invalid".into());
     }
@@ -192,7 +210,14 @@ pub fn verify_set_manifest_manifest(bytes: &[u8]) -> Result<SplitManifest, Strin
     }
     // Keys any compiled algorithm accepts in the role: master ValidatorMaster|PublisherKey, signing
     // ValidatorSigning|PublisherKey, so secp256k1, Ed25519 (PublisherKey) and ML-DSA-44 (key_algorithms.macro:35-68).
-    let known = |k: &[u8]| (k.len() == 33 && matches!(k[0], 0x02 | 0x03 | 0xED)) || crate::pq::is_dilithium_key(k);
+    // AlphaNet's branch also compiles Falcon-512 and UOV: `manifestKey` takes a UOV key form and every key
+    // `publicKeyType` knows, a Falcon key among them (xrplf/alphanet-uov-falcon Manifest.cpp:71-86, PublicKey.cpp:270-296).
+    let alphanet = crate::pq::profile() == crate::pq::Profile::AlphaNet;
+    let known = |k: &[u8]| {
+        (k.len() == 33 && matches!(k[0], 0x02 | 0x03 | 0xED))
+            || crate::pq::is_dilithium_key(k)
+            || (alphanet && (crate::pq::is_falcon_key(k) || crate::pq::is_uov_key_form(k)))
+    };
     if !known(&m.master_key) {
         return Err("manifest: master key of no known type".into());
     }
@@ -214,13 +239,44 @@ pub fn verify_set_manifest_manifest(bytes: &[u8]) -> Result<SplitManifest, Strin
     Ok(m)
 }
 
-/// [`verify_key_sig`] with every compiled algorithm and no amendment read (feature `pq`).
+/// [`verify_key_sig`] with every compiled algorithm and no amendment read (feature `pq`): ML-DSA-44, and on AlphaNet's
+/// rules Falcon-512 and UOV too (`Manifest::verify`, xrplf/alphanet-uov-falcon Manifest.cpp:308-345).
 #[cfg(feature = "pq")]
 fn verify_key_sig_compiled(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
     if crate::pq::is_dilithium_key(key) {
         return crate::pq::verify(key, msg, sig);
     }
+    if crate::pq::profile() == crate::pq::Profile::AlphaNet {
+        if crate::pq::is_falcon_key(key) {
+            return crate::pq::falcon_verify(key, msg, sig);
+        }
+        if crate::pq::is_uov_key_form(key) {
+            return crate::pq::uov_verify(key, msg, sig);
+        }
+    }
     verify_key_sig(key, msg, sig)
+}
+
+/// A validator manifest a list carries. Feature `pq`: first held to `maxListedValidatorManifestBytes` (7,616 bytes with
+/// Quantum, 3,278 with QuantumFalcon alone, 358 otherwise), as xrpld parses it (`parseListEntries`,
+/// xrplf/alphanet-uov-falcon ValidatorList.cpp:113-125; `Manifest.h:304-338`), so a UOV validator's manifest (46,841
+/// bytes or more) is never taken from a list: "a validator's peers relay it". Every manifest any amendment lets a
+/// list carry fits its bound, so nothing else changes.
+fn listed_manifest(bytes: &[u8]) -> Result<SplitManifest, String> {
+    #[cfg(feature = "pq")]
+    if bytes.len() > crate::pq::max_listed_validator_manifest_bytes() {
+        return Err(format!("manifest: {} bytes, over the bound of a manifest a list carries", bytes.len()));
+    }
+    verify_manifest(bytes)
+}
+
+/// The name a list gives a validator whose manifest has master key `key`: a UOV master by its 33-byte reference
+/// (feature `pq`), any other by itself.
+fn listed_master_name(key: &[u8]) -> Vec<u8> {
+    #[cfg(feature = "pq")]
+    return crate::pq::manifest_key_name(key);
+    #[cfg(not(feature = "pq"))]
+    key.to_vec()
 }
 
 /// Verify one fetched validator-list document end to end (checks 1-5 above).
@@ -255,7 +311,15 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
     let manifest_b64 = body.get("manifest").and_then(|v| v.as_str()).ok_or("vl: no manifest")?;
     let manifest_bytes = decode_b64(manifest_b64).ok_or("vl: manifest base64")?;
     let m = verify_manifest(&manifest_bytes).map_err(|e| format!("vl publisher {e}"))?;
-    if hex::encode_upper(&m.master_key) != publisher {
+    // A UOV publisher is named by its 33-byte reference (feature pq; `manifestKey`, xrplf/alphanet-uov-falcon
+    // Manifest.cpp:71-86): its manifest carries the key form. Before QuantumUOV its manifest does not verify above, so
+    // the list is refused; AUF keeps such a list unapplied until QuantumUOV ("Kept", ValidatorList.cpp:1168-1203), and
+    // the engine verifies the list again on its next fetch.
+    #[cfg(feature = "pq")]
+    let master_name = crate::pq::manifest_key_name(&m.master_key);
+    #[cfg(not(feature = "pq"))]
+    let master_name = m.master_key.clone();
+    if hex::encode_upper(&master_name) != publisher {
         return Err("vl: manifest master key is not the publisher key".into());
     }
 
@@ -288,10 +352,11 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
             continue;
         };
         let master_hex = master_hex.to_uppercase();
-        // Feature pq: a Falcon-512 master key waits for QuantumFalcon, entry and manifest alike (see
-        // `VerifiedUnl::masters_waiting`).
+        // Feature pq: a master key whose algorithm waits for an amendment that is off is left out, entry and manifest
+        // alike (see `VerifiedUnl::masters_waiting`): an ML-DSA-44 key before Quantum, a Falcon-512 key before
+        // QuantumFalcon, and on AlphaNet's rules a UOV validator reference before QuantumUOV.
         #[cfg(feature = "pq")]
-        if hex::decode(&master_hex).is_ok_and(|k| crate::pq::falcon_key_waits(&k)) {
+        if hex::decode(&master_hex).is_ok_and(|k| crate::pq::master_key_waits(&k)) {
             masters_waiting += 1;
             continue;
         }
@@ -299,8 +364,8 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
             .get("manifest")
             .and_then(|s| s.as_str())
             .and_then(decode_b64)
-            .and_then(|b| match verify_manifest(&b) {
-                Ok(vm) if hex::encode_upper(&vm.master_key) == master_hex => {
+            .and_then(|b| match listed_manifest(&b) {
+                Ok(vm) if hex::encode_upper(listed_master_name(&vm.master_key)) == master_hex => {
                     vm.signing_key.map(|k| hex::encode_upper(&k))
                 }
                 _ => {

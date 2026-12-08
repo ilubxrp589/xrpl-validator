@@ -306,7 +306,7 @@ async fn fetch_first_verified(pinned: Option<&str>, state_path: &str) -> Result<
                 #[cfg(feature = "pq")]
                 if v.masters_waiting > 0 {
                     eprintln!(
-                        "[pq] {} Falcon-512 master key(s) left out of the list until QuantumFalcon is enabled (as xrpld leaves them out of its trusted keys)",
+                        "[pq] {} master key(s) left out of the list until their amendment is enabled (ML-DSA-44: Quantum, Falcon-512: QuantumFalcon, UOV: QuantumUOV), as xrpld leaves them out of its trusted keys",
                         v.masters_waiting
                     );
                 }

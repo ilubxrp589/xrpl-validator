@@ -32,8 +32,8 @@ pub enum SigOutcome {
     /// a signature that fails verification.
     Invalid,
     /// Not checked, and not evidence of forgery. With the `pq` feature only: an ML-DSA-44 key before Quantum, a
-    /// Falcon-512 key before QuantumFalcon, or a validator reference that names no key in the manifests we hold
-    /// (xrpld drops it without a charge).
+    /// Falcon-512 key before QuantumFalcon, a UOV validator reference before QuantumUOV (AlphaNet's rules), or a
+    /// validator reference that names no key in the manifests we hold (xrpld drops it without a charge).
     Unsupported,
 }
 
@@ -112,6 +112,12 @@ pub fn proposal_signing_hash(
 /// checked before resolving; the key it names is then an ML-DSA-44 key, which counts only once Quantum is on, as
 /// any ML-DSA-44 key. `OnChainManifests` decides only whether a validator *sends* a reference
 /// (`OnChainManifests.cpp:61-87`), never whether a receiver resolves one.
+///
+/// Under AlphaNet's rules ([`crate::pq::Profile::AlphaNet`]) a reference names a UOV key form instead, which is what
+/// this returns for it: the key the signature is checked with. xrpld's `getSignerPublic()` stays the 33-byte reference
+/// there, the validator's identity (AUF `STValidation.h:256-287`); the engine's tally is keyed by the signing key the
+/// manifests we hold give each validator, which for a UOV validator is that key form, so it counts the validator the
+/// same. The proposal and validation checks gate the reference on `QuantumUOV` before resolving it.
 pub fn signing_key_of(key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     #[cfg(feature = "pq")]
     if crate::pq::is_validator_reference(key) {
@@ -159,6 +165,10 @@ fn verify_proposal_inner(
     prev_ledger: &[u8],
     tx_set_hash: &[u8],
 ) -> SigOutcome {
+    #[cfg(feature = "pq")]
+    if crate::pq::profile() == crate::pq::Profile::AlphaNet && crate::pq::is_validator_reference(node_pub_key) {
+        return uov_proposal(node_pub_key, signature, propose_seq, close_time, prev_ledger, tx_set_hash);
+    }
     let Some(node_pub_key) = signing_key_of(node_pub_key) else {
         return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
     };
@@ -222,6 +232,45 @@ fn verify_proposal_inner(
     match xrpl_core::crypto::secp256k1::verify(node_pub_key, &digest, signature) {
         Ok(true) => SigOutcome::Valid,
         _ => SigOutcome::Invalid,
+    }
+}
+
+/// A proposal whose `nodepubkey` is a UOV validator reference, by AlphaNet's rules (XRPLF `xrplf/alphanet-uov-falcon`
+/// @8b755aec22), in xrpld's order:
+/// 1. `proposalKeyAndSignatureValid` (`PeerImp.cpp:118-135`): an `F2` key needs `QuantumUOV` in the validated rules and
+///    a signature of exactly 135 bytes, else "Proposal: malformed", the peer charged `kFeeInvalidSignature`, dropped
+///    unverified (`:1974-1980`). Before `QuantumUOV`: `Unsupported` (refused for the current rules, not a forgery, as
+///    an ML-DSA-44 or Falcon key before its amendment). With it, another length: `Invalid`.
+/// 2. The key form of the manifest that names the reference (`validatorKeyForm`, `:1991-2005`, `:2088-2103`); none: dropped
+///    without a charge, not relayed: `Unsupported`.
+/// 3. `checkSign`: `pq::verify` of that key form over the 32-byte signing hash (`RCLCxPeerPos.cpp:42-52`), for a
+///    cluster peer too (`PeerImp.cpp:3346-3352`).
+#[cfg(feature = "pq")]
+fn uov_proposal(
+    reference: &[u8],
+    signature: &[u8],
+    propose_seq: u32,
+    close_time: u32,
+    prev_ledger: &[u8],
+    tx_set_hash: &[u8],
+) -> SigOutcome {
+    if !crate::pq::quantum_uov_enabled() {
+        return SigOutcome::Unsupported;
+    }
+    if signature.len() != crate::pq::UOV_SIGNATURE_LEN {
+        return SigOutcome::Invalid;
+    }
+    let (Ok(prev), Ok(set)) = (<&[u8; 32]>::try_from(prev_ledger), <&[u8; 32]>::try_from(tx_set_hash)) else {
+        return SigOutcome::Invalid; // "bad hashes", charged (PeerImp.cpp:1982-1987)
+    };
+    let Some(form) = crate::pq::resolve_validator_reference(reference) else {
+        return SigOutcome::Unsupported;
+    };
+    let digest = proposal_signing_hash(propose_seq, close_time, prev, set);
+    if crate::pq::uov_verify_digest(&form, &digest, signature) {
+        SigOutcome::Valid
+    } else {
+        SigOutcome::Invalid
     }
 }
 
@@ -366,6 +415,28 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
     let Some(split) = split_validation_blob(blob) else {
         return SigOutcome::Invalid;
     };
+    // A UOV validator reference, by AlphaNet's rules (xrplf/alphanet-uov-falcon @8b755aec22). The STValidation
+    // constructor takes an F2 key under any rules and looks up the key form of the manifest that names it
+    // (STValidation.h:256-287). PeerImp then drops it before QuantumUOV, charging kFeeInvalidData ("uov reference before
+    // featureQuantumUOV", PeerImp.cpp:2616-2622): Unsupported, as an ML-DSA-44 key before Quantum. With no key form it
+    // drops it without a charge ("no current manifest for the uov reference", :2624-2631): Unsupported. Otherwise
+    // `isValid` → `pq::verify` of the key form over the 32-byte signing hash SHA-512Half('VAL\0' ‖ fields), the reference
+    // as written among the hashed fields (STValidation.cpp:133-140).
+    #[cfg(feature = "pq")]
+    if crate::pq::profile() == crate::pq::Profile::AlphaNet && crate::pq::is_validator_reference(&split.signing_pub_key) {
+        if !crate::pq::quantum_uov_enabled() {
+            return SigOutcome::Unsupported;
+        }
+        let Some(form) = crate::pq::resolve_validator_reference(&split.signing_pub_key) else {
+            return SigOutcome::Unsupported;
+        };
+        let digest = sha512_half(&split.signing_preimage);
+        return if crate::pq::uov_verify_digest(&form, &digest, &split.signature) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        };
+    }
     // The preimage keeps the key field as received; only the key the signature is checked with is resolved.
     let Some(key) = signing_key_of(&split.signing_pub_key) else {
         return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
@@ -418,7 +489,7 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
 /// The help line of `xrpl_proposal_sig_unsupported_total`: what `Unsupported` can mean in this build. Without `pq`
 /// it is the text it always was.
 #[cfg(feature = "pq")]
-const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, a Falcon-512 key before QuantumFalcon, or an unresolved validator reference (feature pq).";
+const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, a Falcon-512 key before QuantumFalcon, a UOV validator reference before QuantumUOV, or an unresolved validator reference (feature pq).";
 #[cfg(not(feature = "pq"))]
 const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, or an unresolved validator reference (feature pq).";
 

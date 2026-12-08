@@ -20,6 +20,22 @@
 //! - **The `SetManifest` envelope** (`SetManifest.cpp:46-61`, `:132-189`; `apply.cpp:83-94`, `:126-131`, `:174-185`;
 //!   `OnChainManifests.cpp:128-223`): empty `SigningPubKey` and `TxnSignature`, exactly the canonical fields, the
 //!   manifest's own signatures as its authority.
+//!
+//! **AlphaNet's rules** ([`crate::pq::Profile::AlphaNet`], XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, "AUF") read
+//! the same things under other numbers ([`crate::pq::ALPHANET_NUMBERS`]: `PQKeySet` 242, `SetManifest` 253, the
+//! `PQPublicKey` entry 0x0214 in keylet space '8', `PQPublicKeyType` UInt8 247, `PQPublicKeyData` VL 245, `PQPublicKey`
+//! VL 246, `PQKeySignature` VL 247, `Manifest` object 240), with these differences, each from AUF:
+//! - an account reference names a **UOV** key: the entry holds type 1 and the 46,591-byte key, the key form is
+//!   `F0 01 ‖ key`, and the key id is RIPEMD-160(SHA-256(key form)) (`verifyAnyKey`, `STTx.cpp:487-541`;
+//!   `pqkey::readInlineKey`, `PQKeyLedger.cpp:35-53`). An entry with an unknown type byte is read as no entry (deferred),
+//!   one whose key does not hash to the id as a bad signature;
+//! - the gate for a reference is `QuantumUOV`, not `Quantum` ("Transaction signs with a UOV reference before
+//!   QuantumUOV.", `apply.cpp:177-186`), and `Quantum` gates only a raw 1312-byte key (`quantumGatesSignature`,
+//!   `apply.cpp:263-297`);
+//! - the `SetManifest` envelope's `Sequence` is always 0 and its account's sequence is not read; its `Account` is that of
+//!   the master key's *name*, the validator reference for a UOV master (`canonicalSetManifest`, `SetManifest.cpp:63-82`;
+//!   `manifestMasterKey`, `:110-118`); and a canonical envelope whose manifest holds a UOV key form waits for
+//!   `QuantumUOV` as it waits for `OnChainManifests` (`isSetManifestBeforeActivation`, `SetManifest.cpp:135-159`).
 
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
@@ -35,6 +51,16 @@ pub type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
 pub const BEFORE_QUANTUM: &str = "ML-DSA-44 (dilithium) key before Quantum";
 /// A reference the state cannot resolve: held. The text after the code is xrpld's (`TER.cpp:238`).
 pub const HELD_NO_PQ_KEY: &str = "terNO_PQ_KEY: The key that the signature references is not in the ledger.";
+/// The same under AlphaNet's rules, in AUF's words (`TER.cpp:237`); `terNO_PQ_KEY` is −1 there.
+pub const HELD_NO_UOV_KEY: &str = "terNO_PQ_KEY: The UOV key that the signature references is not in the ledger.";
+
+/// [`HELD_NO_PQ_KEY`] or [`HELD_NO_UOV_KEY`], by the profile.
+pub fn held_no_pq_key() -> &'static str {
+    match pq::profile() {
+        pq::Profile::Quantum => HELD_NO_PQ_KEY,
+        pq::Profile::AlphaNet => HELD_NO_UOV_KEY,
+    }
+}
 /// A validator reference names no account (`PQPublicKey.h:136-147`): xrpld's preflight answer
 /// (`Transactor.cpp:125-133`); at ingress its signature check fails ("Invalid signature.").
 pub const F2_SIGNS_NOTHING: &str = "temBAD_SIGNATURE: a validator reference (0xF2) is not a transaction signing key";
@@ -42,9 +68,6 @@ pub const F2_SIGNS_NOTHING: &str = "temBAD_SIGNATURE: a validator reference (0xF
 const STX: &[u8; 4] = b"STX\0";
 const SMT: &[u8; 4] = b"SMT\0";
 
-/// Top-level fields that are not signed (`kNotSigning`, `sfields.macro:295-453`): TxnSignature, Signature,
-/// MasterSignature, PQKeySignature, CounterpartySignature, SponsorSignature, Signers, BatchSigners.
-const NOT_SIGNING: [(u8, u8); 8] = [(7, 4), (7, 6), (7, 18), (7, 53), (14, 37), (14, 38), (15, 3), (15, 31)];
 
 /// One field: its type and field codes, its bytes from header to end, and its value (a VL field without its length
 /// prefix; an object or array without its end marker).
@@ -138,7 +161,10 @@ pub fn transaction_type(blob: &[u8]) -> Option<u16> {
 /// `STObject::addWithoutSigningFields` of a transaction: its top-level signed fields in canonical order
 /// (by type, then field). Nested objects are kept as they are.
 fn signed_fields(fields: &[Field<'_>]) -> Vec<u8> {
-    let mut kept: Vec<&Field<'_>> = fields.iter().filter(|x| !NOT_SIGNING.contains(&(x.t, x.f))).collect();
+    // The top-level fields that are not signed (`kNotSigning`, `sfields.macro:295-453`), the profile's PQKeySignature
+    // among them.
+    let not_signing = pq::numbers().not_signing;
+    let mut kept: Vec<&Field<'_>> = fields.iter().filter(|x| !not_signing.contains(&(x.t, x.f))).collect();
     kept.sort_by_key(|x| (x.t, x.f));
     kept.iter().flat_map(|x| x.raw.iter().copied()).collect()
 }
@@ -179,7 +205,8 @@ fn signature_keys<'a>(top: &[Field<'a>]) -> Option<Vec<&'a [u8]>> {
 /// What the current state says about a key id.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Resolved {
-    /// The entry's 1312-byte key, bound to the key id.
+    /// The key the entry holds, bound to the key id: a 1312-byte ML-DSA-44 key (`xrplf/quantum`) or a UOV key form
+    /// (AlphaNet's rules).
     Key(Vec<u8>),
     /// No `PQPublicKey` entry there (or an entry of another type, which xrpld's read of the keylet does not return,
     /// `Ledger.cpp:464`, or one this reader cannot read): the signature cannot be checked yet.
@@ -188,18 +215,66 @@ pub(crate) enum Resolved {
     NotBinding,
 }
 
-/// Resolve `key_id` through the `PQPublicKey` entry at its keylet (`STTx.cpp:473-487`).
+/// Resolve `key_id` through the `PQPublicKey` entry at its keylet (`STTx.cpp:473-487`), by the profile's numbers.
 pub(crate) fn resolve(key_id: &[u8; 20], state: State<'_>) -> Resolved {
+    let n = pq::numbers();
     let Some(sle) = state(&pq::pq_public_key_keylet(key_id)) else { return Resolved::Missing };
     let Some(f) = fields(&sle) else { return Resolved::Missing };
-    if get(&f, 1, 1).map(|x| x.value) != Some(&[0x00, 0x92][..]) {
-        return Resolved::Missing; // LedgerEntryType 0x0092 = PQPublicKey (ledger_entries.macro:671)
+    if get(&f, 1, 1).map(|x| x.value) != Some(&n.pq_public_key_entry.to_be_bytes()[..]) {
+        return Resolved::Missing; // another entry type there: xrpld's read of the keylet returns nothing (Ledger.cpp:464)
     }
-    let kind = get(&f, 16, 23).map(|x| x.value); // PQPublicKeyType, UInt8 23
-    let data = get(&f, 7, 51).map(|x| x.value); // PQPublicKeyData, VL 51
-    match (kind, data) {
-        (Some([2]), Some(d)) if pq::is_dilithium_key(d) && pq::key_id(d) == *key_id => Resolved::Key(d.to_vec()),
-        _ => Resolved::NotBinding,
+    let kind = get(&f, n.pq_public_key_type.0, n.pq_public_key_type.1).map(|x| x.value);
+    let data = get(&f, n.pq_public_key_data.0, n.pq_public_key_data.1).map(|x| x.value);
+    match pq::profile() {
+        // xrplf/quantum: type 2 and an ML-DSA-44 key whose id is the reference's (STTx.cpp:473-487).
+        pq::Profile::Quantum => match (kind, data) {
+            (Some([2]), Some(d)) if pq::is_dilithium_key(d) && pq::key_id(d) == *key_id => Resolved::Key(d.to_vec()),
+            _ => Resolved::NotBinding,
+        },
+        // AUF: `readInlineKey` makes the key form from a known type byte and the data, and answers nothing for an unknown
+        // type (PQKeyLedger.cpp:43-53): deferred. A form that is not a UOV key form, or whose key id is not the
+        // reference's, is "PQ key reference does not match key." (STTx.cpp:528-531).
+        pq::Profile::AlphaNet => match kind {
+            Some([t]) if *t == pq::UOV_TYPE => {
+                let form = [&[pq::KEY_FORM_PREFIX, pq::UOV_TYPE][..], data.unwrap_or_default()].concat();
+                if pq::is_uov_key_form(&form) && pq::uov_key_id(&form) == *key_id {
+                    Resolved::Key(form)
+                } else {
+                    Resolved::NotBinding
+                }
+            }
+            _ => Resolved::Missing,
+        },
+    }
+}
+
+/// A signature by a key a reference resolved to, or a publishing `PQKeySet`'s own key: ML-DSA-44 or UOV, over the raw
+/// data.
+fn verify_pq_key(key: &[u8], data: &[u8], signature: &[u8]) -> bool {
+    if pq::is_uov_key_form(key) {
+        pq::uov_verify(key, data, signature)
+    } else {
+        pq::verify(key, data, signature)
+    }
+}
+
+/// Whether an account reference may sign now: `Quantum` under `xrplf/quantum`, `QuantumUOV` under AlphaNet's rules.
+fn references_enabled() -> bool {
+    match pq::profile() {
+        pq::Profile::Quantum => pq::quantum_enabled(),
+        pq::Profile::AlphaNet => pq::quantum_uov_enabled(),
+    }
+}
+
+/// The key id and key a publishing `PQKeySet` carries in `PQPublicKey`: under `xrplf/quantum` an ML-DSA-44 key form
+/// (id of the raw key, `PQPublicKey.cpp:66-75`), under AlphaNet's rules a UOV key form (id of the form,
+/// `STTx::publishedPQKeyID`, AUF `STTx.cpp:465-473`).
+fn published_key<'a>(top: &[Field<'a>]) -> Option<([u8; 20], &'a [u8])> {
+    let n = pq::numbers();
+    let form = get(top, n.pq_public_key.0, n.pq_public_key.1)?.value;
+    match pq::profile() {
+        pq::Profile::Quantum => pq::raw_key_of_key_form(form).map(|raw| (pq::key_id(raw), raw)),
+        pq::Profile::AlphaNet => pq::is_uov_key_form(form).then(|| (pq::uov_key_id(form), form)),
     }
 }
 
@@ -212,8 +287,9 @@ pub(crate) enum KeyCheck {
     Deferred,
 }
 
-/// xrpld's `verifyAnyKey` (`STTx.cpp:452-488`): `signature` of `data` by `key`, a key the rules accept or, while
-/// Quantum is on, an account reference. `own` is the key id and key a publishing `PQKeySet` carries.
+/// xrpld's `verifyAnyKey` (`STTx.cpp:452-488`; AUF `:487-541`): `signature` of `data` by `key`, a key the rules accept
+/// or, while account references are enabled (Quantum, or QuantumUOV on AlphaNet's rules), an account reference. `own`
+/// is the key id and key a publishing `PQKeySet` carries.
 pub(crate) fn verify_any_key(
     key: &[u8],
     data: &[u8],
@@ -235,18 +311,18 @@ pub(crate) fn verify_any_key(
     if pq::is_falcon_key(key) {
         return check(pq::quantum_falcon_enabled() && pq::falcon_verify(key, data, signature));
     }
-    if !pq::quantum_enabled() || !pq::is_account_reference(key) {
+    if !references_enabled() || !pq::is_account_reference(key) {
         return KeyCheck::Bad; // a key form, a validator reference, or anything else names no signer
     }
     let mut id = [0u8; 20];
     id.copy_from_slice(&key[1..]);
     if let Some((own_id, own_key)) = own {
         if *own_id == id {
-            return check(pq::verify(own_key, data, signature));
+            return check(verify_pq_key(own_key, data, signature));
         }
     }
     match resolve(&id, state) {
-        Resolved::Key(k) => check(pq::verify(&k, data, signature)),
+        Resolved::Key(k) => check(verify_pq_key(&k, data, signature)),
         Resolved::Missing => KeyCheck::Deferred,
         Resolved::NotBinding => KeyCheck::Bad,
     }
@@ -352,9 +428,17 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
     };
     let Some(keys) = signature_keys(&top) else { return invalid("decode failed: unreadable signature object".into(), None) };
 
-    // quantumGatesSignature: before Quantum, a Dilithium key or a reference in any signature object refuses the
-    // transaction without checking anything (apply.cpp:123-124, :227-260).
-    if !pq::quantum_enabled() && keys.iter().any(|k| pq::is_dilithium_or_reference(k)) {
+    let n = pq::numbers();
+    let tt = get(&top, 1, 2).and_then(|x| <[u8; 2]>::try_from(x.value).ok()).map(u16::from_be_bytes);
+    let spk = get(&top, 7, 3).map(|x| x.value);
+    let txn_sig = get(&top, 7, 4).map(|x| x.value);
+    let envelope = tt == Some(n.set_manifest) && spk == Some(&[][..]) && txn_sig == Some(&[][..]);
+
+    // quantumGatesSignature: before Quantum, a Dilithium key (under xrplf/quantum a reference too) in any signature
+    // object refuses the transaction without checking anything (apply.cpp:123-124, :227-260; AUF :263-297). A
+    // SetManifest's manifest is not a signature object, so none of the three gates ever refuses a canonical envelope,
+    // whose only key is the empty SigningPubKey (AUF checks the envelope's activation first, apply.cpp:142-143).
+    if !pq::quantum_enabled() && keys.iter().any(|k| pq::quantum_gated(k)) {
         return invalid(BEFORE_QUANTUM.into(), Some(tf));
     }
     // falconGatesSignature (xrplf/alphanet-uov-falcon @8b755aec22, apply.cpp:153-157, :299-334): the same for a
@@ -362,20 +446,17 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
     if keys.iter().any(|k| pq::falcon_key_waits(k)) {
         return invalid(pq::BEFORE_QUANTUM_FALCON.into(), Some(tf));
     }
-
-    let tt = get(&top, 1, 2).and_then(|x| <[u8; 2]>::try_from(x.value).ok()).map(u16::from_be_bytes);
-    let spk = get(&top, 7, 3).map(|x| x.value);
-    let txn_sig = get(&top, 7, 4).map(|x| x.value);
-    if tt == Some(97) && spk == Some(&[][..]) && txn_sig == Some(&[][..]) {
+    // AlphaNet's rules: a UOV account reference before QuantumUOV (apply.cpp:177-186).
+    if pq::profile() == pq::Profile::AlphaNet && !pq::quantum_uov_enabled() && keys.iter().any(|k| pq::is_account_reference(k)) {
+        return invalid(pq::BEFORE_QUANTUM_UOV.into(), Some(tf));
+    }
+    if envelope {
         return set_manifest_envelope(blob, &top, tf, tx_hash, state);
     }
 
-    // A PQKeySet that publishes a key form signs for that key's id with that key (STTx.cpp:438-448).
-    let own = (tt == Some(96))
-        .then(|| get(&top, 7, 52).and_then(|x| pq::raw_key_of_key_form(x.value)))
-        .flatten()
-        .map(|raw| (pq::key_id(raw), raw));
-    let own_ref = own.as_ref().map(|(id, raw)| (id, *raw));
+    // A PQKeySet that publishes a key form signs for that key's id with that key (STTx.cpp:438-448; AUF :281-296).
+    let own = (tt == Some(n.pq_key_set)).then(|| published_key(&top)).flatten();
+    let own_ref = own.as_ref().map(|(id, key)| (id, *key));
     let signed = signed_fields(&top);
     let mut held = false;
     match spk {
@@ -404,30 +485,40 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
             }
         }
     }
-    // PQKeySignature: the published key signs for the account that publishes it (STTx.cpp:317-324).
-    if let (Some((_, raw)), Some(pks)) = (own_ref, get(&top, 7, 53)) {
+    // PQKeySignature: the published key signs for the account that publishes it (STTx.cpp:317-324). AUF checks it in
+    // `PQKeySet::preflightSigValidated` instead (PQKeySet.cpp:112-128), refusing a bad one with tefBAD_SIGNATURE, which
+    // is just as final; the mempool, which runs no preflight, checks it here under both rules.
+    if let (Some((_, key)), Some(pks)) = (own_ref, get(&top, n.pq_key_signature.0, n.pq_key_signature.1)) {
         let data = [&SMT[..], &signed, &account20[..]].concat();
-        if !pq::verify(raw, &data, pks.value) {
+        if !verify_pq_key(key, &data, pks.value) {
             return invalid("PQKeySignature: Invalid signature.".into(), Some(tf));
         }
     }
     match check_references(&keys, own_ref.map(|(id, _)| id), state) {
         Err(r) => invalid(r, Some(tf)),
-        Ok(unresolved) if unresolved || held => (ValidationResult::Held(HELD_NO_PQ_KEY.into()), tx_hash, Some(tf)),
+        Ok(unresolved) if unresolved || held => (ValidationResult::Held(held_no_pq_key().into()), tx_hash, Some(tf)),
         Ok(_) => (ValidationResult::Valid, tx_hash, Some(tf)),
     }
 }
 
 /// The manifest's master key and its fields' bytes when `blob` is exactly the canonical envelope of the manifest it
-/// carries (`hasCanonicalSetManifestShape`, `SetManifest.cpp:132-157`): TransactionType 97, NetworkID only above
-/// 1024 (this server's), the transaction's Sequence and XRP Fee, empty SigningPubKey and TxnSignature, Account =
-/// the master key's account, the manifest's fields in canonical order, and nothing else.
+/// carries (`hasCanonicalSetManifestShape`, `SetManifest.cpp:132-157`; AUF `:160-182`): TransactionType (97, or 253 on
+/// AlphaNet's numbers), NetworkID only above 1024 (this server's), the Sequence (the transaction's own under
+/// `xrplf/quantum`, checked against the account's later; always 0 under AlphaNet's rules, `canonicalSetManifest`, AUF
+/// `SetManifest.cpp:63-82`), the XRP Fee, empty SigningPubKey and TxnSignature, Account = the account of the master
+/// key's name (a UOV master is named by its validator reference, `manifestMasterKey`, AUF `:110-118`), the manifest's
+/// fields in canonical order (object 40, or 240), and nothing else.
 fn canonical_envelope<'a>(blob: &[u8], top: &[Field<'a>]) -> Option<(&'a [u8], &'a [u8])> {
-    let manifest = get(top, 14, 40)?;
+    let n = pq::numbers();
+    let alphanet = pq::profile() == pq::Profile::AlphaNet;
+    let manifest = get(top, n.manifest.0, n.manifest.1)?;
     let mfields = inner(manifest)?;
     let master = get(&mfields, 7, 1)?.value;
-    // publicKeyType without rules: a 33-byte secp256k1 or Ed25519 key, a 1312-byte key, or a reference.
-    let typed = (master.len() == 33 && matches!(master[0], 0x02 | 0x03 | 0xED)) || pq::is_dilithium_or_reference(master);
+    // publicKeyType without rules: a 33-byte secp256k1 or Ed25519 key, a 1312-byte key, or a reference; AlphaNet's
+    // branch also names a Falcon key and a UOV key form (`manifestMasterKey`, AUF SetManifest.cpp:110-118).
+    let typed = (master.len() == 33 && matches!(master[0], 0x02 | 0x03 | 0xED))
+        || pq::is_dilithium_or_reference(master)
+        || (alphanet && (pq::is_falcon_key(master) || pq::is_uov_key_form(master)));
     if !typed {
         return None;
     }
@@ -438,22 +529,33 @@ fn canonical_envelope<'a>(blob: &[u8], top: &[Field<'a>]) -> Option<(&'a [u8], &
     }
     let fee = get(top, 6, 8)?.value;
     xrp_drops(fee)?;
-    let mut want = vec![0x12, 0x00, 0x61];
+    let tt = n.set_manifest.to_be_bytes();
+    let mut want = vec![0x12, tt[0], tt[1]];
     let network = pq::network_id();
     if network > 1024 {
         want.push(0x21);
         want.extend_from_slice(&network.to_be_bytes());
     }
     want.push(0x24);
-    want.extend_from_slice(get(top, 2, 4)?.value);
+    if alphanet {
+        want.extend_from_slice(&[0, 0, 0, 0]);
+    } else {
+        want.extend_from_slice(get(top, 2, 4)?.value);
+    }
     want.push(0x68);
     want.extend_from_slice(fee);
     want.extend_from_slice(&[0x73, 0x00, 0x74, 0x00, 0x81, 0x14]);
-    want.extend_from_slice(&pq::key_id(master));
-    want.extend_from_slice(&[0xE0, 0x28]);
+    want.extend_from_slice(&pq::key_id(&pq::manifest_key_name(master)));
+    // An STObject with a field code above 15: E0, then the code (40 = 0x28, 240 = 0xF0).
+    want.extend_from_slice(&[0xE0, n.manifest.1]);
     want.extend_from_slice(manifest.value);
     want.push(0xE1);
     (want == blob).then_some((master, manifest.value))
+}
+
+/// Whether a manifest's master or signing key is a UOV key form (`holdsUovKeyForm`, AUF `SetManifest.cpp:123-131`).
+fn holds_uov_key_form(manifest: &[u8]) -> bool {
+    fields(manifest).is_some_and(|f| [get(&f, 7, 1), get(&f, 7, 3)].into_iter().flatten().any(|k| pq::is_uov_key_form(k.value)))
 }
 
 /// The base fee in drops of the current fee settings: `BaseFeeDrops` (XRPFees) or `BaseFee`.
@@ -467,7 +569,8 @@ fn base_fee(state: State<'_>) -> Option<u64> {
 }
 
 /// The unsigned `SetManifest` envelope (`hasManifestAuthorityMarkers`, `SetManifest.cpp:46-54`), as
-/// `checkIngressValidity` checks it (`OnChainManifests.cpp:181-223`).
+/// `checkIngressValidity` checks it (`OnChainManifests.cpp:181-223`; AUF `checkManifestIngressFee`,
+/// `OnChainManifests.cpp:47-93`, and `checkValidity`, `apply.cpp:136-143`, `:102-114`).
 fn set_manifest_envelope(
     blob: &[u8],
     top: &[Field<'_>],
@@ -477,18 +580,27 @@ fn set_manifest_envelope(
 ) -> (ValidationResult, Hash256, Option<TxFields>) {
     let held = |r: &str, tf: TxFields| (ValidationResult::Held(r.into()), tx_hash, Some(tf));
     let invalid = |r: &str, tf: TxFields| (ValidationResult::Invalid(r.into()), tx_hash, Some(tf));
+    let alphanet = pq::profile() == pq::Profile::AlphaNet;
+    // AUF's words for either amendment (isSetManifestBeforeActivation, apply.cpp:136-143).
+    const BEFORE_ACTIVATION: &str = "An amendment this SetManifest needs is not enabled.";
     let canonical = canonical_envelope(blob, top);
     if !pq::on_chain_manifests_enabled() {
         // Canonical: refused for now, not for good (IngressRefusal::BeforeActivation, apply.cpp:126-131). Anything
         // else takes the ordinary path, where an empty SigningPubKey with no Signers fails (STTx.cpp:628-629).
         return match canonical {
-            Some(_) => held("OnChainManifests is not enabled.", tf),
+            Some(_) => held(if alphanet { BEFORE_ACTIVATION } else { "OnChainManifests is not enabled." }, tf),
             None => invalid("Empty SigningPubKey.", tf),
         };
     }
     let Some((master, manifest)) = canonical else { return invalid("Manifest-authorized envelope is not canonical", tf) };
-    // checkManifestIngressFee (OnChainManifests.cpp:128-179): the Fee and the Sequence are pinned to the current
-    // ledger; a mismatch is not final, and neither is having no ledger to price it against.
+    // AlphaNet's rules: a manifest holding a UOV key form waits for QuantumUOV as well; refused for now, no verdict
+    // cached, its relayer not charged (isSetManifestBeforeActivation, AUF SetManifest.cpp:135-159).
+    if alphanet && !pq::quantum_uov_enabled() && holds_uov_key_form(manifest) {
+        return held(BEFORE_ACTIVATION, tf);
+    }
+    // checkManifestIngressFee (OnChainManifests.cpp:128-179; AUF :47-93): the Fee is pinned to the current ledger's
+    // base fee, base × (100 + 10 × manifest bytes) (`canonicalSetManifestFee`, AUF SetManifest.cpp:183-213); a mismatch is
+    // not final, and neither is having no ledger to price it against.
     let Some(base) = base_fee(state) else { return held("no ledger to price the SetManifest envelope against", tf) };
     let canonical_fee = (base > 0)
         .then(|| base.checked_mul(100 + 10 * manifest.len() as u64))
@@ -496,12 +608,15 @@ fn set_manifest_envelope(
     if canonical_fee != Some(tf.fee) {
         return held("Fee is not the canonical SetManifest fee for this server's open ledger", tf);
     }
-    // The envelope's Account is the master key's account (the shape check compared it).
-    let account_seq = state(&xrpl_ledger::ledger::keylet::account_root_key(&pq::key_id(master)).0)
-        .and_then(|sle| fields(&sle).and_then(|f| get(&f, 2, 4).and_then(|x| be_u32(x.value))))
-        .unwrap_or(0);
-    if tf.sequence != account_seq {
-        return held("Sequence is not the SetManifest sequence for this server's open ledger", tf);
+    // xrplf/quantum pins the Sequence to the account's too (the shape check compared the Account); AlphaNet's envelope
+    // always has Sequence 0 and the account's sequence is neither checked nor consumed.
+    if !alphanet {
+        let account_seq = state(&xrpl_ledger::ledger::keylet::account_root_key(&pq::key_id(master)).0)
+            .and_then(|sle| fields(&sle).and_then(|f| get(&f, 2, 4).and_then(|x| be_u32(x.value))))
+            .unwrap_or(0);
+        if tf.sequence != account_seq {
+            return held("Sequence is not the SetManifest sequence for this server's open ledger", tf);
+        }
     }
     match crate::unl_verify::verify_set_manifest_manifest(manifest) {
         Ok(_) => (ValidationResult::Valid, tx_hash, Some(tf)),

@@ -66,10 +66,12 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
         return (ValidationResult::Invalid("transaction too large".into()), tx_hash, None);
     }
 
-    // Feature pq: PQKeySet (96) and SetManifest (97), which this engine's codec cannot decode, are read from their
-    // bytes (pq_tx).
+    // Feature pq: PQKeySet and SetManifest (96 and 97 under xrplf/quantum, 242 and 253 on AlphaNet's numbers), which
+    // this engine's codec cannot decode, are read from their bytes (pq_tx).
     #[cfg(feature = "pq")]
-    if matches!(super::pq_tx::transaction_type(tx_blob), Some(96 | 97)) {
+    if super::pq_tx::transaction_type(tx_blob)
+        .is_some_and(|t| t == crate::pq::numbers().pq_key_set || t == crate::pq::numbers().set_manifest)
+    {
         return super::pq_tx::validate(tx_blob, tx_hash, state);
     }
 
@@ -135,6 +137,16 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
     if falcon_gates_signature(&decoded) {
         return (
             ValidationResult::Invalid(crate::pq::BEFORE_QUANTUM_FALCON.into()),
+            tx_hash,
+            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+        );
+    }
+    // On AlphaNet's rules, a UOV account reference in any signature object before QuantumUOV (checkValidity,
+    // xrplf/alphanet-uov-falcon apply.cpp:177-186): refused unverified, no verdict cached.
+    #[cfg(feature = "pq")]
+    if uov_gates_signature(&decoded) {
+        return (
+            ValidationResult::Invalid(crate::pq::BEFORE_QUANTUM_UOV.into()),
             tx_hash,
             Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
         );
@@ -215,9 +227,12 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                     if crate::pq::is_falcon_key(&pubkey) {
                         ok = crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(&pubkey, &prefixed, &signature);
                     }
-                    // Quantum is on here (the gate above refused references before it). A validator reference names
-                    // no account (PQPublicKey.h:136-147): xrpld's preflight says temBAD_SIGNATURE
-                    // (Transactor.cpp:125-133), its ingress signature check "Invalid signature.".
+                    // Under xrplf/quantum, Quantum is on here (the gate above refused references before it). A
+                    // validator reference names no account (PQPublicKey.h:136-147): xrpld's preflight says
+                    // temBAD_SIGNATURE (Transactor.cpp:125-133), its ingress signature check "Invalid signature.". On
+                    // AlphaNet's rules the same, whatever the amendments: `signingKeyAccountID` names no signer for an
+                    // F2 value (AUF PQPublicKey.cpp:402-412), so `verifyAnyKey` says "Invalid signature."
+                    // (STTx.cpp:505-508).
                     #[cfg(feature = "pq")]
                     if crate::pq::is_validator_reference(&pubkey) {
                         return (
@@ -227,7 +242,8 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                         );
                     }
                     // An account reference signs with the key of the PQPublicKey entry its key id names in current
-                    // state (verifyAnyKey, STTx.cpp:452-488); no entry: not checked, held.
+                    // state (verifyAnyKey, STTx.cpp:452-488; on AlphaNet's rules a UOV key, AUF :487-541); no entry: not
+                    // checked, held.
                     #[cfg(feature = "pq")]
                     if crate::pq::is_account_reference(&pubkey) {
                         match super::pq_tx::verify_any_key(&pubkey, &prefixed, &signature, None, state) {
@@ -281,7 +297,7 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
     match super::pq_tx::check_json_references(&decoded, state) {
         Err(reason) => return (ValidationResult::Invalid(reason), tx_hash, Some(fields)),
         Ok(unresolved) if unresolved || held => {
-            return (ValidationResult::Held(super::pq_tx::HELD_NO_PQ_KEY.into()), tx_hash, Some(fields));
+            return (ValidationResult::Held(super::pq_tx::held_no_pq_key().into()), tx_hash, Some(fields));
         }
         Ok(_) => {}
     }
@@ -302,8 +318,23 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
 fn quantum_gates_signature(tx: &serde_json::Value) -> bool {
     // xrplf/quantum @683bd971f0 (apply.cpp:227-260) asks the rules-free publicKeyType, which also calls a 21-byte
     // account reference or a 33-byte validator reference Dilithium (PublicKey.cpp:186-198).
-    !crate::pq::quantum_enabled()
-        && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::is_dilithium_or_reference(k))
+    //
+    // AlphaNet's branch (xrplf/alphanet-uov-falcon @8b755aec22, apply.cpp:263-297) counts the 1312-byte key only: its
+    // references are UOV's, gated on QuantumUOV ([`uov_gates_signature`]).
+    !crate::pq::quantum_enabled() && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::quantum_gated(k))
+}
+
+/// AlphaNet's rules (XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, `checkValidity`, `apply.cpp:177-186`): while
+/// QuantumUOV is not enabled, whether any signature object of `tx` signs with a UOV account reference (`F1`, 21 bytes:
+/// `STTx::pqKeyReferences`, `STTx.cpp:426-434`, reads the same objects as the Quantum gate). xrpld answers "Transaction
+/// signs with a UOV reference before QuantumUOV." without verifying anything and keeps no verdict; a relaying peer is
+/// charged but the transaction is not marked bad (`sigBadIsFinal`, `apply.cpp:251-262`). Never under `xrplf/quantum`,
+/// whose references are ML-DSA-44's.
+#[cfg(feature = "pq")]
+fn uov_gates_signature(tx: &serde_json::Value) -> bool {
+    crate::pq::profile() == crate::pq::Profile::AlphaNet
+        && !crate::pq::quantum_uov_enabled()
+        && super::pq_tx::json_signature_keys(tx).iter().any(|k| crate::pq::is_account_reference(k))
 }
 
 /// xrpld's `falconGatesSignature` (XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, `apply.cpp:299-334`, called from
