@@ -22,6 +22,19 @@
 //!   --expect-f2 no    require that no reference arrived (a network without OnChainManifests)
 //!   --expect-f2 any   (default) count them, require nothing of them
 //! The record keeps, per validator, the runs of ledgers it signed with its full key and by reference.
+//!
+//! Falcon-512 (branch `pq/algorithms`; XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22, amendment QuantumFalcon):
+//!   --algo falcon             require Falcon-512 keys (897 bytes, `0x09`) instead of ML-DSA-44 ones
+//!   --quantum-falcon on|off   (default on) the engine's QuantumFalcon, as `[features] QuantumFalcon` would set it.
+//!                             on: every Falcon proposal and validation Valid, from `--want-keys` keys; a flipped
+//!                             signature byte Invalid; the unpadded (compressed) form of a real signature Invalid; the
+//!                             same message judged with QuantumFalcon off, and with only Quantum on, Unsupported.
+//!                             off: every Falcon proposal and validation Unsupported (xrpld drops them unverified),
+//!                             a flipped byte too (refused before any signature is read)
+//!   --expect-refused          require the handshake to refuse the peer's Falcon-512 identity (QuantumFalcon off);
+//!                             the record is written and the exit is 0 only then
+//!   --expect-no-falcon        require that no Falcon proposal or validation arrives (xrpld's validators do not sign
+//!                             with a Falcon key before QuantumFalcon)
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -40,6 +53,8 @@ use xrpl_node::pq;
 enum Form {
     /// The 1312-byte ML-DSA-44 key, written in full.
     Full,
+    /// An 897-byte Falcon-512 key (always written in full: Falcon has no reference form).
+    Falcon,
     /// A 33-byte validator reference that the manifests we hold resolve.
     Reference,
     /// A 33-byte validator reference that they do not resolve.
@@ -58,6 +73,8 @@ impl Form {
             }
         } else if pq::is_dilithium_key(key) {
             Form::Full
+        } else if pq::is_falcon_key(key) {
+            Form::Falcon
         } else {
             Form::Classic
         }
@@ -65,6 +82,7 @@ impl Form {
     fn name(self) -> &'static str {
         match self {
             Form::Full => "full key",
+            Form::Falcon => "Falcon-512",
             Form::Reference => "F2 reference",
             Form::Unresolved => "F2 unresolved",
             Form::Classic => "classic",
@@ -86,10 +104,48 @@ fn key_label(key: &[u8]) -> (Form, String) {
     };
     let kind = match form {
         Form::Full | Form::Reference => "ML-DSA-44",
+        Form::Falcon => "Falcon-512",
         Form::Unresolved => "ref",
         Form::Classic => "classic",
     };
     (form, format!("{kind} {}…", hex::encode_upper(&named[..named.len().min(6)])))
+}
+
+/// `sig` with one byte flipped in its middle (byte 1000 of an ML-DSA-44 signature, 333 of a Falcon one).
+fn flip_middle(sig: &[u8]) -> Vec<u8> {
+    let mut bad = sig.to_vec();
+    if !bad.is_empty() {
+        let at = (bad.len() / 2).min(1000);
+        bad[at] ^= 0x01;
+    }
+    bad
+}
+
+/// `blob` (a validation) with one byte flipped in the middle of its signature.
+fn flip_validation_signature(blob: &[u8]) -> Vec<u8> {
+    let mut bad = blob.to_vec();
+    if let Some(sig) = split_validation_blob(blob).map(|s| s.signature).filter(|s| !s.is_empty()) {
+        if let Some(at) = blob.windows(sig.len()).position(|w| w == sig.as_slice()) {
+            bad[at + (sig.len() / 2).min(1000)] ^= 0x01;
+        }
+    }
+    bad
+}
+
+/// A Falcon signature's unpadded (compressed) form: the 666 bytes without their trailing zero padding. PQClean's own
+/// verifier takes it; xrpld (and the engine) must not.
+fn compressed(sig: &[u8]) -> Vec<u8> {
+    sig[..sig.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)].to_vec()
+}
+
+/// Judge `check` again with QuantumFalcon forced to `falcon` and Quantum to `quantum`, then put both back.
+fn judged_with(falcon: bool, quantum: bool, falcon_was: bool, quantum_was: bool, check: impl FnOnce() -> SigOutcome) -> SigOutcome {
+    pq::force_quantum_falcon(Some(falcon));
+    pq::force_quantum(Some(quantum));
+    let o = check();
+    pq::force_quantum_falcon(Some(falcon_was));
+    pq::force_quantum(Some(quantum_was));
+    o
 }
 
 fn outcome(o: SigOutcome) -> &'static str {
@@ -155,11 +211,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let manifests_path = arg("--manifests", "");
     let stop_file = arg("--stop-file", "");
+    let algo = arg("--algo", "ml-dsa");
+    if !["ml-dsa", "falcon"].contains(&algo.as_str()) {
+        return Err(format!("--algo is ml-dsa or falcon, not {algo}").into());
+    }
+    let falcon = algo == "falcon";
+    let expect_refused = args.iter().any(|a| a == "--expect-refused");
+    let expect_no_falcon = args.iter().any(|a| a == "--expect-no-falcon");
 
     // This listener holds no ledger, so it cannot read Quantum from an Amendments object. Like rippled's
     // `[features] Quantum` (or XRPL_FEATURE_QUANTUM=1 here), it is told Quantum is on.
     // `--quantum off` shows the other side: before Quantum the handshake refuses an ML-DSA-44 peer identity.
-    pq::force_quantum(Some(arg("--quantum", "on") != "off"));
+    let quantum_on = arg("--quantum", "on") != "off";
+    pq::force_quantum(Some(quantum_on));
+    // The same for QuantumFalcon (`[features] QuantumFalcon`): `--quantum-falcon off` shows the engine before it.
+    let falcon_on = arg("--quantum-falcon", "on") != "off";
+    pq::force_quantum_falcon(Some(falcon_on));
 
     // The manifests we hold (verified with Quantum as set above: an ML-DSA-44 manifest verifies only with it).
     let (signing_keys, manifest_log) =
@@ -175,7 +242,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The node identity builds rustls configs: pick the process-wide provider first, as the engine does.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let identity = NodeIdentity::generate()?;
-    let hs = outbound_handshake(&peer, &identity, network_id).await?;
+    let hs = match outbound_handshake(&peer, &identity, network_id).await {
+        Ok(hs) => hs,
+        Err(e) if expect_refused || falcon => {
+            // Written down either way: with --expect-refused this is the result the run wants.
+            let refused = e.to_string();
+            let ok = expect_refused && refused.contains("before QuantumFalcon");
+            println!("the engine's handshake refused {peer}: {refused}");
+            println!("  {} the peer's Falcon-512 identity refused before QuantumFalcon, as xrpld refuses it", if ok { "ok  " } else { "FAIL" });
+            let record = json!({
+                "what": "the engine's own handshake with XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network",
+                "peer": peer, "network_id": network_id, "algo": algo,
+                "quantum": quantum_on, "quantum_falcon": falcon_on,
+                "handshake_refused": refused, "expect_refused": expect_refused,
+                "failed_checks": u8::from(!ok),
+            });
+            std::fs::write(&out, serde_json::to_string_pretty(&record)?)?;
+            println!("{}: handshake refused → {out}", if ok { "PASS" } else { "FAIL" });
+            std::process::exit(i32::from(!ok));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if expect_refused {
+        println!("FAIL: the handshake was expected to refuse the peer's identity, and it connected");
+        std::process::exit(1);
+    }
     let peer_identity = hs.peer_public_key.clone();
     println!(
         "connected to {peer} (network {network_id}) through the engine's handshake; the peer's identity is {} ({} bytes)",
@@ -196,6 +287,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // message checked again with this validator's manifest left out of the map.
     let (mut forged_ref_proposal, mut forged_ref_validation, mut flipped_ref_byte) = (None, None, None);
     let (mut missing_manifest_proposal, mut missing_manifest_validation) = (None, None);
+    // Falcon-512: a flipped signature byte, the compressed form, and the same message before QuantumFalcon (and with
+    // only Quantum on).
+    let (mut forged_falcon_proposal, mut forged_falcon_validation, mut compressed_falcon_proposal) = (None, None, None);
+    let (mut falcon_off_proposal, mut falcon_off_validation) = (None, None);
+    let (mut quantum_only_proposal, mut quantum_only_validation) = (None, None);
     // (resolved key label) -> (ledger seq, form) of each distinct full validation.
     let mut timeline: BTreeMap<String, BTreeMap<u32, Form>> = BTreeMap::new();
     let mut stopped_by_file = false;
@@ -238,14 +334,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (form, label) = key_label(&p.node_pub_key);
                 *counts.entry(("proposal", form, label, outcome(o))).or_default() += 1;
                 if o == SigOutcome::Valid && form == Form::Full && forged_proposal.is_none() {
-                    let mut bad = p.signature.clone();
-                    bad[1000] ^= 0x01;
-                    forged_proposal = Some(check(&p.node_pub_key, &bad));
+                    forged_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                }
+                if form == Form::Falcon && forged_falcon_proposal.is_none() {
+                    // QuantumFalcon on: the forgery must be Invalid; off: Unsupported like the message itself.
+                    forged_falcon_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                    compressed_falcon_proposal = Some(check(&p.node_pub_key, &compressed(&p.signature)));
+                    falcon_off_proposal =
+                        Some(judged_with(false, false, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
+                    quantum_only_proposal =
+                        Some(judged_with(false, true, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
                 }
                 if o == SigOutcome::Valid && form == Form::Reference && forged_ref_proposal.is_none() {
-                    let mut bad = p.signature.clone();
-                    bad[1000] ^= 0x01;
-                    forged_ref_proposal = Some(check(&p.node_pub_key, &bad));
+                    forged_ref_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
                     let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
                     pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
                     missing_manifest_proposal = Some(check(&p.node_pub_key, &p.signature));
@@ -270,16 +371,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let (form, label) = key_label(&key);
                 *counts.entry(("validation", form, label.clone(), outcome(o))).or_default() += 1;
                 if o == SigOutcome::Valid && form == Form::Full && forged_validation.is_none() {
-                    let mut bad = v.validation.clone();
-                    let at = bad.len() - 1000;
-                    bad[at] ^= 0x01;
-                    forged_validation = Some(verify_validation_blob(&bad));
+                    forged_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                }
+                if form == Form::Falcon && forged_falcon_validation.is_none() {
+                    forged_falcon_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                    falcon_off_validation =
+                        Some(judged_with(false, false, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
+                    quantum_only_validation =
+                        Some(judged_with(false, true, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
                 }
                 if o == SigOutcome::Valid && form == Form::Reference && forged_ref_validation.is_none() {
-                    let mut bad = v.validation.clone();
-                    let at = bad.len() - 1000;
-                    bad[at] ^= 0x01;
-                    forged_ref_validation = Some(verify_validation_blob(&bad));
+                    forged_ref_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
                     if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
                         let mut bad = v.validation.clone();
                         bad[at + 5] ^= 0x01;
@@ -326,24 +428,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runs_json.push(json!({"key": label, "runs": runs.iter().map(|(f, a, b)| json!({"form": f.name(), "first": a, "last": b})).collect::<Vec<_>>()}));
     }
 
-    let validators_with = |kind: &str, forms: &[Form]| -> usize {
+    let keys_with = |kind: &str, forms: &[Form], want: &str| -> usize {
         counts
             .keys()
-            .filter(|(k, f, _, o)| *k == kind && forms.contains(f) && *o == "Valid")
+            .filter(|(k, f, _, o)| *k == kind && forms.contains(f) && *o == want)
             .map(|(_, _, key, _)| key)
             .collect::<HashSet<_>>()
             .len()
     };
+    let validators_with = |kind: &str, forms: &[Form]| keys_with(kind, forms, "Valid");
     let seen_form = |form: Form| counts.keys().any(|(_, f, _, _)| *f == form);
-    let bad_pq = counts.iter().filter(|((_, f, _, o), _)| f.is_pq() && *o != "Valid").map(|(_, n)| n).sum::<u64>();
     let n_ref = counts.iter().filter(|((_, f, _, _), _)| matches!(f, Form::Reference | Form::Unresolved)).map(|(_, n)| n).sum::<u64>();
-    let pq_forms = [Form::Full, Form::Reference];
-    let mut checks = vec![
-        (bad_pq == 0, format!("every ML-DSA-44 proposal and validation verified, full key or reference ({bad_pq} did not)")),
-        (validators_with("proposal", &pq_forms) >= want_keys, format!("proposals from {} ML-DSA-44 keys (want {want_keys})", validators_with("proposal", &pq_forms))),
-        (validators_with("validation", &pq_forms) >= want_keys, format!("validations from {} ML-DSA-44 keys (want {want_keys})", validators_with("validation", &pq_forms))),
-    ];
-    if expect_f2 != "yes" || seen_form(Form::Full) {
+    let mut checks = Vec::new();
+    if falcon && expect_no_falcon {
+        let n_falcon = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Falcon).map(|(_, n)| n).sum::<u64>();
+        let classic = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Classic).map(|(_, n)| n).sum::<u64>();
+        checks.push((n_falcon == 0, format!("no Falcon-512 proposal or validation arrived ({n_falcon} did; {classic} classic messages did)")));
+    } else if falcon {
+        let n_falcon = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Falcon).map(|(_, n)| n).sum::<u64>();
+        let want = if falcon_on { "Valid" } else { "Unsupported" };
+        let off_want = if falcon_on { SigOutcome::Invalid } else { SigOutcome::Unsupported };
+        let not_want = counts.iter().filter(|((_, f, _, o), _)| *f == Form::Falcon && *o != want).map(|(_, n)| n).sum::<u64>();
+        let (p, v) = (keys_with("proposal", &[Form::Falcon], want), keys_with("validation", &[Form::Falcon], want));
+        checks.push((n_falcon > 0 && not_want == 0, format!("every Falcon-512 proposal and validation {want} ({n_falcon} arrived, {not_want} were not)")));
+        checks.push((p >= want_keys, format!("proposals from {p} Falcon-512 keys, {want} (want {want_keys})")));
+        checks.push((v >= want_keys, format!("validations from {v} Falcon-512 keys, {want} (want {want_keys})")));
+        checks.push((forged_falcon_proposal == Some(off_want), format!("a Falcon proposal with one signature byte flipped: {forged_falcon_proposal:?}")));
+        checks.push((forged_falcon_validation == Some(off_want), format!("a Falcon validation with one signature byte flipped: {forged_falcon_validation:?}")));
+        checks.push((compressed_falcon_proposal == Some(off_want), format!("a Falcon proposal with its signature's unpadded (compressed) form: {compressed_falcon_proposal:?}")));
+        checks.push((falcon_off_proposal == Some(SigOutcome::Unsupported), format!("the same Falcon proposal judged with QuantumFalcon off: {falcon_off_proposal:?}")));
+        checks.push((falcon_off_validation == Some(SigOutcome::Unsupported), format!("the same Falcon validation judged with QuantumFalcon off: {falcon_off_validation:?}")));
+        checks.push((quantum_only_proposal == Some(SigOutcome::Unsupported), format!("the same Falcon proposal with only Quantum (ML-DSA-44) on: {quantum_only_proposal:?}")));
+        checks.push((quantum_only_validation == Some(SigOutcome::Unsupported), format!("the same Falcon validation with only Quantum (ML-DSA-44) on: {quantum_only_validation:?}")));
+    } else {
+        let bad_pq = counts.iter().filter(|((_, f, _, o), _)| f.is_pq() && *o != "Valid").map(|(_, n)| n).sum::<u64>();
+        let pq_forms = [Form::Full, Form::Reference];
+        checks.push((bad_pq == 0, format!("every ML-DSA-44 proposal and validation verified, full key or reference ({bad_pq} did not)")));
+        checks.push((validators_with("proposal", &pq_forms) >= want_keys, format!("proposals from {} ML-DSA-44 keys (want {want_keys})", validators_with("proposal", &pq_forms))));
+        checks.push((validators_with("validation", &pq_forms) >= want_keys, format!("validations from {} ML-DSA-44 keys (want {want_keys})", validators_with("validation", &pq_forms))));
+    }
+    if !falcon && (expect_f2 != "yes" || seen_form(Form::Full)) {
         checks.push((forged_proposal == Some(SigOutcome::Invalid), format!("a full-key proposal with one signature byte flipped: {forged_proposal:?}")));
         checks.push((forged_validation == Some(SigOutcome::Invalid), format!("a full-key validation with one signature byte flipped: {forged_validation:?}")));
     }
@@ -361,7 +485,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "no" => checks.push((n_ref == 0, format!("no proposal or validation by reference ({n_ref} arrived)"))),
         _ => {}
     }
-    if want_pq_identity {
+    if want_pq_identity && falcon {
+        checks.push((
+            pq::is_falcon_key(&peer_identity),
+            format!("the peer's own identity is Falcon-512, and its session signature verified ({})", key_label(&peer_identity).1),
+        ));
+    } else if want_pq_identity {
         checks.push((
             pq::is_dilithium_key(&peer_identity),
             format!("the peer's own identity is ML-DSA-44, and its session signature verified ({})", key_label(&peer_identity).1),
@@ -374,9 +503,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let opt = |o: Option<SigOutcome>| o.map(outcome);
     let record = json!({
-        "what": "ML-DSA-44 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/quantum @683bd971f0) on the private network, full keys and 33-byte validator references (F2)",
+        "what": if falcon {
+            "Falcon-512 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
+        } else {
+            "ML-DSA-44 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/quantum @683bd971f0) on the private network, full keys and 33-byte validator references (F2)"
+        },
         "peer": peer, "network_id": network_id, "secs": secs, "ran_secs": ran, "stopped_by_file": stopped_by_file,
-        "expect_f2": expect_f2,
+        "expect_f2": expect_f2, "algo": algo, "quantum": quantum_on, "quantum_falcon": falcon_on,
         "peer_identity": hex::encode_upper(&peer_identity),
         "manifests": manifest_log, "references_held": held,
         "counts": counts.iter().map(|((k, f, key, o), n)| json!({"kind": k, "form": f.name(), "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
@@ -388,6 +521,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "reference_validation_reference_byte_flipped": opt(flipped_ref_byte),
             "reference_proposal_manifest_missing": opt(missing_manifest_proposal),
             "reference_validation_manifest_missing": opt(missing_manifest_validation),
+            "falcon_proposal_signature_flipped": opt(forged_falcon_proposal),
+            "falcon_validation_signature_flipped": opt(forged_falcon_validation),
+            "falcon_proposal_compressed_form": opt(compressed_falcon_proposal),
+            "falcon_proposal_quantum_falcon_off": opt(falcon_off_proposal),
+            "falcon_validation_quantum_falcon_off": opt(falcon_off_validation),
+            "falcon_proposal_only_quantum_on": opt(quantum_only_proposal),
+            "falcon_validation_only_quantum_on": opt(quantum_only_validation),
         },
         "validator_runs": runs_json,
         "checks": checks.iter().map(|(ok, what)| json!({"ok": ok, "what": what})).collect::<Vec<_>>(),
