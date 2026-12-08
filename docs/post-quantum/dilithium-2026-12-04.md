@@ -186,3 +186,7 @@ Validator references (`F2`) in proposals and validations, Ed25519-signed validat
 ## 10. Falcon-512 (branch `pq/algorithms`, 2026-12-08)
 
 Falcon-512 at every verify site (amendment `QuantumFalcon`, the rules of XRPLF's `xrplf/alphanet-uov-falcon` @8b755aec22, which AlphaNet runs), tested offline and on a private network of XRPLF validators signing with Falcon: see [falcon-2026-12-08.md](falcon-2026-12-08.md).
+
+## 11. UOV (branch `pq/algorithms`, 2026-12-08)
+
+UOV at every verify site (amendment `QuantumUOV`, the same AlphaNet rules; a post-quantum profile for AlphaNet's numbers), two corrections that match xrpld (an ML-DSA-44 master left out of a list before Quantum; an Ed25519 node identity refused), tested offline and on a private network of XRPLF validators whose signing keys are UOV: see [uov-2026-12-08.md](uov-2026-12-08.md).
