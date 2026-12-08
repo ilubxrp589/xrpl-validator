@@ -218,3 +218,46 @@ fn real_xrpld_mldsa_validations_from_the_private_network() {
     }
     println!("{n} real ML-DSA-44 validations from XRPLF's xrpld: all parse, all judged Invalid by our engine today");
 }
+
+/// Branch `pq/algorithms`: without `pq`, Falcon-512 changes nothing. Real Falcon data from
+/// `tests/vectors/pq_falcon_2026-12-08.json` is judged exactly as any key of no known type was before: AlphaNet's
+/// live list (a Falcon publisher) is refused, xrpld's Falcon-signed Payments fail their signature check, and the real
+/// Falcon validations from the private network are `Invalid` and never counted.
+#[test]
+fn falcon_without_pq_is_judged_as_before() {
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/pq_falcon_2026-12-08.json");
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).expect("vectors")).expect("json");
+    let body = &v["alphanet"]["vl"];
+    let err = xrpl_node::unl_verify::verify_vl_at(body, body["public_key"].as_str(), 850_059_900)
+        .expect_err("AlphaNet's Falcon list is refused without pq");
+    assert!(err.contains("vl publisher manifest"), "{err}");
+    let mut n = 0;
+    for k in v["xrpld"]["keys"].as_array().expect("keys") {
+        let blob = hex::decode(k["payment"]["tx_blob"].as_str().expect("blob")).expect("hex");
+        let (r, _, _) = xrpl_node::mempool::validate::validate_transaction(&blob);
+        assert_eq!(r, xrpl_node::mempool::validate::ValidationResult::Invalid("signature verification failed".into()));
+        n += 1;
+    }
+    let mut vals = 0;
+    {
+        let net = v.get("privnet").expect("the live run's messages");
+        let mut t = Tally::default();
+        let unl: Vec<(String, Option<String>)> =
+            net["validators"].as_array().expect("validators").iter().map(|k| (k["public_key"].as_str().unwrap().to_string(), None)).collect();
+        t.set_unl(&unl);
+        for x in net["validations"].as_array().expect("validations") {
+            let blob = hex::decode(x["data"].as_str().expect("data")).expect("hex");
+            let s = split_validation_blob(&blob).expect("a Falcon validation parses");
+            assert_eq!((s.signing_pub_key.len(), s.signature.len()), (897, 666));
+            assert_eq!(verify_validation_blob(&blob), SigOutcome::Invalid);
+            assert_eq!(gate(&mut t, &blob), SigOutcome::Invalid);
+            vals += 1;
+        }
+        for l in net["validated_ledgers"].as_array().expect("ledgers") {
+            let hash: [u8; 32] = hex::decode(l["ledger_hash"].as_str().unwrap()).unwrap().try_into().unwrap();
+            assert_eq!(t.count(l["ledger_index"].as_u64().unwrap() as u32, &hash), 0);
+        }
+    }
+    assert_eq!((n, vals), (8, 30));
+    println!("without pq: AlphaNet's Falcon list refused, {n} xrpld Falcon Payments Invalid, {vals} real Falcon validations Invalid and never counted");
+}
