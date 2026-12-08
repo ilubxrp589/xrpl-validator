@@ -12,12 +12,14 @@ use ml_dsa::{ExpandedSigningKey, MlDsa44, B32};
 use serde_json::{json, Value};
 use xrpl_core::crypto::{ed25519, secp256k1, signing::sha512_half};
 use xrpl_node::consensus::sig_verify::{
-    proposal_signing_hash, split_validation_blob, verify_proposal, verify_validation_blob, SigOutcome,
+    proposal_signing_hash, split_validation_blob, verify_proposal, verify_validation_blob, SigOutcome, PROPOSAL_SIG,
+    VALIDATION_SIG,
 };
 use xrpl_node::consensus_record::parse_validation;
 use xrpl_node::mempool::validate::{validate_transaction, ValidationResult};
 use xrpl_node::own_validated::Tally;
 use xrpl_node::pq;
+use xrpl_node::unl_fetch::UnlEntry;
 use xrpl_node::unl_verify::{verify_manifest, verify_vl_at};
 
 /// `pq::force_quantum` is process-wide and the tests run on several threads: one at a time.
@@ -458,4 +460,235 @@ fn quantum_gates_every_signature_object() {
     }
     pq::force_quantum(None);
     println!("quantum gate: a real multisigned Payment (one Dilithium signer, validated by xrpld) refused before Quantum, passes after; {n} made objects (counterparty, batch signer, each own key and multi-signer) refused before Quantum, their secp256k1 twins not; {} forgeries refused before Quantum without verifying", forged.len());
+}
+
+// ---- catch-up 2 with XRPLF xrplf/quantum d3b91dc310..683bd971f0 (12-08): validator references ---------------
+//
+// Commit 10cb0bf: a validator may write `0xF2 ‖ SHA-512Half(0xF0 ‖ 0x02 ‖ its 1312-byte signing key)` (33 bytes) in
+// place of that key, in a proposal's nodepubkey and a validation's sfSigningPubKey. A receiver resolves it through
+// the manifests it holds; one it cannot resolve is dropped without a charge (PeerImp.cpp:1948-1956, :2554-2561).
+// Synthetic: real ML-DSA-44 keys and signatures made here, the manifests and the list made by the builders above.
+
+/// The reference rule, computed here apart from the engine's code (xrpld PublicKey.cpp:243-253;
+/// PQPublicKey.cpp:78-86, :99-107).
+fn f2(pk: &[u8]) -> Vec<u8> {
+    let mut form = vec![0xF0, 0x02];
+    form.extend_from_slice(pk);
+    [&[0xF2u8][..], &sha512_half(&form)].concat()
+}
+
+/// A validation that names its ML-DSA-44 key by reference. The reference sits in sfSigningPubKey, so the signing
+/// hash covers it as written (STValidation.h:93-97, :299-302), and the key it names signs that hash.
+fn ref_val(k: &Mldsa, seq: u32, hash: [u8; 32]) -> Vec<u8> {
+    val_blob(&f2(&k.pk), seq, hash, |pre| k.sign(&sha512_half(pre)))
+}
+
+/// A validator's signing key in the list fixture.
+enum Sk<'a> {
+    Pq(&'a Mldsa),
+    Secp(&'a (Vec<u8>, Vec<u8>)),
+}
+
+/// A validator list as a publisher serves it, verified as the engine verifies a fetched list (unl_verify), and the
+/// entries the engine takes from it: the manifests we hold. The publisher signs with secp256k1, so the list itself
+/// verifies with or without Quantum. Each validator: (ed25519 master seed byte, manifest sequence, signing key).
+fn list_entries(validators: &[(u8, u32, Sk)]) -> (Vec<UnlEntry>, u32) {
+    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[90u8; 16]).unwrap();
+    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[91u8; 16]).unwrap();
+    let pub_manifest = manifest(
+        1,
+        &pub_mpk,
+        &pub_spk,
+        |m| ed25519::sign(&pub_msk, m).unwrap(),
+        |m| secp256k1::sign(&pub_ssk, &sha512_half(m)).unwrap(),
+    );
+    let vals: Vec<Value> = validators
+        .iter()
+        .map(|(i, seq, sk)| {
+            let (msk, mpk) = ed25519::derive_keypair(&[*i; 16]).unwrap();
+            let m = match sk {
+                Sk::Pq(k) => manifest(*seq, &mpk, &k.pk, |p| ed25519::sign(&msk, p).unwrap(), |p| k.sign(p)),
+                Sk::Secp((ssk, spk)) => manifest(*seq, &mpk, spk, |p| ed25519::sign(&msk, p).unwrap(), |p| {
+                    secp256k1::sign(ssk, &sha512_half(p)).unwrap()
+                }),
+            };
+            json!({"validation_public_key": hex::encode_upper(&mpk), "manifest": b64(&m)})
+        })
+        .collect();
+    let blob = serde_json::to_vec(&json!({"sequence": 1, "expiration": 900_000_000u64, "validators": vals})).unwrap();
+    let body = json!({
+        "public_key": hex::encode_upper(&pub_mpk),
+        "manifest": b64(&pub_manifest),
+        "blob": b64(&blob),
+        "signature": hex::encode_upper(secp256k1::sign(&pub_ssk, &sha512_half(&blob)).unwrap()),
+    });
+    let ok = verify_vl_at(&body, Some(&hex::encode_upper(&pub_mpk)), 800_000_000).expect("the list verifies");
+    (ok.entries, ok.manifests_rejected)
+}
+
+fn tally_of(entries: &[UnlEntry]) -> Tally {
+    let mut t = Tally::default();
+    t.set_unl(&entries.iter().map(|e| (e.public_key.clone(), e.signing_key.clone())).collect::<Vec<_>>());
+    t
+}
+
+const PREV: [u8; 32] = [0x31; 32];
+const SET: [u8; 32] = [0x32; 32];
+
+/// A proposal's signing hash does not include the key (RCLConsensus.cpp:249-255): signed as with the full key.
+fn prop_sig(k: &Mldsa) -> Vec<u8> {
+    k.sign(&proposal_signing_hash(9, 800_000_000, &PREV, &SET))
+}
+
+fn prop(key: &[u8], sig: &[u8]) -> SigOutcome {
+    verify_proposal(key, sig, 9, 800_000_000, &PREV, &SET)
+}
+
+#[test]
+fn validator_references_resolve_through_the_manifests_we_hold() {
+    let _g = serial();
+    let pqk: Vec<Mldsa> = (0..3).map(|i| mldsa(150 + i)).collect();
+    let secp = secp256k1::derive_keypair(&[160u8; 16]).unwrap();
+    pq::force_quantum(Some(true));
+    let (entries, rejected) =
+        list_entries(&[(1, 1, Sk::Pq(&pqk[0])), (2, 1, Sk::Pq(&pqk[1])), (3, 1, Sk::Pq(&pqk[2])), (4, 1, Sk::Secp(&secp))]);
+    assert_eq!(rejected, 0);
+
+    // The byte rule: 33 bytes, 0xF2 ‖ SHA-512Half of the 1314-byte key form; the engine's helper agrees.
+    for k in &pqk {
+        let r = f2(&k.pk);
+        assert_eq!((r.len(), r[0]), (33, 0xF2));
+        assert_eq!(pq::key_form(&k.pk).map(|f| (f.len(), f[0], f[1])), Some((1314, 0xF0, 0x02)));
+        assert_eq!(pq::validator_reference(&k.pk).map(|x| x.to_vec()), Some(r));
+    }
+    assert_eq!(pq::validator_reference(&secp.1), None, "only an ML-DSA-44 key has a reference");
+
+    // The manifests we hold: the list's three ML-DSA-44 signing keys have references; the secp256k1 one has none.
+    assert_eq!(pq::note_validator_list(&entries), 3);
+    for k in &pqk {
+        assert_eq!(pq::resolve_validator_reference(&f2(&k.pk)), Some(k.pk.clone()));
+    }
+
+    // Proposals: the reference in nodepubkey; verified with the key it names (RCLConsensus.cpp:253).
+    for (i, k) in pqk.iter().enumerate() {
+        let (r, sig) = (f2(&k.pk), prop_sig(k));
+        assert_eq!(prop(&r, &sig), SigOutcome::Valid);
+        assert_eq!(prop(&r, &flip(&sig, 1000)), SigOutcome::Invalid, "a flipped signature byte");
+        assert_eq!(verify_proposal(&r, &sig, 10, 800_000_000, &PREV, &SET), SigOutcome::Invalid, "another sequence");
+        assert_eq!(prop(&f2(&pqk[(i + 1) % 3].pk), &sig), SigOutcome::Invalid, "another validator's reference");
+    }
+
+    // Validations: hashed as received, the 33-byte reference included; counted for the validator's master key.
+    let mut t = tally_of(&entries);
+    for k in &pqk {
+        let (blob, r) = (ref_val(k, SEQ, HASH), f2(&k.pk));
+        assert_eq!(split_validation_blob(&blob).unwrap().signing_pub_key, r, "the blob carries the reference");
+        assert_eq!(gate(&mut t, &blob), SigOutcome::Valid);
+        // xrpld's getSignerPublic(): the key the reference names (STValidation.h:237-253).
+        assert_eq!(parse_validation(&blob, 0).unwrap().signing_key, k.pk);
+        let sig_at = blob.len() - 100;
+        let hash_at = blob.windows(32).position(|w| w == HASH).unwrap();
+        let ref_at = blob.windows(33).position(|w| w == r.as_slice()).unwrap();
+        assert_eq!(verify_validation_blob(&flip(&blob, sig_at)), SigOutcome::Invalid, "a flipped signature byte");
+        assert_eq!(verify_validation_blob(&flip(&blob, hash_at + 3)), SigOutcome::Invalid, "a flipped ledger hash byte");
+        // One byte of the reference changed: it names no key we hold, so it is dropped unverified, not a forgery.
+        assert_eq!(verify_validation_blob(&flip(&blob, ref_at + 5)), SigOutcome::Unsupported);
+        // Signed over the preimage with the full key in sfSigningPubKey, then sent with the reference: not the hash
+        // xrpld checks.
+        let full = split_validation_blob(&mldsa_val(k, SEQ, HASH)).unwrap().signing_preimage;
+        let wrong = val_blob(&r, SEQ, HASH, |_| k.sign(&sha512_half(&full)));
+        assert_eq!(verify_validation_blob(&wrong), SigOutcome::Invalid, "the signing hash covers the reference");
+    }
+    // The secp256k1 validator signs with its full key, as before.
+    let classic = val_blob(&secp.1, SEQ, HASH, |m| secp256k1::sign(&secp.0, &sha512_half(m)).unwrap());
+    assert_eq!(gate(&mut t, &classic), SigOutcome::Valid);
+    assert_eq!(t.count(SEQ, &HASH), 4, "all four count: three by reference, one by its full key");
+    assert_eq!(t.newest_quorum(), Some((SEQ, HASH)));
+    pq::force_quantum(None);
+    println!("validator references: 3 ML-DSA-44 validators resolved through the list's manifests; proposals and validations by reference Valid and counted; flipped signature, sequence, ledger hash, wrong reference, full-key preimage Invalid; a flipped reference byte Unsupported");
+}
+
+#[test]
+fn an_unresolved_validator_reference_is_unsupported_never_invalid() {
+    let _g = serial();
+    pq::force_quantum(Some(true));
+    let (held, stranger) = (mldsa(170), mldsa(171));
+    let (entries, _) = list_entries(&[(5, 1, Sk::Pq(&held))]);
+    assert_eq!(pq::note_validator_list(&entries), 1);
+    let mut t = tally_of(&entries);
+
+    let mut any = vec![0xF2u8];
+    any.extend([7u8; 32]);
+    let (v0, p0) = (VALIDATION_SIG.snapshot(), PROPOSAL_SIG.snapshot());
+    // Signed by a key whose manifest we do not hold, well or badly, and a reference that is the hash of nothing.
+    let vals = [
+        ref_val(&stranger, SEQ, HASH),
+        val_blob(&f2(&stranger.pk), SEQ, HASH, |_| vec![0xA5; pq::SIGNATURE_LEN]),
+        val_blob(&any, SEQ, HASH, |_| vec![0xA5; pq::SIGNATURE_LEN]),
+    ];
+    for v in &vals {
+        assert_eq!(gate(&mut t, v), SigOutcome::Unsupported);
+        assert!(parse_validation(v, 0).is_none(), "no signer: xrpld never builds the STValidation");
+    }
+    let props = [(f2(&stranger.pk), prop_sig(&stranger)), (f2(&stranger.pk), vec![0xA5; pq::SIGNATURE_LEN]), (any.clone(), prop_sig(&stranger))];
+    for (key, sig) in &props {
+        assert_eq!(prop(key, sig), SigOutcome::Unsupported);
+    }
+    let (v1, p1) = (VALIDATION_SIG.snapshot(), PROPOSAL_SIG.snapshot());
+    assert_eq!((v1.0 - v0.0, v1.1 - v0.1, v1.2 - v0.2), (0, 0, 3), "validations: ok, fail, unsupported");
+    assert_eq!((p1.0 - p0.0, p1.1 - p0.1, p1.2 - p0.2), (0, 0, 3), "proposals: ok, fail, unsupported");
+    assert_eq!(t.count(SEQ, &HASH), 0);
+
+    // A rotation: the list's newer manifest gives the validator a new key. The old reference stops resolving, as
+    // xrpld erases it (Manifest.cpp:841-846); the new one resolves.
+    let rotated = mldsa(172);
+    let (entries2, _) = list_entries(&[(5, 2, Sk::Pq(&rotated))]);
+    assert_eq!(pq::note_validator_list(&entries2), 1);
+    assert_eq!(verify_validation_blob(&ref_val(&held, SEQ, HASH)), SigOutcome::Unsupported);
+    assert_eq!(prop(&f2(&held.pk), &prop_sig(&held)), SigOutcome::Unsupported);
+    let mut t2 = tally_of(&entries2);
+    assert_eq!(gate(&mut t2, &ref_val(&rotated, SEQ, HASH)), SigOutcome::Valid);
+    assert_eq!(prop(&f2(&rotated.pk), &prop_sig(&rotated)), SigOutcome::Valid);
+    assert_eq!(t2.count(SEQ, &HASH), 1);
+    pq::force_quantum(None);
+    println!("unresolved references: 3 validations + 3 proposals Unsupported (fail counter +0), none counted; after a rotation the old reference is Unsupported and the new one Valid");
+}
+
+#[test]
+fn validator_references_wait_for_quantum_and_nothing_else() {
+    let _g = serial();
+    let k = mldsa(180);
+    let (blob, r, sig) = (ref_val(&k, SEQ, HASH), f2(&k.pk), prop_sig(&k));
+
+    // Quantum off when the list loads: unl_verify refuses the ML-DSA-44 manifest, as xrpld refuses it before
+    // Quantum (OverlayImpl.cpp:681-690; ValidatorList.cpp:65-81). We hold no reference: unresolved, Unsupported.
+    pq::force_quantum(Some(false));
+    let (entries, rejected) = list_entries(&[(6, 1, Sk::Pq(&k))]);
+    assert_eq!((rejected, entries[0].signing_key.clone()), (1, None));
+    assert_eq!(pq::note_validator_list(&entries), 0);
+    assert_eq!(verify_validation_blob(&blob), SigOutcome::Unsupported);
+    assert_eq!(prop(&r, &sig), SigOutcome::Unsupported);
+
+    // A reference we hold, read while Quantum is off: the key it names is ML-DSA-44, which waits for Quantum
+    // (PeerImp.cpp:2569-2577 validations, :1958-1965 proposals). Unsupported, as for the same key written in full.
+    assert_eq!(pq::set_validator_references([&k.pk]), 1);
+    assert_eq!(verify_validation_blob(&blob), SigOutcome::Unsupported);
+    assert_eq!(prop(&r, &sig), SigOutcome::Unsupported);
+    assert_eq!(verify_validation_blob(&mldsa_val(&k, SEQ, HASH)), SigOutcome::Unsupported);
+    assert_eq!(prop(&k.pk, &sig), SigOutcome::Unsupported);
+
+    // Quantum enabled in the ledger's Amendments object, OnChainManifests not: a receiver checks no other amendment
+    // (OnChainManifests gates only the sender, OnChainManifests.cpp:61-87), so the reference resolves and verifies.
+    pq::force_quantum(None);
+    let on = json!({"Amendments": [hex::encode_upper(pq::QUANTUM_ID)]}).to_string();
+    xrpl_node::amendment_guard::observe(1, Some(on.as_bytes()));
+    assert!(pq::quantum_enabled());
+    assert_eq!(verify_validation_blob(&blob), SigOutcome::Valid);
+    assert_eq!(prop(&r, &sig), SigOutcome::Valid);
+    // And off again.
+    xrpl_node::amendment_guard::observe(2, Some(br#"{"Amendments": []}"#));
+    assert!(!pq::quantum_enabled());
+    assert_eq!(verify_validation_blob(&blob), SigOutcome::Unsupported);
+    assert_eq!(prop(&r, &sig), SigOutcome::Unsupported);
+    println!("before Quantum: no reference held (manifest refused) or the named key waits: Unsupported; Quantum alone in the ledger's Amendments (no OnChainManifests): Valid");
 }

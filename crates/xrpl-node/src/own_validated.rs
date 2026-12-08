@@ -541,6 +541,8 @@ pub fn on_validation(blob: &[u8]) {
         return;
     }
     let now = now_ms();
+    // Feature pq: `parse_validation` gives the ML-DSA-44 key a 33-byte validator reference names (xrpld's
+    // getSignerPublic()), so the signer map, keyed by the list's signing keys, needs no entry for references.
     let Some(v) = crate::consensus_record::parse_validation(blob, now) else { return };
     let (judged, newest) = {
         let mut t = tally().lock().unwrap_or_else(|p| p.into_inner());

@@ -30,7 +30,9 @@ pub enum SigOutcome {
     /// Malformed key/hash fields, a key that may not sign this message (a validation signed with ed25519), or a
     /// signature that fails verification.
     Invalid,
-    /// A key type the wire protocol cannot digest-sign proposals with (ed25519) — not evidence of forgery.
+    /// Not checked, and not evidence of forgery: a key type the wire protocol cannot digest-sign proposals with
+    /// (ed25519); with the `pq` feature, an ML-DSA-44 key before Quantum, or a validator reference that names no key
+    /// in the manifests we hold (xrpld drops it without a charge).
     Unsupported,
 }
 
@@ -98,8 +100,31 @@ pub fn proposal_signing_hash(
     sha512_half(&buf)
 }
 
+/// The signing key a proposal's `nodepubkey` or a validation's `sfSigningPubKey` names: the key itself, or (feature
+/// `pq`) the ML-DSA-44 signing key that a 33-byte validator reference (`0xF2 ‖ SHA-512Half(0xF0 ‖ 0x02 ‖ key)`)
+/// names in the manifests we hold ([`crate::pq::resolve_validator_reference`]). None: a reference we cannot
+/// resolve. Without the `pq` feature every key names itself, so nothing changes.
+///
+/// This is xrpld `xrplf/quantum` @683bd971f0: a proposal's reference is resolved first, and every later step uses
+/// the key it names (`PeerImp.cpp:1943-1956`); a validation's reference is resolved while the validation is read,
+/// and `getSignerPublic()` is the key it names (`STValidation.h:237-253`, `PeerImp.cpp:2544-2548`). No amendment is
+/// checked before resolving; the key it names is then an ML-DSA-44 key, which counts only once Quantum is on, as
+/// any ML-DSA-44 key. `OnChainManifests` decides only whether a validator *sends* a reference
+/// (`OnChainManifests.cpp:61-87`), never whether a receiver resolves one.
+pub fn signing_key_of(key: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    #[cfg(feature = "pq")]
+    if crate::pq::is_validator_reference(key) {
+        return crate::pq::resolve_validator_reference(key).map(std::borrow::Cow::Owned);
+    }
+    Some(std::borrow::Cow::Borrowed(key))
+}
+
 /// Verify a TMProposeSet's signature (fields exactly as they arrive on the wire).
 /// Counts into [`PROPOSAL_SIG`]; returns the outcome so the caller can enforce or observe.
+///
+/// A `nodepubkey` that is a validator reference (feature `pq`) is verified with the key it names; the signing hash
+/// does not include the key (`RCLConsensus.cpp:249-255`). One we cannot resolve is `Unsupported`, never `Invalid`:
+/// xrpld drops it without a charge, unverified, as its manifest may not have reached it yet (`PeerImp.cpp:1943-1956`).
 pub fn verify_proposal(
     node_pub_key: &[u8],
     signature: &[u8],
@@ -128,6 +153,10 @@ fn verify_proposal_inner(
     prev_ledger: &[u8],
     tx_set_hash: &[u8],
 ) -> SigOutcome {
+    let Some(node_pub_key) = signing_key_of(node_pub_key) else {
+        return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
+    };
+    let node_pub_key: &[u8] = &node_pub_key;
     if node_pub_key.len() == 33 && node_pub_key[0] == 0xED {
         return SigOutcome::Unsupported; // rippled cannot digest-sign proposals with ed25519
     }
@@ -293,6 +322,11 @@ pub fn split_validation_blob(blob: &[u8]) -> Option<SplitValidation> {
 /// key in validation" (`STValidation.h:249-250`, the same line as for any other key that may not sign
 /// validations) and PeerImp drops the message and charges the peer for invalid data (`PeerImp.cpp:2554-2564`).
 /// Until 2026-12-08 the engine verified Ed25519 validations over the raw preimage and counted them `Valid`.
+///
+/// An `sfSigningPubKey` that is a validator reference (feature `pq`) is verified with the key it names, over the
+/// signing hash of the blob as received: the reference stays in the hashed fields ("The object keeps the reference in
+/// sfSigningPubKey, so the signing hash covers it", `STValidation.h:93-97`). One we cannot resolve is `Unsupported`,
+/// never `Invalid`: xrpld drops it without a charge (`PeerImp.cpp:2554-2561`).
 pub fn verify_validation_blob(blob: &[u8]) -> SigOutcome {
     let outcome = verify_validation_inner(blob);
     VALIDATION_SIG.record(outcome);
@@ -303,7 +337,11 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
     let Some(split) = split_validation_blob(blob) else {
         return SigOutcome::Invalid;
     };
-    let key = &split.signing_pub_key;
+    // The preimage keeps the key field as received; only the key the signature is checked with is resolved.
+    let Some(key) = signing_key_of(&split.signing_pub_key) else {
+        return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
+    };
+    let key: &[u8] = &key;
     // No Ed25519 branch: an 0xED key falls through to the final `Invalid`, as in xrpld (see the doc above).
     if key.len() == 33 && (key[0] == 0x02 || key[0] == 0x03) {
         let digest = sha512_half(&split.signing_preimage);

@@ -1102,6 +1102,13 @@ async fn main() {
                         xrpl_node::consensus_record::record_unl(&entries);
                         // Independence 4.5 (XRPL_OWN_VALIDATED=1): the list our own "validated" counts against.
                         xrpl_node::own_validated::set_unl(&entries);
+                        // Feature pq: the list's manifests are the manifests we hold, so their ML-DSA-44 signing
+                        // keys resolve the 33-byte validator references in proposals and validations.
+                        #[cfg(feature = "pq")]
+                        eprintln!(
+                            "[pq] validator references held: {} (the list's ML-DSA-44 signing keys)",
+                            xrpl_node::pq::note_validator_list(&entries)
+                        );
                         let mut eng = consensus_for_unl.lock();
                         // TMProposeSet messages are signed with EPHEMERAL signing keys, not master keys.
                         // So we trust the signing keys in our UNL (extracted from each validator's manifest).
@@ -2622,9 +2629,14 @@ async fn run_peer_connection(
                                     );
                                 }
                             }
+                            // Feature pq: a 33-byte validator reference names an ML-DSA-44 signing key; the
+                            // recorder and the consensus monitor key the proposal by that key, as xrpld does from the
+                            // moment it resolves it (PeerImp.cpp:1943-1956). One we cannot resolve keeps its bytes.
+                            let signer: Vec<u8> = sig_verify::signing_key_of(&p.node_pub_key)
+                                .map_or_else(|| p.node_pub_key.clone(), |k| k.into_owned());
                             if outcome == SigOutcome::Valid {
                                 xrpl_node::consensus_record::record_proposal(
-                                    &p.node_pub_key,
+                                    &signer,
                                     &p.previousledger,
                                     p.propose_seq,
                                     p.close_time,
@@ -2633,7 +2645,7 @@ async fn run_peer_connection(
                             }
                             if outcome != SigOutcome::Invalid || !sig_verify::enforce() {
                                 let _ = proposal_tx.send(PeerProposal {
-                                    validator_key: p.node_pub_key.clone(),
+                                    validator_key: signer,
                                     propose_seq: p.propose_seq,
                                     current_tx_hash: p.current_tx_hash.clone(),
                                     close_time: p.close_time,

@@ -28,9 +28,17 @@
 //! The crate is RustCrypto `ml-dsa` 0.1.2, the one the SDK's `pq/dilithium` branch checked against NIST's
 //! ACVP vectors, rippled's own vectors and xrpld-signed transactions. Its authors say it has not been
 //! independently audited.
+//!
+//! **Validator references** (`xrplf/quantum` @683bd971f0, commit `10cb0bf`). A validator may write the 33-byte
+//! reference `0xF2 ‖ SHA-512Half(0xF0 ‖ 0x02 ‖ its 1312-byte signing key)` in place of that key, in a proposal's
+//! `nodepubkey` and a validation's `sfSigningPubKey` ([`validator_reference`]). A receiver resolves it through the
+//! manifests it holds ([`resolve_validator_reference`], xrpld's `ManifestCache::getSigningKeyForm`); here those are
+//! the manifests of the verified validator list ([`note_validator_list`]). See
+//! [`crate::consensus::sig_verify::signing_key_of`] for what each site does with it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
 
@@ -109,6 +117,85 @@ pub fn quantum_enabled() -> bool {
     crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(&QUANTUM_ID))
 }
 
+// ---- validator references (xrplf/quantum @683bd971f0) ---------------------------------------------------------
+
+/// First byte of a key form, `0xF0 ‖ type ‖ public key` (`PQPublicKey.h:35`).
+pub const KEY_FORM_PREFIX: u8 = 0xF0;
+
+/// The key form's type byte for ML-DSA-44 (`ParameterSet::MlDsa44`, `PQPublicKey.h:51-53`). 0x01 belongs to UOV,
+/// which this branch does not support.
+pub const ML_DSA_44_TYPE: u8 = 0x02;
+
+/// First byte of a validator reference (`PQPublicKey.h:45`).
+pub const VALIDATOR_REFERENCE_PREFIX: u8 = 0xF2;
+
+/// A validator reference: `0xF2` and the 32-byte key hash (`PQPublicKey.h:63`).
+pub const VALIDATOR_REFERENCE_LEN: usize = 33;
+
+/// Whether `key` is a validator reference: exactly 33 bytes, the first `0xF2` (xrpld `pq::isValidatorReference`,
+/// `PQPublicKey.cpp:39-42`). It says nothing about the 32 bytes after it.
+pub fn is_validator_reference(key: &[u8]) -> bool {
+    key.len() == VALIDATOR_REFERENCE_LEN && key[0] == VALIDATOR_REFERENCE_PREFIX
+}
+
+/// The key form of an ML-DSA-44 public key: `0xF0 ‖ 0x02 ‖ the 1312 bytes`, 1314 bytes (xrpld `pq::makeKeyForm`,
+/// `PQPublicKey.cpp:78-86`). None for a key that is not 1312 bytes.
+pub fn key_form(key: &[u8]) -> Option<Vec<u8>> {
+    is_dilithium_key(key).then(|| [&[KEY_FORM_PREFIX, ML_DSA_44_TYPE][..], key].concat())
+}
+
+/// The validator reference of a signing key: `0xF2 ‖ SHA-512Half(key form)` (xrpld `validatorReference`,
+/// `PublicKey.cpp:243-253`, and `pq::makeValidatorReference`, `PQPublicKey.cpp:99-107`). None for any key that is
+/// not ML-DSA-44, as in xrpld: only an ML-DSA-44 signing key has a reference.
+pub fn validator_reference(signing_key: &[u8]) -> Option<[u8; VALIDATOR_REFERENCE_LEN]> {
+    let hash = xrpl_core::crypto::signing::sha512_half(&key_form(signing_key)?);
+    let mut r = [0u8; VALIDATOR_REFERENCE_LEN];
+    r[0] = VALIDATOR_REFERENCE_PREFIX;
+    r[1..].copy_from_slice(&hash);
+    Some(r)
+}
+
+/// Reference → ML-DSA-44 signing key, for the manifests we hold: xrpld's `referenceToSigningKey_`
+/// (`Manifest.h:480-482`).
+fn references() -> &'static RwLock<HashMap<[u8; VALIDATOR_REFERENCE_LEN], Vec<u8>>> {
+    static MAP: OnceLock<RwLock<HashMap<[u8; VALIDATOR_REFERENCE_LEN], Vec<u8>>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Make the reference map hold exactly the references of `signing_keys`, the current signing keys of the manifests
+/// we hold. A key that is not ML-DSA-44 has no reference and is skipped. xrpld adds a manifest's reference when it
+/// accepts the manifest and erases the old one when a newer manifest replaces it or revokes the key
+/// (`Manifest.cpp:774`, `:804-814`, `:841-858`); our manifests come from one verified list at a time, so the list
+/// that loads replaces the map. Returns how many references it holds.
+pub fn set_validator_references<K: AsRef<[u8]>>(signing_keys: impl IntoIterator<Item = K>) -> usize {
+    let map: HashMap<_, _> = signing_keys
+        .into_iter()
+        .filter_map(|k| validator_reference(k.as_ref()).map(|r| (r, k.as_ref().to_vec())))
+        .collect();
+    let n = map.len();
+    *references().write().unwrap_or_else(|e| e.into_inner()) = map;
+    n
+}
+
+/// The verified validator list loaded (at start, or again with `XRPL_UNL_REFRESH=1`): its manifests' signing keys
+/// are the manifests we hold. `unl_verify` gives an entry its signing key only when the manifest verified, so before
+/// Quantum an ML-DSA-44 signing key never gets here (as xrpld refuses such a manifest before Quantum,
+/// `OverlayImpl.cpp:681-690`, `ValidatorList.cpp:65-81`). Returns how many references the map holds.
+pub fn note_validator_list(entries: &[crate::unl_fetch::UnlEntry]) -> usize {
+    set_validator_references(entries.iter().filter_map(|e| hex::decode(e.signing_key.as_deref()?).ok()))
+}
+
+/// The ML-DSA-44 signing key a validator reference names in the manifests we hold, or None: xrpld's
+/// `ManifestCache::getSigningKeyForm` (`Manifest.cpp:372-381`). It reads only that map, as xrpld reads only its cache
+/// when a message arrives (`PeerImp.cpp:1948-1956`, `:2544-2548`).
+pub fn resolve_validator_reference(reference: &[u8]) -> Option<Vec<u8>> {
+    let r: [u8; VALIDATOR_REFERENCE_LEN] = reference.try_into().ok()?;
+    if r[0] != VALIDATOR_REFERENCE_PREFIX {
+        return None;
+    }
+    references().read().unwrap_or_else(|e| e.into_inner()).get(&r).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +216,30 @@ mod tests {
         assert!(!verify(&key, b"m", &[sig.clone(), vec![0]].concat()));
         assert!(!verify(&[], b"m", &[]));
         assert!(!is_dilithium_key(&key[..33]) && is_dilithium_key(&key));
+    }
+
+    /// xrpld `validator_reference_is_f2_and_sha512_half_of_the_key_form` (src/tests/libxrpl/protocol/PQPublicKey.cpp),
+    /// on an arbitrary 1312-byte key: no map is touched, so this runs beside the other unit tests.
+    #[test]
+    fn validator_reference_is_f2_and_sha512_half_of_the_key_form() {
+        let key: Vec<u8> = (0..PUBLIC_KEY_LEN).map(|i| (i * 13 + 5) as u8).collect();
+        let form = key_form(&key).expect("a 1312-byte key has a key form");
+        assert_eq!((form.len(), form[0], form[1]), (1314, 0xF0, 0x02));
+        assert_eq!(&form[2..], &key[..]);
+        let r = validator_reference(&key).expect("an ML-DSA-44 key has a reference");
+        assert_eq!(r[0], 0xF2);
+        assert_eq!(r[1..], xrpl_core::crypto::signing::sha512_half(&form));
+        assert!(is_validator_reference(&r));
+        // Only a 33-byte value starting 0xF2 is a reference; only a 1312-byte key has one.
+        let mut f1 = r.to_vec();
+        f1[0] = 0xF1;
+        assert!(!is_validator_reference(&f1) && !is_validator_reference(&r[..32]) && !is_validator_reference(&[r.to_vec(), vec![0]].concat()));
+        let mut secp = vec![0x02];
+        secp.extend([9u8; 32]);
+        assert_eq!((key_form(&secp), validator_reference(&secp)), (None, None));
+        assert_eq!(validator_reference(&key[..1311]), None);
+        // Resolving never answers for something that is not a reference, whatever the map holds.
+        assert_eq!(resolve_validator_reference(&key), None);
+        assert_eq!(resolve_validator_reference(&f1), None);
     }
 }

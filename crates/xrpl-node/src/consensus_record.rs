@@ -218,7 +218,9 @@ pub fn parse_validation(blob: &[u8], seen_ms: u64) -> Option<Validation> {
         i = end;
     }
     Some(Validation {
-        signing_key: signing_key?,
+        // A validator reference (feature pq) gives the ML-DSA-44 key it names, as xrpld's getSignerPublic() does
+        // (STValidation.h:237-253); one we cannot resolve gives no validation, as xrpld never builds one.
+        signing_key: crate::consensus::sig_verify::signing_key_of(&signing_key?)?.into_owned(),
         ledger_seq: ledger_seq?,
         ledger_hash: ledger_hash?,
         consensus_hash,
