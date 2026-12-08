@@ -1,0 +1,6 @@
+# push-guard allow list: public test vectors only, never real keys. Each line is the exact text the guard matched.
+# XRPLF rippled's own UOV test vectors (src/tests/libxrpl/protocol/UOV.cpp, kVectors, at xrplf/alphanet-uov-falcon
+# @8b755aec22), copied into crates/xrpl-node/tests/vectors/pq_uov_2026-12-08.json: public 32-byte test seeds.
+seed": "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F
+seed": "FFFEFDFCFBFAF9F8F7F6F5F4F3F2F1F0EFEEEDECEBEAE9E8E7E6E5E4E3E2E1E0
+seed": "5A0F3C96E1278B44D2196EA370BD08C531F49A572CE863B00D864FDA157BC922
