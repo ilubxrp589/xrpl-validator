@@ -54,18 +54,43 @@
 //!                             QuantumUOV), a flipped byte too
 //!   --expect-no-uov           require that no UOV proposal or validation arrives (xrpld's validators do not sign with a
 //!                             UOV key before QuantumUOV)
+//!
+//! A public network (XRPLF's AlphaNet, network 24100; 2026-12-08). The listener joins it exactly as it joins the private
+//! network: one outbound connection, pongs to pings and nothing else (it relays nothing and sends no transaction,
+//! proposal, validation or request). It refuses any network but AlphaNet's ID unless the peer is on this machine.
+//!   --vl FILE                 the network's validator list as its site serves it (`vl.json`), verified by the engine's
+//!                             `unl_verify::verify_vl` under the amendments set here; its validators are the trusted
+//!                             ones, and the engine's own tally (`own_validated::Tally`) counts their full validations
+//!                             toward the list's quorum. The record holds each ledger the tally saw reach quorum, with
+//!                             its hash, so it can be held against the network's own `ledger` answers.
+//!   --vl-pin HEX              the publisher's master key the list must carry (default: none, the list's own key is
+//!                             recorded)
+//!   --on-chain-manifests on|off  the engine's OnChainManifests (default: as the environment says)
+//!   --crawl private|public    (default public) what the handshake asks for: `private` keeps this node's address out of
+//!                             the peer's public /crawl answer
+//!   --reconnects N            (default 0) connect again up to N times if the peer closes the link before the run ends,
+//!                             `--reconnect-wait S` seconds apart (default 30)
+//!   --keep N                  keep at most N distinct proposals and N distinct validations in the record (default: all)
+//! Also recorded: every TMManifests message (each manifest verified, its keys' algorithms and sequence), every
+//! validator list message (each blob verified as a list), messages from validators the list does not name, and the
+//! count of every other message type.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::codec::Framed;
 use xrpl_node::consensus::sig_verify::{
     signing_key_of, split_validation_blob, verify_proposal, verify_validation_blob, SigOutcome,
 };
+use xrpl_node::consensus_record::parse_validation;
+use xrpl_node::own_validated::Tally;
 use xrpl_node::peer::{codec::MessageCodec, handshake::outbound_handshake, identity::NodeIdentity, message::PeerMessage, protocol};
+use xrpl_node::manifests;
 use xrpl_node::pq;
+use xrpl_node::unl_verify;
+use xrpl_ledger::shamap::wire::NodeId;
 
 /// How a message names its signing key.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -200,8 +225,63 @@ fn validation_flags_seq(blob: &[u8]) -> (u32, u32) {
     }
 }
 
-/// Load `--manifests`: hex manifests, one per line. Returns the signing keys of those that verified, and a line
-/// per manifest for the log.
+/// One read of the trusted masters' `Manifest` entries in a ledger: its header first (`liBASE`, proven to its hash),
+/// then the entries at their keylets (`liAS_NODE`, each node proven to its parent up to the header's state root).
+struct LedgerRead {
+    seq: u32,
+    hash: [u8; 32],
+    why: &'static str,
+    header: xrpl_node::peer_fetch::LedgerFetch,
+    state: Option<xrpl_node::peer_state::KeyedStateFetch>,
+    keys: Vec<[u8; 32]>,
+    started: tokio::time::Instant,
+    requests: u32,
+}
+
+/// A validation's `LedgerHash` (Hash256 1), read without checking anything: the fields before it are fixed-size or
+/// VL-prefixed (Vector256 `Amendments`).
+fn validation_ledger_hash(blob: &[u8]) -> Option<[u8; 32]> {
+    let mut i = 0;
+    while i < blob.len() {
+        let b0 = blob[i];
+        let (t, f, h) = match (b0 >> 4, b0 & 0x0F) {
+            (0, 0) => (*blob.get(i + 1)?, *blob.get(i + 2)?, 3),
+            (0, f) => (*blob.get(i + 1)?, f, 2),
+            (t, 0) => (t, *blob.get(i + 1)?, 2),
+            (t, f) => (t, f, 1),
+        };
+        let at = i + h;
+        let (len, pfx) = match t {
+            1 => (2, 0),
+            2 => (4, 0),
+            3 => (8, 0),
+            4 => (16, 0),
+            5 => (32, 0),
+            16 => (1, 0),
+            17 => (20, 0),
+            7 | 8 | 19 => {
+                let b = *blob.get(at)? as usize;
+                if b <= 192 {
+                    (b, 1)
+                } else if b <= 240 {
+                    (193 + (b - 193) * 256 + *blob.get(at + 1)? as usize, 2)
+                } else {
+                    (12_481 + (b - 241) * 65_536 + *blob.get(at + 1)? as usize * 256 + *blob.get(at + 2)? as usize, 3)
+                }
+            }
+            _ => return None,
+        };
+        if (t, f) == (5, 1) {
+            return blob.get(at..at + 32)?.try_into().ok();
+        }
+        i = at + pfx + len;
+    }
+    None
+}
+
+/// Load `--manifests`: hex manifests, one per line. Returns the manifests that verified, and a line per manifest for
+/// the log. They go into the engine's manifest cache as locally given ones (`manifests::Source::Local`), as xrpld takes
+/// `[validator_token]` and its wallet database.
 fn load_manifests(path: &str) -> Result<(Vec<Vec<u8>>, Vec<String>), Box<dyn std::error::Error>> {
     let (mut keys, mut log) = (Vec::new(), Vec::new());
     for line in std::fs::read_to_string(path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -221,12 +301,71 @@ fn load_manifests(path: &str) -> Result<(Vec<Vec<u8>>, Vec<String>), Box<dyn std
                     signing.len(),
                     pq::validator_reference(&signing).map_or("none".into(), |r| hex::encode_upper(&r[..7])),
                 ));
-                keys.push(signing);
+                keys.push(bytes);
             }
             Err(e) => log.push(format!("manifest REFUSED ({} bytes): {e}", bytes.len())),
         }
     }
     Ok((keys, log))
+}
+
+/// The algorithm of a key as a manifest or a message carries it.
+fn algo_of(key: &[u8]) -> &'static str {
+    match key {
+        k if k.len() == 33 && matches!(k[0], 0x02 | 0x03) => "secp256k1",
+        k if k.len() == 33 && k[0] == 0xED => "Ed25519",
+        k if pq::is_validator_reference(k) => "UOV reference (F2)",
+        k if pq::is_dilithium_key(k) => "ML-DSA-44",
+        k if pq::is_falcon_key(k) => "Falcon-512",
+        k if pq::is_uov_key_form(k) => "UOV key form",
+        _ => "unknown",
+    }
+}
+
+/// What one manifest from a TMManifests message is: its size, its keys' algorithms, its sequence, and the engine's
+/// verdict (`unl_verify::verify_manifest` under the amendments set here).
+fn manifest_info(bytes: &[u8], listed: &HashSet<String>) -> Value {
+    let split = unl_verify::split_manifest(bytes);
+    let verdict = match unl_verify::verify_manifest(bytes) {
+        Ok(_) => "verified".to_string(),
+        Err(e) => e,
+    };
+    match split {
+        Some(m) => {
+            let name = pq::manifest_key_name(&m.master_key);
+            json!({
+                "bytes": bytes.len(), "sequence": m.sequence,
+                "master": format!("{}…", hex::encode_upper(&name[..name.len().min(6)])),
+                "master_algo": algo_of(&m.master_key), "listed": listed.contains(&hex::encode_upper(&name)),
+                "signing_algo": m.signing_key.as_deref().map(algo_of), "verdict": verdict,
+            })
+        }
+        None => json!({"bytes": bytes.len(), "verdict": verdict}),
+    }
+}
+
+/// A validator list message's blob checked as a list: the same publisher manifest, blob and signature that `vl.json`
+/// serves, verified by `unl_verify::verify_vl`. The message carries them as the site's strings (base64 manifest and
+/// blob, hex signature).
+fn list_message_info(manifest: &[u8], blob: &[u8], signature: &[u8], pin: Option<&str>) -> Value {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    let (manifest, blob, signature) = (text(manifest), text(blob), text(signature));
+    let publisher = unl_verify::decode_b64(&manifest)
+        .and_then(|m| unl_verify::split_manifest(&m))
+        .map(|m| hex::encode_upper(pq::manifest_key_name(&m.master_key)))
+        .unwrap_or_default();
+    let body = json!({"public_key": publisher, "manifest": manifest, "blob": blob, "signature": signature});
+    match unl_verify::verify_vl(&body, pin) {
+        Ok(v) => json!({"verified": true, "sequence": v.sequence, "validators": v.entries.len(),
+                        "publisher": format!("{}…", &publisher[..publisher.len().min(12)])}),
+        Err(e) => json!({"verified": false, "error": e}),
+    }
+}
+
+/// Whether `peer` (host:port) is on this machine.
+fn is_local(peer: &str) -> bool {
+    let host = peer.rsplit_once(':').map_or(peer, |(h, _)| h).trim_matches(|c| c == '[' || c == ']');
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
 #[tokio::main]
@@ -277,11 +416,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // verifies only with it, as xrpld takes none before it.
     let uov_on = arg("--quantum-uov", "on") != "off";
     pq::force_quantum_uov(Some(uov_on));
+    // OnChainManifests, only when told (AlphaNet has it enabled).
+    match arg("--on-chain-manifests", "").as_str() {
+        "on" => pq::force_on_chain_manifests(Some(true)),
+        "off" => pq::force_on_chain_manifests(Some(false)),
+        _ => {}
+    }
+    pq::set_network_id(network_id);
+
+    // Only AlphaNet among public networks; anything else must be on this machine.
+    if !is_local(&peer) && network_id != pq::ALPHANET_NETWORK_ID {
+        return Err(format!("--peer {peer} is not on this machine: this listener joins only AlphaNet (network {}) or a local network", pq::ALPHANET_NETWORK_ID).into());
+    }
+    let crawl_private = arg("--crawl", "public") == "private";
+    xrpl_node::peer::handshake::set_crawl_private(crawl_private);
+    let reconnects: u32 = arg("--reconnects", "0").parse()?;
+    let reconnect_wait: u64 = arg("--reconnect-wait", "30").parse()?;
+    let keep: usize = arg("--keep", &usize::MAX.to_string()).parse()?;
+
+    // The validator list (--vl): verified, then its validators are the trusted ones for the tally.
+    let vl_path = arg("--vl", "");
+    let vl_pin = arg("--vl-pin", "");
+    let unl = if vl_path.is_empty() {
+        None
+    } else {
+        let body: Value = serde_json::from_str(&std::fs::read_to_string(&vl_path)?)?;
+        let v = unl_verify::verify_vl(&body, (!vl_pin.is_empty()).then_some(vl_pin.as_str()))
+            .map_err(|e| format!("the validator list {vl_path} did not verify: {e}"))?;
+        println!(
+            "validator list verified: publisher {}… ({}), sequence {}, {} validators, {} manifests refused, expiration {}",
+            &v.publisher[..12.min(v.publisher.len())],
+            hex::decode(&v.publisher).map_or("?", |k| algo_of(&k)),
+            v.sequence,
+            v.entries.len(),
+            v.manifests_rejected,
+            v.expiration
+        );
+        Some(v)
+    };
+    let mut tally = Tally::default();
+    // Signing key (and master) → the validator's label: the first bytes of its master key.
+    let mut validator_of: HashMap<Vec<u8>, String> = HashMap::new();
+    let mut listed: HashSet<String> = HashSet::new();
+    // The trusted masters, by name (a UOV master by its F2): the list's, or `--trusted FILE` (hex names, one per
+    // line, as xrpld's `[validators]`).
+    let mut trusted_masters: Vec<Vec<u8>> = Vec::new();
+    if let Some(v) = &unl {
+        tally.set_unl(&v.entries.iter().map(|e| (e.public_key.clone(), e.signing_key.clone())).collect::<Vec<_>>());
+        // The list's manifests go into the engine's manifest cache, Uncapped, and its masters are the trusted ones.
+        manifests::note_list(v);
+        for e in &v.entries {
+            let label = format!("{}…", &e.public_key[..12.min(e.public_key.len())]);
+            listed.insert(e.public_key.to_uppercase());
+            if let Ok(m) = hex::decode(&e.public_key) {
+                validator_of.insert(m.clone(), label.clone());
+                trusted_masters.push(m);
+            }
+            if let Some(s) = e.signing_key.as_deref().and_then(|s| hex::decode(s).ok()) {
+                validator_of.insert(s, label.clone());
+            }
+        }
+    }
+    let trusted_path = arg("--trusted", "");
+    if !trusted_path.is_empty() {
+        for line in std::fs::read_to_string(&trusted_path)?.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+            let m = hex::decode(line)?;
+            let label = format!("{}…", &line[..12.min(line.len())].to_uppercase());
+            listed.insert(line.to_uppercase());
+            validator_of.insert(m.clone(), label);
+            trusted_masters.push(m);
+        }
+        tally.set_unl(&trusted_masters.iter().map(|m| (hex::encode_upper(m), None)).collect::<Vec<_>>());
+        manifests::set_trusted(trusted_masters.clone());
+    }
+    let trusting = !trusted_masters.is_empty();
+    let master_label: HashMap<Vec<u8>, String> =
+        trusted_masters.iter().map(|m| (m.clone(), format!("{}…", &hex::encode_upper(m)[..12.min(m.len() * 2)]))).collect();
+    if trusting {
+        println!("the tally: {} trusted validators, quorum {}", tally.unl_size(), tally.quorum());
+    }
+    // Manifests learned on the way (catch-up 2's item 5): from peers (`--gossip on|off`, default on: xrpld's
+    // `[manifest_gossip]`) and from the ledger (`--ledger-manifests on`, a local network only: the listener asks the peer
+    // for the ledger's header and for the trusted masters' Manifest entries, each node proven back to a ledger its own
+    // tally validated, or before any is validated, xrplf/uov's read below quorum, `--bootstrap-after S`).
+    let gossip_on = arg("--gossip", "on") != "off";
+    let ledger_manifests = arg("--ledger-manifests", "off") == "on";
+    if ledger_manifests && !is_local(&peer) {
+        return Err("--ledger-manifests asks the peer for ledger data: a local network only (the listener sends nothing else to a public one)".into());
+    }
+    let bootstrap_after: u64 = arg("--bootstrap-after", "60").parse()?;
+    let ledger_every: u32 = arg("--ledger-read-every", "4").parse()?;
+    let expect_source = arg("--expect-source", "");
 
     // The manifests we hold (verified with Quantum as set above: an ML-DSA-44 manifest verifies only with it).
-    let (signing_keys, manifest_log) =
+    let (given_manifests, manifest_log) =
         if manifests_path.is_empty() { (Vec::new(), Vec::new()) } else { load_manifests(&manifests_path)? };
-    let held = pq::set_validator_references(&signing_keys);
+    manifests::update(|c| {
+        for m in &given_manifests {
+            c.apply(m, manifests::Cap::Uncapped, manifests::Source::Local);
+        }
+    });
+    let held = manifests::publish();
+    // The references the manifests we hold give: every current signing key in the engine's manifest cache.
+    let signing_keys = || manifests::with(manifests::ManifestCache::current_signing_keys);
     for l in &manifest_log {
         println!("{l}");
     }
@@ -292,40 +529,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The node identity builds rustls configs: pick the process-wide provider first, as the engine does.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let identity = NodeIdentity::generate()?;
-    let hs = match outbound_handshake(&peer, &identity, network_id).await {
-        Ok(hs) => hs,
-        Err(e) if expect_refused || falcon => {
-            // Written down either way: with --expect-refused this is the result the run wants.
-            let refused = e.to_string();
-            let ok = expect_refused && refused.contains("before QuantumFalcon");
-            println!("the engine's handshake refused {peer}: {refused}");
-            println!("  {} the peer's Falcon-512 identity refused before QuantumFalcon, as xrpld refuses it", if ok { "ok  " } else { "FAIL" });
-            let record = json!({
-                "what": "the engine's own handshake with XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network",
-                "peer": peer, "network_id": network_id, "algo": algo,
-                "quantum": quantum_on, "quantum_falcon": falcon_on,
-                "handshake_refused": refused, "expect_refused": expect_refused,
-                "failed_checks": u8::from(!ok),
-            });
-            std::fs::write(&out, serde_json::to_string_pretty(&record)?)?;
-            println!("{}: handshake refused → {out}", if ok { "PASS" } else { "FAIL" });
-            std::process::exit(i32::from(!ok));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if expect_refused {
-        println!("FAIL: the handshake was expected to refuse the peer's identity, and it connected");
-        std::process::exit(1);
-    }
-    let peer_identity = hs.peer_public_key.clone();
-    println!(
-        "connected to {peer} (network {network_id}) through the engine's handshake; the peer's identity is {} ({} bytes)",
-        key_label(&peer_identity).1,
-        peer_identity.len()
-    );
-    let mut framed = Framed::new(hs.stream, MessageCodec);
-    framed.read_buffer_mut().extend_from_slice(&hs.remaining_bytes);
-
     let started = tokio::time::Instant::now();
     let deadline = started + Duration::from_secs(secs);
     let mut counts: BTreeMap<(&'static str, Form, String, &'static str), u64> = BTreeMap::new();
@@ -351,141 +554,447 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (resolved key label) -> (ledger seq, form) of each distinct full validation.
     let mut timeline: BTreeMap<String, BTreeMap<u32, Form>> = BTreeMap::new();
     let mut stopped_by_file = false;
+    // The list's validators: (validator, kind, outcome) → count; messages from keys the list does not name.
+    let mut by_validator: BTreeMap<(String, &'static str, &'static str), u64> = BTreeMap::new();
+    let mut untrusted: BTreeMap<(String, &'static str, String, &'static str), u64> = BTreeMap::new();
+    // The tally: (ledger, hash) → the most trusted full validations counted; the ledgers that reached quorum.
+    let mut ledger_counts: BTreeMap<(u32, [u8; 32]), usize> = BTreeMap::new();
+    let mut reached: BTreeMap<u32, ([u8; 32], usize, u64)> = BTreeMap::new();
+    let (mut manifest_messages, mut manifests_seen) = (0u64, Vec::new());
+    let mut list_messages = Vec::new();
+    let mut connections = Vec::new();
+    let mut peer_identity = Vec::new();
+    let mut attempt = 0u32;
+    // Distinct proposals and validations received (the record may keep fewer, `--keep`).
+    let mut distinct = (0u64, 0u64);
+    // Learning manifests: when each trusted validator's messages first resolved; an unresolved reference seen since the
+    // last ledger read; the newest ledger any validation named; the ledger reads and the gossip, as recorded.
+    let mut first_resolved: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unresolved_since_read = false;
+    let mut newest_named: Option<(u32, [u8; 32])> = None;
+    let mut newest_validated: Option<(u32, [u8; 32], u64)> = None;
+    let mut ledger_reads: Vec<Value> = Vec::new();
+    let mut gossip_reports: Vec<Value> = Vec::new();
+    let mut read_seqs: HashSet<u32> = HashSet::new();
+    let mut read_hashes: HashSet<[u8; 32]> = HashSet::new();
+    let mut last_read_seq = 0u32;
+    let mut read_job: Option<LedgerRead> = None;
+    // keylet → the distinct entries read there (ledger, bytes), for the record and the test vectors.
+    let mut ledger_entries: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
 
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        if !stop_file.is_empty() && std::path::Path::new(&stop_file).exists() {
-            stopped_by_file = true;
-            break;
-        }
-        let tick = (now + Duration::from_secs(1)).min(deadline);
-        let next = match tokio::time::timeout_at(tick, framed.next()).await {
-            Ok(n) => n,
-            Err(_) => continue,
+    'connect: loop {
+        let hs = match outbound_handshake(&peer, &identity, network_id).await {
+            Ok(hs) => hs,
+            Err(e) if !expect_refused && !e.to_string().contains("before QuantumFalcon") => {
+                let why = e.to_string();
+                println!("connection {} to {peer} failed: {why}", attempt + 1);
+                connections.push(json!({"attempt": attempt + 1, "error": why, "at_secs": started.elapsed().as_secs()}));
+                if attempt < reconnects && tokio::time::Instant::now() + Duration::from_secs(reconnect_wait) < deadline {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(reconnect_wait)).await;
+                    continue 'connect;
+                }
+                if peer_identity.is_empty() {
+                    return Err(e.into());
+                }
+                break 'connect;
+            }
+            Err(e) => {
+                // Written down either way: with --expect-refused this is the result the run wants.
+                let refused = e.to_string();
+                let ok = expect_refused && refused.contains("before QuantumFalcon");
+                println!("the engine's handshake refused {peer}: {refused}");
+                println!("  {} the peer's Falcon-512 identity refused before QuantumFalcon, as xrpld refuses it", if ok { "ok  " } else { "FAIL" });
+                let record = json!({
+                    "what": "the engine's own handshake with XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network",
+                    "peer": peer, "network_id": network_id, "algo": algo,
+                    "quantum": quantum_on, "quantum_falcon": falcon_on,
+                    "handshake_refused": refused, "expect_refused": expect_refused,
+                    "failed_checks": u8::from(!ok),
+                });
+                std::fs::write(&out, serde_json::to_string_pretty(&record)?)?;
+                println!("{}: handshake refused → {out}", if ok { "PASS" } else { "FAIL" });
+                std::process::exit(i32::from(!ok));
+            }
         };
-        let Some(frame) = next else {
-            println!("the peer closed the connection");
-            break;
-        };
-        let msg = frame?;
-        match &msg {
-            PeerMessage::Ping(p) if p.r#type == protocol::tm_ping::PingType::PtPing as i32 => {
-                framed
-                    .send(PeerMessage::Ping(protocol::TmPing {
-                        r#type: protocol::tm_ping::PingType::PtPong as i32,
-                        seq: p.seq,
-                        ping_time: p.ping_time,
-                        net_time: None,
-                    }))
-                    .await?;
-            }
-            PeerMessage::ProposeSet(p) => {
-                let check = |key: &[u8], sig: &[u8]| {
-                    verify_proposal(key, sig, p.propose_seq, p.close_time, &p.previousledger, &p.current_tx_hash)
-                };
-                let o = check(&p.node_pub_key, &p.signature);
-                let (form, label) = key_label(&p.node_pub_key);
-                *counts.entry(("proposal", form, label, outcome(o))).or_default() += 1;
-                if o == SigOutcome::Valid && form == Form::Full && forged_proposal.is_none() {
-                    forged_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
-                }
-                if form == Form::Falcon && forged_falcon_proposal.is_none() {
-                    // QuantumFalcon on: the forgery must be Invalid; off: Unsupported like the message itself.
-                    forged_falcon_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
-                    compressed_falcon_proposal = Some(check(&p.node_pub_key, &compressed(&p.signature)));
-                    falcon_off_proposal =
-                        Some(judged_with(false, false, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
-                    quantum_only_proposal =
-                        Some(judged_with(false, true, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
-                }
-                if uov && pq::is_validator_reference(&p.node_pub_key) && forged_uov_proposal.is_none() {
-                    // QuantumUOV on: the forgery must be Invalid; off: Unsupported like the message itself.
-                    forged_uov_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
-                    short_uov_proposal = Some(check(&p.node_pub_key, &p.signature[..p.signature.len().saturating_sub(1)]));
-                    uov_off_proposal = Some(judged_uov(false, profile, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
-                    uov_quantum_profile_proposal =
-                        Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
-                    let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
-                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
-                    uov_missing_proposal = Some(check(&p.node_pub_key, &p.signature));
-                    pq::set_validator_references(&signing_keys);
-                }
-                if o == SigOutcome::Valid && form == Form::Reference && forged_ref_proposal.is_none() {
-                    forged_ref_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
-                    let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
-                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
-                    missing_manifest_proposal = Some(check(&p.node_pub_key, &p.signature));
-                    pq::set_validator_references(&signing_keys);
-                }
-                if seen.insert(p.signature.clone()) {
-                    proposals.push(json!({
-                        "node_pub_key": hex::encode_upper(&p.node_pub_key),
-                        "signature": hex::encode_upper(&p.signature),
-                        "propose_seq": p.propose_seq,
-                        "close_time": p.close_time,
-                        "previous_ledger": hex::encode_upper(&p.previousledger),
-                        "tx_set_hash": hex::encode_upper(&p.current_tx_hash),
-                        "form": form.name(),
-                        "outcome": outcome(o),
-                    }));
-                }
-            }
-            PeerMessage::Validation(v) => {
-                let o = verify_validation_blob(&v.validation);
-                let key = split_validation_blob(&v.validation).map(|s| s.signing_pub_key).unwrap_or_default();
-                let (form, label) = key_label(&key);
-                *counts.entry(("validation", form, label.clone(), outcome(o))).or_default() += 1;
-                if o == SigOutcome::Valid && form == Form::Full && forged_validation.is_none() {
-                    forged_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
-                }
-                if form == Form::Falcon && forged_falcon_validation.is_none() {
-                    forged_falcon_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
-                    falcon_off_validation =
-                        Some(judged_with(false, false, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
-                    quantum_only_validation =
-                        Some(judged_with(false, true, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
-                }
-                if uov && pq::is_validator_reference(&key) && forged_uov_validation.is_none() {
-                    forged_uov_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
-                    if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
-                        let mut bad = v.validation.clone();
-                        bad[at + 5] ^= 0x01;
-                        uov_ref_byte_flipped = Some(verify_validation_blob(&bad));
-                    }
-                    uov_off_validation = Some(judged_uov(false, profile, uov_on, profile, || verify_validation_blob(&v.validation)));
-                    uov_quantum_profile_validation =
-                        Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || verify_validation_blob(&v.validation)));
-                    let resolved = signing_key_of(&key).map(|k| k.into_owned()).unwrap_or_default();
-                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
-                    uov_missing_validation = Some(verify_validation_blob(&v.validation));
-                    pq::set_validator_references(&signing_keys);
-                }
-                if o == SigOutcome::Valid && form == Form::Reference && forged_ref_validation.is_none() {
-                    forged_ref_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
-                    if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
-                        let mut bad = v.validation.clone();
-                        bad[at + 5] ^= 0x01;
-                        flipped_ref_byte = Some(verify_validation_blob(&bad));
-                    }
-                    let resolved = signing_key_of(&key).map(|k| k.into_owned()).unwrap_or_default();
-                    pq::set_validator_references(signing_keys.iter().filter(|k| **k != resolved));
-                    missing_manifest_validation = Some(verify_validation_blob(&v.validation));
-                    pq::set_validator_references(&signing_keys);
-                }
-                if seen.insert(v.validation.clone()) {
-                    let (flags, seq) = validation_flags_seq(&v.validation);
-                    // Full validations only (vfFullValidation, 0x00000001): partial ones never count toward quorum.
-                    if form.is_pq() && flags & 1 == 1 {
-                        timeline.entry(label).or_default().insert(seq, form);
-                    }
-                    validations.push(json!({"data": hex::encode_upper(&v.validation), "ledger_seq": seq, "form": form.name(), "outcome": outcome(o)}));
-                }
-            }
-            m => *other.entry(m.name()).or_default() += 1,
+        if expect_refused {
+            println!("FAIL: the handshake was expected to refuse the peer's identity, and it connected");
+            std::process::exit(1);
         }
+        peer_identity = hs.peer_public_key.clone();
+        let connected_at = started.elapsed().as_secs();
+        println!(
+            "connected to {peer} (network {network_id}) through the engine's handshake{}; the peer's identity is {} ({} bytes)",
+            if attempt > 0 { format!(" (connection {})", attempt + 1) } else { String::new() },
+            key_label(&peer_identity).1,
+            peer_identity.len()
+        );
+        let mut framed = Framed::new(hs.stream, MessageCodec);
+        framed.read_buffer_mut().extend_from_slice(&hs.remaining_bytes);
+        let mut ended = "the run's time was up";
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !stop_file.is_empty() && std::path::Path::new(&stop_file).exists() {
+                stopped_by_file = true;
+                ended = "the stop file";
+                break;
+            }
+            // A ledger read of the trusted masters' Manifest entries (`--ledger-manifests on`): for a reference no held
+            // manifest names, the newest ledger the tally validated, once per ledger (AUF ManifestLookup::keyFromLedger);
+            // every `--ledger-read-every` validated ledgers in any case (the round-start read, NetworkOPs.cpp:2434-2446);
+            // and with no validated ledger for `--bootstrap-after` seconds (none yet, or the last one that old), the newest
+            // ledger any validation names, which is not validated, once a ledger (xrplf/uov @1166ef1520
+            // LedgerMaster::readManifestsBelowQuorum, LedgerMaster.cpp:969-989).
+            if read_job.as_ref().is_some_and(|j| j.started.elapsed() > Duration::from_secs(20)) {
+                let job = read_job.take().expect("a job");
+                println!("[{} s] ledger {} ({}): no answer in 20 s, given up", started.elapsed().as_secs(), job.seq, job.why);
+                ledger_reads.push(json!({"ledger_index": job.seq, "why": job.why, "error": "no answer in 20 s"}));
+                read_hashes.insert(job.hash);
+            }
+            if ledger_manifests && read_job.is_none() && !trusted_masters.is_empty() {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let pick = match newest_validated {
+                    Some((vs, vh, _)) if vs > last_read_seq && unresolved_since_read => Some((vs, vh, "an unresolved reference (ManifestLookup)")),
+                    Some((vs, vh, _)) if vs >= last_read_seq.saturating_add(ledger_every) => Some((vs, vh, "every few validated ledgers (round start)")),
+                    _ => None,
+                }
+                .or_else(|| {
+                    let stale = newest_validated.map_or(elapsed_ms, |(_, _, at)| elapsed_ms.saturating_sub(at));
+                    match newest_named {
+                        // xrplf/uov reads below quorum whenever the last validated ledger is old enough, unresolved
+                        // references or not: a revocation that leaves the tally short is found only this way.
+                        Some((ns, nh)) if stale >= bootstrap_after * 1000 && !read_hashes.contains(&nh) && ns > last_read_seq => {
+                            Some((ns, nh, "below quorum, no recent validated ledger (xrplf/uov readManifestsBelowQuorum)"))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some((seq, hash, why)) = pick {
+                    let keys: Vec<[u8; 32]> = trusted_masters.iter().map(|m| manifests::keylet(m)).collect();
+                    let mut header = xrpl_node::peer_fetch::LedgerFetch::new(hash);
+                    let req = header.base_request();
+                    framed.send(PeerMessage::GetLedger(req)).await?;
+                    read_job = Some(LedgerRead { seq, hash, why, header, state: None, keys, started: tokio::time::Instant::now(), requests: 1 });
+                }
+            }
+            let tick = (now + Duration::from_secs(1)).min(deadline);
+            let next = match tokio::time::timeout_at(tick, framed.next()).await {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let Some(frame) = next else {
+                println!("the peer closed the connection after {} s", started.elapsed().as_secs());
+                ended = "the peer closed the connection";
+                break;
+            };
+            let msg = match frame {
+                Ok(m) => m,
+                Err(e) => {
+                    println!("the connection failed after {} s: {e}", started.elapsed().as_secs());
+                    ended = "a read or decode error";
+                    break;
+                }
+            };
+            let now_ms = started.elapsed().as_millis() as u64;
+            match &msg {
+                PeerMessage::Ping(p) if p.r#type == protocol::tm_ping::PingType::PtPing as i32 => {
+                    framed
+                        .send(PeerMessage::Ping(protocol::TmPing {
+                            r#type: protocol::tm_ping::PingType::PtPong as i32,
+                            seq: p.seq,
+                            ping_time: p.ping_time,
+                            net_time: None,
+                        }))
+                        .await?;
+                }
+                PeerMessage::ProposeSet(p) => {
+                    let check = |key: &[u8], sig: &[u8]| {
+                        verify_proposal(key, sig, p.propose_seq, p.close_time, &p.previousledger, &p.current_tx_hash)
+                    };
+                    let o = check(&p.node_pub_key, &p.signature);
+                    let (form, label) = key_label(&p.node_pub_key);
+                    if trusting {
+                        let resolved = signing_key_of(&p.node_pub_key).map_or_else(|| p.node_pub_key.clone(), |k| k.into_owned());
+                        let who = manifests::master_of(&resolved).and_then(|m| master_label.get(&m).cloned()).or_else(|| validator_of.get(&resolved).cloned());
+                        match who {
+                            Some(v) => {
+                                first_resolved.entry(v.clone()).or_insert(now_ms);
+                                *by_validator.entry((v, "proposal", outcome(o))).or_default() += 1
+                            }
+                            None => *untrusted.entry((label.clone(), "proposal", algo_of(&p.node_pub_key).to_string(), outcome(o))).or_default() += 1,
+                        }
+                    }
+                    if form == Form::Unresolved {
+                        unresolved_since_read = true;
+                    }
+                    *counts.entry(("proposal", form, label, outcome(o))).or_default() += 1;
+                    if o == SigOutcome::Valid && form == Form::Full && forged_proposal.is_none() {
+                        forged_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                    }
+                    if form == Form::Falcon && forged_falcon_proposal.is_none() {
+                        // QuantumFalcon on: the forgery must be Invalid; off: Unsupported like the message itself.
+                        forged_falcon_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                        compressed_falcon_proposal = Some(check(&p.node_pub_key, &compressed(&p.signature)));
+                        falcon_off_proposal =
+                            Some(judged_with(false, false, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
+                        quantum_only_proposal =
+                            Some(judged_with(false, true, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
+                    }
+                    if uov && form == Form::Uov && forged_uov_proposal.is_none() {
+                        // QuantumUOV on: the forgery must be Invalid; off: Unsupported like the message itself.
+                        forged_uov_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                        short_uov_proposal = Some(check(&p.node_pub_key, &p.signature[..p.signature.len().saturating_sub(1)]));
+                        uov_off_proposal = Some(judged_uov(false, profile, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
+                        uov_quantum_profile_proposal =
+                            Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || check(&p.node_pub_key, &p.signature)));
+                        let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
+                        pq::set_validator_references(signing_keys().iter().filter(|k| pq::manifest_key_name(k) != pq::manifest_key_name(&resolved)));
+                        uov_missing_proposal = Some(check(&p.node_pub_key, &p.signature));
+                        manifests::publish();
+                    }
+                    if o == SigOutcome::Valid && form == Form::Reference && forged_ref_proposal.is_none() {
+                        forged_ref_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                        let resolved = signing_key_of(&p.node_pub_key).map(|k| k.into_owned()).unwrap_or_default();
+                        pq::set_validator_references(signing_keys().iter().filter(|k| pq::manifest_key_name(k) != pq::manifest_key_name(&resolved)));
+                        missing_manifest_proposal = Some(check(&p.node_pub_key, &p.signature));
+                        manifests::publish();
+                    }
+                    if seen.insert(p.signature.clone()) {
+                        distinct.0 += 1;
+                        if proposals.len() < keep {
+                            proposals.push(json!({
+                                "node_pub_key": hex::encode_upper(&p.node_pub_key),
+                                "signature": hex::encode_upper(&p.signature),
+                                "propose_seq": p.propose_seq,
+                                "close_time": p.close_time,
+                                "previous_ledger": hex::encode_upper(&p.previousledger),
+                                "tx_set_hash": hex::encode_upper(&p.current_tx_hash),
+                                "form": form.name(),
+                                "outcome": outcome(o),
+                            }));
+                        }
+                    }
+                }
+                PeerMessage::Validation(v) => {
+                    let o = verify_validation_blob(&v.validation);
+                    let key = split_validation_blob(&v.validation).map(|s| s.signing_pub_key).unwrap_or_default();
+                    let (form, label) = key_label(&key);
+                    if trusting {
+                        let resolved = signing_key_of(&key).map_or_else(|| key.clone(), |k| k.into_owned());
+                        let who = manifests::master_of(&resolved).and_then(|m| master_label.get(&m).cloned()).or_else(|| validator_of.get(&resolved).cloned());
+                        match who {
+                            Some(name) => {
+                                first_resolved.entry(name.clone()).or_insert(now_ms);
+                                *by_validator.entry((name, "validation", outcome(o))).or_default() += 1
+                            }
+                            None => *untrusted.entry((label.clone(), "validation", algo_of(&key).to_string(), outcome(o))).or_default() += 1,
+                        }
+                    }
+                    if form == Form::Unresolved {
+                        unresolved_since_read = true;
+                    }
+                    // The newest ledger any validation names (its hash, unverified): what xrplf/uov reads below quorum.
+                    let (vflags, vseq) = validation_flags_seq(&v.validation);
+                    if vflags & 1 == 1 && vseq >= newest_named.map_or(0, |(s, _)| s) {
+                        if let Some(h) = validation_ledger_hash(&v.validation) {
+                            newest_named = Some((vseq, h));
+                        }
+                    }
+                    *counts.entry(("validation", form, label.clone(), outcome(o))).or_default() += 1;
+                    if o == SigOutcome::Valid && form == Form::Full && forged_validation.is_none() {
+                        forged_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                    }
+                    if form == Form::Falcon && forged_falcon_validation.is_none() {
+                        forged_falcon_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                        falcon_off_validation =
+                            Some(judged_with(false, false, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
+                        quantum_only_validation =
+                            Some(judged_with(false, true, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
+                    }
+                    if uov && form == Form::Uov && forged_uov_validation.is_none() {
+                        forged_uov_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                        if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
+                            let mut bad = v.validation.clone();
+                            bad[at + 5] ^= 0x01;
+                            uov_ref_byte_flipped = Some(verify_validation_blob(&bad));
+                        }
+                        uov_off_validation = Some(judged_uov(false, profile, uov_on, profile, || verify_validation_blob(&v.validation)));
+                        uov_quantum_profile_validation =
+                            Some(judged_uov(uov_on, pq::Profile::Quantum, uov_on, profile, || verify_validation_blob(&v.validation)));
+                        let resolved = signing_key_of(&key).map(|k| k.into_owned()).unwrap_or_default();
+                        pq::set_validator_references(signing_keys().iter().filter(|k| pq::manifest_key_name(k) != pq::manifest_key_name(&resolved)));
+                        uov_missing_validation = Some(verify_validation_blob(&v.validation));
+                        manifests::publish();
+                    }
+                    if o == SigOutcome::Valid && form == Form::Reference && forged_ref_validation.is_none() {
+                        forged_ref_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                        if let Some(at) = v.validation.windows(key.len()).position(|w| w == key.as_slice()) {
+                            let mut bad = v.validation.clone();
+                            bad[at + 5] ^= 0x01;
+                            flipped_ref_byte = Some(verify_validation_blob(&bad));
+                        }
+                        let resolved = signing_key_of(&key).map(|k| k.into_owned()).unwrap_or_default();
+                        pq::set_validator_references(signing_keys().iter().filter(|k| pq::manifest_key_name(k) != pq::manifest_key_name(&resolved)));
+                        missing_manifest_validation = Some(verify_validation_blob(&v.validation));
+                        manifests::publish();
+                    }
+                    if seen.insert(v.validation.clone()) {
+                        distinct.1 += 1;
+                        let (flags, seq) = validation_flags_seq(&v.validation);
+                        // Full validations only (vfFullValidation, 0x00000001): partial ones never count toward quorum.
+                        if form.is_pq() && flags & 1 == 1 {
+                            timeline.entry(label).or_default().insert(seq, form);
+                        }
+                        if validations.len() < keep {
+                            validations.push(json!({"data": hex::encode_upper(&v.validation), "ledger_seq": seq, "form": form.name(), "outcome": outcome(o)}));
+                        }
+                        // The engine's own tally: a Valid full validation from a trusted validator counts for its ledger.
+                        if trusting && o == SigOutcome::Valid {
+                            if let Some(val) = parse_validation(&v.validation, now_ms) {
+                                tally.vote(&val.signing_key, val.ledger_seq, val.ledger_hash, val.full, now_ms);
+                                let n = tally.count(val.ledger_seq, &val.ledger_hash);
+                                let c = ledger_counts.entry((val.ledger_seq, val.ledger_hash)).or_default();
+                                *c = (*c).max(n);
+                                if tally.quorum() > 0 && n >= tally.quorum() && !reached.contains_key(&val.ledger_seq) {
+                                    reached.insert(val.ledger_seq, (val.ledger_hash, n, now_ms));
+                                    if newest_validated.is_none_or(|(s, _, _)| val.ledger_seq > s) {
+                                        newest_validated = Some((val.ledger_seq, val.ledger_hash, now_ms));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                PeerMessage::Manifests(m) => {
+                    manifest_messages += 1;
+                    for one in &m.list {
+                        manifests_seen.push(manifest_info(&one.stobject, &listed));
+                    }
+                    // Kept as xrpld keeps a peer's manifests (OverlayImpl::onManifests); nothing is relayed.
+                    let list: Vec<Vec<u8>> = m.list.iter().map(|x| x.stobject.clone()).collect();
+                    let trusted_set: HashSet<Vec<u8>> = trusted_masters.iter().cloned().collect();
+                    let r = manifests::update(|c| c.apply_gossip(&list, &trusted_set, gossip_on));
+                    if r.accepted > 0 || r.dropped {
+                        println!(
+                            "[{} s] TMManifests: {} received, {} accepted{} {:?}",
+                            now_ms / 1000,
+                            r.received,
+                            r.accepted,
+                            if r.dropped { ", all dropped (gossip off)" } else { "" },
+                            r.results
+                        );
+                    }
+                    gossip_reports.push(json!({"at_ms": now_ms, "received": r.received, "accepted": r.accepted, "dropped": r.dropped,
+                        "refused_unread": r.refused_unread, "skipped_untrusted": r.skipped_untrusted, "results": r.results}));
+                }
+                PeerMessage::LedgerData(d) => {
+                    *other.entry(msg.name()).or_default() += 1;
+                    let mut done = None;
+                    if let Some(job) = read_job.as_mut().filter(|j| d.ledger_hash == j.hash) {
+                        if job.state.is_none() {
+                            match job.header.on_data(d) {
+                                xrpl_node::peer_fetch::Step::BadHeader(e) => done = Some(Err(format!("bad header: {e}"))),
+                                xrpl_node::peer_fetch::Step::PeerError(e) => done = Some(Err(format!("the peer answered error {e}"))),
+                                _ => {}
+                            }
+                            if let Some(h) = job.header.header() {
+                                if h.sequence != job.seq {
+                                    done = Some(Err(format!("the header is ledger {}, not {}", h.sequence, job.seq)));
+                                } else {
+                                    let mut st = xrpl_node::peer_state::KeyedStateFetch::new(h.account_hash.0, &job.keys);
+                                    if let Some(req) = st.next_request(&job.hash) {
+                                        job.requests += 1;
+                                        framed.send(PeerMessage::GetLedger(req)).await?;
+                                    }
+                                    job.state = Some(st);
+                                }
+                            }
+                        } else if d.r#type == protocol::TmLedgerInfoType::LiAsNode as i32 {
+                            let st = job.state.as_mut().expect("state");
+                            st.offer(d.nodes.iter().filter_map(|n| Some((NodeId::from_raw(n.nodeid.as_deref()?)?, n.nodedata.clone()))));
+                            if st.is_done() {
+                                done = Some(Ok(()));
+                            } else if let Some(req) = st.next_request(&job.hash) {
+                                job.requests += 1;
+                                framed.send(PeerMessage::GetLedger(req)).await?;
+                            }
+                        }
+                    }
+                    if let Some(result) = done {
+                        let job = read_job.take().expect("a job");
+                        last_read_seq = last_read_seq.max(job.seq);
+                        read_seqs.insert(job.seq);
+                        read_hashes.insert(job.hash);
+                        unresolved_since_read = false;
+                        let mut rec = json!({"ledger_index": job.seq, "ledger_hash": hex::encode_upper(job.hash), "why": job.why,
+                            "requests": job.requests, "took_ms": job.started.elapsed().as_millis() as u64, "at_ms": now_ms});
+                        match result.and_then(|_| job.state.and_then(|s| s.into_result()).ok_or_else(|| "incomplete".to_string())) {
+                            Ok(found) => {
+                                for (k, v) in &found {
+                                    if let Some(v) = v {
+                                        let seen = ledger_entries.entry(hex::encode_upper(k)).or_insert_with(Vec::new);
+                                        let hx = hex::encode_upper(v);
+                                        if !seen.iter().any(|(_, d)| *d == hx) {
+                                            seen.push((job.seq, hx));
+                                        }
+                                    }
+                                }
+                                let reader = |k: &[u8; 32]| found.get(k).cloned().flatten();
+                                let rep = manifests::update(|c| c.apply_ledger(&reader, &trusted_masters, job.seq));
+                                println!(
+                                    "[{} s] ledger {} ({}): {} Manifest entries of {} trusted masters, {} applied {:?}, {} not newer, {} refused {:?}",
+                                    now_ms / 1000, job.seq, job.why, rep.found, rep.read, rep.accepted.len(), rep.accepted, rep.not_newer, rep.refused.len(), rep.refused
+                                );
+                                rec["found"] = json!(rep.found);
+                                rec["applied"] = json!(rep.accepted);
+                                rec["not_newer"] = json!(rep.not_newer);
+                                rec["refused"] = json!(rep.refused);
+                            }
+                            Err(e) => {
+                                println!("[{} s] ledger {} ({}): the read failed: {e}", now_ms / 1000, job.seq, job.why);
+                                rec["error"] = json!(e);
+                            }
+                        }
+                        ledger_reads.push(rec);
+                    }
+                }
+                PeerMessage::ValidatorListCollection(c) => {
+                    let pin = (!vl_pin.is_empty()).then_some(vl_pin.as_str());
+                    for b in &c.blobs {
+                        let manifest = b.manifest.as_deref().unwrap_or(&c.manifest);
+                        let mut info = list_message_info(manifest, &b.blob, &b.signature, pin);
+                        info["message"] = json!("ValidatorListCollection");
+                        info["version"] = json!(c.version);
+                        list_messages.push(info);
+                    }
+                    *other.entry(msg.name()).or_default() += 1;
+                }
+                PeerMessage::ValidatorList(l) => {
+                    let pin = (!vl_pin.is_empty()).then_some(vl_pin.as_str());
+                    let mut info = list_message_info(&l.manifest, &l.blob, &l.signature, pin);
+                    info["message"] = json!("ValidatorList");
+                    info["version"] = json!(l.version);
+                    list_messages.push(info);
+                    *other.entry(msg.name()).or_default() += 1;
+                }
+                m => *other.entry(m.name()).or_default() += 1,
+            }
+        }
+        connections.push(json!({"attempt": attempt + 1, "connected_at_secs": connected_at,
+                                "ended_at_secs": started.elapsed().as_secs(), "ended": ended}));
+        if ended != "the peer closed the connection" && ended != "a read or decode error" {
+            break 'connect;
+        }
+        if attempt >= reconnects || tokio::time::Instant::now() + Duration::from_secs(reconnect_wait) >= deadline {
+            break 'connect;
+        }
+        attempt += 1;
+        println!("connecting again in {reconnect_wait} s ({attempt} of {reconnects})");
+        tokio::time::sleep(Duration::from_secs(reconnect_wait)).await;
     }
 
     let ran = started.elapsed().as_secs();
@@ -537,10 +1046,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let unresolved = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Unresolved).map(|(_, n)| n).sum::<u64>();
         let forms: &[Form] = &[Form::Uov, Form::Unresolved];
         let (p, v) = (keys_with("proposal", forms, want), keys_with("validation", forms, want));
-        checks.push((n_uov > 0 && not_want == 0, format!("every UOV proposal and validation {want} ({n_uov} arrived, {not_want} were not)")));
+        // No manifest file: the manifests must be learned (gossip, the ledger). A message whose reference no manifest
+        // held yet names is dropped uncharged by xrpld and Unsupported here; every message resolved on arrival must be
+        // Valid, and nothing Invalid.
+        let learning = manifests_path.is_empty() && uov_on;
+        if learning {
+            let resolved_not_valid = counts.iter().filter(|((_, f, _, o), _)| *f == Form::Uov && *o != "Valid").map(|(_, n)| n).sum::<u64>();
+            let n_resolved = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Uov).map(|(_, n)| n).sum::<u64>();
+            let invalid = counts.iter().filter(|((_, f, _, o), _)| is_uov_form(f) && *o == "Invalid").map(|(_, n)| n).sum::<u64>();
+            checks.push((n_resolved > 0 && resolved_not_valid == 0, format!("every UOV proposal and validation whose reference resolved is Valid ({n_resolved} resolved, {resolved_not_valid} were not; {unresolved} arrived before their manifest, Unsupported as xrpld drops them)")));
+            checks.push((invalid == 0, format!("no UOV message Invalid ({invalid})")));
+        } else {
+            checks.push((n_uov > 0 && not_want == 0, format!("every UOV proposal and validation {want} ({n_uov} arrived, {not_want} were not)")));
+        }
         checks.push((p >= want_keys, format!("proposals from {p} UOV validators, {want} (want {want_keys})")));
         checks.push((v >= want_keys, format!("validations from {v} UOV validators, {want} (want {want_keys})")));
-        if uov_on {
+        if uov_on && !learning {
             checks.push((unresolved == 0, format!("every reference resolved through the manifests we hold ({unresolved} did not)")));
         }
         checks.push((forged_uov_proposal == Some(forged_want), format!("a UOV proposal with one signature byte flipped: {forged_uov_proposal:?}")));
@@ -611,14 +1132,102 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("the peer's own identity is ML-DSA-44, and its session signature verified ({})", key_label(&peer_identity).1),
         ));
     }
+    // The list's validators and the engine's tally (--vl).
+    let mut tally_json = Value::Null;
+    if trusting {
+        let n_trusted = trusted_masters.len();
+        let learning = uov && manifests_path.is_empty() && uov_on;
+        println!("  by validator (the {n_trusted} trusted):");
+        for ((name, kind, o), n) in &by_validator {
+            println!("    {name:<16} {kind:<10} {o:<11} {n}");
+        }
+        println!("  from keys the list does not name: {}", if untrusted.is_empty() { "none".to_string() } else { format!("{untrusted:?}") });
+        let full_by_ledger: BTreeMap<u32, usize> =
+            ledger_counts.iter().fold(BTreeMap::new(), |mut m, ((s, _), n)| {
+                let e = m.entry(*s).or_insert(0);
+                *e = (*e).max(*n);
+                m
+            });
+        let (first, last) = (full_by_ledger.keys().next().copied(), full_by_ledger.keys().next_back().copied());
+        // The first and the last ledger can be cut by the run's edges; judge the ones between.
+        let inner: Vec<u32> = full_by_ledger.keys().copied().filter(|s| Some(*s) != first && Some(*s) != last).collect();
+        let inner_reached = inner.iter().filter(|s| reached.contains_key(s)).count();
+        let every_one = inner.iter().filter(|s| full_by_ledger[s] == n_trusted).count();
+        let validators_valid = by_validator.keys().filter(|(_, k, o)| *k == "validation" && *o == "Valid").map(|(n, _, _)| n).collect::<HashSet<_>>().len();
+        let not_valid: u64 = by_validator.iter().filter(|((_, _, o), _)| *o != "Valid").map(|(_, n)| n).sum();
+        println!(
+            "  the tally (quorum {}): {} ledgers with trusted full validations ({first:?}-{last:?}), {} reached quorum; of the {} between the edges {} did, {} with all {} validators",
+            tally.quorum(), full_by_ledger.len(), reached.len(), inner.len(), inner_reached, every_one, n_trusted
+        );
+        checks.push((not_valid == 0 && !by_validator.is_empty(), format!("every proposal and validation from the trusted validators Valid ({not_valid} were not)")));
+        checks.push((validators_valid == n_trusted, format!("Valid validations from {validators_valid} of the {n_trusted} trusted validators")));
+        if !learning {
+            checks.push((!inner.is_empty() && inner_reached == inner.len(), format!("the tally reached quorum on every ledger between the run's edges ({inner_reached} of {})", inner.len())));
+        }
+        tally_json = json!({
+            "unl": n_trusted, "quorum": tally.quorum(),
+            "list": unl.as_ref().map(|v| json!({"publisher": v.publisher, "sequence": v.sequence, "expiration": v.expiration, "manifests_rejected": v.manifests_rejected})),
+            "ledgers_with_trusted_validations": full_by_ledger.len(), "reached_quorum": reached.len(),
+            "between_edges": inner.len(), "between_edges_reached": inner_reached, "between_edges_with_every_validator": every_one,
+            "validated": reached.iter().map(|(s, (h, n, ms))| json!({"ledger_index": s, "ledger_hash": hex::encode_upper(h), "count_at_quorum": n, "count": ledger_counts.get(&(*s, *h)).copied().unwrap_or(*n), "at_ms": ms})).collect::<Vec<_>>(),
+            "short": full_by_ledger.iter().filter(|(s, _)| !reached.contains_key(s)).map(|(s, n)| json!({"ledger_index": s, "most_counted": n})).collect::<Vec<_>>(),
+            "other_hashes": ledger_counts.iter().filter(|((s, h), _)| reached.get(s).is_some_and(|(rh, _, _)| rh != h)).map(|((s, h), n)| json!({"ledger_index": s, "ledger_hash": hex::encode_upper(h), "count": n})).collect::<Vec<_>>(),
+        });
+    }
+    if manifest_messages > 0 {
+        println!("  TMManifests: {manifest_messages} messages, {} manifests", manifests_seen.len());
+    }
+    // The manifests the engine holds for the trusted masters at the end, and where each came from.
+    let held_json: Vec<Value> = manifests::with(|c| {
+        trusted_masters
+            .iter()
+            .map(|m| match c.held(m) {
+                Some(h) => json!({"master": master_label.get(m), "sequence": h.sequence, "revoked": h.revoked(), "source": h.source.name(),
+                    "signing": h.signing_key.as_deref().map(|k| format!("{}…", hex::encode_upper(&pq::manifest_key_name(k)[..7]))),
+                    "bytes": h.serialized.len()}),
+                None => json!({"master": master_label.get(m), "held": false}),
+            })
+            .collect()
+    });
+    if trusting && (ledger_manifests || manifests_path.is_empty()) {
+        println!("  the manifests held for the trusted validators:");
+        for h in &held_json {
+            println!("    {h}");
+        }
+        println!("  ledger reads: {}; first resolved (ms): {first_resolved:?}", ledger_reads.len());
+        if !expect_source.is_empty() {
+            let from: Vec<&str> = held_json.iter().filter_map(|h| h["source"].as_str()).collect();
+            let all = from.len() == trusted_masters.len() && from.iter().all(|s| *s == expect_source);
+            checks.push((all, format!("every trusted validator's manifest held, from {expect_source} ({from:?})")));
+        }
+        if uov && manifests_path.is_empty() && uov_on {
+            let all_resolved = first_resolved.len() == trusted_masters.len();
+            let t_all = first_resolved.values().max().copied().unwrap_or(u64::MAX);
+            let after: Vec<u32> = ledger_counts.keys().map(|(s, _)| *s).filter(|s| reached.get(s).is_some_and(|(_, _, at)| *at > t_all)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+            checks.push((all_resolved, format!("every trusted validator resolved ({} of {}), the last at {} ms", first_resolved.len(), trusted_masters.len(), if all_resolved { t_all.to_string() } else { "-".into() })));
+            checks.push((after.len() >= 3, format!("the tally reached quorum on {} ledgers after every validator resolved", after.len())));
+        }
+    }
+    if !list_messages.is_empty() {
+        println!("  validator list messages: {}", list_messages.len());
+    }
     let mut failed = 0;
     for (ok, what) in &checks {
         println!("  {} {what}", if *ok { "ok  " } else { "FAIL" });
         failed += usize::from(!ok);
     }
     let opt = |o: Option<SigOutcome>| o.map(outcome);
+    let entries_json: Vec<Value> = ledger_entries
+        .iter()
+        .map(|(k, v)| json!({"index": k, "copies": v.iter().map(|(s, d)| json!({"ledger_index": s, "data": d})).collect::<Vec<_>>()}))
+        .collect();
+    let learning_json = json!({"gossip": gossip_on, "ledger_manifests": ledger_manifests,
+        "trusted": trusted_masters.iter().map(hex::encode_upper).collect::<Vec<_>>(), "held": held_json,
+        "first_resolved_ms": first_resolved, "gossip_reports": gossip_reports, "ledger_reads": ledger_reads, "ledger_entries": entries_json});
     let record = json!({
-        "what": if uov {
+        "what": if !is_local(&peer) {
+            "proposals and validations received, listen-only, by the engine's own peer code from XRPLF's public AlphaNet (network 24100)"
+        } else if uov {
             "UOV proposals and validations (by 33-byte validator references) received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
         } else if falcon {
             "Falcon-512 proposals and validations received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
@@ -658,13 +1267,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "uov_validation_quantum_profile": opt(uov_quantum_profile_validation),
         },
         "validator_runs": runs_json,
+        "connections": connections, "crawl_private": crawl_private,
+        "distinct_proposals": distinct.0, "distinct_validations": distinct.1,
+        "by_validator": by_validator.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
+        "untrusted": untrusted.iter().map(|((key, k, a, o), n)| json!({"key": key, "kind": k, "algo": a, "outcome": o, "n": n})).collect::<Vec<_>>(),
+        "tally": tally_json,
+        "manifest_messages": manifest_messages, "manifests_received": manifests_seen,
+        "list_messages": list_messages,
+        "learning": learning_json,
+        "other_messages": other,
         "checks": checks.iter().map(|(ok, what)| json!({"ok": ok, "what": what})).collect::<Vec<_>>(),
         "proposals": proposals, "validations": validations, "failed_checks": failed,
     });
     std::fs::write(&out, serde_json::to_string_pretty(&record)?)?;
     println!(
-        "{}: {} distinct proposals, {} distinct validations → {out}",
+        "{}: {} distinct proposals, {} distinct validations ({} and {} kept) → {out}",
         if failed == 0 { "PASS" } else { "FAIL" },
+        distinct.0,
+        distinct.1,
         record["proposals"].as_array().map_or(0, Vec::len),
         record["validations"].as_array().map_or(0, Vec::len)
     );
