@@ -17,6 +17,18 @@ pub const NETWORK_ID_MAINNET: u32 = 0;
 pub const NETWORK_ID_TESTNET: u32 = 1;
 pub const NETWORK_ID_DEVNET: u32 = 2;
 
+/// Whether the handshake asks the peer to keep this node out of its public `/crawl` answer (`Crawl: private`).
+static CRAWL_PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask peers to keep this node out of their public `/crawl` answer (`Crawl: private`) instead of listing it with its
+/// address (`Crawl: public`, the default and what the engine always sent). xrpld lists a peer's IP address in
+/// `/crawl` only when that peer sent `Crawl: public` (`PeerImp::crawl`, `PeerImp.cpp:472`; `OverlayImpl.cpp:842-848`
+/// in `xrplf/alphanet-uov-falcon` @8b755aec22). A listen-only tool on someone else's network sets this, so its
+/// address is not published there.
+pub fn set_crawl_private(private: bool) {
+    CRAWL_PRIVATE.store(private, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Result of a successful handshake.
 pub struct HandshakeResult {
     /// The TLS stream, ready for binary framing.
@@ -90,6 +102,7 @@ pub async fn outbound_handshake(
 
     // Build HTTP upgrade request
     let user_agent = crate::version::PEER_VERSION;
+    let crawl = if CRAWL_PRIVATE.load(std::sync::atomic::Ordering::Relaxed) { "private" } else { "public" };
     let request = format!(
         "GET / HTTP/1.1\r\n\
          Upgrade: XRPL/2.2, XRPL/2.1, XRPL/2.0\r\n\
@@ -97,7 +110,7 @@ pub async fn outbound_handshake(
          Connect-As: Peer\r\n\
          Public-Key: {pubkey_b58}\r\n\
          Session-Signature: {sig_b64}\r\n\
-         Crawl: public\r\n\
+         Crawl: {crawl}\r\n\
          Network-ID: {network_id}\r\n\
          Server-Name: xrpl-rust-validator\r\n\
          User-Agent: {user_agent}\r\n\
