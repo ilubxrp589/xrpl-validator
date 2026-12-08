@@ -270,17 +270,25 @@ pub async fn outbound_handshake(
 /// sent in `Public-Key` (rippled `verifyHandshake`: `verifyDigest(publicKey, sharedValue, sig)`). With feature `pq`,
 /// an ML-DSA-44 identity is an error until Quantum is enabled, and a Falcon-512 identity until QuantumFalcon is, as
 /// rippled refuses them.
+///
+/// An Ed25519 identity is an error in every build: xrpld takes only a secp256k1 node key (rippled 3.5.0, the mainnet
+/// release: "Unsupported public key type" for any other type, `Handshake.cpp:288-302`; `xrplf/quantum` and
+/// `xrplf/alphanet-uov-falcon` @8b755aec22 the same, adding ML-DSA-44 and Falcon-512 behind their amendments, "Ed25519
+/// has never been valid for node identity", `Handshake.cpp:288-309` there). Until 2026-12-08 the engine verified an
+/// Ed25519 session signature over the raw shared value and connected.
+///
+/// UOV never is a node identity: it has no base58 form, so a `Public-Key` token cannot carry one, and AUF's
+/// `enabledPublicKeyType` refuses UOV under every rule set (`PublicKey.cpp:40-100`, `:298-306`). A 33-byte token whose
+/// key starts `0xF2` (a UOV validator reference) is therefore no key here either: it never verifies.
 fn session_signature_valid(peer_public_key: &[u8], shared_value: &[u8; 32], sig_bytes: &[u8]) -> Result<bool, NodeError> {
     let valid = if peer_public_key.len() == 33 {
         if peer_public_key[0] == 0x02 || peer_public_key[0] == 0x03 {
             xrpl_core::crypto::secp256k1::verify(peer_public_key, shared_value, sig_bytes)
                 .unwrap_or(false)
         } else if peer_public_key[0] == 0xED {
-            let mut prefixed = shared_value.to_vec();
-            let result = xrpl_core::crypto::ed25519::verify(peer_public_key, &prefixed, sig_bytes)
-                .unwrap_or(false);
-            prefixed.zeroize();
-            result
+            return Err(NodeError::HandshakeFailed(
+                "Ed25519 node identity: Unsupported public key type (xrpld takes only secp256k1)".to_string(),
+            ));
         } else {
             false
         }
@@ -593,6 +601,34 @@ mod tests {
         let fake_key = [0x02; 33]; // compressed secp256k1 point
         let encoded = encode_node_public_key(&fake_key);
         assert!(encoded.starts_with('n'), "expected 'n' prefix, got: {encoded}");
+    }
+
+    /// xrpld refuses a peer whose node identity is an Ed25519 key, however well it signs the session: "Unsupported
+    /// public key type" (rippled 3.5.0 `Handshake.cpp:288-302`, any type but secp256k1; `xrplf/alphanet-uov-falcon`
+    /// @8b755aec22 `Handshake.cpp:288-309`, "Ed25519 has never been valid for node identity"). Every build. Until
+    /// 2026-12-08 the engine connected to it.
+    #[test]
+    fn an_ed25519_node_identity_is_refused_as_xrpld_refuses_it() {
+        let (sk, pk) = xrpl_core::crypto::ed25519::derive_keypair(&[11u8; 16]).unwrap();
+        assert_eq!((pk.len(), pk[0]), (33, 0xED));
+        let shared = [0x3Cu8; 32];
+        // A genuine Ed25519 signature over the shared value: the refusal is about the key's type, not a forgery.
+        let sig = xrpl_core::crypto::ed25519::sign(&sk, &shared).unwrap();
+        assert!(matches!(xrpl_core::crypto::ed25519::verify(&pk, &shared, &sig), Ok(true)));
+        // Its token decodes (base58 has no key type), and the handshake then refuses the key.
+        assert_eq!(decode_node_public_key(&encode_node_public_key(&pk)), Some(pk.clone()));
+        let err = session_signature_valid(&pk, &shared, &sig).expect_err("an Ed25519 identity is refused");
+        assert!(err.to_string().contains("Unsupported public key type"), "{err}");
+        assert!(session_signature_valid(&pk, &shared, &[0u8; 64]).is_err(), "signed or not");
+        // A secp256k1 identity is unaffected; a 33-byte key of no type (a UOV validator reference among them) never
+        // verifies.
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[12u8; 16]).unwrap();
+        let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
+        assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
+        let mut f2 = vec![0xF2];
+        f2.extend([0x5Au8; 32]);
+        assert_eq!(decode_node_public_key(&encode_node_public_key(&f2)), Some(f2.clone()));
+        assert!(!session_signature_valid(&f2, &shared, &ssig).unwrap());
     }
 }
 
