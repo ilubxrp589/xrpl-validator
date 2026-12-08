@@ -6,8 +6,9 @@
 //! `basic_sha512_half_hasher` declares `endian::big`, so `hash_append` byte-reverses every integral
 //! — the 'PRP\0' HashPrefix (0x50525000) travels through the same u32 path as the sequence and
 //! close time. The signature is ECDSA over the DIGEST; rippled's `verifyDigest` hard-rejects
-//! ed25519 ("secp256k1 required for digest signing"), so 0xED signing keys are counted
-//! `Unsupported` and never treated as forgeries.
+//! ed25519 ("secp256k1 required for digest signing"), so 0xED proposal keys are counted
+//! `Unsupported` and never treated as forgeries. A validation signed by an 0xED key is `Invalid`:
+//! xrpld refuses the key itself when it reads the validation ([`verify_validation_blob`]).
 //!
 //! OBSERVE-MODE by default: callers count (and sample-log) failures but still forward the message,
 //! so a preimage regression can never silence consensus telemetry. `XRPL_SIG_ENFORCE=1` drops
@@ -26,9 +27,10 @@ const HASH_PREFIX_PROPOSAL: [u8; 4] = [0x50, 0x52, 0x50, 0x00];
 pub enum SigOutcome {
     /// Signature verified against the embedded key.
     Valid,
-    /// Malformed key/hash fields or a signature that fails ECDSA verification.
+    /// Malformed key/hash fields, a key that may not sign this message (a validation signed with ed25519), or a
+    /// signature that fails verification.
     Invalid,
-    /// A key type the wire protocol cannot digest-sign with (ed25519) — not evidence of forgery.
+    /// A key type the wire protocol cannot digest-sign proposals with (ed25519) — not evidence of forgery.
     Unsupported,
 }
 
@@ -281,9 +283,16 @@ pub fn split_validation_blob(blob: &[u8]) -> Option<SplitValidation> {
     })
 }
 
-/// Verify an incoming STValidation blob's signature (rippled: `verify(pubKey, getSignData, sig)`
-/// — ed25519 signs the raw prefixed message; secp256k1 signs its sha512Half digest).
-/// Counts into [`VALIDATION_SIG`]; returns the outcome so the caller can enforce or observe.
+/// Verify an incoming STValidation blob's signature (rippled: `STValidation::isValid` → `verifyDigest` over
+/// the signing hash SHA-512Half('VAL\0' ‖ fields)). Only a key that may sign validations counts: secp256k1, and
+/// with the `pq` feature ML-DSA-44 once Quantum is on. Counts into [`VALIDATION_SIG`]; returns the outcome so the
+/// caller can enforce or observe.
+///
+/// An Ed25519 key is `Invalid`, however good its signature: xrpld's key table gives Ed25519 no
+/// `ValidatorSigning` role (`key_algorithms.macro:47-56`), so the STValidation constructor throws "Invalid public
+/// key in validation" (`STValidation.h:249-250`, the same line as for any other key that may not sign
+/// validations) and PeerImp drops the message and charges the peer for invalid data (`PeerImp.cpp:2554-2564`).
+/// Until 2026-12-08 the engine verified Ed25519 validations over the raw preimage and counted them `Valid`.
 pub fn verify_validation_blob(blob: &[u8]) -> SigOutcome {
     let outcome = verify_validation_inner(blob);
     VALIDATION_SIG.record(outcome);
@@ -295,13 +304,7 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
         return SigOutcome::Invalid;
     };
     let key = &split.signing_pub_key;
-    if key.len() == 33 && key[0] == 0xED {
-        return match xrpl_core::crypto::ed25519::verify(key, &split.signing_preimage, &split.signature)
-        {
-            Ok(true) => SigOutcome::Valid,
-            _ => SigOutcome::Invalid,
-        };
-    }
+    // No Ed25519 branch: an 0xED key falls through to the final `Invalid`, as in xrpld (see the doc above).
     if key.len() == 33 && (key[0] == 0x02 || key[0] == 0x03) {
         let digest = sha512_half(&split.signing_preimage);
         return match xrpl_core::crypto::secp256k1::verify(key, &digest, &split.signature) {
@@ -496,8 +499,13 @@ mod tests {
         assert_eq!(verify_validation_blob(&short), SigOutcome::Invalid);
     }
 
+    /// xrpld refuses a validation whose `sfSigningPubKey` is an Ed25519 key, however good its signature: the key
+    /// table gives Ed25519 no `ValidatorSigning` role (key_algorithms.macro:47-56), so the STValidation constructor
+    /// throws "Invalid public key in validation" (STValidation.h:249-250), on the same line as any other key that may
+    /// not sign validations, and PeerImp charges the peer for invalid data (PeerImp.cpp:2554-2564). Until 2026-12-08
+    /// this test asserted `Valid`, and the tally counted such a validation from an Ed25519 master key.
     #[test]
-    fn validation_ed25519_roundtrip() {
+    fn validation_ed25519_key_is_invalid_as_xrpld_refuses_it() {
         let seed = [5_u8; 16];
         let (private_key, public_key) =
             xrpl_core::crypto::ed25519::derive_keypair(&seed).expect("test keypair");
@@ -506,7 +514,31 @@ mod tests {
         let blob = build_validation_blob(&public_key, |msg| {
             xrpl_core::crypto::ed25519::sign(&private_key, msg).expect("sign")
         });
-        assert_eq!(verify_validation_blob(&blob), SigOutcome::Valid);
+        // The signature itself is good: the refusal is about the key's role, not a forgery.
+        let split = split_validation_blob(&blob).expect("parses");
+        assert!(matches!(
+            xrpl_core::crypto::ed25519::verify(&public_key, &split.signing_preimage, &split.signature),
+            Ok(true)
+        ));
+        assert_eq!(verify_validation_blob(&blob), SigOutcome::Invalid);
+
+        // The same line refuses any other 33-byte key that cannot sign validations.
+        let mut other = public_key.clone();
+        other[0] = 0x04;
+        let blob4 = build_validation_blob(&other, |_| vec![0x30; 70]);
+        assert_eq!(verify_validation_blob(&blob4), SigOutcome::Invalid);
+
+        // An Ed25519 master key that signs its own validation no longer reaches the tally: the live gate
+        // (bin/live_viewer.rs) passes only `Valid` validations on.
+        let mut t = crate::own_validated::Tally::default();
+        t.set_unl(&[(hex::encode(&public_key), None)]);
+        if verify_validation_blob(&blob) == SigOutcome::Valid {
+            let v = crate::consensus_record::parse_validation(&blob, 0).expect("parses");
+            t.vote(&v.signing_key, v.ledger_seq, v.ledger_hash, v.full, 0);
+        }
+        assert_eq!(t.count(105_368_524, &[0x42; 32]), 0);
+
+        // Proposals are unchanged: an Ed25519 proposal key stays Unsupported (ed25519_keys_are_unsupported_not_forged).
     }
 
     #[test]
