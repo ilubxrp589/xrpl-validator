@@ -100,6 +100,10 @@ required-features = ["pq"]
 name = "pq_unresolved_listen"
 required-features = ["pq"]
 
+[[example]]
+name = "pq_batch_pq_key_set"
+required-features = ["pq"]
+
 [[bin]]
 name = "peer_state_sync"
 path = "src/bin/peer_state_sync.rs"

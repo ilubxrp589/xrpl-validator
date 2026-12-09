@@ -144,6 +144,10 @@ No library code changed, so the library and full-suite counts of `ledger-manifes
 
 ## 6. Still open
 
+**Later the same day** this branch was merged into `pq/algorithms` and the findings acted on: 1 and 4 fixed, 2 and 3
+refused as xrpld refuses an unknown field, the codec switch assessed
+([`soak-findings-2026-12-09.md`](soak-findings-2026-12-09.md)). As of this log:
+
 - Findings 1-4: for the mempool's owner (codec definitions to rippled 3.5.0 or later; a base-10 UInt64 encoder; refusing an unknown field as undecodable rather than skipping it; reading a `PQKeySet` inside a `Batch` as `pq_tx` reads it alone).
 - The mempool's known gaps (multi-signatures and role signatures not verified, no open ledger, no fee floor, preflight or account checks) did not show: every relayed transaction was applied, none refused or expired, so the live comparison never met the side where they would (`Valid`, never validated). A soak during a burst of refused traffic would.
 - `live_viewer` itself follows mainnet only; this was the listener and the mempool check.

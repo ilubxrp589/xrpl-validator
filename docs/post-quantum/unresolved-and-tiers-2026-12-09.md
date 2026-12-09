@@ -75,6 +75,9 @@ second set, `if o == SigOutcome::Valid && counted.insert(v.validation.clone()) {
 nothing (they are not tallied). It is left alone here because another session's AlphaNet soak runs that example from
 its own copy.
 
+**Later the same day:** done, as described, once that soak had ended: `55ef187d` (a second set, `counts_in_tally`;
+[`soak-findings-2026-12-09.md`](soak-findings-2026-12-09.md) §2).
+
 ## 2. The untrusted manifest tiers
 
 ### What Q5 does, and what the engine now models
@@ -178,7 +181,7 @@ messages beside the new one (0 counted against 30), and the drill does the same 
 - **`getListedKey`**: xrpld skips `noteKeyUse` for a listed but untrusted master too; the engine knows only one set
   (trusted = listed).
 - **The OM fixes** above, until quantum takes them.
-- **`pq_peer_listen.rs`** keeps the gap of §1 (described there, not changed).
+- **`pq_peer_listen.rs`** kept the gap of §1 here; closed later the same day (`55ef187d`, see §1).
 - **The 30 s clear** in `live_viewer`: kept. A copy arriving after a clear is checked again (the drill counted 33 such),
   which costs a check and never double-counts (the tally keeps one vote per validator and ledger).
 
