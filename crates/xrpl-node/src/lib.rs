@@ -18,6 +18,8 @@ pub mod native_apply;
 pub mod meta_check;
 pub mod native_meta;
 pub mod native_order;
+/// The numbering (codes of types, fields, transactions, results) the engine reads a transaction's bytes with.
+pub mod numbering;
 pub mod independence_days;
 pub mod own_hash;
 pub mod own_validated;

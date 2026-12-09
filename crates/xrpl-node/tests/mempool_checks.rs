@@ -6,14 +6,14 @@
 //! `src/mempool/*.rs` name).
 //!
 //! The transactions are made here: real keys, real signatures, the signing data built with the engine's codec
-//! (`encode_for_signing`), apart from the byte reader the mempool uses.
+//! (`Definitions::encode_for_signing`), apart from the byte reader the mempool uses.
 //!   cargo test -p xrpl-node --test mempool_checks -- --nocapture
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Value};
-use xrpl_core::codec::{encode_for_signing, encode_transaction_json};
+use xrpl_core::codec::encode_transaction_json;
 use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
 use xrpl_core::crypto::{ed25519, secp256k1};
 use xrpl_node::mempool::context;
@@ -75,13 +75,24 @@ fn h(b: &[u8]) -> String {
 /// or `SMT\0`. The 0.9 codec's `encode_for_signing` returns `STX\0` and the fields (0.1's `encode_transaction_json(…,
 /// true)` returned the fields alone).
 fn signing(tx: &Value) -> Vec<u8> {
-    let data = encode_for_signing(tx).expect("encodes for signing");
+    let data = numbering_of(tx).encode_for_signing(tx).expect("encodes for signing");
     assert_eq!(&data[..4], b"STX\0");
     data[4..].to_vec()
 }
 
 fn blob(tx: &Value) -> Vec<u8> {
-    encode_transaction_json(tx).expect("encodes")
+    numbering_of(tx).encode(tx).expect("encodes")
+}
+
+/// The numbering a transaction is written with: AlphaNet's for one of AlphaNet's network (NetworkID 24100, which the
+/// SDK's codec refuses to write with any other numbering; its classic fields have the same codes in every numbering),
+/// else the codec's default (the develop definitions).
+fn numbering_of(tx: &Value) -> xrpl_core::codec::definitions::Definitions {
+    if tx["NetworkID"] == json!(24_100) {
+        xrpl_node::numbering::alphanet().clone()
+    } else {
+        xrpl_core::codec::definitions::Definitions::develop().clone()
+    }
 }
 
 /// A destination that is no account here.
@@ -622,11 +633,12 @@ fn assembled(mut fields: Vec<(u8, u8, Vec<u8>)>, k: &K) -> Vec<u8> {
     sorted(&mut fields)
 }
 
-/// The AlphaNet soak's findings 1 and 2, made here with classic keys in every build (the codec under the default build
-/// is the one `main` builds with). Finding 1: an `MPTokenIssuanceCreate` with a `MaximumAmount` (MPTokensV1, enabled on
-/// mainnet) is `Valid`: its signature is checked over the transaction's own bytes. The codec reads `MaximumAmount` base
-/// 10 and writes every UInt64 as hex, so checked over its re-encoding (as until 2026-12-09) 1,000,000 failed to encode
-/// and 1,000,000,000,000,000 encoded as another number: a genuine signature called forged. Finding 2: a field the
+/// The AlphaNet soak's findings 1 and 2, made here with classic keys in every build. Finding 1: an
+/// `MPTokenIssuanceCreate` with a `MaximumAmount` (MPTokensV1, enabled on mainnet) is `Valid`: its signature is checked
+/// over the transaction's own bytes. The old codec (0.1) read `MaximumAmount` base 10 and wrote every UInt64 as hex, so
+/// checked over its re-encoding (as until d7286d7e) 1,000,000 failed to encode and 1,000,000,000,000,000 encoded as
+/// another number: a genuine signature called forged. Since the switch to the SDK's 0.9 codec (2026-12-09) the codec
+/// writes it back as signed too. Finding 2: a field the
 /// engine cannot read, at the top or inside an object, is refused as xrpld refuses a field it does not know ("Unknown
 /// field", `invalidTransaction`), before any signature, and no fields are reported (it is not a transaction the engine
 /// read); until 2026-12-09 the codec skipped it and the genuine signature failed.
@@ -651,7 +663,9 @@ fn the_signature_covers_the_bytes_and_an_unknown_field_is_refused() {
         let tx = assembled(base(vec![(3, 24, max.to_be_bytes().to_vec())], 54), &a);
         let decoded = xrpl_core::codec::decode_transaction_binary(&tx).expect("the codec decodes it");
         assert_eq!(decoded["MaximumAmount"], json!(max.to_string()), "decoded base 10");
-        assert_ne!(encode_transaction_json(&decoded).ok(), Some(tx.clone()), "the codec does not write it back");
+        // The 0.9 codec writes it back as signed (the 0.1 codec could not: 1,000,000 did not encode, 16 digits encoded as
+        // another number); the mempool does not rely on it either way.
+        assert_eq!(encode_transaction_json(&decoded).ok(), Some(tx.clone()), "the codec writes it back");
         assert_eq!(judge_bytes(&tx).0, ValidationResult::Valid, "MaximumAmount {max}");
         let mut forged = tx.clone();
         let at = tx.len() - 10;

@@ -2957,8 +2957,8 @@ fn format_message(msg: &PeerMessage) -> (String, String, Option<u32>, Option<Str
             let sig_ok = matches!(result, ValidationResult::Valid);
 
             let tx_info = fields.map(|f| {
-                // Try to get TransactionType from decoded blob
-                let tx_type = xrpl_core::codec::decode_transaction_binary(&t.raw_transaction)
+                // Try to get TransactionType from decoded blob, with the numbering the mempool read it with
+                let tx_type = xrpl_node::numbering::decode(&xrpl_node::numbering::active(), &t.raw_transaction)
                     .ok()
                     .and_then(|v| v.get("TransactionType").and_then(|t| t.as_str()).map(String::from))
                     .unwrap_or_else(|| "?".into());

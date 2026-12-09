@@ -3,6 +3,10 @@
 //! beside what AlphaNet did with it. 2026-12-09: the lab's `alphanet/soak-2026-12-09.md` (an eight-hour listen-only
 //! soak, and a replay of ledgers still in AlphaNet's history); `docs/post-quantum/alphanet-soak-2026-12-09.md` here.
 //! The soak ran `38bb3f31`'s mempool; where this branch judges differently on purpose, [`changed_since_live`] names why.
+//! Since 2026-12-09 (`docs/post-quantum/codec-switch-2026-12-09.md`) the engine reads AlphaNet's transactions with
+//! AlphaNet's own numbering (its `server_definitions`, through the SDK's codec): every field AlphaNet has is a field the
+//! engine reads, and the vectors' `engine_knows_type` and `fields_the_engine_does_not_know` describe the old codec (the
+//! forked 0.1 the soak ran), not today's.
 //!   cargo test -p xrpl-node --features pq --test pq_alphanet_mempool -- --nocapture --test-threads 1
 //!
 //! The vectors (`tests/vectors/pq_alphanet_mempool_2026-12-09.json`): each transaction's bytes, the ledger its check
@@ -36,6 +40,11 @@ fn alphanet() {
     pq::force_quantum_falcon(Some(true));
     pq::force_quantum_uov(Some(true));
     pq::force_on_chain_manifests(Some(true));
+}
+
+/// AlphaNet's numbering, as the engine reads AlphaNet's transactions with it (`xrpl_node::numbering`).
+fn an() -> &'static xrpl_core::codec::definitions::Definitions {
+    xrpl_node::numbering::alphanet()
 }
 
 fn vectors() -> Value {
@@ -116,32 +125,38 @@ fn recorded(t: &Value) -> ValidationResult {
     }
 }
 
-/// The verdict the engine gives now held against the one it gave live (the soak ran `38bb3f31`'s mempool): None when
-/// they are the same, else the change this branch made on purpose, named. Any other change fails the test.
+/// The verdict the engine gives now held against the one it gave live (the soak ran `38bb3f31`'s mempool, with the old
+/// codec): None when they are the same, else the change this branch made on purpose, named. Any other change fails the
+/// test.
 ///
 /// - **b9da35c1** (the mempool against xrpld, merged here): a type the branch does not have is refused as xrpld refuses
 ///   it when it builds the transaction ("Invalid transaction type N", AUF `STTx.cpp:57-69`); live, with every field
 ///   known to the codec, such a transaction was `Valid`. Only AlphaNet's feature-branch types (not in AUF either).
 /// - **Finding 1, fixed**: an `MPTokenIssuanceCreate` with a `MaximumAmount` is `Valid`: the transaction's own signature
-///   is checked over its bytes, not over the codec's re-encoding (which still reads the field base 10 and writes hex).
+///   is checked over its bytes (d7286d7e); the SDK's codec now also writes the field back as signed.
 /// - **Finding 4, fixed**: a `Batch` holding a `PQKeySet` is `Valid`: the outer signature over the bytes, the inner
 ///   `PQKeySet`'s preflight and `PQKeySignature` checked as xrpld checks them.
-/// - **Finding 2, refused as xrpld refuses it**: a transaction carrying a field the engine cannot read (its codec does
-///   not know it, and it is not one of the profile's post-quantum fields) is `invalidTransaction: Unknown field`,
-///   before any signature, as xrpld refuses a field it does not know (AUF `STObject.cpp:246-251`); live, the codec
-///   skipped it and the signature failed, or the codec stopped ("decode failed": finding 3, which this now covers).
-///   Two of AlphaNet's feature-branch transactions that b9da35c1 refused for a `CounterpartySignature` outside
-///   `LoanSet` meet an unknown field first now.
+/// - **The codec switch, read and `Valid`**: a transaction carrying a field the old codec did not know (findings 2 and
+///   3 among them: `IssuerEncryptionKey`, `VaultCreate`'s `VaultKind` and dates; and rippled 3.5.0's and AlphaNet's
+///   other fields on types AUF has), refused live (the signature "failed" or "decode failed") and at `900ca9ef` as an
+///   unknown field, is read with AlphaNet's numbering and judged: `Valid`, as AlphaNet applied every one.
+/// - **The codec switch, read and then a type the branch does not have**: the same, on a type of AlphaNet's other
+///   branches: read now, then refused for its type (as b9da35c1 above), or, two of them, for a `CounterpartySignature`
+///   outside `LoanSet` (b9da35c1's structure check), instead of for an unknown field.
 fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str> {
     let live = recorded(t);
     if *now == live {
         return None;
     }
-    if t["engine_knows_type"] == false && live == ValidationResult::Valid {
-        let code = t["type_code"].as_u64().unwrap();
-        if *now == ValidationResult::Invalid(format!("invalidTransaction: Invalid transaction type {code}")) {
-            return Some("b9da35c1: a type the branch does not have");
+    let type_refusal = |r: &ValidationResult| match r {
+        ValidationResult::Invalid(why) => {
+            why.starts_with("invalidTransaction: Invalid transaction type ")
+                || why.starts_with("invalidTransaction: CounterpartySignature is not a field of")
         }
+        _ => false,
+    };
+    if !judged(t) && live == ValidationResult::Valid && type_refusal(now) {
+        return Some("b9da35c1: a type the branch does not have");
     }
     if finding_1(t) && *now == ValidationResult::Valid {
         return Some("finding 1 fixed: Valid");
@@ -149,17 +164,35 @@ fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str>
     if finding_4(t) && live == ValidationResult::Invalid("signature verification failed".into()) && *now == ValidationResult::Valid {
         return Some("finding 4 fixed: Valid");
     }
-    let unknown = t["fields_the_engine_does_not_know"].as_array().is_some_and(|a| !a.is_empty());
-    if unknown && matches!(live, ValidationResult::Invalid(_)) && matches!(now, ValidationResult::Invalid(r) if r.starts_with("invalidTransaction: Unknown field (")) {
-        return Some("finding 2: an unknown field refused as xrpld refuses it");
+    let old_unknown = t["fields_the_engine_does_not_know"].as_array().is_some_and(|a| !a.is_empty());
+    if old_unknown && matches!(live, ValidationResult::Invalid(_)) {
+        if judged(t) && *now == ValidationResult::Valid {
+            return Some("the codec switch: read with AlphaNet's numbering, Valid");
+        }
+        if !judged(t) && type_refusal(now) {
+            return Some("the codec switch: read, then a type the branch does not have");
+        }
     }
     panic!("{}: the engine now {now:?}, live {live:?}", t["name"]);
 }
 
-/// A transaction the engine can judge: a type its codec knows (or one of the two post-quantum types it reads from their
-/// bytes), and no field its codec does not know.
+/// The transaction types of AUF (`xrplf/alphanet-uov-falcon` @8b755aec22), the branch whose rules the engine follows on
+/// AlphaNet: its own `server_definitions` (`tests/vectors/server_definitions_auf_8b755ae_2026-12-09.json`).
+fn auf() -> &'static xrpl_core::codec::definitions::Definitions {
+    static AUF: std::sync::OnceLock<xrpl_core::codec::definitions::Definitions> = std::sync::OnceLock::new();
+    AUF.get_or_init(|| {
+        xrpl_node::numbering::from_server_definitions_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/server_definitions_auf_8b755ae_2026-12-09.json"
+        ))
+        .expect("AUF's server_definitions")
+    })
+}
+
+/// A transaction the engine judges: one of AUF's types (every field of AlphaNet's is read with AlphaNet's numbering since
+/// the codec switch). AlphaNet's other branches' types are refused as a type the branch does not have.
 fn judged(t: &Value) -> bool {
-    t["engine_knows_type"] == Value::Bool(true) && t["fields_the_engine_does_not_know"].as_array().is_none_or(|a| a.is_empty())
+    auf().transaction_type_name(t["type_code"].as_u64().and_then(|c| u16::try_from(c).ok()).expect("a type code")).is_some()
 }
 
 fn applied(t: &Value) -> bool {
@@ -181,8 +214,9 @@ fn txn_signature_at(blob: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Every vector: AlphaNet's ID, and the engine's verdict as it gave it live or changed on purpose since
-/// ([`changed_since_live`]); every transaction the engine judges (its type and every field ones it can read) judged as
-/// AlphaNet did: `Valid` exactly when AlphaNet applied it. Live, findings 1 and 4 were the exceptions; both are fixed.
+/// ([`changed_since_live`]); every transaction the engine judges (one of AUF's types) judged as AlphaNet did: `Valid`
+/// exactly when AlphaNet applied it; every other one refused for its type. Live, findings 1-4 and every field the old
+/// codec did not know were the exceptions; since the codec switch there are none.
 #[test]
 fn every_vector_is_judged_as_it_was_live() {
     let _g = serial();
@@ -203,14 +237,21 @@ fn every_vector_is_judged_as_it_was_live() {
         if judged(t) {
             e.1 += 1;
             assert_eq!(now == ValidationResult::Valid, applied(t), "{name}: engine {now:?}, AlphaNet {}", t["alphanet"]);
+        } else {
+            assert!(matches!(&now, ValidationResult::Invalid(r) if r.starts_with("invalidTransaction: Invalid transaction type ")
+                || r.starts_with("invalidTransaction: CounterpartySignature is not a field of")), "{name}: {now:?}");
         }
+        assert!(!matches!(&now, ValidationResult::Invalid(r) if r.contains("Unknown field")), "{name}: every field is AlphaNet's");
     }
     println!("vectors by set (all, judged: every one as AlphaNet): {by_set:?}; changed since the soak, on purpose: {changed:?}");
     assert_eq!(changed.get("b9da35c1: a type the branch does not have"), Some(&12));
     assert_eq!(changed.get("finding 1 fixed: Valid"), Some(&10));
     assert_eq!(changed.get("finding 4 fixed: Valid"), Some(&1));
-    assert_eq!(changed.get("finding 2: an unknown field refused as xrpld refuses it"), Some(&70));
+    assert_eq!(changed.get("the codec switch: read with AlphaNet's numbering, Valid"), Some(&32));
+    assert_eq!(changed.get("the codec switch: read, then a type the branch does not have"), Some(&38));
     assert_eq!(changed.values().sum::<usize>(), 93);
+    let judged_n: usize = by_set.values().map(|x| x.1).sum();
+    assert_eq!((txs.len(), judged_n), (194, 144), "every vector, and the ones of AUF's types");
 }
 
 #[test]
@@ -321,9 +362,12 @@ fn of_type<'a>(v: &'a Value, ty: &str) -> Vec<&'a Value> {
     v["transactions"].as_array().unwrap().iter().filter(|t| t["type"] == ty && t["set"] != "drill").collect()
 }
 
-/// Finding 1's class: an MPTokenIssuanceCreate the codec knows field by field, refused while AlphaNet applied it.
+/// Finding 1's class: an MPTokenIssuanceCreate the old codec knew field by field, refused while AlphaNet applied it.
 fn finding_1(t: &Value) -> bool {
-    t["type"] == "MPTokenIssuanceCreate" && judged(t) && t["engine"]["verdict"] == "Invalid" && applied(t)
+    t["type"] == "MPTokenIssuanceCreate"
+        && t["fields_the_engine_does_not_know"].as_array().is_none_or(|a| a.is_empty())
+        && t["engine"]["verdict"] == "Invalid"
+        && applied(t)
 }
 
 /// Finding 4's class: a transaction carrying post-quantum fields below its top level (a PQKeySet inside a Batch).
@@ -332,11 +376,11 @@ fn finding_4(t: &Value) -> bool {
 }
 
 /// Finding 1 (2026-12-09), **fixed: `MPTokenIssuanceCreate` with a `MaximumAmount` is `Valid`**, as AlphaNet applied
-/// every one. Live, the engine refused them: its codec (the SDK 0.8.1 it builds with) decodes `MaximumAmount` as a
-/// base-10 string, as rippled renders it (`kSmdBaseTen`), and encodes every UInt64 as hex, and the mempool checked the
+/// every one. Live, the engine refused them: its codec (the old 0.1 fork it built with) decoded `MaximumAmount` as a
+/// base-10 string, as rippled renders it (`kSmdBaseTen`), and encoded every UInt64 as hex, and the mempool checked the
 /// transaction's own signature over that re-encoding ("invalid hex: Odd number of digits" for 1000000; for
 /// 1000000000000000, 16 digits, eight bytes of hex that are another number, so a genuine signature was "forged"). The
-/// codec still does both (shown here), but the mempool now builds the signing data from the transaction's own bytes, as
+/// SDK's codec (since 2026-12-09) writes it back as signed (shown here), and the mempool builds the signing data from the transaction's own bytes, as
 /// xrpld does (`STTx::getSigningData`). Not AlphaNet-specific: `MPTokensV1` is enabled on mainnet.
 #[test]
 fn finding_1_fixed_an_mptoken_issuance_create_with_a_maximum_amount_is_valid() {
@@ -349,12 +393,13 @@ fn finding_1_fixed_an_mptoken_issuance_create_with_a_maximum_amount_is_valid() {
     for t in &creates {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        assert!(judged(t), "{name}: a type and fields the codec knows");
-        // The codec, unchanged: MaximumAmount decoded as a base-10 string, and not written back as it was.
-        let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
+        assert!(judged(t), "{name}: one of AUF's types");
+        // The codec (since 2026-12-09 the SDK's, with AlphaNet's numbering): MaximumAmount decoded as a base-10 string,
+        // as rippled renders it, and written back as it was (the old codec could not).
+        let decoded = an().decode(&blob).expect("decodes");
         let digits = decoded["MaximumAmount"].as_str().expect("decoded as a string").to_string();
         assert!(digits.chars().all(|c| c.is_ascii_digit()), "{name}: decoded as a base-10 string ({digits})");
-        assert_ne!(xrpl_core::codec::encode_transaction_json(&decoded).ok(), Some(blob.clone()), "{name}: the codec does not write it back");
+        assert_eq!(an().encode(&decoded).ok(), Some(blob.clone()), "{name}: the codec writes it back");
         digits_seen.insert(digits.len());
         // The mempool: Valid, as AlphaNet applied it; a flipped byte of its signature is still a forgery.
         let state = state_now(&v, t);
@@ -369,33 +414,32 @@ fn finding_1_fixed_an_mptoken_issuance_create_with_a_maximum_amount_is_valid() {
     println!("MPTokenIssuanceCreate with MaximumAmount (7 and 16 digits): all Valid, as AlphaNet applied them; signed with: {keys:?}");
 }
 
-/// Finding 2 (2026-12-09), **refused as xrpld refuses it**: a field the engine cannot read is refused before any
-/// signature, `invalidTransaction: Unknown field`, as an xrpld that does not know a field refuses it when it
-/// deserializes the transaction (AUF `STObject.cpp:246-251`; its `submit` answers `invalidTransaction`). Live, the codec
-/// skipped such a field when it could size it and kept going, the signature was checked over the transaction without
-/// it, and a genuine signature was called forged. AlphaNet's `MPTokenIssuanceSet` carries `IssuerEncryptionKey` (a Blob,
-/// VL 35, in rippled 3.5.0's `sfields.macro`), which the engine's codec does not know: the engine and AlphaNet still
-/// disagree (AlphaNet knows the field; the codec is behind rippled 3.5.0), but the engine now says why, as xrpld would.
+/// Finding 2 (2026-12-09), **now read as AlphaNet reads it**: AlphaNet's `MPTokenIssuanceSet` carries
+/// `IssuerEncryptionKey` (a Blob, VL 35, in rippled 3.5.0's `sfields.macro`). Live, the old codec skipped it and the
+/// genuine signature "failed"; at `900ca9ef` the engine refused it as a field it could not read, as an xrpld without the
+/// field would (a documented difference: AlphaNet knows it). Since the codec switch the engine reads it with AlphaNet's
+/// numbering: `Valid`, as AlphaNet applied every one; the codec writes the transaction back byte for byte; a flipped
+/// byte of its signature is a forgery, refused for the signature as xrpld refuses it.
 #[test]
-fn finding_2_a_field_the_engine_cannot_read_is_refused_as_xrpld_refuses_it() {
+fn finding_2_a_field_of_rippled_3_5_0_is_read_as_alphanet_reads_it() {
     let _g = serial();
     let v = vectors();
     let sets: Vec<&Value> = of_type(&v, "MPTokenIssuanceSet")
         .into_iter()
         .filter(|t| t["fields_the_engine_does_not_know"] == serde_json::json!(["IssuerEncryptionKey"]))
         .collect();
-    assert!(!sets.is_empty());
+    assert_eq!(sets.len(), 5);
     let mut checked = 0;
     for t in &sets {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        // The codec, unchanged: it drops the field.
-        let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes, without the field");
-        assert!(decoded.get("IssuerEncryptionKey").is_none(), "{name}");
-        let re = xrpl_core::codec::encode_transaction_json(&decoded).expect("encodes");
-        assert!(re.len() < blob.len(), "{name}: the field is gone from the re-encoded bytes");
-        // The mempool: refused for the field (Blob 35), not for the signature.
-        assert_eq!(judge(&blob, &state_now(&v, t)), ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 35)".into()), "{name}");
+        let decoded = an().decode(&blob).expect("decodes");
+        assert!(decoded["IssuerEncryptionKey"].as_str().is_some_and(|k| !k.is_empty()), "{name}: the field is read");
+        assert_eq!(an().encode(&decoded).expect("encodes"), blob, "{name}: written back byte for byte");
+        let state = state_now(&v, t);
+        assert_eq!(judge(&blob, &state), ValidationResult::Valid, "{name}");
+        let (at, len) = txn_signature_at(&blob).expect("a TxnSignature");
+        assert_eq!(judge(&flip(&blob, at + len / 2), &state), ValidationResult::Invalid("signature verification failed".into()), "{name}");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         if let Some(ok) = genuine(&blob) {
             assert!(ok, "{name}: the signature verifies over the transaction's real bytes");
@@ -405,12 +449,12 @@ fn finding_2_a_field_the_engine_cannot_read_is_refused_as_xrpld_refuses_it() {
     assert!(checked > 0);
 }
 
-/// Finding 3 (2026-12-09): `VaultCreate` with `VaultKind`, `SubscriptionDate` and `RedemptionDate` (rippled 3.5.0-rc1
-/// `transactions.macro:788-790`). Live, the codec skipped the two UInt32 dates (finding 2) and stopped at `VaultKind`, a
-/// UInt8 it cannot size: "decode failed". Now the first field the engine cannot read refuses it, as finding 2:
-/// `SubscriptionDate` (UInt32 75), first in canonical order. AlphaNet applied every one.
+/// Finding 3 (2026-12-09), **now read as AlphaNet reads it**: `VaultCreate` with `VaultKind`, `SubscriptionDate` and
+/// `RedemptionDate` (rippled 3.5.0 `transactions.macro`). Live, the old codec skipped the two UInt32 dates and stopped
+/// at `VaultKind`, a UInt8 it could not size: "decode failed"; at `900ca9ef`, an unknown field at `SubscriptionDate`
+/// (UInt32 75). Now read, `Valid`, as AlphaNet applied every one; the codec writes it back byte for byte.
 #[test]
-fn finding_3_vault_create_fields_of_rippled_3_5_0_are_unknown_fields() {
+fn finding_3_vault_create_fields_of_rippled_3_5_0_are_read() {
     let _g = serial();
     let v = vectors();
     let vaults: Vec<&Value> = of_type(&v, "VaultCreate")
@@ -421,11 +465,19 @@ fn finding_3_vault_create_fields_of_rippled_3_5_0_are_unknown_fields() {
     for t in &vaults {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        assert!(xrpl_core::codec::decode_transaction_binary(&blob).is_err(), "{name}: the codec, unchanged, cannot decode it");
-        assert_eq!(judge(&blob, &state_now(&v, t)), ValidationResult::Invalid("invalidTransaction: Unknown field (type 2, field 75)".into()), "{name}");
+        let decoded = an().decode(&blob).expect("decodes");
+        for f in ["VaultKind", "SubscriptionDate", "RedemptionDate"] {
+            assert!(decoded.get(f).is_some(), "{name}: {f} read");
+        }
+        assert_eq!(an().encode(&decoded).expect("encodes"), blob, "{name}: written back byte for byte");
+        let state = state_now(&v, t);
+        assert_eq!(judge(&blob, &state), ValidationResult::Valid, "{name}");
+        let (at, len) = txn_signature_at(&blob).expect("a TxnSignature");
+        assert_eq!(judge(&flip(&blob, at + len / 2), &state), ValidationResult::Invalid("signature verification failed".into()), "{name}");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         assert_ne!(genuine(&blob), Some(false), "{name}");
     }
+    println!("{} VaultCreates with VaultKind and the dates: read, Valid, as AlphaNet applied them", vaults.len());
 }
 
 /// The five `Batch` transactions the soak heard live, each holding a `PQKeySet` (a UOV key form and its
@@ -485,7 +537,7 @@ fn finding_4_fixed_a_pq_key_set_inside_a_batch_is_judged_as_xrpld_judges_it() {
         assert_eq!(judge(&blob, &State::new()), ValidationResult::Valid, "{name}");
         // With a ledger: the fee floor, base 10 + the Batch's own 10 + the PQKeySet's 10 + 46,593 + the SetRegularKey's
         // 10 = 46,633, exactly the fee; at base 11 the floor is 46,637: held.
-        let d = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
+        let d = an().decode(&blob).expect("decodes");
         let id = xrpl_core::address::decode_account_id(d["Account"].as_str().unwrap()).unwrap();
         let seq = d["Sequence"].as_u64().unwrap() as u32;
         assert_eq!(d["Fee"], "46633", "{name}");
@@ -509,26 +561,23 @@ fn finding_4_fixed_a_pq_key_set_inside_a_batch_is_judged_as_xrpld_judges_it() {
     println!("five live AlphaNet Batches with an inner UOV PQKeySet: Valid, at the 46,633-drop floor; forged outer or inner signature refused; before QuantumUOV temINVALID_INNER_BATCH; under the quantum profile an unknown field");
 }
 
-/// What the engine does with a transaction type its codec does not know (AlphaNet's feature branches): the codec keeps
-/// the type as a number and the mempool judges the signature anyway; since `b9da35c1`, a type the branch does not have
-/// is then refused as xrpld refuses it ([`changed_since_live`]). Recorded, not judged: these are the "unknown type" row
-/// of the soak's table.
+/// The types the branch does not have (AlphaNet's other branches): AlphaNet's numbering names each (the old codec kept
+/// the number), and the mempool refuses it for its type, as an xrpld of AUF refuses it when it builds the transaction
+/// ("Invalid transaction type N", AUF `STTx.cpp:57-69`), or for a `CounterpartySignature` outside `LoanSet`. Recorded,
+/// not judged: these are the "unknown type" row of the soak's table.
 #[test]
-fn types_the_codec_does_not_know_are_recorded_not_judged() {
+fn types_the_branch_does_not_have_are_recorded_not_judged() {
     let _g = serial();
     let v = vectors();
-    let unknown: Vec<&Value> = v["transactions"].as_array().unwrap().iter().filter(|t| t["engine_knows_type"] == false).collect();
-    assert!(!unknown.is_empty());
-    for t in unknown {
+    let others: Vec<&Value> = v["transactions"].as_array().unwrap().iter().filter(|t| !judged(t)).collect();
+    assert_eq!(others.len(), 50);
+    for t in others {
         let blob = hx(&t["tx_blob"]);
-        let decoded = xrpl_core::codec::decode_transaction_binary(&blob);
-        let code = t["type_code"].as_u64().unwrap();
-        if let Ok(d) = &decoded {
-            assert_eq!(d["TransactionType"].as_u64(), Some(code), "{}: kept as a number", t["name"]);
-        }
+        let d = an().decode(&blob).expect("AlphaNet's numbering reads it");
+        assert_eq!(d["TransactionType"], t["type"], "{}: named by AlphaNet's numbering", t["name"]);
         let now = judge(&blob, &state_now(&v, t));
         let why = changed_since_live(t, &now);
-        println!("{} (type {code}, {}): engine {now:?} (live {:?}{}), AlphaNet {}", t["type"], t["own_key"], recorded(t),
-            why.map(|w| format!("; changed: {w}")).unwrap_or_default(), t["alphanet"]);
+        println!("{} (type {}, {}): engine {now:?} (live {:?}{}), AlphaNet {}", t["type"], t["type_code"], t["own_key"],
+            recorded(t), why.map(|w| format!("; changed: {w}")).unwrap_or_default(), t["alphanet"]);
     }
 }

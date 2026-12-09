@@ -926,7 +926,10 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
     profile(Profile::AlphaNet);
     pq::set_network_id(24_100);
     let pay = hx(&v["referee"]["transactions"]["payment_master"]["tx_blob"]);
-    let mut base = xrpl_core::codec::decode_transaction_binary(&pay).expect("decode");
+    // AlphaNet's transaction, read and written with AlphaNet's numbering (the SDK's codec refuses its NetworkID 24100
+    // under the develop numbering).
+    let an = xrpl_node::numbering::alphanet();
+    let mut base = an.decode(&pay).expect("decode");
     let account = base["Account"].as_str().unwrap().to_string();
     let f1 = base["SigningPubKey"].as_str().unwrap().to_string();
     assert_eq!((f1.len(), &f1[..2]), (42, "F1"));
@@ -946,7 +949,7 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
             }
         }
         as_its_type(&mut tx);
-        xrpl_core::codec::encode_transaction_json(&tx).expect("encodes")
+        an.encode(&tx).expect("encodes")
     };
     let cases: Vec<(&str, Value)> = vec![
         ("the transaction, multi-signed", json!({"SigningPubKey": "", "TxnSignature": null, "Signers": [{"Signer": signer(&f1)}]})),

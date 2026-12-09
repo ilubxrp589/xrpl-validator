@@ -15,6 +15,12 @@
 //!   `--profile alphanet|quantum` (`pq::force_profile`) or `XRPL_PQ_PROFILE`. A private network of AlphaNet's code runs
 //!   under its own ID (24199 here), which names no profile, so the drill says it explicitly.
 //!
+//! - **the numbering** (since 2026-12-09, the SDK's codec): the profile's (`xrpl_node::numbering::active`: AlphaNet's
+//!   `server_definitions` under `--profile alphanet`, the develop definitions under `quantum`), or with `--definitions
+//!   server` the node's own `server_definitions` answer (hash-checked), or `--definitions <file>` one saved. A private
+//!   network of `xrplf/alphanet-uov-falcon` alone has fewer fields than AlphaNet's composed build: with its own answer
+//!   the mempool knows exactly the fields that xrpld knows. The header line names the numbering and its hash.
+//!
 //! Nothing else differs from the mempool's own path: `validate_transaction` reads through `pq::read_state` as it does
 //! in `live_viewer`. The tool submits nothing and changes nothing; it only reads, from 127.0.0.1 or wherever `--rpc`
 //! points.
@@ -172,7 +178,7 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut rpc_url = "http://127.0.0.1:15921".to_string();
-    let (mut network_id, mut profile, mut one) = (None, None, None);
+    let (mut network_id, mut profile, mut one, mut definitions) = (None, None, None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().unwrap_or_else(|| die(&format!("{a} needs a value")));
@@ -181,6 +187,7 @@ fn main() {
             "--network-id" => network_id = Some(value().parse::<u32>().unwrap_or_else(|e| die(&e.to_string()))),
             "--profile" => profile = Some(value()),
             "--blob" => one = Some(value()),
+            "--definitions" => definitions = Some(value()),
             "--max-fee-drops" => {
                 let v = value();
                 xrpl_node::mempool::context::set_max_fee_drops(Some(if v == "off" {
@@ -214,6 +221,19 @@ fn main() {
     let info = server.get("info").cloned().unwrap_or_default();
     let network_id = network_id.unwrap_or_else(|| info.get("network_id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0));
     pq::set_network_id(network_id);
+    match definitions.as_deref() {
+        Some("server") => {
+            let answer = rpc.call("server_definitions", json!({})).unwrap_or_else(|e| die(&e));
+            let defs = xrpl_core::codec::definitions::Definitions::from_server_definitions(&answer)
+                .unwrap_or_else(|e| die(&format!("the node's server_definitions: {e}")));
+            xrpl_node::numbering::set(Some(defs));
+        }
+        Some(path) => {
+            xrpl_node::numbering::set(Some(xrpl_node::numbering::from_server_definitions_file(path).unwrap_or_else(|e| die(&e))));
+        }
+        None => {}
+    }
+    let numbering = xrpl_node::numbering::active();
 
     // The mempool's state reader: the ledger this check pinned, over RPC, every read recorded.
     let reader = Rpc { url: rpc.url.clone(), client: rpc.client.clone() };
@@ -241,6 +261,8 @@ fn main() {
         "network_id": network_id,
         "server": info.get("build_version"),
         "fee_cap_drops": xrpl_node::mempool::context::max_fee_drops(),
+        "numbering": {"name": numbering.name(), "hash": numbering.hash(), "profile": format!("{:?}", numbering.profile()),
+                      "from": definitions.as_deref().unwrap_or("the profile")},
     });
     eprintln!("{header}");
     let run = |id: Value, blob_hex: &str, ledgers: Vec<String>| -> Value {

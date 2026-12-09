@@ -1,6 +1,5 @@
 //! Transaction validation — decode, verify signature, extract fields.
 
-use xrpl_core::codec::decode_transaction_binary;
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
 
@@ -66,19 +65,21 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
 
     // Deserialization: xrpld refuses a field it does not know before it reads anything else ("Unknown field",
     // `STObject::set`, AUF `STObject.cpp:246-251`; rippled 3.5.0 the same), and its `submit` answers `invalidTransaction`.
-    // The engine refuses a field it cannot read the same way, at any depth: one its codec does not know and (feature
-    // `pq`) not one of the profile's post-quantum fields, which it reads from the bytes itself. Until 2026-12-09 the
-    // codec skipped such a field and the signature was checked over the transaction without it, so a genuine signature
-    // was called forged (the AlphaNet soak's finding 2). Bytes the field reader cannot walk at all go on to the codec,
-    // which says why ("decode failed").
+    // The engine refuses a field its numbering does not hold the same way, at any depth. The numbering is the build's
+    // and the profile's ([`crate::numbering::active`]: rippled 3.5.0's without `pq`, develop's under `xrplf/quantum`,
+    // AlphaNet's on AlphaNet's code, or the network's own `server_definitions`), so the engine knows the fields the xrpld
+    // of that build knows: since 2026-12-09 (the SDK's codec) every field rippled 3.5.0 has, `IssuerEncryptionKey` and
+    // `VaultCreate`'s dates among them (the AlphaNet soak's findings 2 and 3, refused until then as fields the old codec
+    // did not know). Bytes the field reader cannot walk at all go on to the codec, which says why ("decode failed").
+    let defs = crate::numbering::active();
     if let Some(top) = super::stobject::fields(tx_blob) {
-        if let Some((t, f)) = super::stobject::first_unknown(&top, &field_is_known) {
+        if let Some((t, f)) = super::stobject::first_unknown(&top, &|t, f| crate::numbering::knows_field(&defs, t, f)) {
             return (ValidationResult::Invalid(unknown_field_reason(t, f)), tx_hash, None);
         }
     }
 
-    // Feature pq: PQKeySet and SetManifest (96 and 97 under xrplf/quantum, 242 and 253 on AlphaNet's numbers), which
-    // this engine's codec cannot decode, are read from their bytes (pq_tx).
+    // Feature pq: PQKeySet and SetManifest (96 and 97 under xrplf/quantum, 242 and 253 on AlphaNet's numbers) are read
+    // from their bytes (pq_tx), as before the codec knew them.
     #[cfg(feature = "pq")]
     if super::pq_tx::transaction_type(tx_blob)
         .is_some_and(|t| t == crate::pq::numbers().pq_key_set || t == crate::pq::numbers().set_manifest)
@@ -86,8 +87,8 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
         return super::pq_tx::validate(tx_blob, tx_hash, state);
     }
 
-    // Decode via xrpl-core binary codec
-    let decoded = match decode_transaction_binary(tx_blob) {
+    // Decode with the same numbering (the codec of the SDK, halcyon-xrpl-core 0.9), as a server of that build reads it.
+    let decoded = match crate::numbering::decode(&defs, tx_blob) {
         Ok(v) => v,
         Err(e) => {
             return (
@@ -304,22 +305,6 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
         Err(super::preflight::Refusal::Held(r)) => (ValidationResult::Held(r), tx_hash, Some(fields.clone())),
         Ok(()) => (ValidationResult::Valid, tx_hash, Some(fields.clone())),
     }
-}
-
-/// Whether the engine can read a field with this `(type, field)` code: its codec knows it, or (feature `pq`) it is one of
-/// the profile's post-quantum fields, which the engine reads from the bytes itself ([`crate::pq::Numbers`]).
-fn field_is_known(t: u8, f: u8) -> bool {
-    if xrpl_core::codec::lookup_field_def_by_id(u16::from(t), u16::from(f)).is_some() {
-        return true;
-    }
-    #[cfg(feature = "pq")]
-    {
-        let n = crate::pq::numbers();
-        [n.pq_public_key_type, n.pq_public_key_data, n.pq_public_key, n.pq_key_signature, n.pq_key_id, n.manifest, n.manifest_id]
-            .contains(&(t, f))
-    }
-    #[cfg(not(feature = "pq"))]
-    false
 }
 
 /// The refusal for a field the engine cannot read: xrpld's words for a field it does not know (`STObject.cpp:250`),
