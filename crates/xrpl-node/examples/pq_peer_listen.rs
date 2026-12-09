@@ -74,8 +74,28 @@
 //! Also recorded: every TMManifests message (each manifest verified, its keys' algorithms and sequence), every
 //! validator list message (each blob verified as a list), messages from validators the list does not name, and the
 //! count of every other message type.
+//!
+//! A long soak (AlphaNet, 2026-12-09): hours on one connection, everything streamed while it runs, so it can be checked
+//! against the network as it goes. Still listen-only: nothing below sends anything.
+//!   --tx-out FILE             every distinct relayed transaction (TMTransaction, TMTransactions), one JSON line each, as
+//!                             it arrives: its hash, its bytes, when, and the newest ledger the engine's tally had validated
+//!                             then (the state the engine holds at that moment). Repeats are counted, not written
+//!   --events-out FILE         one JSON line per event: each connection and its end, each ledger the tally saw reach
+//!                             quorum, each distinct validation (ledger, validator, outcome), a second hash for a ledger,
+//!                             the first message from a key the list does not name, the first message of each other type,
+//!                             every TMManifests and validator list message, a list applied
+//!   --progress-out FILE       the counts so far, rewritten every `--progress-every S` seconds (default 60)
+//!   --reconnect-max-wait S    the wait before a reconnect doubles after each short-lived connection or failed handshake,
+//!                             from `--reconnect-wait` up to this (default: `--reconnect-wait`, no doubling)
+//!   --reconnects-per-hour N   at most N reconnects in any hour (default: no limit beyond `--reconnects`)
+//!   --apply-lists on|off      (default off) a validator list message from the peer that verifies (the same pinned
+//!                             publisher) and carries a higher sequence replaces the trusted validators, as xrpld takes a
+//!                             publisher's newer list
+//! Distinct proposals and validations are remembered by a 64-bit digest, not their bytes, so memory stays flat.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -362,6 +382,94 @@ fn list_message_info(manifest: &[u8], blob: &[u8], signature: &[u8], pin: Option
     }
 }
 
+/// [`list_message_info`], and the list itself when it verified.
+fn list_message_verified(manifest: &[u8], blob: &[u8], signature: &[u8], pin: Option<&str>) -> (Value, Option<unl_verify::VerifiedUnl>) {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    let info = list_message_info(manifest, blob, signature, pin);
+    if info["verified"] != json!(true) {
+        return (info, None);
+    }
+    let (manifest, blob_text, signature) = (text(manifest), text(blob), text(signature));
+    let publisher = unl_verify::decode_b64(&manifest)
+        .and_then(|m| unl_verify::split_manifest(&m))
+        .map(|m| hex::encode_upper(pq::manifest_key_name(&m.master_key)))
+        .unwrap_or_default();
+    // A version-2 blob may name a later `effective` time: xrpld keeps it pending until then.
+    let effective = unl_verify::decode_b64(&blob_text)
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|b| b.get("effective").and_then(Value::as_u64));
+    let now_ripple = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_sub(946_684_800))
+        .unwrap_or(0);
+    if effective.is_some_and(|e| e > now_ripple) {
+        let mut info = info;
+        info["effective_later"] = json!(effective);
+        return (info, None);
+    }
+    let body = json!({"public_key": publisher, "manifest": manifest, "blob": blob_text, "signature": signature});
+    (info, unl_verify::verify_vl(&body, pin).ok())
+}
+
+/// An append-only JSON-lines file (`--tx-out`, `--events-out`), flushed line by line; nothing when no path is given.
+struct Lines(Option<std::io::BufWriter<std::fs::File>>);
+
+impl Lines {
+    fn open(path: &str) -> std::io::Result<Self> {
+        if path.is_empty() {
+            return Ok(Lines(None));
+        }
+        let f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Lines(Some(std::io::BufWriter::new(f))))
+    }
+    fn put(&mut self, v: &Value) {
+        if let Some(w) = self.0.as_mut() {
+            let _ = writeln!(w, "{v}");
+            let _ = w.flush();
+        }
+    }
+}
+
+/// Milliseconds since the Unix epoch, for lining events up with the network's own clock.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A 64-bit digest of a message, to remember which ones were seen without keeping their bytes.
+fn digest(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// The wait before the next reconnect: `base` doubled for each failure in a row, at most `max`, and no sooner than
+/// `per_hour` reconnects in the last hour allow.
+fn reconnect_delay(base: u64, max: u64, fails: u32, recent: &VecDeque<tokio::time::Instant>, per_hour: usize) -> Duration {
+    let backoff = base.saturating_mul(1u64 << fails.min(16)).min(max.max(base));
+    let now = tokio::time::Instant::now();
+    let hour = Duration::from_secs(3600);
+    let in_hour: Vec<&tokio::time::Instant> = recent.iter().filter(|t| now.duration_since(**t) < hour).collect();
+    let cap = if per_hour > 0 && in_hour.len() >= per_hour {
+        // The oldest of the last `per_hour` reconnects must leave the hour first.
+        in_hour.get(in_hour.len() - per_hour).map_or(Duration::ZERO, |t| hour.saturating_sub(now.duration_since(**t)))
+    } else {
+        Duration::ZERO
+    };
+    Duration::from_secs(backoff).max(cap)
+}
+
+/// Sleep `d`, waking every 5 s to look for the stop file. False when the stop file ended the wait.
+async fn wait_or_stop(d: Duration, stop_file: &str) -> bool {
+    let until = tokio::time::Instant::now() + d;
+    while tokio::time::Instant::now() < until {
+        if !stop_file.is_empty() && std::path::Path::new(stop_file).exists() {
+            return false;
+        }
+        tokio::time::sleep((until - tokio::time::Instant::now()).min(Duration::from_secs(5))).await;
+    }
+    true
+}
+
 /// Whether `peer` (host:port) is on this machine.
 fn is_local(peer: &str) -> bool {
     let host = peer.rsplit_once(':').map_or(peer, |(h, _)| h).trim_matches(|c| c == '[' || c == ']');
@@ -433,6 +541,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reconnects: u32 = arg("--reconnects", "0").parse()?;
     let reconnect_wait: u64 = arg("--reconnect-wait", "30").parse()?;
     let keep: usize = arg("--keep", &usize::MAX.to_string()).parse()?;
+    // The long soak's streams and its reconnect policy (see the header).
+    let mut txs = Lines::open(&arg("--tx-out", ""))?;
+    let mut events = Lines::open(&arg("--events-out", ""))?;
+    let progress_out = arg("--progress-out", "");
+    let progress_every: u64 = arg("--progress-every", "60").parse()?;
+    let reconnect_max_wait: u64 = arg("--reconnect-max-wait", &reconnect_wait.to_string()).parse()?;
+    let reconnects_per_hour: usize = arg("--reconnects-per-hour", "0").parse()?;
+    let apply_lists = arg("--apply-lists", "off") == "on";
 
     // The validator list (--vl): verified, then its validators are the trusted ones for the tally.
     let vl_path = arg("--vl", "");
@@ -490,7 +606,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         manifests::set_trusted(trusted_masters.clone());
     }
     let trusting = !trusted_masters.is_empty();
-    let master_label: HashMap<Vec<u8>, String> =
+    let mut master_label: HashMap<Vec<u8>, String> =
         trusted_masters.iter().map(|m| (m.clone(), format!("{}…", &hex::encode_upper(m)[..12.min(m.len() * 2)]))).collect();
     if trusting {
         println!("the tally: {} trusted validators, quorum {}", tally.unl_size(), tally.quorum());
@@ -534,7 +650,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut counts: BTreeMap<(&'static str, Form, String, &'static str), u64> = BTreeMap::new();
     let mut other: BTreeMap<&'static str, u64> = BTreeMap::new();
     let (mut proposals, mut validations) = (Vec::new(), Vec::new());
-    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    let mut seen: HashSet<u64> = HashSet::new();
     let (mut forged_proposal, mut forged_validation) = (None, None);
     // For references: a flipped signature byte, a flipped byte inside the reference (validations), and the
     // message checked again with this validator's manifest left out of the map.
@@ -581,6 +697,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut read_job: Option<LedgerRead> = None;
     // keylet → the distinct entries read there (ledger, bytes), for the record and the test vectors.
     let mut ledger_entries: BTreeMap<String, Vec<(u32, String)>> = BTreeMap::new();
+    // The long soak: transactions seen (hash → times received), the reconnects of the last hour and the failures in a
+    // row, the progress clock, the list in force (its sequence and publisher) and the lists applied since.
+    let mut tx_seen: HashMap<[u8; 32], u32> = HashMap::new();
+    let mut recent_reconnects: VecDeque<tokio::time::Instant> = VecDeque::new();
+    let mut fails = 0u32;
+    let mut next_progress = started + Duration::from_secs(progress_every);
+    let mut list_seq = unl.as_ref().map_or(0, |v| v.sequence);
+    let list_publisher = unl.as_ref().map(|v| v.publisher.clone());
+    let mut lists_applied: Vec<Value> = Vec::new();
+    let mut second_hashes: Vec<Value> = Vec::new();
+    if let Some(v) = &unl {
+        events.put(&json!({"k": "list", "at_ms": 0, "unix_ms": unix_ms(), "source": "--vl", "sequence": v.sequence,
+            "validators": v.entries.len(), "publisher": format!("{}…", &v.publisher[..12.min(v.publisher.len())])}));
+    }
 
     'connect: loop {
         let hs = match outbound_handshake(&peer, &identity, network_id).await {
@@ -589,9 +719,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let why = e.to_string();
                 println!("connection {} to {peer} failed: {why}", attempt + 1);
                 connections.push(json!({"attempt": attempt + 1, "error": why, "at_secs": started.elapsed().as_secs()}));
-                if attempt < reconnects && tokio::time::Instant::now() + Duration::from_secs(reconnect_wait) < deadline {
+                events.put(&json!({"k": "handshake_failed", "attempt": attempt + 1, "at_ms": started.elapsed().as_millis() as u64, "unix_ms": unix_ms(), "error": why}));
+                fails += 1;
+                let wait = reconnect_delay(reconnect_wait, reconnect_max_wait, fails - 1, &recent_reconnects, reconnects_per_hour);
+                if attempt < reconnects && tokio::time::Instant::now() + wait < deadline {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(reconnect_wait)).await;
+                    println!("connecting again in {} s ({attempt} of {reconnects})", wait.as_secs());
+                    if !wait_or_stop(wait, &stop_file).await {
+                        stopped_by_file = true;
+                        break 'connect;
+                    }
+                    recent_reconnects.push_back(tokio::time::Instant::now());
                     continue 'connect;
                 }
                 if peer_identity.is_empty() {
@@ -629,6 +767,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             key_label(&peer_identity).1,
             peer_identity.len()
         );
+        events.put(&json!({"k": "connect", "attempt": attempt + 1, "at_ms": started.elapsed().as_millis() as u64, "unix_ms": unix_ms(),
+            "peer_identity": key_label(&peer_identity).1, "peer_identity_bytes": peer_identity.len()}));
+        let connected_instant = tokio::time::Instant::now();
         let mut framed = Framed::new(hs.stream, MessageCodec);
         framed.read_buffer_mut().extend_from_slice(&hs.remaining_bytes);
         let mut ended = "the run's time was up";
@@ -637,6 +778,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 break;
+            }
+            // The counts so far (`--progress-out`), written whole and then renamed into place.
+            if !progress_out.is_empty() && now >= next_progress {
+                next_progress = now + Duration::from_secs(progress_every);
+                let snapshot = json!({
+                    "at_ms": started.elapsed().as_millis() as u64, "unix_ms": unix_ms(),
+                    "connection": attempt + 1, "connected_secs": connected_instant.elapsed().as_secs(),
+                    "connections": connections, "list_sequence": list_seq, "lists_applied": lists_applied,
+                    "distinct_proposals": distinct.0, "distinct_validations": distinct.1,
+                    "by_validator": by_validator.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
+                    "untrusted": untrusted.iter().map(|((key, k, a, o), n)| json!({"key": key, "kind": k, "algo": a, "outcome": o, "n": n})).collect::<Vec<_>>(),
+                    "counts": counts.iter().map(|((k, f, key, o), n)| json!({"kind": k, "form": f.name(), "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
+                    "reached_quorum": reached.len(), "newest_validated": newest_validated.map(|(s, h, _)| json!({"ledger_index": s, "ledger_hash": hex::encode_upper(h)})),
+                    "second_hashes": second_hashes.len(),
+                    "transactions_distinct": tx_seen.len(), "transactions_received": tx_seen.values().map(|n| u64::from(*n)).sum::<u64>(),
+                    "manifest_messages": manifest_messages, "manifests_received": manifests_seen.len(), "list_messages": list_messages.len(),
+                    "other_messages": other,
+                });
+                let tmp = format!("{progress_out}.tmp");
+                if std::fs::write(&tmp, serde_json::to_string_pretty(&snapshot)?).is_ok() {
+                    let _ = std::fs::rename(&tmp, &progress_out);
+                }
             }
             if !stop_file.is_empty() && std::path::Path::new(&stop_file).exists() {
                 stopped_by_file = true;
@@ -700,6 +863,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             };
             let now_ms = started.elapsed().as_millis() as u64;
+            let mut newer_list: Option<unl_verify::VerifiedUnl> = None;
             match &msg {
                 PeerMessage::Ping(p) if p.r#type == protocol::tm_ping::PingType::PtPing as i32 => {
                     framed
@@ -725,7 +889,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 first_resolved.entry(v.clone()).or_insert(now_ms);
                                 *by_validator.entry((v, "proposal", outcome(o))).or_default() += 1
                             }
-                            None => *untrusted.entry((label.clone(), "proposal", algo_of(&p.node_pub_key).to_string(), outcome(o))).or_default() += 1,
+                            None => {
+                                let k = (label.clone(), "proposal", algo_of(&p.node_pub_key).to_string(), outcome(o));
+                                if !untrusted.contains_key(&k) {
+                                    events.put(&json!({"k": "untrusted", "at_ms": now_ms, "unix_ms": unix_ms(), "kind": "proposal", "key": label,
+                                        "algo": algo_of(&p.node_pub_key), "key_bytes": p.node_pub_key.len(), "outcome": outcome(o)}));
+                                }
+                                *untrusted.entry(k).or_default() += 1
+                            }
                         }
                     }
                     if form == Form::Unresolved {
@@ -763,7 +934,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         missing_manifest_proposal = Some(check(&p.node_pub_key, &p.signature));
                         manifests::publish();
                     }
-                    if seen.insert(p.signature.clone()) {
+                    if seen.insert(digest(&p.signature)) {
                         distinct.0 += 1;
                         if proposals.len() < keep {
                             proposals.push(json!({
@@ -783,15 +954,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let o = verify_validation_blob(&v.validation);
                     let key = split_validation_blob(&v.validation).map(|s| s.signing_pub_key).unwrap_or_default();
                     let (form, label) = key_label(&key);
+                    let mut validator_name = None;
                     if trusting {
                         let resolved = signing_key_of(&key).map_or_else(|| key.clone(), |k| k.into_owned());
                         let who = manifests::master_of(&resolved).and_then(|m| master_label.get(&m).cloned()).or_else(|| validator_of.get(&resolved).cloned());
+                        validator_name = who.clone();
                         match who {
                             Some(name) => {
                                 first_resolved.entry(name.clone()).or_insert(now_ms);
                                 *by_validator.entry((name, "validation", outcome(o))).or_default() += 1
                             }
-                            None => *untrusted.entry((label.clone(), "validation", algo_of(&key).to_string(), outcome(o))).or_default() += 1,
+                            None => {
+                                let k = (label.clone(), "validation", algo_of(&key).to_string(), outcome(o));
+                                if !untrusted.contains_key(&k) {
+                                    events.put(&json!({"k": "untrusted", "at_ms": now_ms, "unix_ms": unix_ms(), "kind": "validation", "key": label,
+                                        "algo": algo_of(&key), "key_bytes": key.len(), "outcome": outcome(o)}));
+                                }
+                                *untrusted.entry(k).or_default() += 1
+                            }
                         }
                     }
                     if form == Form::Unresolved {
@@ -842,9 +1022,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         missing_manifest_validation = Some(verify_validation_blob(&v.validation));
                         manifests::publish();
                     }
-                    if seen.insert(v.validation.clone()) {
+                    if seen.insert(digest(&v.validation)) {
                         distinct.1 += 1;
                         let (flags, seq) = validation_flags_seq(&v.validation);
+                        events.put(&json!({"k": "v", "s": seq, "w": validator_name.as_deref().unwrap_or(label.as_str()), "full": flags & 1 == 1,
+                            "h": validation_ledger_hash(&v.validation).map(|h| hex::encode_upper(&h[..8])), "o": outcome(o), "t": now_ms}));
                         // Full validations only (vfFullValidation, 0x00000001): partial ones never count toward quorum.
                         if form.is_pq() && flags & 1 == 1 {
                             timeline.entry(label).or_default().insert(seq, form);
@@ -857,10 +1039,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(val) = parse_validation(&v.validation, now_ms) {
                                 tally.vote(&val.signing_key, val.ledger_seq, val.ledger_hash, val.full, now_ms);
                                 let n = tally.count(val.ledger_seq, &val.ledger_hash);
+                                // A second hash for a ledger the tally already holds votes for (a fork, or a validator on
+                                // another chain): recorded as it happens.
+                                if !ledger_counts.contains_key(&(val.ledger_seq, val.ledger_hash))
+                                    && ledger_counts.range((val.ledger_seq, [0u8; 32])..=(val.ledger_seq, [0xFFu8; 32])).next().is_some()
+                                {
+                                    let e = json!({"k": "second_hash", "at_ms": now_ms, "unix_ms": unix_ms(), "ledger_index": val.ledger_seq,
+                                        "ledger_hash": hex::encode_upper(val.ledger_hash), "validator": validator_name});
+                                    events.put(&e);
+                                    second_hashes.push(e);
+                                }
                                 let c = ledger_counts.entry((val.ledger_seq, val.ledger_hash)).or_default();
                                 *c = (*c).max(n);
                                 if tally.quorum() > 0 && n >= tally.quorum() && !reached.contains_key(&val.ledger_seq) {
                                     reached.insert(val.ledger_seq, (val.ledger_hash, n, now_ms));
+                                    events.put(&json!({"k": "q", "s": val.ledger_seq, "h": hex::encode_upper(val.ledger_hash), "n": n,
+                                        "quorum": tally.quorum(), "t": now_ms, "u": unix_ms()}));
                                     if newest_validated.is_none_or(|(s, _, _)| val.ledger_seq > s) {
                                         newest_validated = Some((val.ledger_seq, val.ledger_hash, now_ms));
                                     }
@@ -890,6 +1084,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     gossip_reports.push(json!({"at_ms": now_ms, "received": r.received, "accepted": r.accepted, "dropped": r.dropped,
                         "refused_unread": r.refused_unread, "skipped_untrusted": r.skipped_untrusted, "results": r.results}));
+                    // What the message held, by key algorithms, sequence, listed or not, and the engine's verdict.
+                    let mut kinds: BTreeMap<String, u64> = BTreeMap::new();
+                    for one in &m.list {
+                        let i = manifest_info(&one.stobject, &listed);
+                        let k = format!("{}/{} seq {} {} {}", i["master_algo"].as_str().unwrap_or("?"), i["signing_algo"].as_str().unwrap_or("none"),
+                            i["sequence"], if i["listed"] == json!(true) { "listed" } else { "unlisted" }, i["verdict"].as_str().unwrap_or("?"));
+                        *kinds.entry(k).or_default() += 1;
+                    }
+                    events.put(&json!({"k": "manifests", "at_ms": now_ms, "unix_ms": unix_ms(), "received": r.received, "accepted": r.accepted, "kinds": kinds}));
                 }
                 PeerMessage::LedgerData(d) => {
                     *other.entry(msg.name()).or_default() += 1;
@@ -966,35 +1169,115 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let pin = (!vl_pin.is_empty()).then_some(vl_pin.as_str());
                     for b in &c.blobs {
                         let manifest = b.manifest.as_deref().unwrap_or(&c.manifest);
-                        let mut info = list_message_info(manifest, &b.blob, &b.signature, pin);
+                        let (mut info, verified) = list_message_verified(manifest, &b.blob, &b.signature, pin);
                         info["message"] = json!("ValidatorListCollection");
                         info["version"] = json!(c.version);
+                        events.put(&json!({"k": "list_message", "at_ms": now_ms, "unix_ms": unix_ms(), "info": info}));
                         list_messages.push(info);
+                        if let Some(v) = verified.filter(|v| v.sequence > newer_list.as_ref().map_or(list_seq, |n| n.sequence)) {
+                            newer_list = Some(v);
+                        }
                     }
                     *other.entry(msg.name()).or_default() += 1;
                 }
                 PeerMessage::ValidatorList(l) => {
                     let pin = (!vl_pin.is_empty()).then_some(vl_pin.as_str());
-                    let mut info = list_message_info(&l.manifest, &l.blob, &l.signature, pin);
+                    let (mut info, verified) = list_message_verified(&l.manifest, &l.blob, &l.signature, pin);
                     info["message"] = json!("ValidatorList");
                     info["version"] = json!(l.version);
+                    events.put(&json!({"k": "list_message", "at_ms": now_ms, "unix_ms": unix_ms(), "info": info}));
                     list_messages.push(info);
+                    if let Some(v) = verified.filter(|v| v.sequence > list_seq) {
+                        newer_list = Some(v);
+                    }
                     *other.entry(msg.name()).or_default() += 1;
                 }
-                m => *other.entry(m.name()).or_default() += 1,
+                // Relayed transactions: each distinct one written as it arrives, with the newest ledger the engine's
+                // tally had validated then (what the mempool check is held against later). Nothing is relayed.
+                PeerMessage::Transaction(_) | PeerMessage::Transactions(_) => {
+                    let list: &[protocol::TmTransaction] = match &msg {
+                        PeerMessage::Transaction(t) => std::slice::from_ref(t),
+                        PeerMessage::Transactions(ts) => &ts.transactions,
+                        _ => &[],
+                    };
+                    for t in list {
+                        let hash = xrpl_node::mempool::validate::transaction_hash(&t.raw_transaction).0;
+                        let times = tx_seen.entry(hash).or_insert(0);
+                        *times += 1;
+                        if *times == 1 {
+                            txs.put(&json!({"n": tx_seen.len(), "at_ms": now_ms, "unix_ms": unix_ms(), "hash": hex::encode_upper(hash),
+                                "status": t.status, "deferred": t.deferred, "receive_timestamp": t.receive_timestamp,
+                                "validated_seq": newest_validated.map(|(s, _, _)| s), "named_seq": newest_named.map(|(s, _)| s),
+                                "bytes": t.raw_transaction.len(), "blob": hex::encode_upper(&t.raw_transaction)}));
+                        }
+                    }
+                    if !other.contains_key(msg.name()) {
+                        events.put(&json!({"k": "msg_type", "at_ms": now_ms, "unix_ms": unix_ms(), "name": msg.name()}));
+                    }
+                    *other.entry(msg.name()).or_default() += 1;
+                }
+                m => {
+                    if !other.contains_key(m.name()) {
+                        events.put(&json!({"k": "msg_type", "at_ms": now_ms, "unix_ms": unix_ms(), "name": m.name()}));
+                    }
+                    *other.entry(m.name()).or_default() += 1
+                }
+            }
+            // A newer list from the same publisher (`--apply-lists on`): its validators become the trusted ones, as
+            // xrpld applies a publisher's list with a higher sequence; the tally keeps the votes it holds.
+            if let Some(v) = newer_list.take() {
+                let same_publisher = list_publisher.as_deref().is_none_or(|p| p.eq_ignore_ascii_case(&v.publisher));
+                let mut e = json!({"k": "list_newer", "at_ms": now_ms, "unix_ms": unix_ms(), "sequence": v.sequence, "was": list_seq,
+                    "validators": v.entries.len(), "same_publisher": same_publisher, "applied": apply_lists && same_publisher});
+                if apply_lists && same_publisher && trusting {
+                    tally.set_unl(&v.entries.iter().map(|e| (e.public_key.clone(), e.signing_key.clone())).collect::<Vec<_>>());
+                    manifests::note_list(&v);
+                    let before: HashSet<String> = listed.clone();
+                    listed.clear();
+                    trusted_masters.clear();
+                    for en in &v.entries {
+                        let label = format!("{}…", &en.public_key[..12.min(en.public_key.len())]);
+                        listed.insert(en.public_key.to_uppercase());
+                        if let Ok(m) = hex::decode(&en.public_key) {
+                            validator_of.insert(m.clone(), label.clone());
+                            master_label.insert(m.clone(), label.clone());
+                            trusted_masters.push(m);
+                        }
+                        if let Some(s) = en.signing_key.as_deref().and_then(|s| hex::decode(s).ok()) {
+                            validator_of.insert(s, label.clone());
+                        }
+                    }
+                    e["added"] = json!(listed.difference(&before).map(|k| format!("{}…", &k[..12.min(k.len())])).collect::<Vec<_>>());
+                    e["removed"] = json!(before.difference(&listed).map(|k| format!("{}…", &k[..12.min(k.len())])).collect::<Vec<_>>());
+                    e["quorum"] = json!(tally.quorum());
+                    list_seq = v.sequence;
+                    println!("[{} s] validator list sequence {} applied: {} validators, quorum {}", now_ms / 1000, v.sequence, v.entries.len(), tally.quorum());
+                }
+                events.put(&e);
+                lists_applied.push(e);
             }
         }
+        let lasted = connected_instant.elapsed();
         connections.push(json!({"attempt": attempt + 1, "connected_at_secs": connected_at,
                                 "ended_at_secs": started.elapsed().as_secs(), "ended": ended}));
+        events.put(&json!({"k": "disconnect", "attempt": attempt + 1, "at_ms": started.elapsed().as_millis() as u64, "unix_ms": unix_ms(),
+            "lasted_secs": lasted.as_secs(), "ended": ended}));
         if ended != "the peer closed the connection" && ended != "a read or decode error" {
             break 'connect;
         }
-        if attempt >= reconnects || tokio::time::Instant::now() + Duration::from_secs(reconnect_wait) >= deadline {
+        // A connection that held for ten minutes resets the backoff; a short one doubles it.
+        fails = if lasted >= Duration::from_secs(600) { 0 } else { fails + 1 };
+        let wait = reconnect_delay(reconnect_wait, reconnect_max_wait, fails.saturating_sub(1), &recent_reconnects, reconnects_per_hour);
+        if attempt >= reconnects || tokio::time::Instant::now() + wait >= deadline {
             break 'connect;
         }
         attempt += 1;
-        println!("connecting again in {reconnect_wait} s ({attempt} of {reconnects})");
-        tokio::time::sleep(Duration::from_secs(reconnect_wait)).await;
+        println!("connecting again in {} s ({attempt} of {reconnects})", wait.as_secs());
+        if !wait_or_stop(wait, &stop_file).await {
+            stopped_by_file = true;
+            break 'connect;
+        }
+        recent_reconnects.push_back(tokio::time::Instant::now());
     }
 
     let ran = started.elapsed().as_secs();
@@ -1275,6 +1558,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "manifest_messages": manifest_messages, "manifests_received": manifests_seen,
         "list_messages": list_messages,
         "learning": learning_json,
+        "lists_applied": lists_applied, "second_hashes": second_hashes,
+        "transactions": {"distinct": tx_seen.len(), "received": tx_seen.values().map(|n| u64::from(*n)).sum::<u64>(),
+                         "repeated": tx_seen.values().filter(|n| **n > 1).count()},
         "other_messages": other,
         "checks": checks.iter().map(|(ok, what)| json!({"ok": ok, "what": what})).collect::<Vec<_>>(),
         "proposals": proposals, "validations": validations, "failed_checks": failed,
