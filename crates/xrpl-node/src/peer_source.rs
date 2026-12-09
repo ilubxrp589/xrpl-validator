@@ -142,8 +142,19 @@ pub fn assemble(header: &Header, pairs: Pairs) -> Result<Assembled, String> {
         let short = &id[..16];
         let mut tx = decode_exact(&tx_blob, &format!("tx {short}"))?;
         let mut meta = decode_exact(&meta_blob, &format!("record of {short}"))?;
-        let code = meta["TransactionResult"].as_u64().ok_or_else(|| format!("record of {short}: no TransactionResult"))?;
-        let name = crate::meta_check::result_name(code).ok_or_else(|| format!("record of {short}: result {code} has no name"))?;
+        // rippled's JSON names the result (`STUInt8::getJson`). The SDK's codec (0.9) decodes it by that name
+        // already, and by its number only for a code its definitions do not hold, which has no name here either
+        // (the codec of 0.1, until 2026-12-09, always gave the number).
+        let name = match &meta["TransactionResult"] {
+            Value::String(s) if crate::meta_check::result_code(s).is_some() => s.clone(),
+            Value::String(s) => return Err(format!("record of {short}: result {s} is not a ledger result")),
+            v => {
+                let code = v.as_u64().ok_or_else(|| format!("record of {short}: no TransactionResult"))?;
+                crate::meta_check::result_name(code)
+                    .ok_or_else(|| format!("record of {short}: result {code} has no name"))?
+                    .to_string()
+            }
+        };
         meta["TransactionResult"] = json!(name);
         respell(&mut tx);
         respell(&mut meta);
