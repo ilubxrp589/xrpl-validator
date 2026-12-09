@@ -131,6 +131,10 @@ for a UOV key, exactly what each of AlphaNet's five paid.
 
 ## 4. The codec: the SDK's 0.9.0 core, assessed and not switched
 
+> **Done later the same day** (2026-12-09): the branch now builds on the SDK's own codec, one numbering per profile,
+> with every group below fixed in the engine; findings 2 and 3 are read as xrpld reads them and agree. See
+> [`codec-switch-2026-12-09.md`](codec-switch-2026-12-09.md). This section is kept as it was written.
+
 The question: switch the root `xrpl-core` dependency from `../XRPL Rust SDK/crates/xrpl-core` (0.8.1) to
 `{ path = "../wt-sdk-algos/crates/xrpl-core", package = "halcyon-xrpl-core" }` (0.9.0 and the post-quantum work,
 `pq/algorithms` @`dbda0fb`), which knows rippled 3.5.0's fields (findings 2 and 3) and writes the base-10 UInt64 fields
@@ -254,7 +258,8 @@ built by the engine's example): noted in the record.
 ## What is left
 
 - **The codec** (§4): findings 2 and 3 stay documented differences until the engine builds with a codec that knows rippled
-  3.5.0's fields; §4 lists what that switch must work through first.
+  3.5.0's fields; §4 lists what that switch must work through first. Since done:
+  [`codec-switch-2026-12-09.md`](codec-switch-2026-12-09.md).
 - **A `Batch` holding a `SetManifest`** under OnChainManifests is refused as xrpld refuses it; before OnChainManifests the
   inner envelope's own preflight refuses it too. Not drilled.
 - **`fitsTemplate`** for transactions (the full template of each type) is still not run; the unknown-field rule is the
