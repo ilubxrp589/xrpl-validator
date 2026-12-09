@@ -76,6 +76,10 @@ key, regular key and multi-signer resolved from the live `PQPublicKey` entries, 
 
 ## 3. What is still open
 
+**2026-12-09:** the three gaps below are closed, but the open ledger and the fee cap, which stay as documented choices
+([`mempool-complete-2026-12-09.md`](mempool-complete-2026-12-09.md)); the drill run again: 107 of 109 agree, 2
+documented, 0 mismatches.
+
 - The three known gaps above (multi-signature and role-signature verification; an open ledger; fee floor, preflight
   and account checks in the mempool). None is new; the drill measured them live for the first time.
 - `amendment_guard::observe` prints its mainnet alarm wording ("enabled on mainnet, not built by the engine") for a
