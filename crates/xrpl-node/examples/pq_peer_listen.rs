@@ -92,6 +92,12 @@
 //!                             publisher) and carries a higher sequence replaces the trusted validators, as xrpld takes a
 //!                             publisher's newer list
 //! Distinct proposals and validations are remembered by a 64-bit digest, not their bytes, so memory stays flat.
+//!
+//! The tally counts a validation from the first copy checked `Valid`, not the first copy heard (2026-12-09, as
+//! `live_viewer` since 78c20b75): a validation that came before its validator's manifest is `Unsupported` at first and
+//! counted from a later copy. The record lists it once, under its first outcome; `validations_counted_from_a_later_copy`
+//! and the `v_later` events say how many were counted that way.
+//!   cargo test -p xrpl-node --features pq --example pq_peer_listen
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -442,6 +448,17 @@ fn digest(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// Whether this copy of a validation (digest `d`, checked with outcome `o`) is the one the engine's tally counts: the
+/// first copy checked `Valid`, whichever copy that is. The record lists a validation the first time its bytes arrive;
+/// the tally must not, since that copy may have been `Unsupported` (its validator reference named no key yet) while a
+/// later copy, after the manifest, resolves. Until 2026-12-09 the listener voted only for the first copy, so such a
+/// validation was never counted: the gap `live_viewer` closed in 78c20b75 (`SeenMessages`; xrplf/quantum a5c67f8,
+/// `HashRouterFlags::UNRESOLVED`). Unlike `live_viewer`, this listener checks every copy, so it needs no hand-back:
+/// only a second set of the validations already counted. Each vote is counted once, so a copy after that is not.
+fn counts_in_tally(counted: &mut HashSet<u64>, d: u64, o: SigOutcome) -> bool {
+    o == SigOutcome::Valid && counted.insert(d)
+}
+
 /// The wait before the next reconnect: `base` doubled for each failure in a row, at most `max`, and no sooner than
 /// `per_hour` reconnects in the last hour allow.
 fn reconnect_delay(base: u64, max: u64, fails: u32, recent: &VecDeque<tokio::time::Instant>, per_hour: usize) -> Duration {
@@ -651,6 +668,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut other: BTreeMap<&'static str, u64> = BTreeMap::new();
     let (mut proposals, mut validations) = (Vec::new(), Vec::new());
     let mut seen: HashSet<u64> = HashSet::new();
+    // The validations the tally has counted (`counts_in_tally`), and how many of them were counted from a copy that
+    // came after the first (the first `Unsupported`: its reference resolved only later).
+    let mut counted: HashSet<u64> = HashSet::new();
+    let mut counted_from_later_copy = 0u64;
     let (mut forged_proposal, mut forged_validation) = (None, None);
     // For references: a flipped signature byte, a flipped byte inside the reference (validations), and the
     // message checked again with this validator's manifest left out of the map.
@@ -787,6 +808,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "connection": attempt + 1, "connected_secs": connected_instant.elapsed().as_secs(),
                     "connections": connections, "list_sequence": list_seq, "lists_applied": lists_applied,
                     "distinct_proposals": distinct.0, "distinct_validations": distinct.1,
+                    "validations_counted": counted.len(), "validations_counted_from_a_later_copy": counted_from_later_copy,
                     "by_validator": by_validator.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
                     "untrusted": untrusted.iter().map(|((key, k, a, o), n)| json!({"key": key, "kind": k, "algo": a, "outcome": o, "n": n})).collect::<Vec<_>>(),
                     "counts": counts.iter().map(|((k, f, key, o), n)| json!({"kind": k, "form": f.name(), "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
@@ -1022,20 +1044,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         missing_manifest_validation = Some(verify_validation_blob(&v.validation));
                         manifests::publish();
                     }
-                    if seen.insert(digest(&v.validation)) {
+                    let d = digest(&v.validation);
+                    let first = seen.insert(d);
+                    if first {
                         distinct.1 += 1;
                         let (flags, seq) = validation_flags_seq(&v.validation);
                         events.put(&json!({"k": "v", "s": seq, "w": validator_name.as_deref().unwrap_or(label.as_str()), "full": flags & 1 == 1,
                             "h": validation_ledger_hash(&v.validation).map(|h| hex::encode_upper(&h[..8])), "o": outcome(o), "t": now_ms}));
                         // Full validations only (vfFullValidation, 0x00000001): partial ones never count toward quorum.
                         if form.is_pq() && flags & 1 == 1 {
-                            timeline.entry(label).or_default().insert(seq, form);
+                            timeline.entry(label.clone()).or_default().insert(seq, form);
                         }
                         if validations.len() < keep {
                             validations.push(json!({"data": hex::encode_upper(&v.validation), "ledger_seq": seq, "form": form.name(), "outcome": outcome(o)}));
                         }
-                        // The engine's own tally: a Valid full validation from a trusted validator counts for its ledger.
-                        if trusting && o == SigOutcome::Valid {
+                    }
+                    {
+                        // The engine's own tally: a Valid full validation from a trusted validator counts for its
+                        // ledger, from the first copy checked Valid (not the first copy heard: `counts_in_tally`).
+                        if trusting && counts_in_tally(&mut counted, d, o) {
+                            if !first {
+                                counted_from_later_copy += 1;
+                                let (_, seq) = validation_flags_seq(&v.validation);
+                                events.put(&json!({"k": "v_later", "s": seq, "w": validator_name.as_deref().unwrap_or(label.as_str()), "t": now_ms}));
+                            }
                             if let Some(val) = parse_validation(&v.validation, now_ms) {
                                 tally.vote(&val.signing_key, val.ledger_seq, val.ledger_hash, val.full, now_ms);
                                 let n = tally.count(val.ledger_seq, &val.ledger_hash);
@@ -1552,6 +1584,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "validator_runs": runs_json,
         "connections": connections, "crawl_private": crawl_private,
         "distinct_proposals": distinct.0, "distinct_validations": distinct.1,
+        "validations_counted": counted.len(), "validations_counted_from_a_later_copy": counted_from_later_copy,
         "by_validator": by_validator.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
         "untrusted": untrusted.iter().map(|((key, k, a, o), n)| json!({"key": key, "kind": k, "algo": a, "outcome": o, "n": n})).collect::<Vec<_>>(),
         "tally": tally_json,
@@ -1575,4 +1608,130 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         record["validations"].as_array().map_or(0, Vec::len)
     );
     std::process::exit(i32::from(failed != 0));
+}
+
+#[cfg(test)]
+mod tests {
+    //! The tally's counting rule on real data: the UOV private network's 30 validations (three UOV validators, ten
+    //! ledgers) and its three manifests as the validators' `SetManifest` envelopes carried them
+    //! (`tests/vectors/pq_uov_2026-12-08.json`, `pq_manifests_2026-12-08.json`, the data `tests/pq_unresolved.rs`
+    //! uses), each validation heard before its manifest and again after it, as from a second peer.
+    use super::*;
+
+    fn load(name: &str) -> Value {
+        let p = format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
+        serde_json::from_str(&std::fs::read_to_string(p).expect("vectors")).expect("json")
+    }
+
+    fn hx(v: &Value) -> Vec<u8> {
+        hex::decode(v.as_str().expect("a hex string")).expect("hex")
+    }
+
+    /// The listener's handling of one copy: the record's first sighting, the check, and the tally's vote.
+    struct Listener {
+        seen: HashSet<u64>,
+        counted: HashSet<u64>,
+        tally: Tally,
+        listed: usize,
+        votes: usize,
+        later: usize,
+        old_rule_votes: usize,
+    }
+
+    impl Listener {
+        fn hear(&mut self, blob: &[u8]) -> SigOutcome {
+            let o = verify_validation_blob(blob);
+            let d = digest(blob);
+            let first = self.seen.insert(d);
+            self.listed += usize::from(first);
+            // The rule until 2026-12-09: a vote only for the first copy, whatever its outcome.
+            self.old_rule_votes += usize::from(first && o == SigOutcome::Valid);
+            if counts_in_tally(&mut self.counted, d, o) {
+                let v = parse_validation(blob, 0).expect("a valid validation parses");
+                self.tally.vote(&v.signing_key, v.ledger_seq, v.ledger_hash, v.full, 0);
+                self.votes += 1;
+                self.later += usize::from(!first);
+            }
+            o
+        }
+    }
+
+    #[test]
+    fn a_validation_before_its_manifest_is_counted_from_a_later_copy() {
+        let m = load("pq_manifests_2026-12-08.json");
+        let u = load("pq_uov_2026-12-08.json");
+        let n = &u["privnet"];
+        let masters: Vec<Vec<u8>> = m["validators"].as_array().unwrap().iter().map(|v| hx(&v["master_name"])).collect();
+        let validations: Vec<Vec<u8>> = n["validations"].as_array().unwrap().iter().map(|v| hx(&v["data"])).collect();
+        let ledgers: Vec<(u32, [u8; 32])> = n["validated_ledgers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| (l["ledger_index"].as_u64().unwrap() as u32, hx(&l["ledger_hash"]).try_into().unwrap()))
+            .collect();
+        let gossiped: Vec<Vec<u8>> = n["validators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                // The SetManifest envelope's Manifest object (E0 F0 … E1): the manifest's own bytes.
+                let env = hx(&v["set_manifest"]["tx_blob"]);
+                let start = env.windows(2).position(|w| w == [0xE0, 0xF0]).expect("an sfManifest") + 2;
+                env[start..env.len() - 1].to_vec()
+            })
+            .collect();
+        assert_eq!((validations.len(), ledgers.len(), gossiped.len()), (30, 10, 3));
+
+        // AlphaNet's rules as the UOV private network had them; its three validators trusted, nothing learned yet.
+        pq::force_profile(Some(pq::Profile::AlphaNet));
+        pq::force_quantum_uov(Some(true));
+        pq::force_on_chain_manifests(Some(true));
+        manifests::reset();
+        manifests::set_trusted(masters.clone());
+        let mut tally = Tally::default();
+        tally.set_unl(&masters.iter().map(|k| (hex::encode_upper(k), None)).collect::<Vec<_>>());
+        let mut l = Listener {
+            seen: HashSet::new(),
+            counted: HashSet::new(),
+            tally,
+            listed: 0,
+            votes: 0,
+            later: 0,
+            old_rule_votes: 0,
+        };
+
+        // Each validation before its manifest: its reference names no key yet.
+        for v in &validations {
+            assert_eq!(l.hear(v), SigOutcome::Unsupported);
+        }
+        assert_eq!((l.listed, l.votes), (30, 0));
+        // The manifests, by gossip; then the same validations again, as a second peer's copies.
+        assert_eq!(manifests::on_gossip(&gossiped).accepted, 3);
+        for v in &validations {
+            assert_eq!(l.hear(v), SigOutcome::Valid, "a later copy resolves");
+        }
+        assert_eq!((l.listed, l.votes, l.later), (30, 30, 30), "listed once, each counted from its later copy");
+        assert_eq!(ledgers.iter().filter(|(s, h)| l.tally.count(*s, h) == 3).count(), 10, "all three validators on all ten ledgers");
+        // A third copy: listed and counted already.
+        for v in &validations {
+            assert_eq!(l.hear(v), SigOutcome::Valid);
+        }
+        assert_eq!((l.listed, l.votes), (30, 30), "a copy after the vote is not counted again");
+        assert_eq!(l.old_rule_votes, 0, "the rule until 2026-12-09 counts none of them");
+
+        pq::force_on_chain_manifests(None);
+        pq::force_quantum_uov(None);
+        pq::force_profile(None);
+        manifests::reset();
+    }
+
+    #[test]
+    fn only_a_valid_copy_votes_and_only_once() {
+        let mut counted = HashSet::new();
+        assert!(!counts_in_tally(&mut counted, 7, SigOutcome::Unsupported));
+        assert!(!counts_in_tally(&mut counted, 7, SigOutcome::Invalid));
+        assert!(counts_in_tally(&mut counted, 7, SigOutcome::Valid));
+        assert!(!counts_in_tally(&mut counted, 7, SigOutcome::Valid));
+        assert!(counts_in_tally(&mut counted, 8, SigOutcome::Valid));
+    }
 }
