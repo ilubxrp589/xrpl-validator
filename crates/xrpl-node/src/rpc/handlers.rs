@@ -82,6 +82,15 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
                 "tx_hash": hash_hex,
             })
         }
+        // What xrpld refuses when it builds the transaction (a field it does not know): its `submit` answers the
+        // exception as `invalidTransaction` (rippled 3.5.0 `Submit.cpp`), and so does this one, for a reason that
+        // says `invalidTransaction: …` (2026-12-09; before, `temMALFORMED`).
+        ValidationResult::Invalid(reason) if reason.starts_with("invalidTransaction: ") => json!({
+            "status": "error",
+            "error": "invalidTransaction",
+            "error_exception": reason.trim_start_matches("invalidTransaction: "),
+            "tx_hash": hash_hex,
+        }),
         ValidationResult::Invalid(reason) => {
             json!({
                 "status": "error",

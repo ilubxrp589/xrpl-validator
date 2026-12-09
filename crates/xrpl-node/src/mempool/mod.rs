@@ -5,6 +5,7 @@
 
 pub mod queue;
 pub mod relay;
+mod stobject;
 pub mod validate;
 
 pub use queue::TransactionQueue;

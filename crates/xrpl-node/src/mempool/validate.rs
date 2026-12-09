@@ -1,6 +1,6 @@
 //! Transaction validation — decode, verify signature, extract fields.
 
-use xrpl_core::codec::{decode_transaction_binary, encode_for_signing};
+use xrpl_core::codec::decode_transaction_binary;
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
 
@@ -37,6 +37,19 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
     // SECURITY(3.4): Reduced from 1MB to 250KB to match rippled's practical limit.
     if tx_blob.len() > 250_000 {
         return (ValidationResult::Invalid("transaction too large".into()), tx_hash, None);
+    }
+
+    // Deserialization: xrpld refuses a field it does not know before it reads anything else ("Unknown field",
+    // `STObject::set`, rippled 3.5.0 `STObject.cpp`), and its `submit` answers `invalidTransaction`. The engine
+    // refuses a field its codec does not know the same way, at any depth, with no fields reported (`live_viewer`
+    // shows it "undecoded", not `sig=FAIL`). The codec's definitions are rippled 3.5.0's (the SDK's 0.9 core), so
+    // the two know the same fields. Until 2026-12-09 the codec (0.1) skipped a field it did not know and the
+    // signature was checked over the transaction without it: a genuine signature called forged. Bytes the field
+    // reader cannot walk at all go on to the codec, which says why ("decode failed").
+    if let Some(top) = super::stobject::fields(tx_blob) {
+        if let Some((t, f)) = super::stobject::first_unknown(&top, &field_is_known) {
+            return (ValidationResult::Invalid(unknown_field_reason(t, f)), tx_hash, None);
+        }
     }
 
     // Decode via xrpl-core binary codec
@@ -108,54 +121,51 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
             }
         };
 
-        // Re-encode for signing: remove TxnSignature from JSON first
-        // (belt-and-suspenders: encoder also skips non-signing fields)
-        let mut signing_json = decoded.clone();
-        if let Some(obj) = signing_json.as_object_mut() {
-            obj.remove("TxnSignature");
-        }
-        // The SDK's 0.9 `encode_for_signing` returns `STX\0` and the signed fields (its 0.1
-        // `encode_transaction_json(…, true)` returned the fields alone).
-        match encode_for_signing(&signing_json) {
-            Ok(prefixed) => {
-                // Signing hash = SHA512Half(STX\0 || signing_bytes)
-                let signing_hash = sha512_half(&prefixed);
+        // The signing data from the transaction's own bytes, as xrpld builds it (`STTx::getSigningData`;
+        // `STObject::addWithoutSigningFields`): `STX\0`, then the top-level fields less the not-signing ones, in
+        // canonical order. Until 2026-12-09 the codec's re-encoding of its own decode stood in for the bytes, and
+        // wherever the codec did not write a field back as it was signed the genuine signature was called forged:
+        // an `MPTokenIssuanceCreate` with a `MaximumAmount` (the 0.1 codec decoded it base 10 and encoded it as hex)
+        // was answered `temMALFORMED` by RPC `submit` and shown `sig=FAIL` in the live feed.
+        let Some(top) = super::stobject::fields(tx_blob) else {
+            return (
+                ValidationResult::Invalid("decode failed: unreadable fields".into()),
+                tx_hash,
+                Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+            );
+        };
+        let signing_bytes = super::stobject::signed_fields(&top, not_signing());
+        // Signing hash = SHA512Half(STX\0 || signing_bytes)
+        let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
+        prefixed.extend_from_slice(&[0x53, 0x54, 0x58, 0x00]); // STX\0
+        prefixed.extend_from_slice(&signing_bytes);
+        let signing_hash = sha512_half(&prefixed);
 
-                // Determine key type and verify.
-                // Ed25519: verify against raw prefixed message (Ed25519 does internal hashing)
-                // Secp256k1: verify against SHA512-half hash (ECDSA signs a hash)
-                let valid = if pubkey.len() == 33 && pubkey[0] == 0xED {
-                    // Ed25519 — sign/verify the raw message, not the hash
-                    xrpl_core::crypto::ed25519::verify(&pubkey, &prefixed, &signature)
-                        .unwrap_or(false)
-                } else if pubkey.len() == 33 && (pubkey[0] == 0x02 || pubkey[0] == 0x03) {
-                    // Secp256k1 — sign/verify the SHA512-half hash
-                    xrpl_core::crypto::secp256k1::verify(&pubkey, &signing_hash, &signature)
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
+        // Determine key type and verify.
+        // Ed25519: verify against raw prefixed message (Ed25519 does internal hashing)
+        // Secp256k1: verify against SHA512-half hash (ECDSA signs a hash)
+        let valid = if pubkey.len() == 33 && pubkey[0] == 0xED {
+            // Ed25519 — sign/verify the raw message, not the hash
+            xrpl_core::crypto::ed25519::verify(&pubkey, &prefixed, &signature)
+                .unwrap_or(false)
+        } else if pubkey.len() == 33 && (pubkey[0] == 0x02 || pubkey[0] == 0x03) {
+            // Secp256k1 — sign/verify the SHA512-half hash
+            xrpl_core::crypto::secp256k1::verify(&pubkey, &signing_hash, &signature)
+                .unwrap_or(false)
+        } else {
+            false
+        };
 
-                if !valid {
-                    tracing::debug!(
-                        key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
-                        "signature verification failed"
-                    );
-                    return (
-                        ValidationResult::Invalid("signature verification failed".into()),
-                        tx_hash,
-                        Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::debug!("encode_for_signing failed: {e}");
-                return (
-                    ValidationResult::Invalid(format!("encode_for_signing failed: {e}")),
-                    tx_hash,
-                    Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                );
-            }
+        if !valid {
+            tracing::debug!(
+                key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
+                "signature verification failed"
+            );
+            return (
+                ValidationResult::Invalid("signature verification failed".into()),
+                tx_hash,
+                Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
+            );
         }
     }
 
@@ -168,6 +178,40 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
     };
 
     (ValidationResult::Valid, tx_hash, Some(fields))
+}
+
+/// Whether the engine can read a field with this `(type, field)` code: its codec's definitions (rippled 3.5.0's)
+/// hold it.
+fn field_is_known(t: u8, f: u8) -> bool {
+    xrpl_core::codec::lookup_field_def_by_id(u16::from(t), u16::from(f)).is_some()
+}
+
+/// The refusal for a field the engine cannot read: xrpld's words for a field it does not know
+/// (`STObject::set`: "Unknown field"), which its `submit` answers as `invalidTransaction`, and the field's code.
+pub fn unknown_field_reason(t: u8, f: u8) -> String {
+    format!("invalidTransaction: Unknown field (type {t}, field {f})")
+}
+
+/// The top-level fields no single signature covers (`kNotSigning`; rippled 3.5.0 `sfields.macro`): from the codec's
+/// definitions, every serialized field whose `isSigningField` is false. rippled 3.5.0 has seven: TxnSignature (7,4),
+/// Signature (7,6), MasterSignature (7,18), CounterpartySignature (14,37), SponsorSignature (14,38), Signers (15,3),
+/// BatchSigners (15,31) (`the_not_signing_fields_are_rippled_3_5_0s`).
+fn not_signing() -> &'static [(u8, u8)] {
+    static NOT_SIGNING: std::sync::LazyLock<Vec<(u8, u8)>> = std::sync::LazyLock::new(|| {
+        let defs: serde_json::Value =
+            serde_json::from_str(xrpl_core::codec::definitions::DEFINITIONS_JSON).unwrap_or_default();
+        defs["FIELDS"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f[1]["isSerialized"] == true && f[1]["isSigningField"] == false)
+            .filter_map(|f| {
+                let def = xrpl_core::codec::lookup_field_def(f[0].as_str()?)?;
+                Some((u8::try_from(def.type_code).ok()?, u8::try_from(def.field_code).ok()?))
+            })
+            .collect()
+    });
+    &NOT_SIGNING
 }
 
 /// Compute the transaction hash from a raw blob.
@@ -209,6 +253,16 @@ mod tests {
         let tx_hash = transaction_hash(&blob);
         let raw_hash = Hash256(sha512_half(&blob));
         assert_ne!(tx_hash, raw_hash);
+    }
+
+    /// The fields no single signature covers, from the codec's definitions: rippled 3.5.0's `kNotSigning` ones
+    /// (`sfields.macro`), no more and no fewer.
+    #[test]
+    fn the_not_signing_fields_are_rippled_3_5_0s() {
+        let mut got = not_signing().to_vec();
+        got.sort_unstable();
+        // TxnSignature, Signature, MasterSignature, CounterpartySignature, SponsorSignature, Signers, BatchSigners.
+        assert_eq!(got, vec![(7, 4), (7, 6), (7, 18), (14, 37), (14, 38), (15, 3), (15, 31)]);
     }
 
     #[test]
