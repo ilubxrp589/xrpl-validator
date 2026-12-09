@@ -2326,7 +2326,15 @@ mod postapply_tests {
     /// (Transactor.cpp:1819-1825), its sequence not consumed.
     #[test]
     fn a_batch_inner_whose_claim_is_too_long_too_is_teftoo_big() {
-        let s = state((FUNDS, 950_000), (50_000_000, 16));
+        // Alice's root carries 950,000 blob bytes in two fields, Domain and MessageKey, 475,000 each. (Until
+        // 2026-12-09 it was one 950,000-byte Domain: no ledger object can hold that, since rippled writes no VL
+        // longer than 918,744 bytes (`Serializer::addEncoded` throws "length is too large to encode"), and the SDK's
+        // 0.9 codec refuses to encode it, as rippled would; its 0.1 codec wrote it.)
+        let mut s = state((FUNDS, 475_000), (50_000_000, 16));
+        let key = keylet::account_root_key(&ALICE);
+        let mut alice: Value = serde_json::from_slice(s.state_map.lookup(&key).expect("alice")).expect("json");
+        alice["MessageKey"] = json!("CD".repeat(475_000));
+        s.state_map.insert(key, alice.to_string().into_bytes()).expect("insert");
         // The second inner then waits on a sequence the first never consumed (terPRE_SEQ, not applied).
         let tx = batch(vec![inner_payment(BOB, 1_000_000, 8), inner_payment(BOB, 2_000_000, 9)]);
         let tc = native_apply_one_changes(&s, &tx, &"B0".repeat(32), 200);
