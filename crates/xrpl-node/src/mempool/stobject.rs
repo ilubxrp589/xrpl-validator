@@ -184,6 +184,24 @@ pub(crate) fn inner<'a>(field: &Field<'a>) -> Option<Vec<Field<'a>>> {
     fields(field.value)
 }
 
+/// The first field, at any depth (inside objects, and inside the objects an array holds, its members' own headers
+/// included), whose `(type, field)` code `known` does not accept, in the order the bytes hold them; None when every one
+/// is known. xrpld refuses such a transaction when it deserializes it, before anything else ("Unknown field",
+/// `STObject::set`, AUF `STObject.cpp:246-251`; rippled 3.5.0 the same).
+pub(crate) fn first_unknown(fields: &[Field<'_>], known: &dyn Fn(u8, u8) -> bool) -> Option<(u8, u8)> {
+    for x in fields {
+        if !known(x.t, x.f) {
+            return Some((x.t, x.f));
+        }
+        if x.t == STI_OBJECT || x.t == STI_ARRAY {
+            if let Some(u) = inner(x).and_then(|f| first_unknown(&f, known)) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
 /// Whether a field code appears twice at this level (xrpld refuses a duplicate field when it deserializes).
 pub(crate) fn has_duplicate(fields: &[Field<'_>]) -> bool {
     fields.iter().enumerate().any(|(i, a)| fields[..i].iter().any(|b| (a.t, a.f) == (b.t, b.f)))
@@ -271,6 +289,20 @@ mod tests {
         let br = [&[0x14][..], &[0x44; 20], &xrp, &[0x14], &[0x55; 20], &iou].concat();
         let blob = [&[0x01, 0x19][..], &br[..]].concat();
         assert_eq!(fields(&blob).expect("a bridge")[0].value.len(), br.len());
+    }
+
+    #[test]
+    fn the_first_unknown_field_is_found_at_any_depth() {
+        // TransactionType, a Memos array whose Memo holds MemoData (7,13) and a made-up Blob (7,99), Sequence.
+        let blob: Vec<u8> = [&[0x12, 0x00, 0x00][..], &[0xF9, 0xEA, 0x7D, 0x01, 0xAB, 0x70, 0x63, 0x01, 0xCD, 0xE1, 0xF1], &[0x24, 0, 0, 0, 7]].concat();
+        let f = fields(&blob).expect("reads");
+        let all_but = |t: u8, n: u8| move |a: u8, b: u8| (a, b) != (t, n);
+        assert_eq!(first_unknown(&f, &all_but(7, 99)), Some((7, 99)), "inside a member of an array");
+        assert_eq!(first_unknown(&f, &all_but(14, 10)), Some((14, 10)), "an array member's own header");
+        assert_eq!(first_unknown(&f, &all_but(2, 4)), Some((2, 4)));
+        assert_eq!(first_unknown(&f, &|_, _| true), None);
+        // In the order the bytes hold them: the array (15,9) comes before Sequence here, as written.
+        assert_eq!(first_unknown(&f, &|a, b| !matches!((a, b), (2, 4) | (7, 99))), Some((7, 99)));
     }
 
     #[test]

@@ -491,3 +491,121 @@ fn pq_key_set_fee_and_preflight_under_both_profiles() {
     done();
     println!("PQKeySet: AlphaNet 46,603 drops for a UOV key, xrplf/quantum 1,324 for an ML-DSA-44 key, one drop under held; a key with a key id, or the wrong signer, temMALFORMED; the delete at the base fee; before QuantumUOV temDISABLED");
 }
+
+// ---- a PQKeySet inside a Batch, under both profiles (the AlphaNet soak's finding 4, 2026-12-09) -----------------
+
+/// A Batch (all or nothing) from `outer`'s account at sequence 5, holding a PQKeySet that publishes `form` with a
+/// PQKeySignature by `pks` (flipped when `forge`; left out when None) and a SetRegularKey, both from the same account,
+/// as the five AlphaNet transactions had them; signed by `outer`. Built field by field (the codec cannot encode a
+/// PQKeySet).
+fn batch_with_pq_key_set(outer: &Key, fee: u64, form: &[u8], pks: Option<&Key>, forge: bool, sig_len: Option<usize>) -> Vec<u8> {
+    batch_with_pq_key_set_signed(outer, fee, form, pks, forge, sig_len, false)
+}
+
+/// [`batch_with_pq_key_set`], with the outer signature forged (a flipped byte) when `forge_outer`.
+fn batch_with_pq_key_set_signed(
+    outer: &Key,
+    fee: u64,
+    form: &[u8],
+    pks: Option<&Key>,
+    forge: bool,
+    sig_len: Option<usize>,
+    forge_outer: bool,
+) -> Vec<u8> {
+    let n = pq::numbers();
+    let account = outer.id();
+    let inner_flags = 0x4000_0000u32.to_be_bytes().to_vec();
+    let mut set = vec![
+        (1, 2, n.pq_key_set.to_be_bytes().to_vec()),
+        (2, 2, inner_flags.clone()),
+        (2, 4, 6u32.to_be_bytes().to_vec()),
+        (6, 8, amount(0).to_vec()),
+        (7, 3, vec![0]),
+        (8, 1, vl_field(&account)),
+        (n.pq_public_key.0, n.pq_public_key.1, vl_field(form)),
+    ];
+    if let Some(k) = pks {
+        let mut s = k.sign(&[&b"SMT\0"[..], &assemble(set.clone()), &account[..]].concat());
+        if forge {
+            s[40] ^= 1;
+        }
+        if let Some(len) = sig_len {
+            s.resize(len, 0);
+        }
+        set.push((n.pq_key_signature.0, n.pq_key_signature.1, vl_field(&s)));
+    }
+    let regular_key = vec![
+        (1, 2, 5u16.to_be_bytes().to_vec()),
+        (2, 2, inner_flags),
+        (2, 4, 7u32.to_be_bytes().to_vec()),
+        (6, 8, amount(0).to_vec()),
+        (7, 3, vec![0]),
+        (8, 1, vl_field(&account)),
+        (8, 8, vl_field(&[0x77; 20])),
+    ];
+    let member = |f: Vec<(u8, u8, Vec<u8>)>| [vec![0xE0, 34], assemble(f), vec![0xE1]].concat();
+    let raw = [vec![0xF0, 30], member(set), member(regular_key), vec![0xF1]].concat();
+    let mut fields = vec![
+        (1, 2, 71u16.to_be_bytes().to_vec()),
+        (2, 2, TF_ALL_OR_NOTHING.to_be_bytes().to_vec()),
+        (2, 4, 5u32.to_be_bytes().to_vec()),
+        (6, 8, amount(fee).to_vec()),
+        (7, 3, vl_field(&outer.spk())),
+        (8, 1, vl_field(&account)),
+    ];
+    // RawTransactions (15,30), written whole (header, members, end marker), sorts after every other field here.
+    let signed = [assemble(fields.clone()), raw.clone()].concat();
+    let mut sig = outer.sign(&[&b"STX\0"[..], &signed].concat());
+    if forge_outer {
+        sig[10] ^= 1;
+    }
+    fields.push((7, 4, vl_field(&sig)));
+    [assemble(fields), raw].concat()
+}
+
+/// xrpld lets a Batch hold a PQKeySet (only SetManifest is refused as an inner transaction, AUF `Batch.cpp:320-336`) and
+/// runs its whole preflight there (`Batch.cpp:375-391`): `PQKeySet::preflight` (a key form of the profile's algorithm, a
+/// PQKeySignature of its length, or else the key's own reference as the signer, which an inner transaction cannot be),
+/// then `preflightSigValidated`, which verifies the PQKeySignature (AUF `PQKeySet.cpp:112-128`; `xrplf/quantum`
+/// `PQKeySet.cpp:114-131`, for an inner one only). Any failure: the Batch is `temINVALID_INNER_BATCH`. The fee counts
+/// the inner PQKeySet's surcharge. Until 2026-12-09 the engine called every such Batch forged: its codec skipped the
+/// inner PQKeySet's fields and the outer signature was checked over the transaction without them.
+#[test]
+fn a_pq_key_set_inside_a_batch_under_both_profiles() {
+    let _g = serial();
+    // AlphaNet: a UOV key form; the Batch's floor 10 + 10 + (10 + 46,593) + 10 = 46,633 drops, the five live ones' fee.
+    let (s, u) = (secp(1), uov(4));
+    let Key::Uov(_, form) = &u else { unreachable!() };
+    let state = ledger(&[s.id()]);
+    let good = batch_with_pq_key_set(&s, 46_633, form, Some(&u), false, None);
+    assert_eq!(judge_bytes(&good, &state), ValidationResult::Valid, "AlphaNet: a UOV PQKeySet inside a Batch");
+    held(judge_bytes(&batch_with_pq_key_set(&s, 46_632, form, Some(&u), false, None), &state), "telINSUF_FEE_P");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 46_633, form, Some(&u), true, None), &state), "temINVALID_INNER_BATCH");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 46_633, form, None, false, None), &state), "temINVALID_INNER_BATCH");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 46_633, form, Some(&u), false, Some(134)), &state), "temINVALID_INNER_BATCH");
+    // Signed by another UOV key than the one published: the PQKeySignature does not verify.
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 46_633, form, Some(&uov(5)), false, None), &state), "temINVALID_INNER_BATCH");
+    // The outer signature over the bytes: a flipped byte of it is the forgery it always was.
+    let forged = batch_with_pq_key_set_signed(&s, 46_633, form, Some(&u), false, None, true);
+    invalid(judge_bytes(&forged, &state), "signature verification failed");
+    // Before QuantumUOV the inner PQKeySet's own preflight refuses (temDISABLED), so the Batch is temINVALID_INNER_BATCH.
+    pq::force_quantum_uov(Some(false));
+    invalid(judge_bytes(&good, &state), "temINVALID_INNER_BATCH");
+    pq::force_quantum_uov(Some(true));
+
+    // xrplf/quantum: an ML-DSA-44 key form and a 2,420-byte PQKeySignature; the floor 10 + 10 + (10 + 1,314) + 10.
+    pq::force_profile(Some(Profile::Quantum));
+    let m = ml(9);
+    let Key::Ml(_, raw) = &m else { unreachable!() };
+    let qform = [&[0xF0, 0x02][..], raw].concat();
+    let good = batch_with_pq_key_set(&s, 1_354, &qform, Some(&m), false, None);
+    assert_eq!(judge_bytes(&good, &state), ValidationResult::Valid, "quantum: an ML-DSA-44 PQKeySet inside a Batch");
+    held(judge_bytes(&batch_with_pq_key_set(&s, 1_353, &qform, Some(&m), false, None), &state), "telINSUF_FEE_P");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 1_354, &qform, Some(&m), true, None), &state), "temINVALID_INNER_BATCH");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 1_354, &qform, None, false, None), &state), "temINVALID_INNER_BATCH");
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 1_354, &qform, Some(&ml(10)), false, None), &state), "temINVALID_INNER_BATCH");
+    // A UOV key form is not the quantum profile's algorithm (PQKeySet::preflight: temMALFORMED inside).
+    invalid(judge_bytes(&batch_with_pq_key_set(&s, 46_633, form, Some(&u), false, None), &state), "temINVALID_INNER_BATCH");
+    done();
+    println!("a PQKeySet inside a Batch: AlphaNet (UOV) and quantum (ML-DSA-44) Valid at the floor; one drop under held; a forged, missing, short or other key's PQKeySignature temINVALID_INNER_BATCH; the outer signature forged refused; before QuantumUOV temINVALID_INNER_BATCH; a UOV key under the quantum profile temINVALID_INNER_BATCH");
+}

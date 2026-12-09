@@ -1,6 +1,6 @@
 //! Transaction validation — decode, verify signature, extract fields.
 
-use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
+use xrpl_core::codec::decode_transaction_binary;
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
 
@@ -62,6 +62,19 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     // SECURITY(3.4): Reduced from 1MB to 250KB to match rippled's practical limit.
     if tx_blob.len() > 250_000 {
         return (ValidationResult::Invalid("transaction too large".into()), tx_hash, None);
+    }
+
+    // Deserialization: xrpld refuses a field it does not know before it reads anything else ("Unknown field",
+    // `STObject::set`, AUF `STObject.cpp:246-251`; rippled 3.5.0 the same), and its `submit` answers `invalidTransaction`.
+    // The engine refuses a field it cannot read the same way, at any depth: one its codec does not know and (feature
+    // `pq`) not one of the profile's post-quantum fields, which it reads from the bytes itself. Until 2026-12-09 the
+    // codec skipped such a field and the signature was checked over the transaction without it, so a genuine signature
+    // was called forged (the AlphaNet soak's finding 2). Bytes the field reader cannot walk at all go on to the codec,
+    // which says why ("decode failed").
+    if let Some(top) = super::stobject::fields(tx_blob) {
+        if let Some((t, f)) = super::stobject::first_unknown(&top, &field_is_known) {
+            return (ValidationResult::Invalid(unknown_field_reason(t, f)), tx_hash, None);
+        }
     }
 
     // Feature pq: PQKeySet and SetManifest (96 and 97 under xrplf/quantum, 242 and 253 on AlphaNet's numbers), which
@@ -185,91 +198,84 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
             }
         };
 
-        // Re-encode for signing: remove TxnSignature from JSON first
-        // (belt-and-suspenders: encoder also skips non-signing fields)
-        let mut signing_json = decoded.clone();
-        if let Some(obj) = signing_json.as_object_mut() {
-            obj.remove("TxnSignature");
-        }
-        match encode_transaction_json(&signing_json, true) {
-            Ok(signing_bytes) => {
-                // Signing hash = SHA512Half(STX\0 || signing_bytes)
-                let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
-                prefixed.extend_from_slice(&[0x53, 0x54, 0x58, 0x00]); // STX\0
-                prefixed.extend_from_slice(&signing_bytes);
-                let signing_hash = sha512_half(&prefixed);
+        // The signing data from the transaction's own bytes, as xrpld builds it (`getSigningData`, `STTx.cpp:171-178`;
+        // `STObject::addWithoutSigningFields`): the top-level fields less the not-signing ones, in canonical order.
+        // Until 2026-12-09 the codec re-encoded its decode for this, and wherever the codec does not read a field back
+        // as it was written the genuine signature was called forged: a `MaximumAmount` (decoded base 10, encoded as hex:
+        // the AlphaNet soak's finding 1), the `PQPublicKey` and `PQKeySignature` of a `PQKeySet` inside a `Batch`
+        // (skipped: finding 4). The multi-signers, role and batch signatures were already checked over the bytes.
+        let signing_bytes = super::stobject::signed_fields(&top, &super::sign::not_signing());
+        // Signing hash = SHA512Half(STX\0 || signing_bytes)
+        let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
+        prefixed.extend_from_slice(&[0x53, 0x54, 0x58, 0x00]); // STX\0
+        prefixed.extend_from_slice(&signing_bytes);
+        let signing_hash = sha512_half(&prefixed);
 
-                // Determine key type and verify.
-                // Ed25519: verify against raw prefixed message (Ed25519 does internal hashing)
-                // Secp256k1: verify against SHA512-half hash (ECDSA signs a hash)
-                let valid = if pubkey.len() == 33 && pubkey[0] == 0xED {
-                    // Ed25519 — sign/verify the raw message, not the hash
-                    xrpl_core::crypto::ed25519::verify(&pubkey, &prefixed, &signature)
-                        .unwrap_or(false)
-                } else if pubkey.len() == 33 && (pubkey[0] == 0x02 || pubkey[0] == 0x03) {
-                    // Secp256k1 — sign/verify the SHA512-half hash
-                    xrpl_core::crypto::secp256k1::verify(&pubkey, &signing_hash, &signature)
-                        .unwrap_or(false)
-                } else {
-                    #[allow(unused_mut)]
-                    let mut ok = false;
-                    #[cfg(feature = "pq")]
-                    if crate::pq::is_dilithium_key(&pubkey) {
-                        // rippled STTx::checkSign → verify(): ML-DSA over the raw 'STX\0' ‖ fields, as Ed25519.
-                        // Before Quantum, rippled refuses the key itself (Transactor.cpp:127).
-                        if !crate::pq::quantum_enabled() {
-                            return refuse("ML-DSA-44 (dilithium) key before Quantum".into());
-                        }
-                        ok = crate::pq::verify(&pubkey, &prefixed, &signature);
-                    }
-                    // A Falcon-512 key (the gate above refused it before QuantumFalcon): STTx::checkSign → verify →
-                    // verifyFalcon over the raw 'STX\0' ‖ fields, exactly 666 bytes (xrplf/alphanet-uov-falcon
-                    // PublicKey.cpp:456-457).
-                    #[cfg(feature = "pq")]
-                    if crate::pq::is_falcon_key(&pubkey) {
-                        ok = crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(&pubkey, &prefixed, &signature);
-                    }
-                    // Under xrplf/quantum, Quantum is on here (the gate above refused references before it). A
-                    // validator reference names no account (PQPublicKey.h:136-147): xrpld's preflight says
-                    // temBAD_SIGNATURE (Transactor.cpp:125-133), its ingress signature check "Invalid signature.". On
-                    // AlphaNet's rules the same, whatever the amendments: `signingKeyAccountID` names no signer for an
-                    // F2 value (AUF PQPublicKey.cpp:402-412), so `verifyAnyKey` says "Invalid signature."
-                    // (STTx.cpp:505-508).
-                    #[cfg(feature = "pq")]
-                    if crate::pq::is_validator_reference(&pubkey) {
-                        return refuse(super::pq_tx::F2_SIGNS_NOTHING.into());
-                    }
-                    // An account reference signs with the key of the PQPublicKey entry its key id names in current
-                    // state (verifyAnyKey, STTx.cpp:452-488; on AlphaNet's rules a UOV key, AUF :487-541); no entry: not
-                    // checked, held.
-                    #[cfg(feature = "pq")]
-                    if crate::pq::is_account_reference(&pubkey) {
-                        match super::pq_tx::verify_any_key(&pubkey, &prefixed, &signature, None, state) {
-                            super::sign::KeyCheck::Good => ok = true,
-                            super::sign::KeyCheck::Deferred => {
-                                held = true;
-                                ok = true;
-                            }
-                            super::sign::KeyCheck::Bad | super::sign::KeyCheck::NotBinding => {}
-                        }
-                    }
-                    ok
-                };
-
-                if !valid {
-                    tracing::debug!(
-                        key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
-                        "signature verification failed"
-                    );
-                    return refuse("signature verification failed".into());
+        // Determine key type and verify.
+        // Ed25519: verify against raw prefixed message (Ed25519 does internal hashing)
+        // Secp256k1: verify against SHA512-half hash (ECDSA signs a hash)
+        let valid = if pubkey.len() == 33 && pubkey[0] == 0xED {
+            // Ed25519 — sign/verify the raw message, not the hash
+            xrpl_core::crypto::ed25519::verify(&pubkey, &prefixed, &signature)
+                .unwrap_or(false)
+        } else if pubkey.len() == 33 && (pubkey[0] == 0x02 || pubkey[0] == 0x03) {
+            // Secp256k1 — sign/verify the SHA512-half hash
+            xrpl_core::crypto::secp256k1::verify(&pubkey, &signing_hash, &signature)
+                .unwrap_or(false)
+        } else {
+            #[allow(unused_mut)]
+            let mut ok = false;
+            #[cfg(feature = "pq")]
+            if crate::pq::is_dilithium_key(&pubkey) {
+                // rippled STTx::checkSign → verify(): ML-DSA over the raw 'STX\0' ‖ fields, as Ed25519.
+                // Before Quantum, rippled refuses the key itself (Transactor.cpp:127).
+                if !crate::pq::quantum_enabled() {
+                    return refuse("ML-DSA-44 (dilithium) key before Quantum".into());
                 }
-                main_verified = true;
+                ok = crate::pq::verify(&pubkey, &prefixed, &signature);
             }
-            Err(e) => {
-                tracing::debug!("encode_for_signing failed: {e}");
-                return refuse(format!("encode_for_signing failed: {e}"));
+            // A Falcon-512 key (the gate above refused it before QuantumFalcon): STTx::checkSign → verify →
+            // verifyFalcon over the raw 'STX\0' ‖ fields, exactly 666 bytes (xrplf/alphanet-uov-falcon
+            // PublicKey.cpp:456-457).
+            #[cfg(feature = "pq")]
+            if crate::pq::is_falcon_key(&pubkey) {
+                ok = crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(&pubkey, &prefixed, &signature);
             }
+            // Under xrplf/quantum, Quantum is on here (the gate above refused references before it). A
+            // validator reference names no account (PQPublicKey.h:136-147): xrpld's preflight says
+            // temBAD_SIGNATURE (Transactor.cpp:125-133), its ingress signature check "Invalid signature.". On
+            // AlphaNet's rules the same, whatever the amendments: `signingKeyAccountID` names no signer for an
+            // F2 value (AUF PQPublicKey.cpp:402-412), so `verifyAnyKey` says "Invalid signature."
+            // (STTx.cpp:505-508).
+            #[cfg(feature = "pq")]
+            if crate::pq::is_validator_reference(&pubkey) {
+                return refuse(super::pq_tx::F2_SIGNS_NOTHING.into());
+            }
+            // An account reference signs with the key of the PQPublicKey entry its key id names in current
+            // state (verifyAnyKey, STTx.cpp:452-488; on AlphaNet's rules a UOV key, AUF :487-541); no entry: not
+            // checked, held.
+            #[cfg(feature = "pq")]
+            if crate::pq::is_account_reference(&pubkey) {
+                match super::pq_tx::verify_any_key(&pubkey, &prefixed, &signature, None, state) {
+                    super::sign::KeyCheck::Good => ok = true,
+                    super::sign::KeyCheck::Deferred => {
+                        held = true;
+                        ok = true;
+                    }
+                    super::sign::KeyCheck::Bad | super::sign::KeyCheck::NotBinding => {}
+                }
+            }
+            ok
+        };
+
+        if !valid {
+            tracing::debug!(
+                key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
+                "signature verification failed"
+            );
+            return refuse("signature verification failed".into());
         }
+        main_verified = true;
     }
 
     // The rest of STTx::checkSign (STTx.cpp:277-330): the multi-signers (or an empty key with none), a counterparty's
@@ -284,8 +290,9 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     if let Err(r) = super::preflight::local_checks(&top) {
         return refuse(r);
     }
-    // preflight (Transactor.h:687-714).
-    match super::preflight::preflight(&top, tt, false, &|_, _| Ok(())) {
+    // preflight (Transactor.h:687-714). A Batch runs each inner transaction's own preflight; with `pq` that includes a
+    // `PQKeySet`'s (`type_preflight`).
+    match super::preflight::preflight(&top, tt, false, &type_preflight) {
         Err(super::preflight::Refusal::Invalid(r)) => return refuse(r),
         Err(super::preflight::Refusal::Held(r)) => return (ValidationResult::Held(r), tx_hash, Some(fields.clone())),
         Ok(()) => {}
@@ -296,6 +303,43 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
         Err(super::preflight::Refusal::Invalid(r)) => refuse(r),
         Err(super::preflight::Refusal::Held(r)) => (ValidationResult::Held(r), tx_hash, Some(fields.clone())),
         Ok(()) => (ValidationResult::Valid, tx_hash, Some(fields.clone())),
+    }
+}
+
+/// Whether the engine can read a field with this `(type, field)` code: its codec knows it, or (feature `pq`) it is one of
+/// the profile's post-quantum fields, which the engine reads from the bytes itself ([`crate::pq::Numbers`]).
+fn field_is_known(t: u8, f: u8) -> bool {
+    if xrpl_core::codec::lookup_field_def_by_id(u16::from(t), u16::from(f)).is_some() {
+        return true;
+    }
+    #[cfg(feature = "pq")]
+    {
+        let n = crate::pq::numbers();
+        [n.pq_public_key_type, n.pq_public_key_data, n.pq_public_key, n.pq_key_signature, n.pq_key_id, n.manifest, n.manifest_id]
+            .contains(&(t, f))
+    }
+    #[cfg(not(feature = "pq"))]
+    false
+}
+
+/// The refusal for a field the engine cannot read: xrpld's words for a field it does not know (`STObject.cpp:250`),
+/// which its `submit` answers as `invalidTransaction`, and the field's code.
+pub fn unknown_field_reason(t: u8, f: u8) -> String {
+    format!("invalidTransaction: Unknown field (type {t}, field {f})")
+}
+
+/// The type's own preflight that [`super::preflight::preflight`] leaves to a hook, for an inner `Batch` transaction on
+/// this path: with `pq`, a `PQKeySet` (its preflight and, for an inner one, its `PQKeySignature`) and a `SetManifest`
+/// ([`super::pq_tx::type_preflight`]); nothing without it. (A top-level `PQKeySet` or `SetManifest` is `pq_tx`'s.)
+fn type_preflight(top: &[super::stobject::Field<'_>], tt: u16) -> Result<(), super::preflight::Refusal> {
+    #[cfg(feature = "pq")]
+    {
+        super::pq_tx::type_preflight(top, tt)
+    }
+    #[cfg(not(feature = "pq"))]
+    {
+        let _ = (top, tt);
+        Ok(())
     }
 }
 

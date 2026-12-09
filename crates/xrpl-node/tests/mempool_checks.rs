@@ -593,3 +593,78 @@ fn the_fee_cap_is_a_local_policy() {
     assert_eq!(context::max_fee_drops(), Some(context::DEFAULT_MAX_FEE_DROPS));
     println!("fee cap: 10 XRP by default (a local policy), off as xrpld, or any other cap");
 }
+
+// ---- the transaction's own signature over its bytes, and a field the engine cannot read (2026-12-09) ---------------
+
+/// A field's header (`STObject` field ID): type and field codes, each in the low nibble or a byte of its own.
+fn header(t: u8, f: u8) -> Vec<u8> {
+    match (t < 16, f < 16) {
+        (true, true) => vec![(t << 4) | f],
+        (false, true) => vec![f, t],
+        (true, false) => vec![t << 4, f],
+        (false, false) => vec![0, t, f],
+    }
+}
+
+/// A transaction from fields (type, field, value with any length prefix), in canonical order, single-signed by `k`.
+fn assembled(mut fields: Vec<(u8, u8, Vec<u8>)>, k: &K) -> Vec<u8> {
+    let sorted = |f: &mut Vec<(u8, u8, Vec<u8>)>| {
+        f.sort_by_key(|x| (x.0, x.1));
+        f.iter().flat_map(|(t, n, v)| [header(*t, *n), v.clone()].concat()).collect::<Vec<u8>>()
+    };
+    fields.push((7, 3, [vec![33], k.pk.clone()].concat()));
+    let sig = k.sign(&[&b"STX\0"[..], &sorted(&mut fields.clone())].concat());
+    fields.push((7, 4, [vec![sig.len() as u8], sig].concat()));
+    sorted(&mut fields)
+}
+
+/// The AlphaNet soak's findings 1 and 2, made here with classic keys in every build (the codec under the default build
+/// is the one `main` builds with). Finding 1: an `MPTokenIssuanceCreate` with a `MaximumAmount` (MPTokensV1, enabled on
+/// mainnet) is `Valid`: its signature is checked over the transaction's own bytes. The codec reads `MaximumAmount` base
+/// 10 and writes every UInt64 as hex, so checked over its re-encoding (as until 2026-12-09) 1,000,000 failed to encode
+/// and 1,000,000,000,000,000 encoded as another number: a genuine signature called forged. Finding 2: a field the
+/// engine cannot read, at the top or inside an object, is refused as xrpld refuses a field it does not know ("Unknown
+/// field", `invalidTransaction`), before any signature, and no fields are reported (it is not a transaction the engine
+/// read); until 2026-12-09 the codec skipped it and the genuine signature failed.
+#[test]
+fn the_signature_covers_the_bytes_and_an_unknown_field_is_refused() {
+    let _g = serial();
+    let a = secp(1);
+    let state = ledger(&[&a]);
+    let base = |extra: Vec<(u8, u8, Vec<u8>)>, tt: u16| {
+        let mut f = vec![
+            (1, 2, tt.to_be_bytes().to_vec()),
+            (2, 2, vec![0, 0, 0, 0]),
+            (2, 4, 5u32.to_be_bytes().to_vec()),
+            (6, 8, amount(10).to_vec()),
+            (8, 1, [vec![20], a.id().to_vec()].concat()),
+        ];
+        f.extend(extra);
+        f
+    };
+    let judge_bytes = |b: &[u8]| validate_transaction_with_state(b, &|k: &[u8; 32]| state.get(k).cloned());
+    for max in [1_000_000u64, 1_000_000_000_000_000] {
+        let tx = assembled(base(vec![(3, 24, max.to_be_bytes().to_vec())], 54), &a);
+        let decoded = xrpl_core::codec::decode_transaction_binary(&tx).expect("the codec decodes it");
+        assert_eq!(decoded["MaximumAmount"], json!(max.to_string()), "decoded base 10");
+        assert_ne!(encode_transaction_json(&decoded, false).ok(), Some(tx.clone()), "the codec does not write it back");
+        assert_eq!(judge_bytes(&tx).0, ValidationResult::Valid, "MaximumAmount {max}");
+        let mut forged = tx.clone();
+        let at = tx.len() - 10;
+        forged[at] ^= 1;
+        invalid(judge_bytes(&forged).0, "signature verification failed");
+    }
+    // A Blob the engine cannot read (7, 99): at the top, and inside a Memo.
+    let top = assembled(base(vec![(8, 3, [vec![20], [9u8; 20].to_vec()].concat()), (6, 1, amount(1_000_000).to_vec()), (7, 99, vec![2, 0xAB, 0xCD])], 0), &a);
+    let memo = [&[0xEA][..], &[0x7D, 0x01, 0xAB], &[0x70, 0x63, 0x01, 0xCD], &[0xE1]].concat();
+    let nested = assembled(base(vec![(8, 3, [vec![20], [9u8; 20].to_vec()].concat()), (6, 1, amount(1_000_000).to_vec()), (15, 9, [memo, vec![0xF1]].concat())], 0), &a);
+    for tx in [&top, &nested] {
+        let (r, _, fields) = judge_bytes(tx);
+        assert_eq!(r, ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 99)".into()));
+        assert!(fields.is_none(), "not a transaction the engine read");
+    }
+    // The same Payment without the field: Valid (the refusal is the field's, not the signature's).
+    let plain = assembled(base(vec![(8, 3, [vec![20], [9u8; 20].to_vec()].concat()), (6, 1, amount(1_000_000).to_vec())], 0), &a);
+    assert_eq!(judge_bytes(&plain).0, ValidationResult::Valid);
+    println!("MPTokenIssuanceCreate with MaximumAmount 1,000,000 and 1,000,000,000,000,000: Valid, forged refused; a field the engine cannot read, top-level or in a Memo: invalidTransaction: Unknown field");
+}

@@ -847,15 +847,18 @@ fn referee_uov_transactions_from_xrpld() {
     rules(Some(true), Some(false), Some(false));
     assert_eq!(judge(&pay, &state), valid, "Quantum off, QuantumUOV on");
 
-    // The same bytes under xrplf/quantum's rules. 242 is not PQKeySet there (96 is), and no transaction type at all:
-    // xrpld cannot build it ("Invalid transaction type", STTx.cpp:57-69). Since 2026-12-09 the mempool's preflight
-    // says so (before: its codec decoded the fields by number and the F1 reference, found nowhere, held it; never
-    // Valid either way). An F1 reference names an ML-DSA-44 key there, gated on Quantum.
+    // The same bytes under xrplf/quantum's rules. 242 is not PQKeySet there (96 is), and no transaction type at all,
+    // and its PQPublicKey (VL 246 on AlphaNet's numbers) is no field there: xrpld cannot build it, and the field comes
+    // first ("Unknown field", `STTx::readFields`, STTx.cpp:98-110: `set(sit)` before `getTxFormat`'s "Invalid
+    // transaction type", :57-69). Since the AlphaNet soak's finding 2 (2026-12-09) the mempool refuses a field it
+    // cannot read the same way, first; before that, b9da35c1's preflight said "Invalid transaction type 242" (and
+    // before that, its codec decoded the fields by number and the F1 reference, found nowhere, held it; never Valid
+    // either way). An F1 reference names an ML-DSA-44 key there, gated on Quantum.
     profile(Profile::Quantum);
     rules(Some(true), Some(true), Some(true));
     let as_quantum = judge(&a, &none);
     println!("PQKeySet 242 judged under the quantum profile: {as_quantum:?}");
-    assert_eq!(as_quantum, ValidationResult::Invalid("invalidTransaction: Invalid transaction type 242".into()));
+    assert_eq!(as_quantum, ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 246)".into()));
     assert_eq!(judge(&pay, &state), ValidationResult::Held(xrpl_node::mempool::pq_tx::HELD_NO_PQ_KEY.into()));
     rules(Some(true), Some(false), Some(true));
     assert_eq!(judge(&pay, &state), ValidationResult::Invalid(BEFORE_QUANTUM.into()));

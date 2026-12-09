@@ -303,10 +303,30 @@ fn pq_key_set_preflight(top: &[Field<'_>]) -> Result<(), Refusal> {
 /// The type's own preflight for the two types this module reads: `PQKeySet` above; a `SetManifest` that reaches it is
 /// not the canonical envelope, which `SetManifest::preflight` refuses (`temMALFORMED`, AUF `SetManifest.cpp:216-233`;
 /// the same in `xrplf/quantum`).
-fn type_preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
+///
+/// **A `PQKeySet` inside a `Batch`** (the AlphaNet soak's finding 4, 2026-12-09). Both branches let a `Batch` hold one
+/// (only `SetManifest`, and before LendingProtocolV1_2 the vault and lending types, are refused as inner transactions:
+/// AUF `Batch.cpp:320-336`, `xrplf/quantum` `Batch.cpp:326-343`), and `Batch::preflight` runs each inner transaction's
+/// whole preflight (`xrpl::preflight`, AUF `Batch.cpp:375-391`), any failure making the Batch `temINVALID_INNER_BATCH`.
+/// For an inner `PQKeySet` that is `PQKeySet::preflight` above and then `preflightSigValidated`, which verifies its
+/// `PQKeySignature` (the published key over `SMT\0` ‖ its signed fields ‖ its `Account`): AUF for every `PQKeySet`
+/// (`PQKeySet.cpp:112-128`), `xrplf/quantum` only for an inner one, since `STTx::checkSign` verifies a top-level one at
+/// ingress (`PQKeySet.cpp:114-131`, `STTx.cpp:317-324`); a bad one is `tefBAD_SIGNATURE`. An inner transaction carries
+/// no key of its own (`SigningPubKey` empty), so an inner `PQKeySet` that publishes a key must carry a `PQKeySignature`.
+/// This hook is called by the `Batch`'s preflight for each inner transaction ([`super::preflight`]); a top-level
+/// `PQKeySet` never carries the inner flag (refused before, `checkValidity`), and its `PQKeySignature` is checked in
+/// [`validate`].
+pub(crate) fn type_preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     let n = pq::numbers();
     if tt == n.pq_key_set {
-        pq_key_set_preflight(top)
+        pq_key_set_preflight(top)?;
+        if preflight::is_inner_batch_txn(top) {
+            let account = get(top, 8, 1).and_then(|x| <[u8; 20]>::try_from(x.value).ok()).unwrap_or_default();
+            if !pq_key_signature_ok(top, published_key(top), &account) {
+                return Err(Refusal::Invalid(super::ter::reason("tefBAD_SIGNATURE")));
+            }
+        }
+        Ok(())
     } else if tt == n.set_manifest {
         Err(Refusal::Invalid(super::ter::reason("temMALFORMED")))
     } else {

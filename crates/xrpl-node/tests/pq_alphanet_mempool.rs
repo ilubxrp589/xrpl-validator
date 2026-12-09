@@ -61,6 +61,46 @@ fn state_of(v: &Value, t: &Value) -> State {
     s
 }
 
+/// A ledger entry's `PreviousTxnLgrSeq` (UInt32 5), read from the fixed-size fields at its start (canonical order puts
+/// it among the first ones).
+fn previous_txn_lgr_seq(e: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i < e.len() {
+        let n = match e[i] >> 4 {
+            1 => 2,
+            2 => 4,
+            _ => return None,
+        };
+        if e[i] == 0x25 {
+            return Some(u32::from_be_bytes(e.get(i + 1..i + 5)?.try_into().ok()?));
+        }
+        i += 1 + n;
+    }
+    None
+}
+
+/// The state a vector is judged against now: the entries its check read live ([`state_of`]), and every `PQPublicKey`
+/// entry (AlphaNet's type 0x0214) another vector's check read in a later (or the same) ledger whose `PreviousTxnLgrSeq`
+/// is at or below this vector's ledger: xrpld threads every change of an entry, so such an entry was unchanged from its
+/// `PreviousTxnLgrSeq` to that later read, and is the one this ledger held (the soak's own rule for the Amendments
+/// object). Live, a check that failed before it resolved its key reference read no entry (finding 1: the codec's
+/// re-encoding failed first); judged now, it needs one.
+fn state_now(v: &Value, t: &Value) -> State {
+    let ledger_of = |x: &Value| x["ledger"].as_u64().or_else(|| x["ledger"].as_str().and_then(|l| l.parse().ok())).unwrap_or(0);
+    let mut s = state_of(v, t);
+    let ledger = ledger_of(t);
+    for other in v["transactions"].as_array().unwrap().iter().filter(|o| ledger_of(o) >= ledger) {
+        for (k, digest) in other["state"].as_object().unwrap() {
+            let (Some(d), false) = (digest.as_str(), t["state"].as_object().unwrap().contains_key(k)) else { continue };
+            let e = hx(&v["entries"][d]);
+            if e.starts_with(&[0x11, 0x02, 0x14]) && previous_txn_lgr_seq(&e).is_some_and(|p| u64::from(p) <= ledger) {
+                s.insert(hex::decode(k).unwrap().try_into().unwrap(), e);
+            }
+        }
+    }
+    s
+}
+
 fn judge(blob: &[u8], s: &State) -> ValidationResult {
     validate_transaction_with_state(blob, &|k: &[u8; 32]| s.get(k).cloned()).0
 }
@@ -79,24 +119,39 @@ fn recorded(t: &Value) -> ValidationResult {
 /// The verdict the engine gives now held against the one it gave live (the soak ran `38bb3f31`'s mempool): None when
 /// they are the same, else the change this branch made on purpose, named. Any other change fails the test.
 ///
-/// Merged into `pq/algorithms` (2026-12-09), the mempool there (`b9da35c1`, the mempool against xrpld) refuses what
-/// xrpld refuses when it builds the transaction, before any signature: a type the branch does not have ("Invalid
-/// transaction type N", AUF `STTx.cpp:57-69`; live, with every field known to the codec, such a transaction was
-/// `Valid`), and a `CounterpartySignature` on any type but `LoanSet` (the template, `STTx.cpp:71-94`). Both meet only
-/// types the codec does not know (AlphaNet's feature branches: not in AUF either).
+/// - **b9da35c1** (the mempool against xrpld, merged here): a type the branch does not have is refused as xrpld refuses
+///   it when it builds the transaction ("Invalid transaction type N", AUF `STTx.cpp:57-69`); live, with every field
+///   known to the codec, such a transaction was `Valid`. Only AlphaNet's feature-branch types (not in AUF either).
+/// - **Finding 1, fixed**: an `MPTokenIssuanceCreate` with a `MaximumAmount` is `Valid`: the transaction's own signature
+///   is checked over its bytes, not over the codec's re-encoding (which still reads the field base 10 and writes hex).
+/// - **Finding 4, fixed**: a `Batch` holding a `PQKeySet` is `Valid`: the outer signature over the bytes, the inner
+///   `PQKeySet`'s preflight and `PQKeySignature` checked as xrpld checks them.
+/// - **Finding 2, refused as xrpld refuses it**: a transaction carrying a field the engine cannot read (its codec does
+///   not know it, and it is not one of the profile's post-quantum fields) is `invalidTransaction: Unknown field`,
+///   before any signature, as xrpld refuses a field it does not know (AUF `STObject.cpp:246-251`); live, the codec
+///   skipped it and the signature failed, or the codec stopped ("decode failed": finding 3, which this now covers).
+///   Two of AlphaNet's feature-branch transactions that b9da35c1 refused for a `CounterpartySignature` outside
+///   `LoanSet` meet an unknown field first now.
 fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str> {
     let live = recorded(t);
     if *now == live {
         return None;
     }
-    if t["engine_knows_type"] == false {
+    if t["engine_knows_type"] == false && live == ValidationResult::Valid {
         let code = t["type_code"].as_u64().unwrap();
-        if live == ValidationResult::Valid && *now == ValidationResult::Invalid(format!("invalidTransaction: Invalid transaction type {code}")) {
+        if *now == ValidationResult::Invalid(format!("invalidTransaction: Invalid transaction type {code}")) {
             return Some("b9da35c1: a type the branch does not have");
         }
-        if *now == ValidationResult::Invalid("invalidTransaction: CounterpartySignature is not a field of this transaction type".into()) {
-            return Some("b9da35c1: a CounterpartySignature outside LoanSet");
-        }
+    }
+    if finding_1(t) && *now == ValidationResult::Valid {
+        return Some("finding 1 fixed: Valid");
+    }
+    if finding_4(t) && live == ValidationResult::Invalid("signature verification failed".into()) && *now == ValidationResult::Valid {
+        return Some("finding 4 fixed: Valid");
+    }
+    let unknown = t["fields_the_engine_does_not_know"].as_array().is_some_and(|a| !a.is_empty());
+    if unknown && matches!(live, ValidationResult::Invalid(_)) && matches!(now, ValidationResult::Invalid(r) if r.starts_with("invalidTransaction: Unknown field (")) {
+        return Some("finding 2: an unknown field refused as xrpld refuses it");
     }
     panic!("{}: the engine now {now:?}, live {live:?}", t["name"]);
 }
@@ -126,39 +181,36 @@ fn txn_signature_at(blob: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// Every vector: AlphaNet's ID, and the engine's verdict as it gave it live or changed on purpose since
-/// ([`changed_since_live`]).
+/// ([`changed_since_live`]); every transaction the engine judges (its type and every field ones it can read) judged as
+/// AlphaNet did: `Valid` exactly when AlphaNet applied it. Live, findings 1 and 4 were the exceptions; both are fixed.
 #[test]
 fn every_vector_is_judged_as_it_was_live() {
     let _g = serial();
     let v = vectors();
     let txs = v["transactions"].as_array().expect("transactions");
-    let mut by_set: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut by_set: HashMap<String, (usize, usize)> = HashMap::new();
     let mut changed: HashMap<&str, usize> = HashMap::new();
     for t in txs {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
         assert_eq!(hex::encode_upper(transaction_hash(&blob).0), t["hash"].as_str().unwrap(), "{name}: AlphaNet's ID");
-        let now = judge(&blob, &state_of(&v, t));
+        let now = judge(&blob, &state_now(&v, t));
         if let Some(why) = changed_since_live(t, &now) {
             *changed.entry(why).or_default() += 1;
         }
         let e = by_set.entry(t["set"].as_str().unwrap().to_string()).or_default();
         e.0 += 1;
-        // What the engine judges, it judges as AlphaNet did: Valid exactly when AlphaNet applied it, but for finding 1
-        // (an MPTokenIssuanceCreate with a MaximumAmount, which the codec cannot re-encode) and finding 4 (a PQKeySet
-        // inside a Batch).
         if judged(t) {
             e.1 += 1;
-            if (now == ValidationResult::Valid) != applied(t) {
-                assert!(finding_1(t) || finding_4(t), "{name}: engine {now:?}, AlphaNet {}", t["alphanet"]);
-                e.2 += 1;
-            }
+            assert_eq!(now == ValidationResult::Valid, applied(t), "{name}: engine {now:?}, AlphaNet {}", t["alphanet"]);
         }
     }
-    println!("vectors by set (all, judged, findings 1 and 4): {by_set:?}; changed since the soak, on purpose: {changed:?}");
+    println!("vectors by set (all, judged: every one as AlphaNet): {by_set:?}; changed since the soak, on purpose: {changed:?}");
     assert_eq!(changed.get("b9da35c1: a type the branch does not have"), Some(&12));
-    assert_eq!(changed.get("b9da35c1: a CounterpartySignature outside LoanSet"), Some(&2));
-    assert_eq!(changed.values().sum::<usize>(), 14);
+    assert_eq!(changed.get("finding 1 fixed: Valid"), Some(&10));
+    assert_eq!(changed.get("finding 4 fixed: Valid"), Some(&1));
+    assert_eq!(changed.get("finding 2: an unknown field refused as xrpld refuses it"), Some(&70));
+    assert_eq!(changed.values().sum::<usize>(), 93);
 }
 
 #[test]
@@ -166,14 +218,15 @@ fn alphanets_post_quantum_signatures_verify_and_forgeries_do_not() {
     let _g = serial();
     let v = vectors();
     let mut seen: HashMap<&str, usize> = HashMap::new();
-    for t in v["transactions"].as_array().unwrap().iter().filter(|t| judged(t) && applied(t) && !finding_1(t) && !finding_4(t)) {
+    // Findings 1 and 4 included since they are fixed (finding 1 has two of each post-quantum algorithm).
+    for t in v["transactions"].as_array().unwrap().iter().filter(|t| judged(t) && applied(t)) {
         let name = t["name"].as_str().unwrap();
         let own = t["own_key"].as_str().unwrap_or_default();
         if !["Falcon-512", "ML-DSA-44", "UOV (F1 reference)"].contains(&own) {
             continue;
         }
         let blob = hx(&t["tx_blob"]);
-        let state = state_of(&v, t);
+        let state = state_now(&v, t);
         assert_eq!(judge(&blob, &state), ValidationResult::Valid, "{name}");
         // One byte flipped in the middle of its own signature: a forgery.
         let (at, len) = txn_signature_at(&blob).unwrap_or_else(|| panic!("{name}: a TxnSignature"));
@@ -278,55 +331,53 @@ fn finding_4(t: &Value) -> bool {
     t["post_quantum_fields_inside"].as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// Finding 1 (2026-12-09): **`MPTokenIssuanceCreate` with a `MaximumAmount` is refused by the engine's mempool**, though
-/// its type and every field are ones the engine's codec knows, and AlphaNet applied every one. The codec (the SDK 0.8.1
-/// the engine builds with) decodes `MaximumAmount` as a base-10 string, as rippled renders it (`kSmdBaseTen`), and then
-/// encodes every UInt64 as hex: re-encoding the transaction for its signature check fails ("invalid hex: Odd number of
-/// digits" for 1000000; for 1000000000000000, 16 digits, eight bytes of hex that are another number, so the signature is
-/// checked over other bytes and a genuine one is called forged). Not AlphaNet-specific: `MPTokensV1` is
-/// enabled on mainnet and rippled 3.5.0 has the field (`sfields.macro`, UINT64 24). The SDK's newer codec reads the
-/// base-10 UInt64 fields both ways (`UINT64_BASE_TEN`).
+/// Finding 1 (2026-12-09), **fixed: `MPTokenIssuanceCreate` with a `MaximumAmount` is `Valid`**, as AlphaNet applied
+/// every one. Live, the engine refused them: its codec (the SDK 0.8.1 it builds with) decodes `MaximumAmount` as a
+/// base-10 string, as rippled renders it (`kSmdBaseTen`), and encodes every UInt64 as hex, and the mempool checked the
+/// transaction's own signature over that re-encoding ("invalid hex: Odd number of digits" for 1000000; for
+/// 1000000000000000, 16 digits, eight bytes of hex that are another number, so a genuine signature was "forged"). The
+/// codec still does both (shown here), but the mempool now builds the signing data from the transaction's own bytes, as
+/// xrpld does (`STTx::getSigningData`). Not AlphaNet-specific: `MPTokensV1` is enabled on mainnet.
 #[test]
-fn finding_mptoken_issuance_create_with_a_maximum_amount_is_refused() {
+fn finding_1_fixed_an_mptoken_issuance_create_with_a_maximum_amount_is_valid() {
     let _g = serial();
     let v = vectors();
     let creates: Vec<&Value> = of_type(&v, "MPTokenIssuanceCreate").into_iter().filter(|t| finding_1(t)).collect();
-    assert!(!creates.is_empty());
+    assert_eq!(creates.len(), 10, "ten per key type in the burst's vectors");
     let mut keys = Vec::new();
-    let mut faces = std::collections::BTreeSet::new();
+    let mut digits_seen = std::collections::BTreeSet::new();
     for t in &creates {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
         assert!(judged(t), "{name}: a type and fields the codec knows");
+        // The codec, unchanged: MaximumAmount decoded as a base-10 string, and not written back as it was.
         let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
         let digits = decoded["MaximumAmount"].as_str().expect("decoded as a string").to_string();
         assert!(digits.chars().all(|c| c.is_ascii_digit()), "{name}: decoded as a base-10 string ({digits})");
-        // Re-encoded as hex: an odd number of digits is no hex; 16 digits are 8 bytes of hex, another value, so the
-        // signature is checked over other bytes and the genuine one is called forged; any other count is a wrong length.
-        let want = match digits.len() {
-            n if n % 2 == 1 => "encode_for_signing failed: invalid hex",
-            16 => "signature verification failed",
-            _ => "encode_for_signing failed: codec error: UInt64 hex must be 8 bytes",
-        };
-        let ValidationResult::Invalid(why) = judge(&blob, &state_of(&v, t)) else { panic!("{name}: not Invalid") };
-        assert!(why.starts_with(want), "{name}: MaximumAmount {digits}: {why}");
-        faces.insert((digits.len(), want));
+        assert_ne!(xrpl_core::codec::encode_transaction_json(&decoded, false).ok(), Some(blob.clone()), "{name}: the codec does not write it back");
+        digits_seen.insert(digits.len());
+        // The mempool: Valid, as AlphaNet applied it; a flipped byte of its signature is still a forgery.
+        let state = state_now(&v, t);
+        assert_eq!(judge(&blob, &state), ValidationResult::Valid, "{name}: MaximumAmount {digits}");
+        let (at, len) = txn_signature_at(&blob).expect("a TxnSignature");
+        assert_eq!(judge(&flip(&blob, at + len / 2), &state), ValidationResult::Invalid("signature verification failed".into()), "{name}");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         assert_ne!(genuine(&blob), Some(false), "{name}: the signature is genuine");
         keys.push(t["own_key"].as_str().unwrap().to_string());
     }
-    println!("MPTokenIssuanceCreate refused, all applied by AlphaNet, signed with: {keys:?}; (digits, verdict): {faces:?}");
+    assert_eq!(digits_seen, [7, 16].into_iter().collect(), "both faces of the finding");
+    println!("MPTokenIssuanceCreate with MaximumAmount (7 and 16 digits): all Valid, as AlphaNet applied them; signed with: {keys:?}");
 }
 
-/// Finding 2 (2026-12-09): **the codec skips a field it does not know when its type has a fixed size or a length prefix,
-/// and keeps going**, so the mempool re-encodes the transaction without it and checks the signature over the wrong
-/// bytes: a genuine signature is called `"signature verification failed"`, a forger's verdict. AlphaNet's
-/// `MPTokenIssuanceSet` carries `IssuerEncryptionKey` (a Blob, VL 35, in rippled 3.5.0's `sfields.macro`); the engine's
-/// codec does not know it, drops it, and the engine calls every one forged, though each signature verifies over the
-/// transaction's real bytes and AlphaNet applied each. xrpld refuses a field it does not know when it deserializes the
-/// transaction ("Unknown field", AUF `STObject.cpp:246-251`), before any signature is read.
+/// Finding 2 (2026-12-09), **refused as xrpld refuses it**: a field the engine cannot read is refused before any
+/// signature, `invalidTransaction: Unknown field`, as an xrpld that does not know a field refuses it when it
+/// deserializes the transaction (AUF `STObject.cpp:246-251`; its `submit` answers `invalidTransaction`). Live, the codec
+/// skipped such a field when it could size it and kept going, the signature was checked over the transaction without
+/// it, and a genuine signature was called forged. AlphaNet's `MPTokenIssuanceSet` carries `IssuerEncryptionKey` (a Blob,
+/// VL 35, in rippled 3.5.0's `sfields.macro`), which the engine's codec does not know: the engine and AlphaNet still
+/// disagree (AlphaNet knows the field; the codec is behind rippled 3.5.0), but the engine now says why, as xrpld would.
 #[test]
-fn finding_a_skipped_field_makes_a_genuine_signature_look_forged() {
+fn finding_2_a_field_the_engine_cannot_read_is_refused_as_xrpld_refuses_it() {
     let _g = serial();
     let v = vectors();
     let sets: Vec<&Value> = of_type(&v, "MPTokenIssuanceSet")
@@ -338,12 +389,13 @@ fn finding_a_skipped_field_makes_a_genuine_signature_look_forged() {
     for t in &sets {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        assert_eq!(t["fields_the_engine_does_not_know"], serde_json::json!(["IssuerEncryptionKey"]), "{name}");
+        // The codec, unchanged: it drops the field.
         let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes, without the field");
         assert!(decoded.get("IssuerEncryptionKey").is_none(), "{name}");
         let re = xrpl_core::codec::encode_transaction_json(&decoded, false).expect("encodes");
         assert!(re.len() < blob.len(), "{name}: the field is gone from the re-encoded bytes");
-        assert_eq!(judge(&blob, &state_of(&v, t)), ValidationResult::Invalid("signature verification failed".into()), "{name}");
+        // The mempool: refused for the field (Blob 35), not for the signature.
+        assert_eq!(judge(&blob, &state_now(&v, t)), ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 35)".into()), "{name}");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         if let Some(ok) = genuine(&blob) {
             assert!(ok, "{name}: the signature verifies over the transaction's real bytes");
@@ -354,11 +406,11 @@ fn finding_a_skipped_field_makes_a_genuine_signature_look_forged() {
 }
 
 /// Finding 3 (2026-12-09): `VaultCreate` with `VaultKind`, `SubscriptionDate` and `RedemptionDate` (rippled 3.5.0-rc1
-/// `transactions.macro:788-790`) is undecodable to the engine's codec: the two UInt32 dates are skipped (finding 2), and
-/// at `VaultKind`, a UInt8 the codec cannot size, decoding stops short of the end. `Invalid("decode failed: …")`;
-/// AlphaNet applied every one.
+/// `transactions.macro:788-790`). Live, the codec skipped the two UInt32 dates (finding 2) and stopped at `VaultKind`, a
+/// UInt8 it cannot size: "decode failed". Now the first field the engine cannot read refuses it, as finding 2:
+/// `SubscriptionDate` (UInt32 75), first in canonical order. AlphaNet applied every one.
 #[test]
-fn finding_vault_create_fields_of_rippled_3_5_0_are_undecodable() {
+fn finding_3_vault_create_fields_of_rippled_3_5_0_are_unknown_fields() {
     let _g = serial();
     let v = vectors();
     let vaults: Vec<&Value> = of_type(&v, "VaultCreate")
@@ -369,40 +421,92 @@ fn finding_vault_create_fields_of_rippled_3_5_0_are_undecodable() {
     for t in &vaults {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        let ValidationResult::Invalid(why) = judge(&blob, &state_of(&v, t)) else { panic!("{name}: not Invalid") };
-        assert!(why.starts_with("decode failed: codec error: decoded "), "{name}: {why}");
+        assert!(xrpl_core::codec::decode_transaction_binary(&blob).is_err(), "{name}: the codec, unchanged, cannot decode it");
+        assert_eq!(judge(&blob, &state_now(&v, t)), ValidationResult::Invalid("invalidTransaction: Unknown field (type 2, field 75)".into()), "{name}");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         assert_ne!(genuine(&blob), Some(false), "{name}");
     }
 }
 
-/// Finding 4 (2026-12-09, post-quantum): **a `Batch` whose inner transaction is a `PQKeySet` is refused as forged.** The
-/// mempool reads `PQKeySet` and `SetManifest` from their bytes (`mempool::pq_tx`) only when the transaction itself is one;
-/// inside a `Batch`'s `RawTransactions` the inner `PQKeySet` goes through the codec, which knows neither `PQPublicKey`
-/// (VL 246 on AlphaNet's numbers) nor `PQKeySignature` (VL 247), skips both (finding 2), and the outer signature is
-/// checked over bytes without them: `"signature verification failed"`. The outer signature verifies over the real bytes,
-/// and AlphaNet applied each such Batch (`tesSUCCESS`): AUF's `Batch` takes a `PQKeySet` among its inner transactions.
-#[test]
-fn finding_a_pq_key_set_inside_a_batch_is_called_forged() {
-    let _g = serial();
+/// The five `Batch` transactions the soak heard live, each holding a `PQKeySet` (a UOV key form and its
+/// `PQKeySignature`) and a `SetRegularKey` from the outer account: `soak-191-Batch` of the main vectors and the four of
+/// `pq_alphanet_batch_pq_key_set_2026-12-09.json`.
+fn live_batches_with_a_pq_key_set() -> Vec<Value> {
     let v = vectors();
-    let batches: Vec<&Value> = v["transactions"].as_array().unwrap().iter().filter(|t| finding_4(t)).collect();
-    assert!(!batches.is_empty(), "a Batch with an inner PQKeySet");
+    let mut out: Vec<Value> = v["transactions"].as_array().unwrap().iter().filter(|t| finding_4(t)).cloned().collect();
+    let p = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/pq_alphanet_batch_pq_key_set_2026-12-09.json");
+    let more: Value = serde_json::from_str(&std::fs::read_to_string(p).expect("vectors")).expect("json");
+    out.extend(more["transactions"].as_array().unwrap().iter().cloned());
+    out
+}
+
+/// FeeSettings (XRPFees: base `base` drops, reserve 1 XRP, increment 0.2 XRP) and the account `id` at `sequence`.
+fn fees_and_account(base: u64, id: &[u8; 20], sequence: u32) -> State {
+    let drops = |d: u64| (0x4000_0000_0000_0000u64 | d).to_be_bytes();
+    let keylet = |space: u8, id: &[u8]| xrpl_core::crypto::signing::sha512_half(&[&[0x00, space][..], id].concat());
+    let mut fees = vec![0x11, 0x00, 0x73, 0x22, 0, 0, 0, 0];
+    for (f, d) in [(0x16, base), (0x17, 1_000_000), (0x18, 200_000)] {
+        fees.extend_from_slice(&[0x60, f]);
+        fees.extend_from_slice(&drops(d));
+    }
+    let mut root = vec![0x11, 0x00, 0x61, 0x22, 0, 0, 0, 0, 0x24];
+    root.extend_from_slice(&sequence.to_be_bytes());
+    root.push(0x62);
+    root.extend_from_slice(&drops(100_000_000_000));
+    root.extend_from_slice(&[0x81, 0x14]);
+    root.extend_from_slice(id);
+    State::from([(keylet(0x65, &[]), fees), (keylet(0x61, id), root)])
+}
+
+/// Finding 4 (2026-12-09, post-quantum), **fixed: a `Batch` whose inner transaction is a `PQKeySet` is judged as xrpld
+/// judges it**, on the five AlphaNet transactions of the soak (all applied, `tesSUCCESS`). Live, the engine called each
+/// forged: the mempool read a `PQKeySet` from its bytes only at the top level; inside a `Batch` the codec skipped its
+/// `PQPublicKey` (VL 246 on AlphaNet's numbers) and `PQKeySignature` (VL 247), and the outer signature was checked over
+/// bytes without them. Now the outer signature is checked over the bytes, and the inner `PQKeySet` goes through its own
+/// preflight and its `PQKeySignature` check inside the Batch's preflight, as xrpld runs them (AUF `Batch.cpp:375-391`,
+/// `PQKeySet.cpp:62-128`; any failure `temINVALID_INNER_BATCH`). The fee floor counts the inner key's bytes: 46,633
+/// drops at base 10, exactly what each paid. Forged inner signatures, both profiles: `tests/mempool_pq.rs`.
+#[test]
+fn finding_4_fixed_a_pq_key_set_inside_a_batch_is_judged_as_xrpld_judges_it() {
+    let _g = serial();
+    let batches = live_batches_with_a_pq_key_set();
+    assert_eq!(batches.len(), 5);
     for t in &batches {
         let name = t["name"].as_str().unwrap();
         let blob = hx(&t["tx_blob"]);
-        assert_eq!(t["type"], "Batch", "{name}");
-        // The inner PQKeySet's two post-quantum fields are in the bytes (VL 246 and 247: headers 70 F6 and 70 F7)...
-        assert!(blob.windows(2).any(|w| w == [0x70, 0xF6]) && blob.windows(2).any(|w| w == [0x70, 0xF7]), "{name}");
-        // ...and gone from what the codec decodes.
-        let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
-        let inner = decoded["RawTransactions"].as_array().expect("RawTransactions");
-        assert!(inner.iter().all(|i| i["RawTransaction"].get("PQPublicKey").is_none() && i["RawTransaction"].get("PQKeySignature").is_none()));
-        assert!(inner.iter().any(|i| i["RawTransaction"]["TransactionType"] == 242), "{name}: a PQKeySet (242) inside");
-        assert_eq!(judge(&blob, &state_of(&v, t)), ValidationResult::Invalid("signature verification failed".into()), "{name}");
+        assert_eq!(hex::encode_upper(transaction_hash(&blob).0), t["hash"].as_str().unwrap(), "{name}: AlphaNet's ID");
+        assert_eq!(recorded(t), ValidationResult::Invalid("signature verification failed".into()), "{name}: live");
         assert_eq!(t["alphanet"]["result"], "tesSUCCESS", "{name}");
         assert_eq!(genuine(&blob), Some(true), "{name}: the outer signature verifies over the real bytes");
+        // The inner PQKeySet's two post-quantum fields (headers 70 F6, 70 F7; the signature 135 bytes: 87).
+        let pks = blob.windows(3).position(|w| w == [0x70, 0xF7, 0x87]).expect("an inner PQKeySignature") + 3;
+        assert!(blob.windows(2).any(|w| w == [0x70, 0xF6]), "{name}");
+        // Now: Valid, with no ledger entry needed (the outer signer is secp256k1, the inner key is carried).
+        assert_eq!(judge(&blob, &State::new()), ValidationResult::Valid, "{name}");
+        // With a ledger: the fee floor, base 10 + the Batch's own 10 + the PQKeySet's 10 + 46,593 + the SetRegularKey's
+        // 10 = 46,633, exactly the fee; at base 11 the floor is 46,637: held.
+        let d = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
+        let id = xrpl_core::address::decode_account_id(d["Account"].as_str().unwrap()).unwrap();
+        let seq = d["Sequence"].as_u64().unwrap() as u32;
+        assert_eq!(d["Fee"], "46633", "{name}");
+        assert_eq!(judge(&blob, &fees_and_account(10, &id, seq)), ValidationResult::Valid, "{name}: at the floor");
+        assert!(matches!(judge(&blob, &fees_and_account(11, &id, seq)), ValidationResult::Held(ref r) if r.starts_with("telINSUF_FEE_P")), "{name}");
+        // The outer signature flipped: a forgery. The inner PQKeySignature flipped: the outer signature covers it, so
+        // that is a forgery too (a forger without the outer key is caught there first).
+        let (at, len) = txn_signature_at(&blob).expect("the outer TxnSignature");
+        assert_eq!(judge(&flip(&blob, at + len / 2), &State::new()), ValidationResult::Invalid("signature verification failed".into()), "{name}");
+        assert_eq!(judge(&flip(&blob, pks + 60), &State::new()), ValidationResult::Invalid("signature verification failed".into()), "{name}");
+        // The inner PQKeySet's own preflight runs: before QuantumUOV it is temDISABLED there, so the Batch is
+        // temINVALID_INNER_BATCH (not a forgery, not Valid).
+        pq::force_quantum_uov(Some(false));
+        assert!(matches!(judge(&blob, &State::new()), ValidationResult::Invalid(ref r) if r.starts_with("temINVALID_INNER_BATCH")), "{name}");
+        alphanet();
+        // Under xrplf/quantum's numbers VL 246 is no field: refused as xrpld there refuses it.
+        pq::force_profile(Some(pq::Profile::Quantum));
+        assert_eq!(judge(&blob, &State::new()), ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 246)".into()), "{name}");
+        alphanet();
     }
+    println!("five live AlphaNet Batches with an inner UOV PQKeySet: Valid, at the 46,633-drop floor; forged outer or inner signature refused; before QuantumUOV temINVALID_INNER_BATCH; under the quantum profile an unknown field");
 }
 
 /// What the engine does with a transaction type its codec does not know (AlphaNet's feature branches): the codec keeps
@@ -422,7 +526,7 @@ fn types_the_codec_does_not_know_are_recorded_not_judged() {
         if let Ok(d) = &decoded {
             assert_eq!(d["TransactionType"].as_u64(), Some(code), "{}: kept as a number", t["name"]);
         }
-        let now = judge(&blob, &state_of(&v, t));
+        let now = judge(&blob, &state_now(&v, t));
         let why = changed_since_live(t, &now);
         println!("{} (type {code}, {}): engine {now:?} (live {:?}{}), AlphaNet {}", t["type"], t["own_key"], recorded(t),
             why.map(|w| format!("; changed: {w}")).unwrap_or_default(), t["alphanet"]);
