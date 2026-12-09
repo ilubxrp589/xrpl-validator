@@ -4,6 +4,11 @@ use xrpl_core::codec::decode_transaction_binary;
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
 
+/// The reason for a transaction whose own signature does not verify (or whose key is no key type xrpld knows): as
+/// xrpld's `singleSignHelper` answers both, "Invalid signature." (rippled 3.5.0 `STTx.cpp`). The RPC `submit` answers it
+/// as xrpld does (`rpc::handlers`); `live_viewer` counts it in `sig_fail`.
+pub const BAD_SIGNATURE: &str = "signature verification failed";
+
 /// Result of validating a transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationResult {
@@ -159,10 +164,10 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
         if !valid {
             tracing::debug!(
                 key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
-                "signature verification failed"
+                "{BAD_SIGNATURE}"
             );
             return (
-                ValidationResult::Invalid("signature verification failed".into()),
+                ValidationResult::Invalid(BAD_SIGNATURE.into()),
                 tx_hash,
                 Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
             );

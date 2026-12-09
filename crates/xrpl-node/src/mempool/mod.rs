@@ -10,4 +10,4 @@ pub mod validate;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
-pub use validate::{validate_transaction, TxFields, ValidationResult};
+pub use validate::{validate_transaction, TxFields, ValidationResult, BAD_SIGNATURE};
