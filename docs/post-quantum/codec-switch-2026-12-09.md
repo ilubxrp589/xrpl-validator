@@ -22,7 +22,7 @@ branch has: **which numbering the engine reads a transaction with, per post-quan
 | Numbering per profile | without `pq` rippled 3.5.0's; profile `Quantum` the develop definitions; profile `AlphaNet` AlphaNet's own `server_definitions`, unbound from network 24100; or a network's own `server_definitions` (§4) |
 | The seven groups | all fixed in the engine, none by weakening a test (§3) |
 | Findings 2 and 3 | **now agree**: `IssuerEncryptionKey` (Blob 35) and `VaultCreate`'s `VaultKind`, `SubscriptionDate` (UInt32 75), `RedemptionDate` read and judged as xrpld judges them, on AlphaNet's real transactions and in the drill (§5) |
-| Suites, `--features pq` | **2,030 passed / 502 failed → 2,546 / 0** (7 ignored both); `default`: **1,914 / 502 → 2,427 / 0** (6 ignored); `xrpl-ledger`: **796 / 5 → 802 / 2** (the two: tests that read public Testnet; one passed at the base's run time and fails the same way on both trees on the same ledgers, §7). The 502 were the five snapshot targets (`campaign27` 141, `campaign28` 278, `vault` 52, `loan_broker` 16, `loan` 15), the same set at `900ca9ef`: **all 502 pass** with the SDK's codec. No test that passed before fails after, but for that live-Testnet one (three renamed to their new claims) (§7) |
+| Suites, `--features pq` | **2,030 passed / 502 failed → 2,548 / 0** (7 ignored both); `default`: **1,914 / 502 → 2,428 / 0** (6 ignored); `xrpl-ledger`: **796 / 5 → 802 / 2** (the two: tests that read public Testnet; one passed at the base's run time and fails the same way on both trees on the same ledgers, §7). The 502 were the five snapshot targets (`campaign27` 141, `campaign28` 278, `vault` 52, `loan_broker` 16, `loan` 15), the same set at `900ca9ef`: **all 502 pass** with the SDK's codec. No test that passed before fails after, but for that live-Testnet one (three renamed to their new claims) (§7) |
 | `pq_alphanet_mempool` | 7 of 7; **every judged vector agrees with AlphaNet: 144 of 194** (AUF's types; 111 judged before the switch), the 50 of AlphaNet's other branches refused for their type (§5) |
 | Drill | the soak-findings drill again with the switched engine reading each node's own numbering: on three validators of AlphaNet's code (AUF) 27 rows compared, on a standalone `xrplf/quantum` node 11: **38 of 38 agree, 0 documented** (the morning: 23 of 25, 2 documented), 40 of 40 as written before the run (§8) |
 
@@ -158,8 +158,8 @@ it reproduced the soak-findings job's numbers exactly.
 
 | Run | `900ca9ef` (the forked 0.1 codec) | This branch (the SDK's codec) |
 |---|---|---|
-| `cargo test -p xrpl-node --features pq --lib --bins --tests` | 2,030 passed, **502 failed**, 7 ignored | **2,546 passed, 0 failed**, 7 ignored |
-| `cargo test -p xrpl-node --lib --bins --tests` | 1,914 passed, **502 failed**, 6 ignored | **2,427 passed, 0 failed**, 6 ignored |
+| `cargo test -p xrpl-node --features pq --lib --bins --tests` | 2,030 passed, **502 failed**, 7 ignored | **2,548 passed, 0 failed**, 7 ignored (2,546 before §10's two RPC tests) |
+| `cargo test -p xrpl-node --lib --bins --tests` | 1,914 passed, **502 failed**, 6 ignored | **2,428 passed, 0 failed**, 6 ignored (2,427 before §10) |
 | the 502 | `campaign27_vector` 141, `campaign28_vector` 278, `vault_vector` 52, `loan_broker_vector` 16, `loan_vector` 15 | all pass |
 | `cargo test -p xrpl-ledger --lib --tests` | 796 passed, 5 failed (4 `vault_devnet_round_trip_tests`: "needs the SDK codec of branch validator-k256-vault"; 1 `apply_verify` against public Testnet) | 802 passed, 2 failed: the same `apply_verify`, and `validate_consecutive`, which reads the newest Testnet ledgers at run time (below) |
 | `pq_peer_listen` example tests | 2 | 2 |
@@ -169,7 +169,9 @@ it reproduced the soak-findings job's numbers exactly.
 Per test (every test name of both runs compared): **no test that passed at `900ca9ef` fails now**. Three of
 `pq_alphanet_mempool` were renamed for their new claims (`finding_2_…_is_read_as_alphanet_reads_it`,
 `finding_3_…_are_read`, `types_the_branch_does_not_have_…`). New: `numbering` 3 unit tests, `pq_numbering` 3,
-`codec_corpus` 2, `node_signatures` 1, `mempool_codec` 5 (both builds: 11 without `pq`, 14 with, and the 3 renamed).
+`codec_corpus` 2, `node_signatures` 1, `mempool_codec` 5 (both builds: 11 without `pq`, 14 with, and the 3 renamed);
+and §10's `mempool_codec::submit_answers_a_bad_signature_as_xrpld` (both builds) and
+`mempool_pq::submit_answers_a_bad_post_quantum_signature_as_xrpld`.
 
 - **`codec_corpus`** (production's): **121,594 recorded objects** of this branch's vectors (2,079 of them MPT issuances
   and holdings) decode, are re-spelled and encode back to their own bytes, 0 do not; **1,528 mainnet transaction blobs
@@ -186,7 +188,8 @@ Per test (every test name of both runs compared): **no test that passed at `900c
   deterministic: nothing a peer or a validator list sees changed.
 - **The mempool tests**, targeted (`--test-threads 1`, final run): `pq_alphanet_mempool` 7, `mempool_pq` 5,
   `mempool_checks` 10, `mempool_codec` 5, `pq_numbering` 3, `pq_uov` 10, `codec_corpus` 2, `node_signatures` 1 with
-  `pq`; without it `mempool_checks` 10, `mempool_codec` 5, `codec_corpus` 2, `node_signatures` 1, `pq_drop_or_log` 6:
+  `pq`; without it `mempool_checks` 10, `mempool_codec` 5, `codec_corpus` 2, `node_signatures` 1, `pq_drop_or_log` 6
+  (after §10: `mempool_codec` 6 and `mempool_pq` 6, all passing):
   all pass.
 
 ## 8. The drill
@@ -221,11 +224,47 @@ result, xrpld's and the engine's, was written in the driver before the run.
   decode there. The engine follows mainnet's state only; nothing on this branch applies AlphaNet's ledgers.
 - **AlphaNet's numbering on a private AUF network**: the bundled AlphaNet numbering knows 241 fields AUF does not;
   give such a node its own `server_definitions` (`XRPL_DEFINITIONS`, `--definitions server`), as the drill does.
-- **Production's later commit `7c1319a`** (RPC `submit` answers a bad signature as xrpld: `invalidTransaction`, "fails
-  local checks: Invalid signature.") was made on `codec/halcyon-0.9` after this job's scope was set; it is not part of
-  the switch and is not ported. This branch's RPC still answers a forged signature `temMALFORMED`.
+- **RPC `submit`'s other refusals**: a refusal the mempool names with xrpld's code (`temDISABLED: …`, `tefPAST_SEQ: …`)
+  is answered with that code, as before; a multi-signer's, a counterparty's or a batch signer's bad signature ("Invalid
+  signature on account …") and the amendment gates are still answered `temMALFORMED`, where xrpld answers
+  `invalidTransaction`, "fails local checks: …" (§10 aligned the transaction's own signature and the unknown field, as
+  production did).
 - **`fitsTemplate`** is still not run: a field of the numbering on a transaction type whose template lacks it is read
   and its signature checked (xrpld refuses it later, in its template check).
+
+## 10. RPC `submit`: a bad signature answered as xrpld answers it (production's `7c1319a`, ported afterwards)
+
+Production's branch followed its switch with `7c1319a`: xrpld's `submit` runs `checkValidity` before anything else and
+answers a transaction whose own signature fails, or whose key is of no type it knows (`STTx::checkSign`:
+`singleSignHelper`, and `verifyAnyKey` for an account reference; rippled 3.5.0, AUF and `xrplf/quantum` alike), with
+
+```json
+{"error": "invalidTransaction", "error_exception": "fails local checks: Invalid signature.", "error_message": null,
+ "request": {"command": "submit", "tx_blob": "…"}, "status": "error"}
+```
+
+and no `error_code`, where the engine answered `temMALFORMED`. Ported by content (commit `2933cdff`): the mempool's
+reason is a constant, `mempool::BAD_SIGNATURE`, for the single signature of every key type and a `PQKeySet`'s own;
+`rpc::handlers` answers it with that object, and the unknown field (`"Unknown field (type T, field F)"`) and a
+`SetManifest` envelope the mempool cannot take yet ("fails local checks: …") with the same shape (both had a shorter
+one). xrpld answers a second submission of the same ID "Transaction has bad signature." (its HashRouter); the engine
+keeps no verdict cache and repeats the first answer.
+
+Tests: production's (`mempool_codec`, both builds: a flipped signature byte with secp256k1 and Ed25519, twice each, a
+flipped signed field, a 33-byte key of no type; a genuine transaction still `tesSUCCESS`; the unknown-field answer
+whole) and the post-quantum key types (`mempool_pq`, under both profiles, with the state the references resolve in):
+
+| Profile | Genuine, then one signature byte flipped |
+|---|---|
+| AlphaNet | ML-DSA-44 (raw key), Falcon-512, a UOV `F1` reference: `tesSUCCESS`, then xrpld's refusal, twice |
+| Quantum | ML-DSA-44 (raw key), Falcon-512, an ML-DSA-44 `F1` reference: the same |
+| Quantum | a UOV `F1` reference: no key of that numbering at its keylet (space 'k'; AlphaNet's UOV entry is in '8'): **held `terNO_PQ_KEY` (−80)**, genuine or forged, as `xrplf/quantum` holds it; not a bad signature |
+
+Run on the build machine with the rest (`cargo test -p xrpl-node --features pq`: **2,548 passed, 0 failed**, the two new
+tests the only difference from §7's run; default **2,428 / 0**; warnings 121 both; the mempool and RPC targets, with
+`--test-threads 1`: `mempool_checks` 10, `mempool_codec` 6, `mempool_pq` 6, `pq_alphanet_mempool` 7, `pq_numbering` 3,
+`pq_uov` 10 with `pq`, `mempool_checks` 10 and `mempool_codec` 6 without: all pass). The drill (§8) ran before this
+change; its mempool verdicts are the same (the change is in RPC's answer only).
 
 ## Commits
 
@@ -239,7 +278,9 @@ On `900ca9ef`, in order:
 | `990e907f` | peer_source: a ledger record's TransactionResult by name (production `aa7e1d5`) |
 | `77d658c5` | numbering: the engine reads a transaction with its network's numbering, one per post-quantum profile |
 | `fa8859dd` | tests: every recorded object and transaction through the SDK's codec; the node's signatures; production's mempool checks |
-| (this file) | docs(pq): the codec switch, and the link from the soak-findings log |
+| `95741d2a` | docs(pq): the codec switch, and the link from the soak-findings log |
+| `2933cdff` | rpc: submit answers a signature that does not verify, of any key type, as xrpld does (production `7c1319a`, §10) |
+| (this file's update) | docs(pq): §10 |
 
 The commits are in the order production's are; only the final tree was built and run (checked file by file against
 the commit before the run), not each commit on its own.
