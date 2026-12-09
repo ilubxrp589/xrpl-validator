@@ -4127,7 +4127,7 @@ fn run() -> i32 {
                         }
                     }
                 }
-                match xrpl_core::codec::encode::encode_transaction_json(&ours, false) {
+                match xrpl_core::codec::encode::encode_transaction_json(&ours) {
                     Err(e) => {
                         encfail += 1;
                         println!("BYTECHECK-ENCODE-FAIL {khex} {e:?}");

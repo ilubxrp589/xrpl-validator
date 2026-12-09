@@ -140,12 +140,12 @@ impl Key {
 }
 
 fn secp(seed: u8) -> Key {
-    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Secp(sk, pk)
 }
 
 fn ed(seed: u8) -> Key {
-    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Ed(sk, pk)
 }
 
@@ -419,8 +419,8 @@ fn only_the_padded_666_bytes_and_a_09_key_verify() {
 #[test]
 fn switched_validators_count_again() {
     let _g = serial();
-    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).unwrap().1).collect();
-    let secp_keys: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).unwrap()).collect();
+    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap().1).collect();
+    let secp_keys: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap()).collect();
     let fk: Vec<Falcon> = (0..35).map(|i| falcon(150 + i as u8)).collect();
     let secp_vals: Vec<Vec<u8>> =
         secp_keys.iter().map(|(sk, pk)| val_blob(pk, SEQ, HASH, |m| secp256k1::sign(sk, &sha512_half(m)).unwrap())).collect();
@@ -638,7 +638,7 @@ fn xrpld_signed_falcon_payments() {
         let forged = flip(&blob, at(&blob, &sig) + 333);
         let mut ctx = tx.clone();
         ctx["TxnSignature"] = json!(hex::encode_upper(compressed(&sig)));
-        let comp = xrpl_core::codec::encode_transaction_json(&ctx, false).expect("encodes");
+        let comp = xrpl_core::codec::encode_transaction_json(&ctx).expect("encodes");
         assert!(comp.len() < blob.len());
 
         rules(Some(true), Some(false));
@@ -698,7 +698,7 @@ fn falcon_gates_every_signature_object() {
                 }
             }
             as_its_type(&mut tx);
-            xrpl_core::codec::encode_transaction_json(&tx, false).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
+            xrpl_core::codec::encode_transaction_json(&tx).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
         };
         let falcon_tx = with(&patch);
         let control = with(&serde_json::from_str(&patch.to_string().replace(&fal, &secp_key)).unwrap());
@@ -717,7 +717,7 @@ fn falcon_gates_every_signature_object() {
         tx["SigningPubKey"] = json!("");
         tx.as_object_mut().unwrap().remove("TxnSignature");
         tx["Signers"] = json!([{"Signer": signer(&fal)}]);
-        xrpl_core::codec::encode_transaction_json(&tx, false).unwrap()
+        xrpl_core::codec::encode_transaction_json(&tx).unwrap()
     };
     assert_eq!(validate_transaction(&ms).0, ValidationResult::Invalid("Invalid multisigner.".into()));
     rules(None, None);

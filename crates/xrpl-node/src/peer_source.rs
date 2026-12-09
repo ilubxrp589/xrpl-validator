@@ -47,7 +47,7 @@ pub const ADDED_TO_META: &[&str] = &["delivered_amount", "nftoken_id", "nftoken_
 /// UInt64 fields rippled's JSON spells as hex without leading zeros, in lower case (`STUInt64::getJson`); the
 /// codec pads them to 16 upper-case digits. The four it spells in base 10 (`kSmdBaseTen`) are left as they are.
 static DEFS: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../../../XRPL Rust SDK/tests/vectors/definitions.json")).unwrap_or_default()
+    serde_json::from_str(xrpl_core::codec::definitions::DEFINITIONS_JSON).unwrap_or_default()
 });
 
 static UINT64_HEX: LazyLock<HashSet<String>> = LazyLock::new(|| {

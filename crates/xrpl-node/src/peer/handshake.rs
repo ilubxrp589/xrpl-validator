@@ -622,7 +622,7 @@ mod tests {
     /// 2026-12-08 the engine connected to it.
     #[test]
     fn an_ed25519_node_identity_is_refused_as_xrpld_refuses_it() {
-        let (sk, pk) = xrpl_core::crypto::ed25519::derive_keypair(&[11u8; 16]).unwrap();
+        let (sk, pk) = xrpl_core::crypto::ed25519::derive_keypair(&[11u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         assert_eq!((pk.len(), pk[0]), (33, 0xED));
         let shared = [0x3Cu8; 32];
         // A genuine Ed25519 signature over the shared value: the refusal is about the key's type, not a forgery.
@@ -635,7 +635,7 @@ mod tests {
         assert!(session_signature_valid(&pk, &shared, &[0u8; 64]).is_err(), "signed or not");
         // A secp256k1 identity is unaffected; a 33-byte key of no type (a UOV validator reference among them) never
         // verifies.
-        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[12u8; 16]).unwrap();
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[12u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
         assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
         let mut f2 = vec![0xF2];
@@ -670,7 +670,7 @@ mod pq_identity_tests {
         bad[900] = if bad[900] == b'a' { b'b' } else { b'a' };
         assert_eq!(decode_node_public_key(std::str::from_utf8(&bad).unwrap()), None);
         // a 33-byte secp256k1 identity decodes exactly as before
-        let (_, secp) = xrpl_core::crypto::secp256k1::derive_keypair(&[1u8; 16]).unwrap();
+        let (_, secp) = xrpl_core::crypto::secp256k1::derive_keypair(&[1u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         assert_eq!(decode_node_public_key(&encode_node_public_key(&secp)), Some(secp));
     }
 
@@ -708,7 +708,7 @@ mod pq_identity_tests {
         assert!(session_signature_valid(&pk, &shared, &sig).is_err(), "refused before Quantum, as rippled does");
         crate::pq::force_quantum(None);
         // secp256k1 identities are unaffected
-        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).unwrap();
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
         assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
     }
@@ -794,7 +794,7 @@ mod falcon_identity_tests {
         assert!(err.to_string().contains("before QuantumFalcon"), "{err}");
         crate::pq::force_quantum_falcon(None);
         // secp256k1 identities are unaffected
-        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).unwrap();
+        let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
         assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
     }

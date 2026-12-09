@@ -463,7 +463,7 @@ mod canon_tests {
         let mut jv = xrpl_core::codec::decode::decode_transaction_binary(&bytes).expect("decodes");
         hexify_addresses(&mut jv);
         canon_for_encode(&mut jv);
-        let out = xrpl_core::codec::encode::encode_transaction_json(&jv, false).expect("encodes");
+        let out = xrpl_core::codec::encode::encode_transaction_json(&jv).expect("encodes");
         assert_eq!(hex::encode_upper(&out), hex::encode_upper(&bytes), "roundtrip differs");
     }
 
@@ -555,7 +555,7 @@ pub fn batch_inner_ids(outer: &Value) -> Vec<String> {
         // Idempotent on API-form JSON (addresses already base58): the
         // re-spelling only bites when the caller holds the mirror dialect.
         canon_for_encode(&mut v);
-        let Ok(blob) = xrpl_core::codec::encode::encode_transaction_json(&v, false) else {
+        let Ok(blob) = xrpl_core::codec::encode::encode_transaction_json(&v) else {
             // A hole must keep its position: `continue` left-shifted every
             // later id onto its neighbour's verdict, and the caller's
             // "more results than ids" guard could not see a hole that sat

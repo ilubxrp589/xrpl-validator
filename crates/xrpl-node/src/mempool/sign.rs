@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn a_sponsor_signs_with_its_eras_prefix() {
         use xrpl_core::crypto::{secp256k1, signing::sha512_half};
-        let key = |seed: u8| secp256k1::derive_keypair(&[seed; 16]).unwrap();
+        let key = |seed: u8| secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let ((_, owner_pk), (sp_sk, sp_pk), (c1_sk, c1_pk), (c2_sk, c2_pk)) = (key(1), key(2), key(3), key(4));
         let id = |pk: &[u8]| xrpl_core::crypto::signing::public_key_to_account_id(pk);
         let drops = |d: u64| (0x4000_0000_0000_0000u64 | d).to_be_bytes().to_vec();

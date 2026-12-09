@@ -172,12 +172,12 @@ impl Key {
 }
 
 fn secp(seed: u8) -> Key {
-    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Secp(sk, pk)
 }
 
 fn ed(seed: u8) -> Key {
-    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Ed(sk, pk)
 }
 
@@ -494,8 +494,8 @@ fn uov_validations_sign_the_digest_and_count() {
 fn switched_validators_count_again() {
     let _g = serial();
     profile(Profile::AlphaNet);
-    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).unwrap().1).collect();
-    let secp_keys: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).unwrap()).collect();
+    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap().1).collect();
+    let secp_keys: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap()).collect();
     let uk: Vec<Uov> = (0..35).map(|i| uov(150 + i as u8)).collect();
     let secp_vals: Vec<Vec<u8>> =
         secp_keys.iter().map(|(sk, pk)| val_blob(pk, SEQ, HASH, |m| secp256k1::sign(sk, &sha512_half(m)).unwrap())).collect();
@@ -946,7 +946,7 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
             }
         }
         as_its_type(&mut tx);
-        xrpl_core::codec::encode_transaction_json(&tx, false).expect("encodes")
+        xrpl_core::codec::encode_transaction_json(&tx).expect("encodes")
     };
     let cases: Vec<(&str, Value)> = vec![
         ("the transaction, multi-signed", json!({"SigningPubKey": "", "TxnSignature": null, "Signers": [{"Signer": signer(&f1)}]})),

@@ -354,7 +354,7 @@ fn finding_1_fixed_an_mptoken_issuance_create_with_a_maximum_amount_is_valid() {
         let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes");
         let digits = decoded["MaximumAmount"].as_str().expect("decoded as a string").to_string();
         assert!(digits.chars().all(|c| c.is_ascii_digit()), "{name}: decoded as a base-10 string ({digits})");
-        assert_ne!(xrpl_core::codec::encode_transaction_json(&decoded, false).ok(), Some(blob.clone()), "{name}: the codec does not write it back");
+        assert_ne!(xrpl_core::codec::encode_transaction_json(&decoded).ok(), Some(blob.clone()), "{name}: the codec does not write it back");
         digits_seen.insert(digits.len());
         // The mempool: Valid, as AlphaNet applied it; a flipped byte of its signature is still a forgery.
         let state = state_now(&v, t);
@@ -392,7 +392,7 @@ fn finding_2_a_field_the_engine_cannot_read_is_refused_as_xrpld_refuses_it() {
         // The codec, unchanged: it drops the field.
         let decoded = xrpl_core::codec::decode_transaction_binary(&blob).expect("decodes, without the field");
         assert!(decoded.get("IssuerEncryptionKey").is_none(), "{name}");
-        let re = xrpl_core::codec::encode_transaction_json(&decoded, false).expect("encodes");
+        let re = xrpl_core::codec::encode_transaction_json(&decoded).expect("encodes");
         assert!(re.len() < blob.len(), "{name}: the field is gone from the re-encoded bytes");
         // The mempool: refused for the field (Blob 35), not for the signature.
         assert_eq!(judge(&blob, &state_now(&v, t)), ValidationResult::Invalid("invalidTransaction: Unknown field (type 7, field 35)".into()), "{name}");

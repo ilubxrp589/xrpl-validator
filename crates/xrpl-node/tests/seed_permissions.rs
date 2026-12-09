@@ -65,7 +65,7 @@ fn loads_existing_with_correct_mode() {
 
     let (seed, was_created) = load_or_create_seed(path_str).expect("load OK");
     assert!(!was_created);
-    assert_eq!(&seed.bytes[..], &hex::decode("00112233445566778899aabbccddeeff").unwrap()[..]);
+    assert_eq!(&seed.as_bytes()[..], &hex::decode("00112233445566778899aabbccddeeff").unwrap()[..]);
 
     fs::remove_dir_all(&dir).ok();
 }
@@ -152,7 +152,7 @@ fn round_trip_load_after_create() {
 
     let (s2, was_created2) = load_or_create_seed(path_str).expect("load back");
     assert!(!was_created2, "second call must not re-create");
-    assert_eq!(s1.bytes, s2.bytes, "round-trip must yield identical seed");
+    assert_eq!(s1.as_bytes(), s2.as_bytes(), "round-trip must yield identical seed");
 
     fs::remove_dir_all(&dir).ok();
 }

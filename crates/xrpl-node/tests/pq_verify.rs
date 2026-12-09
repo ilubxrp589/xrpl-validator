@@ -329,8 +329,8 @@ fn proposals_sign_the_digest() {
 fn switched_validators_count_again() {
     let _g = serial();
     // 35 validators, ed25519 masters, secp256k1 signing keys; validator i < k switches its signing key to ML-DSA-44.
-    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).unwrap().1).collect();
-    let secp: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).unwrap()).collect();
+    let masters: Vec<Vec<u8>> = (0..35).map(|i| ed25519::derive_keypair(&[i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap().1).collect();
+    let secp: Vec<(Vec<u8>, Vec<u8>)> = (0..35).map(|i| secp256k1::derive_keypair(&[100 + i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap()).collect();
     let pqk: Vec<Mldsa> = (0..35).map(|i| mldsa(200u8.wrapping_add(i as u8))).collect();
     let secp_vals: Vec<Vec<u8>> =
         secp.iter().map(|(sk, pk)| val_blob(pk, SEQ, HASH, |m| secp256k1::sign(sk, &sha512_half(m)).unwrap())).collect();
@@ -364,19 +364,19 @@ fn dilithium_manifests_and_a_dilithium_signed_validator_list() {
     let _g = serial();
     // Publisher: ed25519 master, ML-DSA-44 signing key. Validators: ed25519 masters; 10 of 35 with ML-DSA-44
     // signing keys, the rest secp256k1. The list blob is signed by the publisher's ML-DSA key.
-    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[77u8; 16]).unwrap();
+    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[77u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let pub_sk = mldsa(77);
     let pub_manifest = manifest(1, &pub_mpk, &pub_sk.pk, |m| ed25519::sign(&pub_msk, m).unwrap(), |m| pub_sk.sign(m));
     let mut validators = Vec::new();
     let mut expect_signing = Vec::new();
     for i in 0..35u8 {
-        let (msk, mpk) = ed25519::derive_keypair(&[i; 16]).unwrap();
+        let (msk, mpk) = ed25519::derive_keypair(&[i; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let m = if i < 10 {
             let k = mldsa(i);
             expect_signing.push(hex::encode_upper(&k.pk));
             manifest(1, &mpk, &k.pk, |p| ed25519::sign(&msk, p).unwrap(), |p| k.sign(p))
         } else {
-            let (ssk, spk) = secp256k1::derive_keypair(&[100 + i; 16]).unwrap();
+            let (ssk, spk) = secp256k1::derive_keypair(&[100 + i; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
             expect_signing.push(hex::encode_upper(&spk));
             manifest(1, &mpk, &spk, |p| ed25519::sign(&msk, p).unwrap(), |p| secp256k1::sign(&ssk, &sha512_half(p)).unwrap())
         };
@@ -418,8 +418,8 @@ fn dilithium_manifests_and_a_dilithium_signed_validator_list() {
 #[test]
 fn an_ml_dsa_44_master_is_left_out_of_a_list_before_quantum() {
     let _g = serial();
-    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[201u8; 16]).unwrap();
-    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[202u8; 16]).unwrap();
+    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[201u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
+    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[202u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let pub_manifest = manifest(
         1,
         &pub_mpk,
@@ -430,10 +430,10 @@ fn an_ml_dsa_44_master_is_left_out_of_a_list_before_quantum() {
     // An ML-DSA-44 master with an ML-DSA-44 signing key (7,482 bytes, inside the 7,616-byte bound of a listed
     // manifest with Quantum); an Ed25519 master with an ML-DSA-44 signing key; an Ed25519 master with a secp256k1 one.
     let (m1, s1) = (mldsa(203), mldsa(204));
-    let (e2sk, e2pk) = ed25519::derive_keypair(&[205u8; 16]).unwrap();
+    let (e2sk, e2pk) = ed25519::derive_keypair(&[205u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let s2 = mldsa(206);
-    let (e3sk, e3pk) = ed25519::derive_keypair(&[207u8; 16]).unwrap();
-    let (s3sk, s3pk) = secp256k1::derive_keypair(&[208u8; 16]).unwrap();
+    let (e3sk, e3pk) = ed25519::derive_keypair(&[207u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
+    let (s3sk, s3pk) = secp256k1::derive_keypair(&[208u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let man1 = manifest(1, &m1.pk, &s1.pk, |p| m1.sign(p), |p| s1.sign(p));
     assert_eq!(man1.len(), 7482);
     let man2 = manifest(1, &e2pk, &s2.pk, |p| ed25519::sign(&e2sk, p).unwrap(), |p| s2.sign(p));
@@ -518,7 +518,7 @@ fn quantum_gates_every_signature_object() {
             let mut tx = base.clone();
             tx.as_object_mut().unwrap().insert(field.into(), obj.clone());
             as_its_type(&mut tx);
-            xrpl_core::codec::encode_transaction_json(&tx, false).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
+            xrpl_core::codec::encode_transaction_json(&tx).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
         };
         let dilithium = with(&object);
         let secp_object: Value = serde_json::from_str(&object.to_string().replace(&dil, &secp)).unwrap();
@@ -594,8 +594,8 @@ enum Sk<'a> {
 /// entries the engine takes from it: the manifests we hold. The publisher signs with secp256k1, so the list itself
 /// verifies with or without Quantum. Each validator: (ed25519 master seed byte, manifest sequence, signing key).
 fn list_entries(validators: &[(u8, u32, Sk)]) -> (Vec<UnlEntry>, u32) {
-    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[90u8; 16]).unwrap();
-    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[91u8; 16]).unwrap();
+    let (pub_msk, pub_mpk) = ed25519::derive_keypair(&[90u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
+    let (pub_ssk, pub_spk) = secp256k1::derive_keypair(&[91u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let pub_manifest = manifest(
         1,
         &pub_mpk,
@@ -606,7 +606,7 @@ fn list_entries(validators: &[(u8, u32, Sk)]) -> (Vec<UnlEntry>, u32) {
     let vals: Vec<Value> = validators
         .iter()
         .map(|(i, seq, sk)| {
-            let (msk, mpk) = ed25519::derive_keypair(&[*i; 16]).unwrap();
+            let (msk, mpk) = ed25519::derive_keypair(&[*i; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
             let m = match sk {
                 Sk::Pq(k) => manifest(*seq, &mpk, &k.pk, |p| ed25519::sign(&msk, p).unwrap(), |p| k.sign(p)),
                 Sk::Secp((ssk, spk)) => manifest(*seq, &mpk, spk, |p| ed25519::sign(&msk, p).unwrap(), |p| {
@@ -649,7 +649,7 @@ fn prop(key: &[u8], sig: &[u8]) -> SigOutcome {
 fn validator_references_resolve_through_the_manifests_we_hold() {
     let _g = serial();
     let pqk: Vec<Mldsa> = (0..3).map(|i| mldsa(150 + i)).collect();
-    let secp = secp256k1::derive_keypair(&[160u8; 16]).unwrap();
+    let secp = secp256k1::derive_keypair(&[160u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     pq::force_quantum(Some(true));
     let (entries, rejected) =
         list_entries(&[(1, 1, Sk::Pq(&pqk[0])), (2, 1, Sk::Pq(&pqk[1])), (3, 1, Sk::Pq(&pqk[2])), (4, 1, Sk::Secp(&secp))]);
@@ -1087,20 +1087,20 @@ fn references_count_for_the_quantum_gate_and_a_validator_reference_signs_nothing
     let with = |field: &str, val: Value| {
         let mut t = base.clone();
         t.as_object_mut().unwrap().insert(field.into(), val);
-        xrpl_core::codec::encode_transaction_json(&t, false).expect("encode")
+        xrpl_core::codec::encode_transaction_json(&t).expect("encode")
     };
     // A counterparty or batch signer object: the transaction retyped to the one that carries it (a LoanSet, a Batch)
     // and signed again by a secp256k1 key made here, so its own signature is good and the object is what is judged.
-    let (sk, pk) = secp256k1::derive_keypair(&[0x5A; 16]).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&[0x5A; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let with_role = |field: &str, val: Value| {
         let mut t = base.clone();
         t.as_object_mut().unwrap().insert(field.into(), val);
         as_its_type(&mut t);
         t["SigningPubKey"] = json!(hex::encode_upper(&pk));
         t.as_object_mut().unwrap().remove("TxnSignature");
-        let data = [&b"STX\0"[..], &xrpl_core::codec::encode_transaction_json(&t, true).expect("encode")].concat();
+        let data = xrpl_core::codec::encode_for_signing(&t).expect("encode");
         t["TxnSignature"] = json!(hex::encode_upper(secp256k1::sign(&sk, &sha512_half(&data)).unwrap()));
-        xrpl_core::codec::encode_transaction_json(&t, false).expect("encode")
+        xrpl_core::codec::encode_transaction_json(&t).expect("encode")
     };
     let junk = hex::encode_upper(vec![0xA5u8; pq::SIGNATURE_LEN]);
     let f2_key = hex::encode_upper(pq::validator_reference(&keys[0].1).unwrap());

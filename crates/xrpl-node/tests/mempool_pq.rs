@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard};
 use ml_dsa::{ExpandedSigningKey, MlDsa44, B32};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
-use xrpl_core::codec::encode_transaction_json;
+use xrpl_core::codec::{encode_for_signing, encode_transaction_json};
 use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
 use xrpl_core::crypto::secp256k1;
 use xrpl_node::mempool::context;
@@ -55,7 +55,7 @@ enum Key {
 }
 
 fn secp(seed: u8) -> Key {
-    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Secp(sk, pk)
 }
 
@@ -121,12 +121,17 @@ fn h(b: &[u8]) -> String {
     hex::encode_upper(b)
 }
 
+/// The fields a signature covers (the codec leaves out the non-signing ones), without the prefix: the callers add `STX\0`
+/// or `SMT\0`. The 0.9 codec's `encode_for_signing` returns `STX\0` and the fields (0.1's `encode_transaction_json(…,
+/// true)` returned the fields alone).
 fn signing(tx: &Value) -> Vec<u8> {
-    encode_transaction_json(tx, true).expect("encodes for signing")
+    let data = encode_for_signing(tx).expect("encodes for signing");
+    assert_eq!(&data[..4], b"STX\0");
+    data[4..].to_vec()
 }
 
 fn blob(tx: &Value) -> Vec<u8> {
-    encode_transaction_json(tx, false).expect("encodes")
+    encode_transaction_json(tx).expect("encodes")
 }
 
 fn single(mut tx: Value, k: &Key) -> Value {

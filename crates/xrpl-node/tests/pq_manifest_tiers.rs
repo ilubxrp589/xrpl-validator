@@ -55,8 +55,8 @@ struct Validator {
 
 impl Validator {
     fn new() -> Self {
-        let (master_sk, master) = ed25519::derive_keypair(&seed()).unwrap();
-        let (signing_sk, signing) = secp256k1::derive_keypair(&seed()).unwrap();
+        let (master_sk, master) = ed25519::derive_keypair(&seed()).map(|(s, p)| (s.to_vec(), p)).unwrap();
+        let (signing_sk, signing) = secp256k1::derive_keypair(&seed()).map(|(s, p)| (s.to_vec(), p)).unwrap();
         Validator { master_sk, master, signing_sk, signing }
     }
 
@@ -93,7 +93,7 @@ impl Validator {
 
     /// A new signing key, as a validator does when it rotates.
     fn rotate(&mut self) {
-        let (sk, pk) = secp256k1::derive_keypair(&seed()).unwrap();
+        let (sk, pk) = secp256k1::derive_keypair(&seed()).map(|(s, p)| (s.to_vec(), p)).unwrap();
         self.signing_sk = sk;
         self.signing = pk;
     }
@@ -997,7 +997,7 @@ fn eviction_erases_the_reference() {
     xi.copy_from_slice(&[0x77; 32]);
     let sk = ExpandedSigningKey::<MlDsa44>::from_seed(&xi);
     let pk = sk.verifying_key().encode().to_vec();
-    let (msk, mpk) = ed25519::derive_keypair(&seed()).unwrap();
+    let (msk, mpk) = ed25519::derive_keypair(&seed()).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let mut f = vec![0x24, 0, 0, 0, 1, 0x71];
     f.extend(vl(mpk.len()));
     f.extend_from_slice(&mpk);

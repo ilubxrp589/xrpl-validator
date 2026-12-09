@@ -48,16 +48,16 @@ impl NodeIdentity {
     /// Generates both Ed25519 (master) and Secp256k1 (signing) keypairs from the same seed bytes.
     pub fn from_seed(seed: &Seed) -> Result<Self, NodeError> {
         // Signing key: Secp256k1 (used for validations + peer handshakes)
-        let secp_seed = Seed { bytes: seed.bytes, key_type: KeyType::Secp256k1 };
+        let secp_seed = Seed::from_bytes(*seed.as_bytes(), KeyType::Secp256k1);
         let keypair = Keypair::from_seed(&secp_seed)
             .map_err(|e| NodeError::Config(format!("secp256k1 keypair derivation failed: {e}")))?;
 
         // Master key: Ed25519 (permanent validator identity, signs manifests)
-        let ed_seed = Seed { bytes: seed.bytes, key_type: KeyType::Ed25519 };
+        let ed_seed = Seed::from_bytes(*seed.as_bytes(), KeyType::Ed25519);
         let master_keypair = Keypair::from_seed(&ed_seed)
             .map_err(|e| NodeError::Config(format!("ed25519 master keypair derivation failed: {e}")))?;
 
-        let pubkey_hex = hex::encode_upper(&keypair.public_key);
+        let pubkey_hex = hex::encode_upper(keypair.public_key());
         Self::from_keypair(keypair, master_keypair, &pubkey_hex)
     }
 
@@ -113,38 +113,42 @@ impl NodeIdentity {
     /// The 33-byte compressed Secp256k1 public key (0x02 or 0x03 prefix).
     /// This is the signing/ephemeral key used for validations and peer handshakes.
     pub fn public_key(&self) -> &[u8] {
-        &self.keypair.public_key
+        self.keypair.public_key()
     }
 
     /// The 33-byte Ed25519 master public key (0xED prefix + 32 bytes).
     /// This is the permanent validator identity used in manifests.
     pub fn master_public_key(&self) -> &[u8] {
-        &self.master_keypair.public_key
+        self.master_keypair.public_key()
     }
 
-    /// Sign a message with the master (Ed25519) key.
+    /// Sign a message with the master (Ed25519) key: EdDSA over the message itself (a manifest's `MAN\0` and
+    /// fields), as rippled's `sign` does for an Ed25519 key.
     pub fn master_sign(&self, message: &[u8]) -> Result<Vec<u8>, NodeError> {
-        self.master_keypair
-            .sign(message)
+        xrpl_core::crypto::ed25519::sign(self.master_keypair.private_key(), message)
             .map_err(|e| NodeError::PeerProtocol(format!("master signing failed: {e}")))
     }
 
     /// Hex-encoded public key (uppercase).
     pub fn public_key_hex(&self) -> String {
-        hex::encode_upper(&self.keypair.public_key)
+        hex::encode_upper(self.keypair.public_key())
     }
 
-    /// Sign a message with the node's private key.
-    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, NodeError> {
-        self.keypair
-            .sign(message)
+    /// Sign a 32-byte digest with the node's secp256k1 key, as rippled's `signDigest` does (a `uint256`: the
+    /// handshake's shared value, a validation's or a manifest's SHA-512Half): ECDSA over the digest as it is, the
+    /// nonce by RFC 6979, low S, DER.
+    ///
+    /// The curve is called directly (2026-12-09, the SDK's 0.9 core): its `Keypair::sign_message` hashes a
+    /// secp256k1 message itself, which would sign SHA-512Half of the digest, and the old `Keypair::sign` (0.1)
+    /// that took the digest as it is is gone. The bytes are the old ones (`signatures_match_the_old_codec`).
+    pub fn sign(&self, digest: &[u8; 32]) -> Result<Vec<u8>, NodeError> {
+        xrpl_core::crypto::secp256k1::sign(self.keypair.private_key(), digest)
             .map_err(|e| NodeError::PeerProtocol(format!("signing failed: {e}")))
     }
 
-    /// Verify a signature against the node's public key.
-    pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<bool, NodeError> {
-        self.keypair
-            .verify(message, signature)
+    /// Verify a signature by the node's secp256k1 key over a 32-byte digest ([`Self::sign`]'s other side).
+    pub fn verify(&self, digest: &[u8; 32], signature: &[u8]) -> Result<bool, NodeError> {
+        xrpl_core::crypto::secp256k1::verify(self.keypair.public_key(), digest, signature)
             .map_err(|e| NodeError::PeerProtocol(format!("verification failed: {e}")))
     }
 
@@ -263,17 +267,19 @@ mod tests {
         assert!(!identity.tls_key_der().is_empty());
     }
 
+    /// The node key signs 32-byte digests only, as rippled's `signDigest` (2026-12-09: the old codec also signed an
+    /// 18-byte message, padded as k256 0.13 took a short prehash; no caller ever passed one).
     #[test]
     fn sign_and_verify() {
         init_crypto();
         let identity = NodeIdentity::generate().unwrap();
-        let message = b"hello xrpl network";
+        let digest = xrpl_core::crypto::signing::sha512_half(b"hello xrpl network");
 
-        let sig = identity.sign(message).unwrap();
-        assert!(identity.verify(message, &sig).unwrap());
+        let sig = identity.sign(&digest).unwrap();
+        assert!(identity.verify(&digest, &sig).unwrap());
 
-        // Wrong message should fail
-        assert!(!identity.verify(b"wrong message", &sig).unwrap());
+        // Wrong digest should fail
+        assert!(!identity.verify(&xrpl_core::crypto::signing::sha512_half(b"wrong message"), &sig).unwrap());
     }
 
     #[test]

@@ -72,8 +72,8 @@ struct Val {
 fn unl() -> Vec<Val> {
     (0..UNL)
         .map(|i| {
-            let (_, master) = ed25519::derive_keypair(&[i as u8; 16]).expect("ed25519");
-            let (sk_priv, sk_pub) = secp256k1::derive_keypair(&[100 + i as u8; 16]).expect("secp256k1");
+            let (_, master) = ed25519::derive_keypair(&[i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).expect("ed25519");
+            let (sk_priv, sk_pub) = secp256k1::derive_keypair(&[100 + i as u8; 16]).map(|(s, p)| (s.to_vec(), p)).expect("secp256k1");
             Val { master, sk_priv, sk_pub }
         })
         .collect()
@@ -169,7 +169,7 @@ fn trusted_pq_validations_never_reach_the_tally() {
 
 #[test]
 fn pq_ephemeral_manifest_keeps_master_drops_signing_key() {
-    let (m_priv, m_pub) = ed25519::derive_keypair(&[9u8; 16]).expect("ed25519");
+    let (m_priv, m_pub) = ed25519::derive_keypair(&[9u8; 16]).map(|(s, p)| (s.to_vec(), p)).expect("ed25519");
     let pq = mldsa_key(9);
     let mut f = vec![0x24];
     f.extend_from_slice(&1u32.to_be_bytes()); // Sequence

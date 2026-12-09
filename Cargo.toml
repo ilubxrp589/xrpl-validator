@@ -7,19 +7,22 @@ members = [
 ]
 
 [workspace.dependencies]
-# Core types, codec, and crypto from the XRPL Rust SDK. Its secp256k1 signing must be on k256 0.14
-# (crypto-bigint 0.7.6+, RUSTSEC-2026-0387): the checkout this path points at has to carry that port.
-xrpl-core = { path = "../XRPL Rust SDK/crates/xrpl-core" }
-# TEST BRANCH pq/algorithms, feature `pq` of xrpl-node only: the SDK branch `pq/algorithms` (@8a1d40e), checked out
-# beside this repository as `wt-sdk-algos`, the same way the SDK above sits beside it, gives two crates of its own:
-# - Falcon-512 as XRPLF's xrpld compiles it (PQClean's falcon-padded-512 clean C code from liboqs 0.16.0);
-# - UOV (OV-Ip, compressed public key), a safe-Rust, no_std port of pqov fac2ec1, the code xrpld builds.
-# The engine depends on those two crates only, not on the newer SDK around them (whose API differs). Each inherits
-# settings from that SDK's workspace, so the whole worktree must be there, not the crate folders alone. Cargo reads
-# these paths for the lockfile in every build, so the checkout must exist even without `pq`; only `pq` compiles them.
-# (Until 2026-12-08 Falcon came from the SDK branch `pq/falcon` @ced34c0, checked out as `wt-sdk-falcon`.)
-xrpl-falcon = { package = "halcyon-xrpl-falcon", path = "../wt-sdk-algos/crates/xrpl-falcon" }
-xrpl-uov = { package = "halcyon-xrpl-uov", path = "../wt-sdk-algos/crates/xrpl-uov" }
+# Core types, codec, and crypto, and the post-quantum algorithms: the XRPL Rust SDK (github.com/ilubxrp589/xrpl-sdk),
+# its branch `pq/algorithms` at one pinned commit (2026-12-09, docs/post-quantum/codec-switch-2026-12-09.md). Until
+# then this test branch built the forked 0.1 codec at a sibling path (`../XRPL Rust SDK`) and took only the two
+# algorithm crates from a sibling checkout of that SDK branch (`../wt-sdk-algos`).
+# - `halcyon-xrpl-core` 0.9.1 (lib `xrpl_core`): rippled 3.5.0's definitions with `xrplf/quantum`'s post-quantum items
+#   (`Definitions::develop`), AlphaNet's own (`Definitions::alphanet`), the codec that reads and writes each as xrpld
+#   does (a name or field code the numbering does not hold is refused, as xrpld refuses it), k256 0.14 signing
+#   (RUSTSEC-2026-0387). The engine picks the numbering by its post-quantum profile (`pq::definitions`).
+# - `halcyon-xrpl-falcon` (feature `pq` of xrpl-node only): Falcon-512 as XRPLF's xrpld compiles it (PQClean's
+#   falcon-padded-512 clean C code from liboqs 0.16.0);
+# - `halcyon-xrpl-uov` (feature `pq` only): UOV (OV-Ip, compressed public key), a safe-Rust, no_std port of pqov
+#   fac2ec1, the code xrpld builds.
+# All three from the same commit, so one `rev` pins them; Cargo.lock (not tracked) records it again.
+xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
+xrpl-falcon = { package = "halcyon-xrpl-falcon", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
+xrpl-uov = { package = "halcyon-xrpl-uov", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

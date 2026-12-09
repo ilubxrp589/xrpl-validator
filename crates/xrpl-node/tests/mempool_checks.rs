@@ -6,14 +6,14 @@
 //! `src/mempool/*.rs` name).
 //!
 //! The transactions are made here: real keys, real signatures, the signing data built with the engine's codec
-//! (`encode_transaction_json(…, true)`), apart from the byte reader the mempool uses.
+//! (`encode_for_signing`), apart from the byte reader the mempool uses.
 //!   cargo test -p xrpl-node --test mempool_checks -- --nocapture
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Value};
-use xrpl_core::codec::encode_transaction_json;
+use xrpl_core::codec::{encode_for_signing, encode_transaction_json};
 use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
 use xrpl_core::crypto::{ed25519, secp256k1};
 use xrpl_node::mempool::context;
@@ -38,12 +38,12 @@ struct K {
 }
 
 fn secp(seed: u8) -> K {
-    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     K { sk, pk, ed: false }
 }
 
 fn ed(seed: u8) -> K {
-    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).unwrap();
+    let (sk, pk) = ed25519::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     K { sk, pk, ed: true }
 }
 
@@ -71,13 +71,17 @@ fn h(b: &[u8]) -> String {
     hex::encode_upper(b)
 }
 
-/// The fields a signature covers (the codec leaves out the non-signing ones).
+/// The fields a signature covers (the codec leaves out the non-signing ones), without the prefix: the callers add `STX\0`
+/// or `SMT\0`. The 0.9 codec's `encode_for_signing` returns `STX\0` and the fields (0.1's `encode_transaction_json(…,
+/// true)` returned the fields alone).
 fn signing(tx: &Value) -> Vec<u8> {
-    encode_transaction_json(tx, true).expect("encodes for signing")
+    let data = encode_for_signing(tx).expect("encodes for signing");
+    assert_eq!(&data[..4], b"STX\0");
+    data[4..].to_vec()
 }
 
 fn blob(tx: &Value) -> Vec<u8> {
-    encode_transaction_json(tx, false).expect("encodes")
+    encode_transaction_json(tx).expect("encodes")
 }
 
 /// A destination that is no account here.
@@ -647,7 +651,7 @@ fn the_signature_covers_the_bytes_and_an_unknown_field_is_refused() {
         let tx = assembled(base(vec![(3, 24, max.to_be_bytes().to_vec())], 54), &a);
         let decoded = xrpl_core::codec::decode_transaction_binary(&tx).expect("the codec decodes it");
         assert_eq!(decoded["MaximumAmount"], json!(max.to_string()), "decoded base 10");
-        assert_ne!(encode_transaction_json(&decoded, false).ok(), Some(tx.clone()), "the codec does not write it back");
+        assert_ne!(encode_transaction_json(&decoded).ok(), Some(tx.clone()), "the codec does not write it back");
         assert_eq!(judge_bytes(&tx).0, ValidationResult::Valid, "MaximumAmount {max}");
         let mut forged = tx.clone();
         let at = tx.len() - 10;

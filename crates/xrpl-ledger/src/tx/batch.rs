@@ -183,7 +183,7 @@ fn touched_keys(
 fn inner_txn_id(inner: &Value) -> Option<String> {
     let mut v = inner.clone();
     crate::ledger::canon::canon_for_encode(&mut v);
-    let blob = xrpl_core::codec::encode::encode_transaction_json(&v, false).ok()?;
+    let blob = xrpl_core::codec::encode::encode_transaction_json(&v).ok()?;
     let mut buf = Vec::with_capacity(blob.len() + 4);
     buf.extend_from_slice(&[0x54, 0x58, 0x4E, 0x00]);
     buf.extend(blob);
@@ -1161,7 +1161,7 @@ mod tests {
         o["hash"] = json!("AB".repeat(32));
         let (sb, r, _) = apply_outer(&o, &state);
         assert_eq!(r, "tesSUCCESS");
-        let blob = xrpl_core::codec::encode::encode_transaction_json(&i2["RawTransaction"], false).unwrap();
+        let blob = xrpl_core::codec::encode::encode_transaction_json(&i2["RawTransaction"]).unwrap();
         let mut buf = vec![0x54, 0x58, 0x4E, 0x00];
         buf.extend(blob);
         let want = hex::encode_upper(crate::shamap::hash::sha512_half(&buf).0);

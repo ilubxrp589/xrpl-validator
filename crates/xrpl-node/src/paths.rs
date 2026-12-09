@@ -141,7 +141,7 @@ pub fn load_or_create_seed(seed_path: &str) -> Result<(xrpl_core::crypto::signin
             }
             let mut arr = [0u8; 16];
             arr.copy_from_slice(&bytes);
-            Ok((Seed { bytes: arr, key_type: KeyType::Secp256k1 }, false))
+            Ok((Seed::from_bytes(arr, KeyType::Secp256k1), false))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Ensure the parent directory exists so create_new() can succeed.
@@ -157,7 +157,7 @@ pub fn load_or_create_seed(seed_path: &str) -> Result<(xrpl_core::crypto::signin
                 .mode(0o600)
                 .open(seed_path)
                 .map_err(|e| format!("FATAL: create seed file {}: {e}", seed_path))?;
-            f.write_all(hex::encode(s.bytes).as_bytes())
+            f.write_all(hex::encode(s.as_bytes()).as_bytes())
                 .map_err(|e| format!("FATAL: write seed {}: {e}", seed_path))?;
             f.sync_all().ok();
             Ok((s, true))

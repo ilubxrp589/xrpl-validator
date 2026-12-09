@@ -209,14 +209,14 @@ fn uov(seed: u8) -> Key {
 fn secp(seed: u16) -> Key {
     let mut s = [0x5Au8; 16];
     s[..2].copy_from_slice(&seed.to_be_bytes());
-    let (sk, pk) = secp256k1::derive_keypair(&s).unwrap();
+    let (sk, pk) = secp256k1::derive_keypair(&s).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Secp(sk, pk)
 }
 
 fn ed(seed: u16) -> Key {
     let mut s = [0xA5u8; 16];
     s[..2].copy_from_slice(&seed.to_be_bytes());
-    let (sk, pk) = ed25519::derive_keypair(&s).unwrap();
+    let (sk, pk) = ed25519::derive_keypair(&s).map(|(s, p)| (s.to_vec(), p)).unwrap();
     Key::Ed(sk, pk)
 }
 

@@ -279,8 +279,8 @@ fn the_quantum_profile_counts_a_later_copy_too() {
     pq::force_profile(Some(Profile::Quantum));
     pq::force_quantum(Some(true));
     let (k, j) = (mldsa(42), mldsa(43));
-    let (msk, mpk) = ed25519::derive_keypair(&[42u8; 16]).unwrap();
-    let (nsk, npk) = ed25519::derive_keypair(&[43u8; 16]).unwrap();
+    let (msk, mpk) = ed25519::derive_keypair(&[42u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
+    let (nsk, npk) = ed25519::derive_keypair(&[43u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
     let mk = manifest(1, &mpk, &k.pk, |m| ed25519::sign(&msk, m).unwrap(), |m| k.sign(m));
     let mj = manifest(1, &npk, &j.pk, |m| ed25519::sign(&nsk, m).unwrap(), |m| j.sign(m));
     manifests::set_trusted(vec![mpk.clone()]);

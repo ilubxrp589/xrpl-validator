@@ -607,7 +607,7 @@ mod tests {
     fn proposal_sign_verify_roundtrip() {
         let seed = [7_u8; 16];
         let (private_key, public_key) =
-            secp256k1::derive_keypair(&seed).expect("test keypair");
+            secp256k1::derive_keypair(&seed).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         assert_eq!(public_key.len(), 33);
 
         let prev = [0x11_u8; 32];
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn ed25519_proposal_key_is_invalid_as_xrpld_refuses_it() {
         let (private_key, public_key) =
-            xrpl_core::crypto::ed25519::derive_keypair(&[9_u8; 16]).expect("test keypair");
+            xrpl_core::crypto::ed25519::derive_keypair(&[9_u8; 16]).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         assert_eq!(public_key[0], 0xED);
         let (prev, set) = ([0x11_u8; 32], [0x22_u8; 32]);
         let digest = proposal_signing_hash(42, 800_000_000, &prev, &set);
@@ -663,7 +663,7 @@ mod tests {
     #[test]
     fn malformed_fields_are_invalid() {
         let seed = [8_u8; 16];
-        let (_, public_key) = secp256k1::derive_keypair(&seed).expect("test keypair");
+        let (_, public_key) = secp256k1::derive_keypair(&seed).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         // wrong-length prev ledger
         assert_eq!(
             verify_proposal(&public_key, &[0_u8; 70], 1, 2, &[0_u8; 31], &[0_u8; 32]),
@@ -710,7 +710,7 @@ mod tests {
     fn validation_secp_roundtrip_and_tamper() {
         let seed = [3_u8; 16];
         let (private_key, public_key) =
-            secp256k1::derive_keypair(&seed).expect("test keypair");
+            secp256k1::derive_keypair(&seed).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         let blob = build_validation_blob(&public_key, |msg| {
             secp256k1::sign(&private_key, &sha512_half(msg)).expect("sign")
         });
@@ -738,7 +738,7 @@ mod tests {
     fn validation_ed25519_key_is_invalid_as_xrpld_refuses_it() {
         let seed = [5_u8; 16];
         let (private_key, public_key) =
-            xrpl_core::crypto::ed25519::derive_keypair(&seed).expect("test keypair");
+            xrpl_core::crypto::ed25519::derive_keypair(&seed).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         assert_eq!(public_key.len(), 33);
         assert_eq!(public_key[0], 0xED);
         let blob = build_validation_blob(&public_key, |msg| {
@@ -775,7 +775,7 @@ mod tests {
     fn validation_split_strips_only_signature() {
         let seed = [6_u8; 16];
         let (private_key, public_key) =
-            secp256k1::derive_keypair(&seed).expect("test keypair");
+            secp256k1::derive_keypair(&seed).map(|(s, p)| (s.to_vec(), p)).expect("test keypair");
         let blob = build_validation_blob(&public_key, |msg| {
             secp256k1::sign(&private_key, &sha512_half(msg)).expect("sign")
         });
