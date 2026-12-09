@@ -2952,65 +2952,11 @@ fn own_hash_line(sh: &mut xrpl_node::native_shadow::NativeShadow, p: &xrpl_node:
     )
 }
 
-/// Re-spell engine-internal JSON into the canonical forms the binary codec
-/// demands, changing NO values: u64 fields to full-width hex (accepting
-/// numbers, unpadded hex, and — for the MPT amount family, which rippled
-/// renders base-10 — decimal strings); 40-hex account ids to base58.
+/// The engine's own re-spelling for the codec (`xrpl_ledger::ledger::canon`): one table for every path. Until
+/// 2026-12-09 this binary kept a copy of its own, which also wrote the base-10 MPT amount fields as hex (right for
+/// the SDK's 0.1 codec, a silently different number for its 0.9: see that module).
 fn canon_for_encode(v: &mut Value) {
-    const U64_HEX: &[&str] = &[
-        "OwnerNode", "BookNode", "LowNode", "HighNode", "DestinationNode",
-        "IndexNext", "IndexPrevious", "XChainClaimID", "XChainAccountCreateCount",
-        "XChainAccountClaimCount", "ReferenceCount", "NFTokenOfferNode", "IssuerNode",
-        "AssetPrice",
-    ];
-    const U64_DEC: &[&str] = &["MaximumAmount", "OutstandingAmount", "MPTAmount", "LockedAmount"];
-    const ACCTS: &[&str] = &[
-        "Account", "Owner", "Destination", "Issuer", "RegularKey", "Authorize",
-        "Unauthorize", "NFTokenMinter", "Holder", "OtherChainSource",
-        "AttestationSignerAccount", "AttestationRewardAccount", "LockingChainDoor",
-        "IssuingChainDoor", "issuer",
-    ];
-    match v {
-        Value::Array(a) => {
-            for e in a {
-                canon_for_encode(e);
-            }
-        }
-        Value::Object(o) => {
-            for (name, val) in o.iter_mut() {
-                if U64_HEX.contains(&name.as_str()) {
-                    let n = val.as_u64().or_else(|| {
-                        val.as_str().and_then(|s| u64::from_str_radix(s, 16).ok())
-                    });
-                    if let Some(n) = n {
-                        *val = Value::String(format!("{n:016X}"));
-                    }
-                } else if U64_DEC.contains(&name.as_str()) {
-                    let n = val
-                        .as_u64()
-                        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()));
-                    if let Some(n) = n {
-                        *val = Value::String(format!("{n:016X}"));
-                    }
-                } else if ACCTS.contains(&name.as_str()) {
-                    if let Some(s) = val.as_str() {
-                        if s.len() == 40 {
-                            if let Ok(b) = hex::decode(s) {
-                                if let Ok(arr) = <[u8; 20]>::try_from(b.as_slice()) {
-                                    *val = Value::String(
-                                        xrpl_core::AccountId::from_bytes(arr).to_address(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    canon_for_encode(val);
-                }
-            }
-        }
-        _ => {}
-    }
+    xrpl_node::native_apply::canon_for_encode(v);
 }
 
 /// Canonicalise the u64 directory/node POINTER fields before a semantic

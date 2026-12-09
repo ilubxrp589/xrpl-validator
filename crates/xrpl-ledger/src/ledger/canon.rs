@@ -6,23 +6,25 @@
 
 use serde_json::Value;
 
-/// Re-spell engine-internal JSON into the canonical forms the binary codec
-/// demands (same table as differential_probe's byte census).
+/// Re-spell engine-internal JSON into the forms the binary codec reads (the
+/// same function backs differential_probe's byte census): a 40-hex AccountID
+/// becomes its base58 address. Nothing else is changed.
+///
+/// **UInt64 fields pass through as they are, and must.** Engine JSON spells
+/// them as rippled's JSON does (`STUInt64::getJson`, `STParsedJSON`): base 10
+/// for the `kSmdBaseTen` fields (`MaximumAmount`, `OutstandingAmount`,
+/// `MPTAmount`, `LockedAmount`), hex for every other, or a JSON integer; and
+/// the codec (the SDK's core, 0.9) reads each exactly that way. Until
+/// 2026-12-09 the engine built with the SDK's 0.1 codec, whose encoder read
+/// every UInt64 string as hex, and this function wrote the four base-10 fields
+/// as 16 hex digits for it. Kept against 0.9, that re-spelling is read back in
+/// base 10: an error when the hex has a letter, and **a different number,
+/// silently, when it has none** (`MaximumAmount` 100 became "0000000000000064"
+/// and then 64 in the state's bytes). The tests below hold every UInt64 field
+/// of the codec's definitions to a byte-exact round trip, and the engine's
+/// spellings to the numbers they mean, so a codec whose radix differs from the
+/// engine's fails here rather than in a ledger hash.
 pub fn canon_for_encode(v: &mut Value) {
-    const U64_HEX: &[&str] = &[
-        "OwnerNode", "BookNode", "LowNode", "HighNode", "DestinationNode",
-        "IndexNext", "IndexPrevious", "XChainClaimID", "XChainAccountCreateCount",
-        "XChainAccountClaimCount", "ReferenceCount", "NFTokenOfferNode", "IssuerNode",
-        "AssetPrice",
-        // 2026-08-31 census vs definitions.json: the remaining u64 SFields a
-        // ledger entry can carry (hex-string forms pass through unchanged, so
-        // these are identity for decoded objects and normalization for any
-        // future number-form engine write). Hook/Emit families (Xahau, never
-        // in mainnet state) deliberately absent.
-        "ExchangeRate", "SubjectNode", "LoanBrokerNode", "VaultNode",
-        "BaseFee", "Cookie", "ServerVersion",
-    ];
-    const U64_DEC: &[&str] = &["MaximumAmount", "OutstandingAmount", "MPTAmount", "LockedAmount"];
     const ACCTS: &[&str] = &[
         "Account", "Owner", "Destination", "Issuer", "RegularKey", "Authorize",
         "Unauthorize", "NFTokenMinter", "Holder", "OtherChainSource",
@@ -43,21 +45,7 @@ pub fn canon_for_encode(v: &mut Value) {
         }
         Value::Object(o) => {
             for (name, val) in o.iter_mut() {
-                if U64_HEX.contains(&name.as_str()) {
-                    let n = val.as_u64().or_else(|| {
-                        val.as_str().and_then(|s| u64::from_str_radix(s, 16).ok())
-                    });
-                    if let Some(n) = n {
-                        *val = Value::String(format!("{n:016X}"));
-                    }
-                } else if U64_DEC.contains(&name.as_str()) {
-                    let n = val
-                        .as_u64()
-                        .or_else(|| val.as_str().and_then(|s| s.parse::<u64>().ok()));
-                    if let Some(n) = n {
-                        *val = Value::String(format!("{n:016X}"));
-                    }
-                } else if ACCTS.contains(&name.as_str()) {
+                if ACCTS.contains(&name.as_str()) {
                     if let Some(s) = val.as_str() {
                         if s.len() == 40 {
                             if let Ok(b) = hex::decode(s) {
@@ -229,5 +217,147 @@ mod vault_devnet_round_trip_tests {
             let back = decode_transaction_binary(&encoded).unwrap_or_else(|e| panic!("{value}: {e:?}"));
             assert_eq!(back["LoanScale"], json!(value), "{value} decodes");
         }
+    }
+}
+
+/// Every UInt64 field through [`canon_for_encode`] and the codec (2026-12-09: the engine moved to the SDK's 0.9
+/// core, whose encoder reads the `kSmdBaseTen` fields in base 10, as rippled does; `canon_for_encode` had been
+/// writing them as hex for the 0.1 codec, and 0.9 read some of those hex strings back as other numbers, silently).
+/// These tests fail on any codec or canon whose radix for a UInt64 field is not the engine's.
+#[cfg(test)]
+mod uint64_tests {
+    use super::canon_for_encode;
+    use crate::ledger::field_meta::{self, SMD_BASE_TEN};
+    use serde_json::{json, Value};
+    use xrpl_core::codec::decode::decode_transaction_binary;
+    use xrpl_core::codec::encode::encode_transaction_json;
+
+    /// 0, 1, 100 (the recorded failure: "0000000000000064" read back as 64), 2^53 + 1 (the first integer an f64
+    /// cannot hold) and 2^63 − 1 (`maxMPTokenAmount`).
+    const EDGES: [u64; 5] = [0, 1, 100, (1 << 53) + 1, i64::MAX as u64];
+
+    /// The UInt64 fields rippled 3.5.0 renders base 10 (`sfields.macro:157-165`, `kSmdBaseTen`) that the codec reads
+    /// and writes as hex. None: the released halcyon-xrpl-core 0.9.0 and 0.9.1 read `ConfidentialOutstandingAmount`
+    /// (nth 32) as hex (it was missing from their base-10 list, `UINT64_BASE_TEN`); the SDK's fix (its PR #62) is in
+    /// the `pq/algorithms` commit this branch pins, so the codec now agrees with rippled on all five, and this test
+    /// checks that it does. Production's branch (`codec/halcyon-0.9`, on the released 0.9.1) pins the old reading in
+    /// this list instead. A field named here is tested as the codec's disagreement; a codec that regresses fails.
+    const CODEC_READS_HEX: [&str; 0] = [];
+
+    /// Every serialized UInt64 field in the codec's definitions: its name and field code.
+    fn uint64_fields() -> Vec<(String, u8)> {
+        let defs: Value = serde_json::from_str(xrpl_core::codec::definitions::DEFINITIONS_JSON).expect("definitions");
+        let fields: Vec<(String, u8)> = defs["FIELDS"]
+            .as_array()
+            .expect("FIELDS")
+            .iter()
+            .filter(|f| f[1]["type"] == "UInt64" && f[1]["isSerialized"] == true)
+            .map(|f| {
+                let nth = f[1]["nth"].as_u64().and_then(|n| u8::try_from(n).ok()).expect("nth");
+                (f[0].as_str().expect("name").to_string(), nth)
+            })
+            .collect();
+        assert!(fields.len() >= 28, "rippled 3.5.0 has 28 UInt64 fields; the codec lists {}", fields.len());
+        fields
+    }
+
+    /// The field's bytes: its header (type 3) and its value, big-endian.
+    fn wire(nth: u8, n: u64) -> Vec<u8> {
+        let mut b = if nth < 16 { vec![0x30 | nth] } else { vec![0x30, nth] };
+        b.extend_from_slice(&n.to_be_bytes());
+        b
+    }
+
+    fn encode(mut v: Value) -> Vec<u8> {
+        canon_for_encode(&mut v);
+        encode_transaction_json(&v).unwrap_or_else(|e| panic!("{v}: {e:?}"))
+    }
+
+    /// Whether the engine spells the field in base 10: rippled's `kSmdBaseTen`, from the engine's own field table.
+    fn engine_base_ten(name: &str) -> bool {
+        let meta = field_meta::by_name(name).unwrap_or_else(|| panic!("{name}: not in the engine's field table"));
+        meta.meta & SMD_BASE_TEN != 0
+    }
+
+    #[test]
+    fn every_uint64_field_round_trips_byte_exactly() {
+        for (name, nth) in uint64_fields() {
+            for n in EDGES.into_iter().chain([u64::MAX]) {
+                let bytes = wire(nth, n);
+                let decoded = decode_transaction_binary(&bytes).unwrap_or_else(|e| panic!("{name} {n}: decode {e:?}"));
+                assert_eq!(encode(decoded.clone()), bytes, "{name} {n}: decoded {decoded} encodes back differently");
+                assert_eq!(encode(json!({ name.as_str(): n })), bytes, "{name} {n}: a JSON integer");
+            }
+        }
+    }
+
+    #[test]
+    fn the_engines_spellings_encode_the_numbers_they_mean() {
+        for (name, nth) in uint64_fields() {
+            let codec_hex = CODEC_READS_HEX.contains(&name.as_str());
+            let decoded = decode_transaction_binary(&wire(nth, 10)).expect("decodes")[name.as_str()].clone();
+            if engine_base_ten(&name) && !codec_hex {
+                assert_eq!(decoded, json!("10"), "{name}: the codec decodes it base 10, as rippled renders it");
+                for n in EDGES {
+                    assert_eq!(encode(json!({ name.as_str(): n.to_string() })), wire(nth, n), "{name} {n} base 10");
+                }
+            } else if codec_hex {
+                // rippled says base 10; the codec says hex (CODEC_READS_HEX). Pinned as it is.
+                assert!(engine_base_ten(&name), "{name}: listed as a codec disagreement, but rippled renders it hex");
+                assert_eq!(decoded, json!("000000000000000A"), "{name}: the codec decodes it as hex (its bug)");
+                assert_eq!(encode(json!({ name.as_str(): "100" })), wire(nth, 0x100), "{name}: the codec reads hex");
+            } else {
+                assert_eq!(decoded, json!("000000000000000A"), "{name}: the codec decodes it as hex, as rippled");
+                for n in EDGES {
+                    for spelled in [format!("{n:x}"), format!("{n:016X}")] {
+                        assert_eq!(encode(json!({ name.as_str(): spelled })), wire(nth, n), "{name} {n} hex");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The MPT amount fields, one by one at each edge, as the engine writes them (a base-10 string, or an
+    /// integer) and inside a ledger object and its metadata: the bytes hold the number, and decode back to it.
+    #[test]
+    fn mpt_amount_fields_hold_their_numbers() {
+        for (name, nth) in [("MaximumAmount", 24u8), ("OutstandingAmount", 25), ("MPTAmount", 26), ("LockedAmount", 29)] {
+            assert!(engine_base_ten(name), "{name}: rippled renders it base 10");
+            for n in EDGES {
+                let want = wire(nth, n);
+                for spelled in [json!(n.to_string()), json!(n)] {
+                    let bytes = encode(json!({ name: spelled }));
+                    assert_eq!(hex::encode_upper(&bytes), hex::encode_upper(&want), "{name} {n} spelled {spelled}");
+                    let back = decode_transaction_binary(&bytes).expect("decodes");
+                    assert_eq!(back[name], json!(n.to_string()), "{name} {n} decodes back");
+                }
+            }
+        }
+        // The recorded failure: MaximumAmount 100, re-spelled "0000000000000064" by the old canon, was read back
+        // by the 0.9 codec as 64 (0x40). It must stay 100 (0x64).
+        let bytes = encode(json!({"MaximumAmount": "100"}));
+        assert_eq!(bytes, [0x30, 24, 0, 0, 0, 0, 0, 0, 0, 0x64]);
+        // An MPTokenIssuance as the engine holds it (Issuer as 40 hex digits) and a metadata node holding the
+        // amounts before and after: decoded back, every amount is its number, in base 10.
+        let issuer = "B5F762798A53D543A014CAF8B297CFF8F2F937E8";
+        let object = json!({
+            "LedgerEntryType": "MPTokenIssuance", "Flags": 0, "Issuer": issuer, "Sequence": 7,
+            "MaximumAmount": "9223372036854775807", "OutstandingAmount": "9007199254740993",
+            "LockedAmount": "100", "OwnerNode": "0", "PreviousTxnLgrSeq": 1,
+            "PreviousTxnID": "00".repeat(32),
+        });
+        let back = decode_transaction_binary(&encode(object)).expect("decodes");
+        assert_eq!(
+            (&back["MaximumAmount"], &back["OutstandingAmount"], &back["LockedAmount"]),
+            (&json!("9223372036854775807"), &json!("9007199254740993"), &json!("100"))
+        );
+        let meta = json!({"TransactionIndex": 0, "TransactionResult": "tesSUCCESS", "AffectedNodes": [
+            {"ModifiedNode": {"LedgerEntryType": "MPToken", "LedgerIndex": "AB".repeat(32),
+                "FinalFields": {"Account": issuer, "MPTAmount": "100", "Flags": 0, "OwnerNode": "0",
+                    "MPTokenIssuanceID": "00".repeat(24)},
+                "PreviousFields": {"MPTAmount": "1"}}}]});
+        let back = decode_transaction_binary(&encode(meta)).expect("decodes");
+        let node = &back["AffectedNodes"][0]["ModifiedNode"];
+        assert_eq!((&node["FinalFields"]["MPTAmount"], &node["PreviousFields"]["MPTAmount"]), (&json!("100"), &json!("1")));
     }
 }
