@@ -98,10 +98,10 @@ fn meta_json(
     m
 }
 
-/// Result name → its number, from the codec's own definitions (the workspace's xrpl-core checkout, as the
-/// path dependency names it). tes and tec only: nothing else reaches a ledger.
+/// Result name → its number, from the codec's own definitions (rippled 3.5.0's, embedded in the SDK's core).
+/// tes and tec only: nothing else reaches a ledger.
 static RESULTS: LazyLock<HashMap<String, u64>> = LazyLock::new(|| {
-    let defs: Value = serde_json::from_str(include_str!("../../../../XRPL Rust SDK/tests/vectors/definitions.json")).unwrap_or_default();
+    let defs: Value = serde_json::from_str(xrpl_core::codec::definitions::DEFINITIONS_JSON).unwrap_or_default();
     defs["TRANSACTION_RESULTS"]
         .as_object()
         .map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), u64::try_from(v.as_i64()?).ok()?))).collect())
@@ -127,7 +127,7 @@ pub fn tx_index(theirs: &[u8]) -> Option<u64> {
 pub fn encode(ours: &Value) -> Result<Vec<u8>, String> {
     let mut canon = ours.clone();
     xrpl_ledger::ledger::canon::canon_for_encode(&mut canon);
-    xrpl_core::codec::encode::encode_transaction_json(&canon, false).map_err(|e| format!("encode: {e:?}"))
+    xrpl_core::codec::encode::encode_transaction_json(&canon).map_err(|e| format!("encode: {e:?}"))
 }
 
 /// Ok when our metadata encodes to mainnet's bytes; else the first difference.

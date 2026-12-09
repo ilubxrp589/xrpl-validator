@@ -125,11 +125,11 @@ mod vault_devnet_round_trip_tests {
 
         let mut ours = decoded.clone();
         canon_for_encode(&mut ours);
-        let again = encode_transaction_json(&ours, false).unwrap_or_else(|e| panic!("{name}: encode decoded: {e:?}"));
+        let again = encode_transaction_json(&ours).unwrap_or_else(|e| panic!("{name}: encode decoded: {e:?}"));
         assert_eq!(hex::encode_upper(&again), hex::encode_upper(&blob), "{name}: decoded JSON re-encodes differently");
 
         canon_for_encode(&mut theirs);
-        let from_json = encode_transaction_json(&theirs, false).unwrap_or_else(|e| panic!("{name}: encode rippled JSON: {e:?}"));
+        let from_json = encode_transaction_json(&theirs).unwrap_or_else(|e| panic!("{name}: encode rippled JSON: {e:?}"));
         assert_eq!(hex::encode_upper(&from_json), hex::encode_upper(&blob), "{name}: rippled's JSON encodes differently");
     }
 
@@ -210,7 +210,7 @@ mod vault_devnet_round_trip_tests {
             ("1e-30", 1_000_000_000_000_000_000, -48),
         ];
         for (text, mantissa, exponent) in cases {
-            let bytes = encode_transaction_json(&json!({"AssetsTotal": text}), false).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            let bytes = encode_transaction_json(&json!({"AssetsTotal": text})).unwrap_or_else(|e| panic!("{text}: {e:?}"));
             assert_eq!(hex::encode_upper(&bytes), hex::encode_upper(wire(mantissa, exponent)), "{text} encodes");
             let back = decode_transaction_binary(&bytes).unwrap_or_else(|e| panic!("{text}: {e:?}"));
             assert_eq!(back["AssetsTotal"], Value::String(text.to_string()), "{text} decodes");
@@ -224,7 +224,7 @@ mod vault_devnet_round_trip_tests {
     #[test]
     fn the_codec_round_trips_stint32_byte_exactly() {
         for (value, bytes) in [(-11i64, "A1FFFFFFF5"), (0, "A100000000"), (7, "A100000007"), (i32::MIN as i64, "A180000000")] {
-            let encoded = encode_transaction_json(&json!({"LoanScale": value}), false).unwrap_or_else(|e| panic!("{value}: {e:?}"));
+            let encoded = encode_transaction_json(&json!({"LoanScale": value})).unwrap_or_else(|e| panic!("{value}: {e:?}"));
             assert_eq!(hex::encode_upper(&encoded), bytes, "{value} encodes");
             let back = decode_transaction_binary(&encoded).unwrap_or_else(|e| panic!("{value}: {e:?}"));
             assert_eq!(back["LoanScale"], json!(value), "{value} decodes");

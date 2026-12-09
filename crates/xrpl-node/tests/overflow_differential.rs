@@ -72,7 +72,7 @@ fn addr(id: &[u8; 20]) -> String {
 fn encode(jv: &Value) -> Vec<u8> {
     let mut jv = jv.clone();
     canon_for_encode(&mut jv);
-    xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap_or_else(|e| panic!("encode {jv}: {e:?}"))
+    xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap_or_else(|e| panic!("encode {jv}: {e:?}"))
 }
 
 fn decode(bytes: &[u8]) -> Value {

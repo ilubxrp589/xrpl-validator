@@ -82,7 +82,7 @@ fn decode(bytes: &[u8]) -> Value {
 fn encode(jv: &Value) -> Result<Vec<u8>, String> {
     let mut jv = jv.clone();
     canon_for_encode(&mut jv);
-    xrpl_core::codec::encode::encode_transaction_json(&jv, false).map_err(|e| format!("{e:?}"))
+    xrpl_core::codec::encode::encode_transaction_json(&jv).map_err(|e| format!("{e:?}"))
 }
 
 fn encode_engine_json(json_bytes: &[u8]) -> Vec<u8> {

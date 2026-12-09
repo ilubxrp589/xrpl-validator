@@ -89,7 +89,7 @@ fn assert_expect(bundle: &Value, mods: &HashMap<Hash256, SandboxEntry>) {
         };
         let mut jv: Value = serde_json::from_slice(&bytes).unwrap();
         canon_for_encode(&mut jv);
-        let enc = xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap();
+        let enc = xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap();
         let want = hex::decode(want_hex.as_str().unwrap().trim()).unwrap();
         assert_eq!(
             hex::encode_upper(&enc),

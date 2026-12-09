@@ -1,6 +1,6 @@
 //! Transaction validation — decode, verify signature, extract fields.
 
-use xrpl_core::codec::{decode_transaction_binary, encode_transaction_json};
+use xrpl_core::codec::{decode_transaction_binary, encode_for_signing};
 use xrpl_core::crypto::signing::sha512_half;
 use xrpl_core::types::Hash256;
 
@@ -114,12 +114,11 @@ pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Optio
         if let Some(obj) = signing_json.as_object_mut() {
             obj.remove("TxnSignature");
         }
-        match encode_transaction_json(&signing_json, true) {
-            Ok(signing_bytes) => {
+        // The SDK's 0.9 `encode_for_signing` returns `STX\0` and the signed fields (its 0.1
+        // `encode_transaction_json(…, true)` returned the fields alone).
+        match encode_for_signing(&signing_json) {
+            Ok(prefixed) => {
                 // Signing hash = SHA512Half(STX\0 || signing_bytes)
-                let mut prefixed = Vec::with_capacity(4 + signing_bytes.len());
-                prefixed.extend_from_slice(&[0x53, 0x54, 0x58, 0x00]); // STX\0
-                prefixed.extend_from_slice(&signing_bytes);
                 let signing_hash = sha512_half(&prefixed);
 
                 // Determine key type and verify.

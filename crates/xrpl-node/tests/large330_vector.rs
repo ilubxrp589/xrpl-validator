@@ -36,7 +36,7 @@ fn key32(hex_key: &str) -> Hash256 {
 fn encoded(bytes: &[u8]) -> String {
     let mut jv: Value = serde_json::from_slice(bytes).unwrap();
     canon_for_encode(&mut jv);
-    hex::encode_upper(xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap())
+    hex::encode_upper(xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap())
 }
 
 /// The object as JSON with its threading stamps set aside.

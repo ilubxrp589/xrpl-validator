@@ -31,7 +31,7 @@ fn hydrate(state: &mut LedgerState, key_hex: &str, entry_hex: &str) {
 fn encoded(bytes: &[u8]) -> String {
     let mut jv: Value = serde_json::from_slice(bytes).unwrap();
     canon_for_encode(&mut jv);
-    hex::encode_upper(xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap())
+    hex::encode_upper(xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap())
 }
 
 /// Hydrate the pre-state, apply the transaction, compare the result and every object.

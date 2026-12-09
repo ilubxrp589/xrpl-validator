@@ -644,9 +644,9 @@ mod tests {
             for (_, span) in &spans {
                 hasher.update(&v[span.clone()]);
             }
-            let digest = &hasher.finalize()[..32];
+            let digest: [u8; 32] = hasher.finalize()[..32].try_into().expect("32 bytes");
             let sig_bytes = &v[sig_span][2..]; // header 0x76, one length byte (DER ≤ 72 bytes)
-            assert!(identity.verify(digest, sig_bytes).unwrap(), "#{seq}: signature does not cover the canonical fields");
+            assert!(identity.verify(&digest, sig_bytes).unwrap(), "#{seq}: signature does not cover the canonical fields");
         }
     }
 

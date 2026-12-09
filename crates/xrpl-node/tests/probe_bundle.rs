@@ -182,7 +182,7 @@ fn probe_bundle() {
         };
         let mut jv: Value = serde_json::from_slice(&bytes).unwrap();
         canon_for_encode(&mut jv);
-        let enc = xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap();
+        let enc = xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap();
         let want = hex::decode(want_hex.as_str().unwrap().trim()).unwrap();
         if enc != want {
             println!("PROBE {k}: BYTE DIFF ours={} want={}", hex::encode_upper(&enc), hex::encode_upper(&want));

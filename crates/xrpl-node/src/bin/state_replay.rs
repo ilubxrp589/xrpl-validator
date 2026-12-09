@@ -265,7 +265,7 @@ fn run() -> i32 {
                             {
                                 let mut c = j.clone();
                                 canon_for_encode(&mut c);
-                                match xrpl_core::codec::encode::encode_transaction_json(&c, false) {
+                                match xrpl_core::codec::encode::encode_transaction_json(&c) {
                                     Ok(re) if re == blob => {}
                                     Ok(_) => {
                                         bad = Some(format!(
@@ -639,7 +639,7 @@ fn run() -> i32 {
                 Some(jb) => match serde_json::from_slice::<Value>(&jb) {
                     Ok(mut v) => {
                         canon_for_encode(&mut v);
-                        match xrpl_core::codec::encode::encode_transaction_json(&v, false) {
+                        match xrpl_core::codec::encode::encode_transaction_json(&v) {
                             Ok(blob) => {
                                 let leaf = leaf_hash(k, &blob);
                                 match pos {
@@ -723,7 +723,7 @@ fn run() -> i32 {
                 let ours = state.read_json(k).and_then(|jb| {
                     let mut v = serde_json::from_slice::<Value>(&jb).ok()?;
                     canon_for_encode(&mut v);
-                    xrpl_core::codec::encode::encode_transaction_json(&v, false).ok()
+                    xrpl_core::codec::encode::encode_transaction_json(&v).ok()
                 });
                 match (ours, truth) {
                     (Some(o), Some(t)) => {

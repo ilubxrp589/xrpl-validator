@@ -111,7 +111,7 @@ impl FuzzCtx {
             // Encode the mutant (unsigned) and name it by its own id.
             let mut enc = mutant.clone();
             canon_for_encode(&mut enc);
-            let Ok(bytes) = xrpl_core::codec::encode::encode_transaction_json(&enc, false) else {
+            let Ok(bytes) = xrpl_core::codec::encode::encode_transaction_json(&enc) else {
                 tally.skipped += 1;
                 continue;
             };
@@ -379,7 +379,7 @@ fn strip_threading(sle: &[u8]) -> String {
 fn encode_obj(json_bytes: &[u8]) -> Vec<u8> {
     let Ok(mut jv) = serde_json::from_slice::<Value>(json_bytes) else { return Vec::new() };
     canon_for_encode(&mut jv);
-    xrpl_core::codec::encode::encode_transaction_json(&jv, false).unwrap_or_default()
+    xrpl_core::codec::encode::encode_transaction_json(&jv).unwrap_or_default()
 }
 
 /// libxrpl's view for one mutant: our native state (objects as this ledger

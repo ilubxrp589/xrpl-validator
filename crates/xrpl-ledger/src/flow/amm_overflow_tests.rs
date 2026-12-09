@@ -269,7 +269,7 @@ fn dump_oracle_pre_states() {
                 }
             }
             crate::ledger::canon::canon_for_encode(&mut v);
-            let bytes = xrpl_core::codec::encode::encode_transaction_json(&v, false).unwrap_or_else(|e| panic!("{name} {k:?}: {e:?} {v}"));
+            let bytes = xrpl_core::codec::encode::encode_transaction_json(&v).unwrap_or_else(|e| panic!("{name} {k:?}: {e:?} {v}"));
             pre.insert(hex::encode_upper(k.0), json!(hex::encode_upper(bytes)));
         }
         std::fs::write(format!("{dir}/pre_{name}.json"), serde_json::to_vec_pretty(&Value::Object(pre)).unwrap()).unwrap();

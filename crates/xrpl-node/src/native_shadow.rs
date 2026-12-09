@@ -472,7 +472,7 @@ fn apply_order(txs: &[Value]) -> Vec<&Value> {
 fn encode_entry(jb: &[u8]) -> Result<Vec<u8>, String> {
     let mut v: Value = serde_json::from_slice(jb).map_err(|e| format!("parse: {e}"))?;
     canon_for_encode(&mut v);
-    xrpl_core::codec::encode::encode_transaction_json(&v, false).map_err(|e| format!("encode: {e:?}"))
+    xrpl_core::codec::encode::encode_transaction_json(&v).map_err(|e| format!("encode: {e:?}"))
 }
 
 /// What the hydrate thread hands back.
@@ -749,7 +749,7 @@ impl NativeShadow {
             }
             let mut canon = v.clone();
             canon_for_encode(&mut canon);
-            if xrpl_core::codec::encode::encode_transaction_json(&canon, false).ok().as_ref() != Some(fb) {
+            if xrpl_core::codec::encode::encode_transaction_json(&canon).ok().as_ref() != Some(fb) {
                 continue;
             }
             let Some(drops) = v["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
@@ -1608,7 +1608,7 @@ impl NativeShadow {
                     .and_then(|jb| serde_json::from_slice::<Value>(jb).ok())
                     .and_then(|mut v| {
                         canon_for_encode(&mut v);
-                        xrpl_core::codec::encode::encode_transaction_json(&v, false).ok()
+                        xrpl_core::codec::encode::encode_transaction_json(&v).ok()
                     });
                 if ours_bin.as_deref() == ffi_val.as_deref() {
                     noop_missing += 1;
@@ -1632,7 +1632,7 @@ impl NativeShadow {
                 (Some(jb), Some(fb)) => {
                     let enc = serde_json::from_slice::<Value>(&jb).ok().and_then(|mut v| {
                         canon_for_encode(&mut v);
-                        xrpl_core::codec::encode::encode_transaction_json(&v, false).ok()
+                        xrpl_core::codec::encode::encode_transaction_json(&v).ok()
                     });
                     match enc {
                         Some(ob) if &ob == fb => {}
@@ -1663,7 +1663,7 @@ impl NativeShadow {
                                 .ok()
                                 .and_then(|mut v| {
                                     canon_for_encode(&mut v);
-                                    xrpl_core::codec::encode::encode_transaction_json(&v, false)
+                                    xrpl_core::codec::encode::encode_transaction_json(&v)
                                         .err()
                                         .map(|e| format!("{e:?}"))
                                 })
@@ -1863,7 +1863,7 @@ impl NativeShadow {
         let reencode = |raw: &[u8]| -> Result<Vec<u8>, String> {
             let mut v: Value = serde_json::from_slice(raw).map_err(|e| format!("parse: {e}"))?;
             canon_for_encode(&mut v);
-            xrpl_core::codec::encode::encode_transaction_json(&v, false)
+            xrpl_core::codec::encode::encode_transaction_json(&v)
                 .map_err(|e| format!("encode: {e:?}"))
         };
         let mut leak = 0u32;
@@ -2467,7 +2467,7 @@ fn decode_for_mirror(v: &[u8], audit: bool) -> Decoded {
             let reencode_ok = !audit || {
                 let mut cv = jv.clone();
                 crate::native_apply::canon_for_encode(&mut cv);
-                xrpl_core::codec::encode::encode_transaction_json(&cv, false).map(|rb| rb.as_slice() == v).unwrap_or(false)
+                xrpl_core::codec::encode::encode_transaction_json(&cv).map(|rb| rb.as_slice() == v).unwrap_or(false)
             };
             Decoded::Ok { json: serde_json::to_vec(&jv).unwrap_or_default(), reencode_ok }
         }
@@ -3393,7 +3393,7 @@ mod tests {
         let k: [u8; 32] = hex::decode(key).unwrap().try_into().unwrap();
         let mut mine: Value = serde_json::from_slice(sh.state.state_map.lookup(&Hash256(k)).unwrap()).unwrap();
         canon_for_encode(&mut mine);
-        let enc = xrpl_core::codec::encode::encode_transaction_json(&mine, false).unwrap();
+        let enc = xrpl_core::codec::encode::encode_transaction_json(&mine).unwrap();
         assert_eq!(Some(&enc), overlay[&k].as_ref(), "the mirror healed to the FFI bytes");
     }
 

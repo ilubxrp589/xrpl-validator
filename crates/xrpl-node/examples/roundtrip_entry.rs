@@ -24,7 +24,7 @@ fn main() {
 
     let mut canon = jv.clone();
     xrpl_node::native_apply::canon_for_encode(&mut canon);
-    match xrpl_core::codec::encode::encode_transaction_json(&canon, false) {
+    match xrpl_core::codec::encode::encode_transaction_json(&canon) {
         Ok(out) => {
             if out == bytes {
                 println!("ROUNDTRIP: EXACT ({} bytes)", out.len());
