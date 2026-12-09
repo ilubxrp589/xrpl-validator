@@ -6,7 +6,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::mempool::queue::MempoolEntry;
-use crate::mempool::{validate_transaction, TransactionQueue, ValidationResult};
+use crate::mempool::{validate_transaction, TransactionQueue, ValidationResult, BAD_SIGNATURE};
 
 /// Shared application state for RPC handlers.
 pub struct AppState {
@@ -85,12 +85,19 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
         // What xrpld refuses when it builds the transaction (a field it does not know, a type it does not have, the
         // template): its submit answers the exception as `invalidTransaction` (`Submit.cpp:141-153`), and so does this
         // one, for a reason that says `invalidTransaction: …` (2026-12-09; before, `temMALFORMED`).
-        ValidationResult::Invalid(reason) if reason.starts_with("invalidTransaction: ") => json!({
-            "status": "error",
-            "error": "invalidTransaction",
-            "error_exception": reason.trim_start_matches("invalidTransaction: "),
-            "tx_hash": hash_hex,
-        }),
+        ValidationResult::Invalid(reason) if reason.starts_with("invalidTransaction: ") => {
+            invalid_transaction(reason.trim_start_matches("invalidTransaction: "), tx_blob_hex)
+        }
+        // A signature that does not verify, of any key type: xrpld's `submit` runs `checkValidity` before anything else
+        // and answers `invalidTransaction` with "fails local checks: " and `STTx::checkSign`'s reason, "Invalid
+        // signature." (`Submit.cpp`, `apply.cpp`; `STTx.cpp` `singleSignHelper` and, for an account reference,
+        // `verifyAnyKey`: a key of no known type and a bad signature alike; rippled 3.5.0 and AUF the same). xrpld
+        // answers a second submission of the same ID "Transaction has bad signature." (its HashRouter remembers the
+        // verdict); this engine keeps no such cache, so every submission gets the first answer. (Until 2026-12-09:
+        // `temMALFORMED`. Ported from production's `codec/halcyon-0.9` 7c1319a.)
+        ValidationResult::Invalid(reason) if reason == BAD_SIGNATURE => {
+            invalid_transaction("fails local checks: Invalid signature.", tx_blob_hex)
+        }
         // A reason that starts with an xrpld result code (`temDISABLED: …`, `tefPAST_SEQ: …`) answers with that code;
         // any other refusal as before.
         ValidationResult::Invalid(reason) => {
@@ -131,15 +138,24 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
                     "tx_blob": tx_blob_hex,
                     "tx_hash": hash_hex,
                 }),
-                None => json!({
-                    "status": "error",
-                    "error": "invalidTransaction",
-                    "error_exception": format!("fails local checks: {reason}"),
-                    "tx_hash": hash_hex,
-                }),
+                None => invalid_transaction(&format!("fails local checks: {reason}"), tx_blob_hex),
             }
         }
     }
+}
+
+/// xrpld 3.5.0's `submit` answer for a transaction it refuses before it is applied (`Submit.cpp`: `error`
+/// `invalidTransaction` and `error_exception`), field for field as its JSON-RPC result reads (captured from the released
+/// xrpld 3.5.0 on 2026-12-09 by production's branch): no `error_code`, an `error_message` of null, the request echoed and
+/// `status` "error". AUF's and `xrplf/quantum`'s `Submit.cpp` build it the same way.
+fn invalid_transaction(exception: &str, tx_blob_hex: &str) -> Value {
+    json!({
+        "error": "invalidTransaction",
+        "error_exception": exception,
+        "error_message": null,
+        "request": { "command": "submit", "tx_blob": tx_blob_hex },
+        "status": "error",
+    })
 }
 
 fn handle_server_info(state: &AppState) -> Value {

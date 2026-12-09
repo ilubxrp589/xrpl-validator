@@ -430,7 +430,7 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
             match verify_any_key(key, &data, txn_sig.unwrap_or(&[]), own_ref, state) {
                 KeyCheck::Good => {}
                 KeyCheck::Deferred => held = true,
-                KeyCheck::Bad | KeyCheck::NotBinding => return invalid("signature verification failed".into(), Some(tf)),
+                KeyCheck::Bad | KeyCheck::NotBinding => return invalid(super::validate::BAD_SIGNATURE.into(), Some(tf)),
             }
         }
     }

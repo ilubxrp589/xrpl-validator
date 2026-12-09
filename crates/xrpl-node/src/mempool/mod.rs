@@ -23,4 +23,4 @@ pub mod pq_tx;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
-pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult};
+pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};

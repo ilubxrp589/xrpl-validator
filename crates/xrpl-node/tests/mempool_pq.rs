@@ -614,3 +614,120 @@ fn a_pq_key_set_inside_a_batch_under_both_profiles() {
     done();
     println!("a PQKeySet inside a Batch: AlphaNet (UOV) and quantum (ML-DSA-44) Valid at the floor; one drop under held; a forged, missing, short or other key's PQKeySignature temINVALID_INNER_BATCH; the outer signature forged refused; before QuantumUOV temINVALID_INNER_BATCH; a UOV key under the quantum profile temINVALID_INNER_BATCH");
 }
+
+// ---- RPC submit: a post-quantum signature that does not verify, answered as xrpld answers it --------------------
+
+fn rpc_state() -> xrpl_node::rpc::handlers::AppState {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    xrpl_node::rpc::handlers::AppState {
+        mempool: Arc::new(xrpl_node::mempool::TransactionQueue::new(100)),
+        start_time: std::time::Instant::now(),
+        peer_count: Arc::new(AtomicUsize::new(0)),
+        latest_ledger: Arc::new(parking_lot::RwLock::new(None)),
+    }
+}
+
+fn submit(rpc: &xrpl_node::rpc::handlers::AppState, blob: &[u8]) -> Value {
+    xrpl_node::rpc::handlers::handle_rpc("submit", &json!([{"tx_blob": h(blob)}]), rpc)
+}
+
+/// xrpld's `submit` result for a transaction it refuses before applying it (`Submit.cpp`, the same in rippled 3.5.0,
+/// AUF and `xrplf/quantum`): `error` `invalidTransaction`, the exception, `error_message` null, the request echoed,
+/// `status` "error", no `error_code` (`tests/mempool_codec.rs` has the classic keys).
+fn xrpld_refusal(exception: &str, blob: &[u8]) -> Value {
+    json!({"error": "invalidTransaction", "error_exception": exception, "error_message": null,
+           "request": {"command": "submit", "tx_blob": h(blob)}, "status": "error"})
+}
+
+/// An ML-DSA-44 key's PQPublicKey entry on the develop numbers (0x0092, space 'k': `xrplf/quantum`), as
+/// `tests/pq_verify.rs` builds it: LedgerEntryType, Flags, PreviousTxnLgrSeq, OwnerNode, PreviousTxnID,
+/// PQPublicKeyData (VL 51), Owner, PQPublicKeyType (UInt8 23) = 2.
+fn publish_ml(s: &mut State, k: &Key) {
+    let Key::Ml(_, pk) = k else { panic!("an ML-DSA-44 key") };
+    let mut e = vec![0x11, 0x00, 0x92, 0x22, 0, 0, 0, 0, 0x25, 0, 0, 0, 1, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0x55];
+    e.extend_from_slice(&[0; 32]);
+    e.extend_from_slice(&[0x70, 0x33]);
+    e.extend(vl(pk.len()));
+    e.extend_from_slice(pk);
+    e.extend_from_slice(&[0x82, 0x14]);
+    e.extend_from_slice(&k.id());
+    e.extend_from_slice(&[0x00, 0x10, 0x17, 0x02]);
+    s.insert(keylet(0x6B, &k.id()), e);
+}
+
+/// Production's 7c1319a (`codec/halcyon-0.9`), for the post-quantum key types, under both profiles: a transaction whose
+/// own signature does not verify is answered by RPC `submit` as xrpld answers it (`checkValidity` → `STTx::checkSign`:
+/// "fails local checks: Invalid signature."), whatever signs it: an ML-DSA-44 key, a Falcon-512 key, or an account
+/// reference (`F1`) resolved in the state, UOV on AlphaNet's rules (`verifyAnyKey`, AUF `STTx.cpp:487-541`) and ML-DSA-44
+/// under `xrplf/quantum` (`STTx.cpp:452-488` there). The genuine transaction is applied to the mempool. Under
+/// `xrplf/quantum` a UOV reference names no key of its numbering (its keylet is in space 'k', AlphaNet's UOV entry in
+/// '8'): not checked, held `terNO_PQ_KEY` (code −80 there), forged or not, as that xrpld holds it.
+#[test]
+fn submit_answers_a_bad_post_quantum_signature_as_xrpld() {
+    let _g = serial();
+    let want = |b: &[u8]| xrpld_refusal("fails local checks: Invalid signature.", b);
+    let (m, f, u, r) = (ml(41), falcon(42), uov(43), ml(44));
+    let mut checked = Vec::new();
+    for profile in [Profile::AlphaNet, Profile::Quantum] {
+        pq::force_profile(Some(profile));
+        let rpc = rpc_state();
+        let mut state = ledger(&[m.id(), f.id(), u.id(), r.id()]);
+        publish(&mut state, &u);
+        publish_ml(&mut state, &r);
+        let reader = state.clone();
+        context::set_state_reader(Some(Box::new(move |k: &[u8; 32]| reader.get(k).cloned())));
+        // The ML-DSA-44 key `r` signing by its F1 reference (a reference is the Quantum profile's; on AlphaNet's rules
+        // an F1 reference is UOV's, and `r`'s is checked as UOV's reference would be: no UOV entry, held).
+        let by_reference = |k: &Key| {
+            let mut tx = payment(k, 12);
+            tx["SigningPubKey"] = json!(h(&[&[0xF1][..], &k.id()].concat()));
+            tx.as_object_mut().unwrap().remove("TxnSignature");
+            tx["TxnSignature"] = json!(h(&k.sign(&[&b"STX\0"[..], &signing(&tx)].concat())));
+            tx
+        };
+        let cases: Vec<(&str, Value)> = match profile {
+            Profile::AlphaNet => vec![
+                ("ML-DSA-44", single(payment(&m, 12), &m)),
+                ("Falcon-512", single(payment(&f, 12), &f)),
+                ("UOV F1 reference", single(payment(&u, 12), &u)),
+            ],
+            _ => vec![
+                ("ML-DSA-44", single(payment(&m, 12), &m)),
+                ("Falcon-512", single(payment(&f, 12), &f)),
+                ("ML-DSA-44 F1 reference", by_reference(&r)),
+            ],
+        };
+        for (what, tx) in cases {
+            let genuine = blob(&tx);
+            let r1 = submit(&rpc, &genuine);
+            assert_eq!(r1["engine_result"], json!("tesSUCCESS"), "{profile:?} {what}: {r1}");
+            let mut t = tx.clone();
+            let len = hex::decode(t["TxnSignature"].as_str().unwrap()).unwrap().len();
+            flip(&mut t["TxnSignature"], len / 2);
+            let forged = blob(&t);
+            assert_eq!(judge_bytes(&forged, &state), ValidationResult::Invalid(xrpl_node::mempool::BAD_SIGNATURE.into()), "{profile:?} {what}");
+            assert_eq!(submit(&rpc, &forged), want(&forged), "{profile:?} {what}");
+            // The same answer again: no verdict cache (xrpld's HashRouter would say "Transaction has bad signature.").
+            assert_eq!(submit(&rpc, &forged), want(&forged), "{profile:?} {what}");
+            checked.push(format!("{profile:?} {what}"));
+        }
+        if profile == Profile::Quantum {
+            // A UOV reference under xrplf/quantum's numbering: no key there; held, not called forged.
+            let tx = single(payment(&u, 12), &u);
+            let mut forged = tx.clone();
+            flip(&mut forged["TxnSignature"], 60);
+            for b in [blob(&tx), blob(&forged)] {
+                let a = submit(&rpc, &b);
+                assert_eq!((&a["engine_result"], &a["engine_result_code"], &a["applied"]), (&json!("terNO_PQ_KEY"), &json!(-80), &json!(false)), "{a}");
+            }
+        }
+        // An unknown field, the same shape (the profile's numbering: VL 99 is no field in either).
+        let mut odd = blob(&single(payment(&m, 12), &m));
+        odd.extend_from_slice(&[0x70, 0x63, 0x01, 0xAB]);
+        assert_eq!(submit(&rpc, &odd), xrpld_refusal("Unknown field (type 7, field 99)", &odd), "{profile:?}");
+    }
+    context::set_state_reader(None);
+    done();
+    println!("RPC submit, a flipped signature answered as xrpld: {checked:?}; a UOV reference under xrplf/quantum held terNO_PQ_KEY");
+}

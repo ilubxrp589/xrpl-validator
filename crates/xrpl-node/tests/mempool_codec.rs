@@ -11,6 +11,10 @@
 //! - A field the engine cannot read is refused first, as xrpld refuses a field it does not know when it deserializes
 //!   (`STObject::set`: "Unknown field"; its `submit` answers `invalidTransaction`), with no fields reported (the live
 //!   feed shows it "undecoded"); a field of rippled 3.5.0 that the old codec did not know (`SubscriptionDate`) is read.
+//! - The RPC `submit` answers both refusals xrpld makes before applying anything, an unknown field and a signature
+//!   that does not verify, with xrpld 3.5.0's whole result (production's 7c1319a, ported here): `invalidTransaction`,
+//!   the exception ("fails local checks: Invalid signature." for a bad signature), `error_message` null, the request
+//!   echoed, `status` "error". The post-quantum key types' bad signatures: `tests/mempool_pq.rs`.
 
 use serde_json::{json, Value};
 use xrpl_core::codec::{decode_transaction_binary, encode_for_signing, encode_transaction_json};
@@ -210,26 +214,88 @@ fn a_field_the_engine_cannot_read_is_refused_as_xrpld_refuses_it() {
     invalid(&validate_transaction(&forged).0, "signature verification failed");
 }
 
-/// The RPC `submit` answers a field the engine cannot read as xrpld's does: `invalidTransaction`, with the exception.
-#[test]
-fn submit_answers_an_unknown_field_as_xrpld() {
+fn rpc_state() -> xrpl_node::rpc::handlers::AppState {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
-    let state = xrpl_node::rpc::handlers::AppState {
+    xrpl_node::rpc::handlers::AppState {
         mempool: Arc::new(xrpl_node::mempool::TransactionQueue::new(100)),
         start_time: std::time::Instant::now(),
         peer_count: Arc::new(AtomicUsize::new(0)),
         latest_ledger: Arc::new(parking_lot::RwLock::new(None)),
-    };
-    let submit = |blob: &[u8]| {
-        xrpl_node::rpc::handlers::handle_rpc("submit", &json!([{"tx_blob": hex::encode_upper(blob)}]), &state)
-    };
+    }
+}
+
+fn submit(state: &xrpl_node::rpc::handlers::AppState, blob: &[u8]) -> Value {
+    xrpl_node::rpc::handlers::handle_rpc("submit", &json!([{"tx_blob": hex::encode_upper(blob)}]), state)
+}
+
+/// xrpld 3.5.0's `submit` result for a transaction it refuses before applying it, field for field as the released
+/// xrpld answered on 2026-12-09 (standalone, JSON-RPC): `error` `invalidTransaction`, the exception, no `error_code`,
+/// `error_message` null, the request echoed, `status` "error".
+fn xrpld_refusal(exception: &str, blob: &[u8]) -> Value {
+    json!({"error": "invalidTransaction", "error_exception": exception, "error_message": null,
+           "request": {"command": "submit", "tx_blob": hex::encode_upper(blob)}, "status": "error"})
+}
+
+/// The RPC `submit` answers a field the engine cannot read as xrpld's does: `invalidTransaction`, with the exception
+/// (xrpld's own words are "Unknown field"; the engine adds the field's code).
+#[test]
+fn submit_answers_an_unknown_field_as_xrpld() {
+    let state = rpc_state();
     let a = secp(6);
-    let r = submit(&payment(&a, vec![(7, 99, vec![2, 0xAB, 0xCD])]));
-    assert_eq!((&r["error"], &r["error_exception"]), (&json!("invalidTransaction"), &json!("Unknown field (type 7, field 99)")), "{r}");
+    let blob = payment(&a, vec![(7, 99, vec![2, 0xAB, 0xCD])]);
+    assert_eq!(submit(&state, &blob), xrpld_refusal("Unknown field (type 7, field 99)", &blob));
     // An MPTokenIssuanceCreate with a MaximumAmount: applied to the mempool (before 2026-12-09: temMALFORMED).
     let tx = json!({"TransactionType": "MPTokenIssuanceCreate", "Account": a.addr(), "Fee": "12", "Sequence": 5,
                     "MaximumAmount": "1000000"});
-    let r = submit(&signed(tx, &a));
+    let r = submit(&state, &signed(tx, &a));
     assert_eq!(r["engine_result"], json!("tesSUCCESS"), "{r}");
+}
+
+/// The RPC `submit` answers a signature that does not verify as xrpld 3.5.0's does: `invalidTransaction`, "fails local
+/// checks: Invalid signature." (`checkValidity` → `STTx::checkSign`), for a flipped signature byte (secp256k1 and
+/// Ed25519), a flipped signed field, and a key of no type xrpld knows. Until 2026-12-09 the engine answered
+/// `temMALFORMED`. (xrpld answers a second submission of the same ID "Transaction has bad signature.", from its
+/// HashRouter; the engine has no such cache and repeats the first answer.)
+#[test]
+fn submit_answers_a_bad_signature_as_xrpld() {
+    let state = rpc_state();
+    let want = |blob: &[u8]| xrpld_refusal("fails local checks: Invalid signature.", blob);
+    for k in [secp(7), ed(8)] {
+        let tx = json!({"TransactionType": "MPTokenIssuanceCreate", "Account": k.addr(), "Fee": "12", "Sequence": 5,
+                        "MaximumAmount": "1000000000000000"});
+        let blob = signed(tx, &k);
+        // A byte of the signature: TxnSignature (header 74, a length byte) follows SigningPubKey (73 21, 33 bytes)
+        // in canonical order; its 10th byte…
+        let spk = [&[0x73, 0x21][..], &k.pk].concat();
+        let at_spk = blob.windows(spk.len()).position(|w| w == spk.as_slice()).expect("SigningPubKey");
+        let sig = at_spk + spk.len() + 2 + 10;
+        assert_eq!(blob[at_spk + spk.len()], 0x74, "TxnSignature next");
+        let mut forged = blob.clone();
+        forged[sig] ^= 1;
+        assert_eq!(validate_transaction(&forged).0, ValidationResult::Invalid(xrpl_node::mempool::BAD_SIGNATURE.into()));
+        assert_eq!(submit(&state, &forged), want(&forged), "ed25519 {}", k.ed);
+        // …and the same answer again (no cache, unlike xrpld's second answer).
+        assert_eq!(submit(&state, &forged), want(&forged));
+        // A signed field changed after signing.
+        let mut forged = blob.clone();
+        let at = uint64_at(&blob, 24);
+        forged[at + 7] ^= 1;
+        assert_eq!(submit(&state, &forged), want(&forged), "ed25519 {}", k.ed);
+    }
+    // A 33-byte key of no type xrpld knows (first byte 0x05): xrpld's `publicKeyType` fails, "Invalid signature.".
+    let a = secp(9);
+    let mut fields = vec![(1, 2, 0u16.to_be_bytes().to_vec()), (2, 2, vec![0, 0, 0, 0]), (2, 4, 5u32.to_be_bytes().to_vec()),
+                          (6, 1, (0x4000_0000_0000_0000u64 | 1_000_000).to_be_bytes().to_vec()),
+                          (6, 8, (0x4000_0000_0000_0000u64 | 12).to_be_bytes().to_vec()),
+                          (8, 1, [vec![20], a.id().to_vec()].concat()), (8, 3, [vec![20], [9u8; 20].to_vec()].concat())];
+    fields.push((7, 3, [vec![33, 0x05], vec![0x11; 32]].concat()));
+    fields.push((7, 4, [vec![2], vec![0x30, 0x00]].concat()));
+    fields.sort_by_key(|x| (x.0, x.1));
+    let blob: Vec<u8> = fields.iter().flat_map(|(t, n, v)| [header(*t, *n), v.clone()].concat()).collect();
+    assert_eq!(submit(&state, &blob), want(&blob));
+    // A genuine one is still applied to the mempool.
+    let tx = json!({"TransactionType": "Payment", "Account": a.addr(), "Destination": secp(10).addr(), "Fee": "12",
+                    "Sequence": 5, "Amount": "1000000"});
+    assert_eq!(submit(&state, &signed(tx, &a))["engine_result"], json!("tesSUCCESS"));
 }
