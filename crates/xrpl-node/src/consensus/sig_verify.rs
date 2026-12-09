@@ -406,14 +406,68 @@ pub fn split_validation_blob(blob: &[u8]) -> Option<SplitValidation> {
 /// sfSigningPubKey, so the signing hash covers it", `STValidation.h:93-97`). One we cannot resolve is `Unsupported`,
 /// never `Invalid`: xrpld drops it without a charge (`PeerImp.cpp:2554-2561`).
 pub fn verify_validation_blob(blob: &[u8]) -> SigOutcome {
-    let outcome = verify_validation_inner(blob);
-    VALIDATION_SIG.record(outcome);
-    outcome
+    check_validation_blob(blob).outcome
 }
 
-fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
+/// What [`check_validation_blob`] found: the outcome, and whether the signer was a validator reference that named no
+/// key, judged in the same pass (a manifest that arrives a moment later cannot make the two disagree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationCheck {
+    pub outcome: SigOutcome,
+    /// The `sfSigningPubKey` is a validator reference (`F2`, feature `pq`) that names no key in the manifests held:
+    /// xrpld's "no manifest for the validator reference". Always false without `pq`.
+    pub unresolved_reference: bool,
+}
+
+impl ValidationCheck {
+    /// Whether xrpld parses a later byte-identical copy of this validation again instead of dropping it as a
+    /// duplicate, so a duplicate filter must not remember this one ([`crate::peer::seen::SeenMessages::parse_again`]):
+    /// - `xrplf/quantum` @ab28517 (commit a5c67f8): the suppression is checked before any parse; a validation whose
+    ///   `F2` named no key is flagged `HashRouterFlags::UNRESOLVED` (`HashRouter.h:27-28`, `PeerImp.cpp:3343`), a copy
+    ///   with that flag is parsed again (`:3239`), and the flag is cleared once it resolves (`:3252`). Every other
+    ///   copy is a duplicate, an ML-DSA-44 key before Quantum included (that check comes after the parse, `:3256-3265`).
+    /// - AlphaNet (`xrplf/alphanet-uov-falcon` @8b755aec22): the suppression comes after the checks
+    ///   (`PeerImp.cpp:2669-2671`), so a validation dropped unchecked (a reference with no manifest, a UOV reference
+    ///   before QuantumUOV, a key its amendment does not allow yet: `:2613-2637`) was never suppressed and any copy is
+    ///   parsed again. Here: every `Unsupported` one.
+    /// - Without `pq` (rippled 3.5.0, mainnet): no key is unresolved, so never.
+    pub fn copy_parsed_again(&self) -> bool {
+        #[cfg(feature = "pq")]
+        {
+            if crate::pq::profile() == crate::pq::Profile::AlphaNet {
+                return self.outcome == SigOutcome::Unsupported;
+            }
+            self.unresolved_reference
+        }
+        #[cfg(not(feature = "pq"))]
+        {
+            false
+        }
+    }
+}
+
+/// Whether xrpld parses a later byte-identical copy of a proposal with this outcome again. It checks a proposal's key
+/// before its suppression: a reference with no manifest is dropped without a charge, and a key the validated rules do
+/// not allow is "Proposal: malformed", both before `addSuppressionPeerWithStatus` (`xrplf/quantum` @ab28517
+/// `PeerImp.cpp:2611-2636`, the suppression at `:2672-2675`; AlphaNet `PeerImp.cpp:1974-2005`). So every `Unsupported` proposal (feature
+/// `pq`) is parsed again; an `Invalid` one fails `checkSign` after the suppression, and a copy is a duplicate.
+pub fn proposal_copy_parsed_again(outcome: SigOutcome) -> bool {
+    outcome == SigOutcome::Unsupported
+}
+
+/// [`verify_validation_blob`], with whether the signer was an unresolved validator reference
+/// ([`ValidationCheck::copy_parsed_again`] says what a duplicate filter does with it). Counts into [`VALIDATION_SIG`].
+pub fn check_validation_blob(blob: &[u8]) -> ValidationCheck {
+    let check = verify_validation_inner(blob);
+    VALIDATION_SIG.record(check.outcome);
+    check
+}
+
+fn verify_validation_inner(blob: &[u8]) -> ValidationCheck {
+    let unresolved = ValidationCheck { outcome: SigOutcome::Unsupported, unresolved_reference: true };
+    let checked = |outcome: SigOutcome| ValidationCheck { outcome, unresolved_reference: false };
     let Some(split) = split_validation_blob(blob) else {
-        return SigOutcome::Invalid;
+        return checked(SigOutcome::Invalid);
     };
     // A UOV validator reference, by AlphaNet's rules (xrplf/alphanet-uov-falcon @8b755aec22). The STValidation
     // constructor takes an F2 key under any rules and looks up the key form of the manifest that names it
@@ -425,30 +479,30 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
     #[cfg(feature = "pq")]
     if crate::pq::profile() == crate::pq::Profile::AlphaNet && crate::pq::is_validator_reference(&split.signing_pub_key) {
         if !crate::pq::quantum_uov_enabled() {
-            return SigOutcome::Unsupported;
+            return checked(SigOutcome::Unsupported);
         }
         let Some(form) = crate::pq::resolve_validator_reference(&split.signing_pub_key) else {
-            return SigOutcome::Unsupported;
+            return unresolved;
         };
         let digest = sha512_half(&split.signing_preimage);
-        return if crate::pq::uov_verify_digest(&form, &digest, &split.signature) {
+        return checked(if crate::pq::uov_verify_digest(&form, &digest, &split.signature) {
             SigOutcome::Valid
         } else {
             SigOutcome::Invalid
-        };
+        });
     }
     // The preimage keeps the key field as received; only the key the signature is checked with is resolved.
     let Some(key) = signing_key_of(&split.signing_pub_key) else {
-        return SigOutcome::Unsupported; // an unresolved validator reference (feature pq)
+        return unresolved; // an unresolved validator reference (feature pq)
     };
     let key: &[u8] = &key;
     // No Ed25519 branch: an 0xED key falls through to the final `Invalid`, as in xrpld (see the doc above).
     if key.len() == 33 && (key[0] == 0x02 || key[0] == 0x03) {
         let digest = sha512_half(&split.signing_preimage);
-        return match xrpl_core::crypto::secp256k1::verify(key, &digest, &split.signature) {
+        return checked(match xrpl_core::crypto::secp256k1::verify(key, &digest, &split.signature) {
             Ok(true) => SigOutcome::Valid,
             _ => SigOutcome::Invalid,
-        };
+        });
     }
     #[cfg(feature = "pq")]
     if crate::pq::is_dilithium_key(key) {
@@ -456,14 +510,14 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
         // SHA-512Half('VAL\0' ‖ fields) is the ML-DSA message. Before Quantum, rippled drops it ("Dilithium key
         // before featureQuantum", PeerImp.cpp:2532-2537): here Unsupported, not counted, not a forgery.
         if !crate::pq::quantum_enabled() {
-            return SigOutcome::Unsupported;
+            return checked(SigOutcome::Unsupported);
         }
         let digest = sha512_half(&split.signing_preimage);
-        return if crate::pq::verify_digest(key, &digest, &split.signature) {
+        return checked(if crate::pq::verify_digest(key, &digest, &split.signature) {
             SigOutcome::Valid
         } else {
             SigOutcome::Invalid
-        };
+        });
     }
     #[cfg(feature = "pq")]
     if crate::pq::is_falcon_key(key) {
@@ -474,16 +528,16 @@ fn verify_validation_inner(blob: &[u8]) -> SigOutcome {
         // an ML-DSA-44 key before Quantum. With it, `isValid` → `verifyDigest` → `verifyFalcon` over the 32-byte
         // signing hash SHA-512Half('VAL\0' ‖ fields) (PublicKey.cpp:386-387), exactly 666 bytes.
         if !crate::pq::quantum_falcon_enabled() {
-            return SigOutcome::Unsupported;
+            return checked(SigOutcome::Unsupported);
         }
         let digest = sha512_half(&split.signing_preimage);
-        return if crate::pq::falcon_verify_digest(key, &digest, &split.signature) {
+        return checked(if crate::pq::falcon_verify_digest(key, &digest, &split.signature) {
             SigOutcome::Valid
         } else {
             SigOutcome::Invalid
-        };
+        });
     }
-    SigOutcome::Invalid
+    checked(SigOutcome::Invalid)
 }
 
 /// The help line of `xrpl_proposal_sig_unsupported_total`: what `Unsupported` can mean in this build. Without `pq`

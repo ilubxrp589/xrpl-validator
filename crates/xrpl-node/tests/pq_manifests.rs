@@ -819,14 +819,15 @@ fn the_quantum_profile_reads_develops_keylets() {
     let (a, ka, ka2, x, kx, kx2) = (ed(70), secp(71), secp(72), ed(73), secp(74), secp(75));
     let masters = vec![a.name()];
     let mut c = ManifestCache::default();
-    // X is held (from gossip, untrusted) but not trusted.
-    assert_eq!(c.apply(&manifest(1, &x, &kx), Cap::Capped, Source::Gossip), Disposition::Accepted);
+    // X is held (from gossip, untrusted) but not trusted. Since `xrplf/quantum`'s merge of rippled 3.5.0 (@ab285170bf)
+    // its manifest waits in the probation tier until X validates (catch-up 3; `tests/pq_manifest_tiers.rs`).
+    assert_eq!(c.apply(&manifest(1, &x, &kx), Cap::Capped, Source::Gossip), Disposition::AcceptedProbation);
     let mut state: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
     state.extend(copies(&manifest(2, &a, &ka2), &a, Some(&ka2), true));
     state.extend(copies(&manifest(2, &x, &kx2), &x, Some(&kx2), true));
     assert_eq!(manifests::keylet(&a.name()), sha512_half(&[&[0, b'M'][..], &a.name()].concat()));
     let rep = c.apply_ledger(&|k| state.get(k).cloned(), &masters, 40);
-    assert_eq!(rep.accepted.len(), 2, "the trusted master and the held one");
+    assert_eq!(rep.accepted.len(), 2, "the trusted master and the held one (its update stored, UntrustedThrottled)");
     assert_eq!(c.master_of(kx2.pk()), Some(x.name().as_slice()));
     // A held manifest newer than the ledger's: counted, not applied.
     assert_eq!(c.apply(&manifest(3, &a, &ka), Cap::Uncapped, Source::Gossip), Disposition::Accepted);

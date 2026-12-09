@@ -336,8 +336,9 @@ async fn main() {
     }
     let outbound_tx2 = outbound_tx.clone();
 
-    // Message dedup: hash of recent messages to avoid duplicates from multiple peers
-    let seen_msgs: Arc<dashmap::DashMap<u64, ()>> = Arc::new(dashmap::DashMap::new());
+    // Message dedup: hash of recent messages to avoid duplicates from multiple peers. A message xrpld would parse
+    // again (a validation whose validator reference named no key yet, a proposal it could not check) is handed back.
+    let seen_msgs: Arc<xrpl_node::peer::seen::SeenMessages> = Arc::new(xrpl_node::peer::seen::SeenMessages::new());
 
     // Periodic cleanup of seen messages (every 30s, clear all)
     let seen_cleanup = seen_msgs.clone();
@@ -2250,7 +2251,7 @@ fn spawn_peer_connection(
     known_peers: Arc<Mutex<HashSet<String>>>,
     connected_count: Arc<std::sync::atomic::AtomicUsize>,
     max_peers: usize,
-    seen_msgs: Arc<dashmap::DashMap<u64, ()>>,
+    seen_msgs: Arc<xrpl_node::peer::seen::SeenMessages>,
     active_peers: Arc<Mutex<HashSet<String>>>,
     outbound_rx: broadcast::Sender<Vec<u8>>,
     manifest: Arc<Vec<u8>>,
@@ -2432,7 +2433,7 @@ async fn run_peer_connection(
     known_peers: &Arc<Mutex<HashSet<String>>>,
     connected_count: &Arc<std::sync::atomic::AtomicUsize>,
     max_peers: usize,
-    seen_msgs: &Arc<dashmap::DashMap<u64, ()>>,
+    seen_msgs: &Arc<xrpl_node::peer::seen::SeenMessages>,
     active_peers: &Arc<Mutex<HashSet<String>>>,
     outbound: &broadcast::Sender<Vec<u8>>,
     manifest: &Arc<Vec<u8>>,
@@ -2565,18 +2566,12 @@ async fn run_peer_connection(
                         }
                     }
 
-                    // Dedup: hash the raw message bytes to skip duplicates from multiple peers
-                    let msg_hash = {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        // Hash the protobuf bytes for uniqueness
-                        msg.encode_to_vec().hash(&mut h);
-                        h.finish()
-                    };
-                    if seen_msgs.contains_key(&msg_hash) {
+                    // Dedup: hash the raw message bytes to skip duplicates from multiple peers. A validation or proposal
+                    // that could not be checked is handed back below (`parse_again`), so its next copy is checked.
+                    let msg_hash = xrpl_node::peer::seen::SeenMessages::key(&msg);
+                    if !seen_msgs.first_copy(msg_hash) {
                         continue; // duplicate from another peer, skip
                     }
-                    seen_msgs.insert(msg_hash, ());
 
                     // Peers' transactions are not relayed (cycle 182): every hub hears them first-hand, and on our
                     // validations' queue a big ledger's worth pushed our validations out of it.
@@ -2630,6 +2625,10 @@ async fn run_peer_connection(
                                 &p.previousledger,
                                 &p.current_tx_hash,
                             );
+                            // Catch-up 3: xrpld checks a proposal's key before its suppression, so a proposal it could
+                            // not check (a validator reference with no manifest yet, a key its amendment does not allow
+                            // yet) is not remembered and a copy from another peer is checked again.
+                            seen_msgs.after_proposal(msg_hash, outcome);
                             if outcome == SigOutcome::Invalid {
                                 let (_, fails, _) = sig_verify::PROPOSAL_SIG.snapshot();
                                 if fails <= 3 || fails.is_multiple_of(500) {
@@ -2685,7 +2684,11 @@ async fn run_peer_connection(
                     // them, the XRPL_SIG_ENFORCE drop moves to that consumer.
                     if let PeerMessage::Validation(v) = &msg {
                         use xrpl_node::consensus::sig_verify::{self, SigOutcome};
-                        let outcome = sig_verify::verify_validation_blob(&v.validation);
+                        // Catch-up 3 (xrplf/quantum @ab28517, a5c67f8): a validation whose validator reference named no
+                        // key is handed back to the duplicate filter, so a copy is parsed again, as xrpld's UNRESOLVED
+                        // flag does: its manifest may have come since. Until now it stayed in the seen set for up to
+                        // 30 s and was never counted.
+                        let outcome = seen_msgs.check_validation(msg_hash, &v.validation).outcome;
                         if outcome == SigOutcome::Invalid {
                             let (_, fails, _) = sig_verify::VALIDATION_SIG.snapshot();
                             if fails <= 3 || fails.is_multiple_of(500) {
@@ -2699,6 +2702,17 @@ async fn run_peer_connection(
                             xrpl_node::consensus_record::record_validation(&v.validation);
                             // Independence 4.5: our own tally of trusted validations, ledger by ledger.
                             xrpl_node::own_validated::on_validation(&v.validation);
+                            // Feature pq (catch-up 3): a valid validation from a validator no list names refreshes its
+                            // manifest's untrusted tier, as xrpld's `noteKeyUse` (RCLValidations.cpp:212-226). The engine
+                            // relays nothing; a promotion or a released update is only logged.
+                            #[cfg(feature = "pq")]
+                            if let Some(key) = sig_verify::split_validation_blob(&v.validation)
+                                .and_then(|s| sig_verify::signing_key_of(&s.signing_pub_key).map(|k| k.into_owned()))
+                            {
+                                if let Some(m) = xrpl_node::manifests::on_valid_validation(&key) {
+                                    eprintln!("[pq] untrusted manifest made live or its update released ({} bytes; xrpld would relay it)", m.len());
+                                }
+                            }
                         }
                     }
 

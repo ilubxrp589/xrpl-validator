@@ -96,6 +96,10 @@ required-features = ["pq"]
 name = "pq_mempool_check"
 required-features = ["pq"]
 
+[[example]]
+name = "pq_unresolved_listen"
+required-features = ["pq"]
+
 [[bin]]
 name = "peer_state_sync"
 path = "src/bin/peer_state_sync.rs"

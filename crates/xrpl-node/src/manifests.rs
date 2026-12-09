@@ -9,7 +9,7 @@
 //! missed for every key type.
 //!
 //! **xrpld's rules** (AUF = `xrplf/alphanet-uov-falcon` @8b755aec22, which AlphaNet runs; Q = `xrplf/quantum`
-//! @683bd971f0; line numbers are AUF's unless marked Q):
+//! @683bd971f0, and Q5 = `xrplf/quantum` @ab285170bf, its merge of rippled 3.5.0; line numbers are AUF's unless marked):
 //!
 //! | | xrpld | here |
 //! |---|---|---|
@@ -17,8 +17,9 @@
 //! | Precedence | none by source: **the highest sequence wins** (`Stale` when not above the held one, `:671-680`); a revocation (sequence 2^32-1) is final; "a third source of manifests, not a more trusted one" | the same |
 //! | Checks, in order | the untrusted cap (`:750-785`), stale, both signatures (`:682-691`), a revocation is kept, `BadMasterKey` if the master is someone's signing key (`:705-713`), a non-revocation needs a signing key that is no one's signing key or master (`:715-745`) | the same order, the same dispositions ([`Disposition`]) |
 //! | What it keeps | master → current manifest (`map_`), signing key → master (`signingToMasterKeys_`, the old signing key erased on an update, `:872-881`); a UOV key is named by its `F2` (`manifestKey`, `:74-86`) | [`ManifestCache`]; the reference map ([`crate::pq::set_validator_references`]) is made from it ([`publish`]) |
-//! | Capped | a manifest of a master no list names is `Capped`: at most 300 such masters (`kMaxUntrustedCount`, `Manifest.h:362`) | the same |
-//! | Peers | a node sends its whole cache to each new peer (`PeerImp::doProtocolStart`, `PeerImp.cpp:975`); `[manifest_gossip] 0` drops every `TMManifests` (`OverlayImpl.cpp:687-693`); each manifest within `maxManifestBytes(validated rules)` (96,000 with QuantumUOV, `:711`), its keys allowed by those rules (`validatorKeysEnabled`, `:715-719`), a listed master `Uncapped`, others `Capped` and at most 300 per message (`:699-739`) | [`ManifestCache::apply_gossip`] |
+//! | Capped (AUF, Q) | a manifest of a master no list names is `Capped`: at most 300 such masters (`kMaxUntrustedCount`, `Manifest.h:362`), the 301st refused | [`UntrustedRules::Cap`], AlphaNet's profile |
+//! | Untrusted tiers (Q5, rippled 3.5.0: `3d0dfea`, `1d952bd`) | a new `Capped` master enters **probation** (4 × 300 = 1,200, LRU, refreshed by validations; held locally, never relayed: `AcceptedProbation`), or the **live** tier (300, relayed: `Accepted`) when its signing key signed a valid validation within the liveness window (1 h) before the manifest came (unknown signers remembered, 10 × 300); a full probation tier refuses a new master that has not validated (`UntrustedCapacity`) and otherwise evicts its oldest entry, the manifest and its reference with it; a valid validation promotes a probation master to live when a slot is free (a sweep, at most every 10 s, demotes live masters silent for 1 h); an update of a tiered master within 60 s of the last relayed one is stored, not relayed (`UntrustedThrottled`), a revocation never throttled; a listed master leaves the tiers (Q5 `Manifest.h:257-327`, `:427-478`; `Manifest.cpp:800-1439`; `RCLValidations.cpp:212-226`; `ValidatorList.cpp:1082`) | [`UntrustedRules::Tiers`], the quantum profile; [`ManifestCache::note_key_use`], [`ManifestCache::promote_to_trusted`] |
+//! | Peers | a node sends its whole cache to each new peer (`PeerImp::doProtocolStart`, `PeerImp.cpp:975`; Q5: not its probation masters, `OverlayImpl.cpp:1650`); `[manifest_gossip] 0` drops every `TMManifests` (`OverlayImpl.cpp:687-693`); each manifest within `maxManifestBytes(validated rules)` (96,000 with QuantumUOV, `:711`), its keys allowed by those rules (`validatorKeysEnabled`, `:715-719`), a listed master `Uncapped`, others `Capped` and at most 300 per message (`:699-739`); Q5 stops at the first `Invalid` manifest of a message (`OverlayImpl.cpp:1012-1022`) and relays only `Accepted` ones (`:1024-1060`) | [`ManifestCache::apply_gossip`] |
 //! | The ledger, each round | at round start, when the previous ledger has OnChainManifests, the trusted masters' copies at `keylet::manifest(master)` (`NetworkOPs.cpp:2434-2446`; `Manifest.cpp:571-593`); Q also reads the masters the cache holds, `Capped`, and checks the copy names the master it is stored under (Q `Manifest.cpp:462-541`) | [`ManifestCache::apply_ledger`], each validated ledger the engine holds |
 //! | An unknown `F2` | `PeerImp::validatorKeyForm` → `ManifestLookup::keyFromLedger` (`PeerImp.cpp:2088-2105`; `ManifestLookup.cpp:34-96`): with OnChainManifests **and** QuantumUOV in the last validated ledger, one job per validated ledger applies the **trusted masters' copies** (never the reference's own keylet: "the reference of an untrusted validator causes no read at its own keylet", `ManifestLookup.h:37-42`), each checked to be stored under its own master and its keys allowed (`:166-179`); the message that missed is dropped, uncharged; a reference still unknown after that ledger's copies are applied goes into a per-ledger negative cache of 4,096 | [`ManifestCache::lookup_reference`] |
 //! | An unknown signing key | a validation whose signing key maps to no master: one read of `keylet::manifest(signingKey)` per key per ledger, applied `Capped` (`RCLValidations.cpp:176-181`; `Manifest.cpp:596-648`, probe map cleared at 4,096) | [`ManifestCache::lookup_signing_key`] |
@@ -34,8 +35,10 @@
 //! validated ledgers only, so it reads the newest one it holds, through a reader (`live_viewer`'s RocksDB state; the
 //! listener's state proven from peers back to a ledger its own tally validated).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{OnceLock, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use crate::consensus::sig_verify::{field_value_len, read_field_header};
 use crate::pq;
@@ -48,6 +51,114 @@ pub const MAX_UNTRUSTED: usize = 300;
 /// xrpld's `kProbeLimit` (`Manifest.h:717`), also `ManifestLookup::kMissLimit` (`ManifestLookup.h:65`): the probe and
 /// miss maps are cleared when they hold this many keys.
 pub const PROBE_LIMIT: usize = 4096;
+
+/// rippled 3.5.0's `kProbationMultiplier` (Q5 `Manifest.h:279`): probation masters kept per live slot (4 × 300).
+pub const PROBATION_MULTIPLIER: usize = 4;
+
+/// `kRecentValidatorsMultiplier` (Q5 `Manifest.h:287`): signing keys of valid validations with no manifest yet,
+/// remembered per live slot (10 × 300), so a manifest that arrives after its key's validation enters the live tier.
+pub const RECENT_VALIDATORS_MULTIPLIER: usize = 10;
+
+/// `kUntrustedUpdateMinInterval` (Q5 `Manifest.h:313`): an update of a tiered master within this long of the last one
+/// relayed is stored but not relayed (`UntrustedThrottled`); revocations are exempt.
+pub const UNTRUSTED_UPDATE_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// `kLivenessWindow` (Q5 `Manifest.h:320`): how recently an untrusted signing key must have signed a valid validation to
+/// count as active; also how long a validation seen before its manifest is remembered.
+pub const LIVENESS_WINDOW: Duration = Duration::from_secs(3600);
+
+/// `kUntrustedSweepMinInterval` (Q5 `Manifest.h:325`): the least time between sweeps of the live tier.
+pub const UNTRUSTED_SWEEP_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How the cache keeps manifests of masters no list names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntrustedRules {
+    /// AUF and Q @683bd97: at most [`MAX_UNTRUSTED`] such masters; a new one past that is `UntrustedCapacity`. Every
+    /// manifest of a `TMManifests` is processed, an `Invalid` one included.
+    Cap,
+    /// rippled 3.5.0 and Q5 (`xrplf/quantum` @ab285170bf): the live and probation tiers, eviction, the update throttle
+    /// and the liveness of validations (`3d0dfea`), and a `TMManifests` processed only up to its first `Invalid`
+    /// manifest (`1d952bd`).
+    Tiers,
+}
+
+impl UntrustedRules {
+    /// The rules of the code a profile follows: AlphaNet's code (AUF) has no tiers; `xrplf/quantum` has them since its
+    /// merge of rippled 3.5.0 (@ab285170bf).
+    pub fn for_profile(p: pq::Profile) -> Self {
+        match p {
+            pq::Profile::AlphaNet => UntrustedRules::Cap,
+            pq::Profile::Quantum => UntrustedRules::Tiers,
+        }
+    }
+}
+
+/// `UntrustedTier` (Q5 `Manifest.h:471-478`): where a manifest of a master no list names is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tier {
+    /// Held locally only: never relayed, never sent to a new peer. LRU, refreshed by validations.
+    Probation,
+    /// Relayed and served like any other manifest.
+    Live,
+}
+
+/// `UntrustedKeyState` (Q5 `Manifest.h:547-570`), times on the cache's [`Clock`].
+#[derive(Debug, Clone)]
+struct UntrustedState {
+    tier: Tier,
+    /// When the master's manifest was last relayed, or first held.
+    last_accepted: Duration,
+    /// An update the throttle held back, to be relayed by the next validation after the interval.
+    relay_pending: bool,
+    /// The last valid validation of its signing key (or its arrival).
+    last_use: Duration,
+    /// The `last_use` its place in the probation order reflects.
+    last_placed: Duration,
+}
+
+impl UntrustedState {
+    fn new(tier: Tier, now: Duration) -> Self {
+        UntrustedState { tier, last_accepted: now, relay_pending: false, last_use: now, last_placed: now }
+    }
+}
+
+/// A manually moved clock, as xrpld's tests' `TestStopwatch`.
+#[derive(Debug, Clone, Default)]
+pub struct ManualClock(Arc<AtomicU64>);
+
+impl ManualClock {
+    pub fn advance(&self, d: Duration) {
+        self.0.fetch_add(d.as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The time the untrusted tiers run on: xrpld's steady `Stopwatch`, or a [`ManualClock`] in tests.
+#[derive(Debug, Clone)]
+pub enum Clock {
+    Steady(Instant),
+    Manual(ManualClock),
+}
+
+impl Clock {
+    fn now(&self) -> Duration {
+        match self {
+            Clock::Steady(start) => start.elapsed(),
+            Clock::Manual(c) => Duration::from_millis(c.0.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// Lifetime totals of the tiers (Q5 `Manifest.cpp`'s `promotedTotal_` and the rest).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TierTotals {
+    pub promoted: u64,
+    pub demoted: u64,
+    pub probation_evicted: u64,
+    pub throttled: u64,
+    pub relay_released: u64,
+    /// Live slots asked for and not available (`untrustedRejectCount_`).
+    pub live_refused: u64,
+}
 
 /// Where a held manifest came from. It changes no decision: xrpld has no precedence by source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -80,9 +191,10 @@ pub enum Cap {
     Capped,
 }
 
-/// `ManifestDisposition` (`Manifest.h:569-581`).
+/// `ManifestDisposition` (`Manifest.h:569-581`; Q5 `Manifest.h:427-443`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Disposition {
+    /// Stored, and (Q5) eligible for relay.
     Accepted,
     /// The sequence is not above the one held.
     Stale,
@@ -92,11 +204,22 @@ pub enum Disposition {
     BadEphemeralKey,
     /// Malformed, a signature that does not verify, or a key the rules do not allow.
     Invalid(String),
-    /// A new master no list names, and [`MAX_UNTRUSTED`] are held.
+    /// A new master no list names, and [`MAX_UNTRUSTED`] are held ([`UntrustedRules::Cap`]); or the probation tier is
+    /// full and its signing key has not validated within the liveness window ([`UntrustedRules::Tiers`]).
     UntrustedCapacity,
+    /// Q5: stored locally in the probation tier, not relayed.
+    AcceptedProbation,
+    /// Q5: an update of a tiered master stored, its relay deferred (the 60 s throttle).
+    UntrustedThrottled,
 }
 
 impl Disposition {
+    /// Whether the manifest was stored: `Accepted`, `AcceptedProbation` or `UntrustedThrottled` (Q5 counts the three
+    /// alike where it counts accepted manifests: `Manifest.cpp:687-691`, `OverlayImpl.cpp:1024-1026`).
+    pub fn stored(&self) -> bool {
+        matches!(self, Disposition::Accepted | Disposition::AcceptedProbation | Disposition::UntrustedThrottled)
+    }
+
     pub fn name(&self) -> String {
         match self {
             Disposition::Invalid(why) => format!("Invalid ({why})"),
@@ -260,7 +383,17 @@ pub struct GossipReport {
     pub received: usize,
     /// (master, disposition), for each manifest processed.
     pub results: Vec<(String, String)>,
+    /// Stored: `Accepted`, `AcceptedProbation` or `UntrustedThrottled` ([`Disposition::stored`]).
     pub accepted: usize,
+    /// `Accepted` only: what xrpld relays (Q5 `OverlayImpl.cpp:1040-1050`; the engine relays nothing).
+    pub relayed: usize,
+    /// `AcceptedProbation`: held locally, not relayed.
+    pub probation: usize,
+    /// `UntrustedThrottled`: stored, relay deferred.
+    pub throttled: usize,
+    /// [`UntrustedRules::Tiers`]: the manifests after the first `Invalid` one, not processed (Q5 charges the sender and
+    /// stops, `OverlayImpl.cpp:1012-1022`).
+    pub stopped_after_invalid: usize,
     /// Over the bound, or keys the rules refuse: dropped before any signature check.
     pub refused_unread: usize,
     /// Untrusted manifests past [`MAX_UNTRUSTED`] in this message (xrpld charges the sender, `OverlayImpl.cpp:783-792`).
@@ -291,9 +424,29 @@ pub struct ManifestCache {
     map: HashMap<Vec<u8>, Held>,
     /// Signing key name → master name (`signingToMasterKeys_`).
     signing_to_master: HashMap<Vec<u8>, Vec<u8>>,
-    /// Masters no list names that the cache holds (`untrustedKeys_`).
-    untrusted: HashSet<Vec<u8>>,
+    /// Masters no list names that the cache holds, with their tier state (`untrustedKeys_`). Under
+    /// [`UntrustedRules::Cap`] every one reads `Live` and only their number counts.
+    untrusted: HashMap<Vec<u8>, UntrustedState>,
+    /// The live and probation tiers' bound (`maxUntrustedCount_`): [`MAX_UNTRUSTED`] unless a test sets it.
     max_untrusted: usize,
+    /// None: the profile's ([`UntrustedRules::for_profile`]), read at each call.
+    rules: Option<UntrustedRules>,
+    /// Probation masters, oldest `last_use` first (`probationOrder_`).
+    probation_order: VecDeque<Vec<u8>>,
+    /// Masters in the live tier (`liveUntrustedCount_`).
+    live_count: usize,
+    /// Signing key name → (when it last signed a valid validation, its stamp in `recent_order`), for keys with no
+    /// manifest held (`recentValidators_`).
+    recent: HashMap<Vec<u8>, (Duration, u64)>,
+    /// `recentOrder_`: stamp → signing key name, oldest first.
+    recent_order: BTreeMap<u64, Vec<u8>>,
+    recent_stamp: u64,
+    /// When the live tier was last swept (`lastSweep_`).
+    last_sweep: Option<Duration>,
+    totals: TierTotals,
+    /// xrpld's `seq_`: bumped when what the cache serves to peers changes (not by `AcceptedProbation`).
+    served_seq: u64,
+    clock: Clock,
     /// `applyLedgerSigningKey`: signing key → the ledger it was last read for (`probed_`).
     probed: HashMap<Vec<u8>, u32>,
     /// Ledger copies refused, by master, at the sequence refused (`ManifestLookup::refused_`; Q `declined_`).
@@ -311,8 +464,18 @@ impl Default for ManifestCache {
         ManifestCache {
             map: HashMap::new(),
             signing_to_master: HashMap::new(),
-            untrusted: HashSet::new(),
+            untrusted: HashMap::new(),
             max_untrusted: MAX_UNTRUSTED,
+            rules: None,
+            probation_order: VecDeque::new(),
+            live_count: 0,
+            recent: HashMap::new(),
+            recent_order: BTreeMap::new(),
+            recent_stamp: 0,
+            last_sweep: None,
+            totals: TierTotals::default(),
+            served_seq: 0,
+            clock: Clock::Steady(Instant::now()),
             probed: HashMap::new(),
             declined: HashMap::new(),
             misses: HashMap::new(),
@@ -327,20 +490,59 @@ fn short(name: &[u8]) -> String {
 }
 
 impl ManifestCache {
-    /// `ManifestCache::applyManifest` (`Manifest.cpp:651-900`), for a manifest's bytes from `source`.
+    /// A cache with a given untrusted bound, rules and clock (xrpld's tests' `ManifestCache(j, kMax, clock)`).
+    pub fn with_limits(max_untrusted: usize, rules: Option<UntrustedRules>, clock: Clock) -> Self {
+        ManifestCache { max_untrusted, rules, clock, ..Default::default() }
+    }
+
+    /// The untrusted rules in force: the ones set, else the profile's.
+    pub fn rules(&self) -> UntrustedRules {
+        self.rules.unwrap_or_else(|| UntrustedRules::for_profile(pq::profile()))
+    }
+
+    /// Set the untrusted rules (None: the profile's). A tool that judges one network's messages by another's code uses it.
+    pub fn set_rules(&mut self, rules: Option<UntrustedRules>) {
+        self.rules = rules;
+    }
+
+    fn max_probation(&self) -> usize {
+        self.max_untrusted * PROBATION_MULTIPLIER
+    }
+
+    fn max_recent(&self) -> usize {
+        self.max_untrusted * RECENT_VALIDATORS_MULTIPLIER
+    }
+
+    /// `ManifestCache::applyManifest` (AUF `Manifest.cpp:651-900`; Q5 `Manifest.cpp:799-1102`), for a manifest's bytes
+    /// from `source`. Under [`UntrustedRules::Tiers`] a new `Capped` master enters probation (`AcceptedProbation`) or,
+    /// when its signing key validated recently and a live slot is free, the live tier (`Accepted`); an update of a
+    /// tiered master inside [`UNTRUSTED_UPDATE_MIN_INTERVAL`] is `UntrustedThrottled`.
     pub fn apply(&mut self, bytes: &[u8], cap: Cap, source: Source) -> Disposition {
+        let now = self.clock.now();
+        let rules = self.rules();
+        let capped = cap == Cap::Capped;
         let Some(split) = unl_verify::split_manifest(bytes) else {
             return Disposition::Invalid("malformed".into());
         };
         let master = name_of(&split.master_key);
-        let held = self.map.get(&master);
-        // atUntrustedCap (:754-774): a new master no list names, once the cap is full.
-        if held.is_none() && cap == Cap::Capped && self.untrusted.len() >= self.max_untrusted {
+        let held_seq = self.map.get(&master).map(|h| h.sequence);
+        // AUF atUntrustedCap (:754-774): a new master no list names, once the cap is full.
+        if rules == UntrustedRules::Cap && held_seq.is_none() && capped && self.untrusted.len() >= self.max_untrusted {
             return Disposition::UntrustedCapacity;
         }
-        // Stale (:671-680).
-        if held.is_some_and(|h| split.sequence <= h.sequence) {
+        // Stale (:671-680; Q5 :819-828).
+        if held_seq.is_some_and(|h| split.sequence <= h) {
             return Disposition::Stale;
+        }
+        // Q5 :830-838: at the probation cap a new capped master must have validated recently; checked before the
+        // signatures, so a flood costs a lookup per key. A revocation names no signing key, so it is refused here.
+        if rules == UntrustedRules::Tiers
+            && held_seq.is_none()
+            && capped
+            && self.probation_order.len() >= self.max_probation()
+            && !split.signing_key.as_deref().is_some_and(|k| self.recently_validated(&name_of(k), now))
+        {
+            return Disposition::UntrustedCapacity;
         }
         // Both signatures (:682-691); a revocation on its master signature alone.
         let m = match unl_verify::verify_manifest_or_revocation(bytes) {
@@ -361,33 +563,282 @@ impl ManifestCache {
             }
         }
         let new = Held { sequence: m.sequence, master_key: m.master_key.clone(), signing_key: m.signing_key.clone(), serialized: bytes.to_vec(), source };
-        match self.map.get(&master).cloned() {
-            None => {
-                // The first manifest of this master (:830-859).
-                if let Some(s) = signing {
-                    self.signing_to_master.insert(s, master.clone());
+        self.generation += 1;
+        let Some(old) = self.map.get(&master).cloned() else {
+            // The first manifest of this master (AUF :830-859; Q5 :943-1006).
+            let tier = (rules == UntrustedRules::Tiers && capped).then(|| {
+                let validated_recently = !revoked && signing.as_ref().is_some_and(|s| self.recently_validated(s, now));
+                if validated_recently && self.live_slot_available(now) {
+                    Tier::Live
+                } else {
+                    Tier::Probation
                 }
-                if cap == Cap::Capped {
-                    self.untrusted.insert(master.clone());
-                }
-                self.map.insert(master, new);
+            });
+            if let Some(s) = signing {
+                self.signing_to_master.insert(s, master.clone());
             }
-            Some(old) => {
-                // An update (:862-899): the old signing key no longer names this master.
-                if cap == Cap::Uncapped {
-                    self.untrusted.remove(&master);
+            if rules == UntrustedRules::Cap && capped {
+                self.untrusted.insert(master.clone(), UntrustedState::new(Tier::Live, now));
+                self.live_count += 1;
+            }
+            if let Some(t) = tier {
+                self.untrusted.insert(master.clone(), UntrustedState::new(t, now));
+                if t == Tier::Live {
+                    self.live_count += 1;
+                } else {
+                    self.probation_order.push_back(master.clone());
+                    self.trim_probation();
                 }
-                if let Some(old_signing) = old.signing_key.as_deref() {
-                    self.signing_to_master.remove(&name_of(old_signing));
+            }
+            self.map.insert(master, new);
+            if tier == Some(Tier::Probation) {
+                return Disposition::AcceptedProbation;
+            }
+            self.served_seq += 1;
+            return Disposition::Accepted;
+        };
+        // An update (AUF :862-899; Q5 :1008-1101). Arriving uncapped, a tiered master leaves the tiers.
+        if !capped {
+            self.erase_untrusted(&master);
+        }
+        // Q5 :1017-1020: an update of a tiered master inside the interval is stored but not relayed; revocations,
+        // uncapped manifests and untiered masters are exempt.
+        let throttle = rules == UntrustedRules::Tiers
+            && !revoked
+            && self.untrusted.get(&master).is_some_and(|st| now.saturating_sub(st.last_accepted) < UNTRUSTED_UPDATE_MIN_INTERVAL);
+        if throttle {
+            self.totals.throttled += 1;
+        }
+        // The old signing key no longer names this master.
+        if let Some(old_signing) = old.signing_key.as_deref() {
+            self.signing_to_master.remove(&name_of(old_signing));
+        }
+        if let Some(s) = signing {
+            self.signing_to_master.insert(s, master.clone());
+        }
+        self.map.insert(master.clone(), new);
+        if rules == UntrustedRules::Tiers {
+            if let Some(st) = self.untrusted.get_mut(&master) {
+                // Probation order is refreshed by validations only, so an update cannot keep an unvalidated master
+                // ahead of older honest ones (:1076-1084).
+                if st.tier == Tier::Probation {
+                    if !throttle {
+                        st.last_accepted = now;
+                    }
+                    return if throttle { Disposition::UntrustedThrottled } else { Disposition::AcceptedProbation };
                 }
-                if let Some(s) = signing {
-                    self.signing_to_master.insert(s, master.clone());
+                // Live: the throttled copy is served to new peers and relayed by `note_key_use` once the interval
+                // has passed (:1086-1095).
+                if throttle {
+                    st.relay_pending = true;
+                    self.served_seq += 1;
+                    return Disposition::UntrustedThrottled;
                 }
-                self.map.insert(master, new);
+                st.last_accepted = now;
+                st.relay_pending = false;
             }
         }
-        self.generation += 1;
+        self.served_seq += 1;
         Disposition::Accepted
+    }
+
+    /// `ManifestCache::noteKeyUse` (Q5 `Manifest.cpp:1104-1240`), called with the signing key of a **valid** validation
+    /// from a validator no list names (`RCLValidations.cpp:212-226`): refreshes a live master's liveness and releases its
+    /// deferred relay once the interval has passed; promotes a probation master to live when a slot is free (sweeping
+    /// first when due); remembers a signing key with no manifest, so its manifest is admitted live on arrival. Returns
+    /// the manifest xrpld would relay once: a promotion or a released update. Nothing under [`UntrustedRules::Cap`].
+    pub fn note_key_use(&mut self, signing_key: &[u8]) -> Option<Vec<u8>> {
+        if self.rules() != UntrustedRules::Tiers {
+            return None;
+        }
+        let now = self.clock.now();
+        let name = name_of(signing_key);
+        let Some(master) = self.signing_to_master.get(&name).cloned() else {
+            self.note_unknown_signer(name, now);
+            return None;
+        };
+        let max = self.max_untrusted;
+        let (slot_free, sweep_due) =
+            (self.live_count < max, self.last_sweep.is_none_or(|t| now.saturating_sub(t) >= UNTRUSTED_SWEEP_MIN_INTERVAL));
+        let st = self.untrusted.get_mut(&master)?;
+        st.last_use = now;
+        if st.tier == Tier::Live {
+            // A held-back update is relayed once the interval has passed.
+            if !(st.relay_pending && now.saturating_sub(st.last_accepted) >= UNTRUSTED_UPDATE_MIN_INTERVAL) {
+                return None;
+            }
+            st.relay_pending = false;
+            st.last_accepted = now;
+            self.totals.relay_released += 1;
+            return self.map.get(&master).map(|h| h.serialized.clone());
+        }
+        // Probation: act only when it can do something: promote into a free slot, run a due sweep, or refresh this
+        // master's place in the order, at most once per sweep interval (timed from when it was last placed).
+        let refresh_due = now.saturating_sub(st.last_placed) >= UNTRUSTED_SWEEP_MIN_INTERVAL;
+        if !slot_free && !sweep_due && !refresh_due {
+            return None;
+        }
+        // Unlink first: a sweep may demote into a full probation tier and evict its front, which must not be this one.
+        self.unlink_probation(&master);
+        if !self.live_slot_available(now) {
+            self.probation_order.push_back(master.clone());
+            if let Some(st) = self.untrusted.get_mut(&master) {
+                st.last_placed = now;
+            }
+            self.trim_probation();
+            return None;
+        }
+        // The promotion relay starts the per-key relay interval.
+        let st = self.untrusted.get_mut(&master)?;
+        st.tier = Tier::Live;
+        st.relay_pending = false;
+        st.last_accepted = now;
+        self.live_count += 1;
+        self.totals.promoted += 1;
+        self.served_seq += 1;
+        self.map.get(&master).map(|h| h.serialized.clone())
+    }
+
+    /// `ManifestCache::promoteToTrusted` (Q5 `Manifest.cpp:1242-1257`; AUF `:903`): a master that is now listed leaves
+    /// the untrusted count (and tiers). Idempotent; nothing for a master never tracked.
+    pub fn promote_to_trusted(&mut self, master: &[u8]) {
+        if self.erase_untrusted(master) {
+            self.served_seq += 1;
+        }
+    }
+
+    /// The tier of a master no list names; None for a listed or unknown one. Under [`UntrustedRules::Cap`] every
+    /// counted master reads `Live`.
+    pub fn tier_of(&self, master: &[u8]) -> Option<Tier> {
+        self.untrusted.get(master).map(|s| s.tier)
+    }
+
+    /// Masters counted against the untrusted bound (`untrustedKeyCount`).
+    pub fn untrusted_count(&self) -> usize {
+        self.untrusted.len()
+    }
+
+    /// Masters in the live tier, and in probation.
+    pub fn tier_counts(&self) -> (usize, usize) {
+        (self.live_count, self.probation_order.len())
+    }
+
+    pub fn totals(&self) -> TierTotals {
+        self.totals
+    }
+
+    /// xrpld's `sequence()` (`seq_`): changes when what the cache serves to peers changes.
+    pub fn served_sequence(&self) -> u64 {
+        self.served_seq
+    }
+
+    /// `recentlyValidated` (Q5 `Manifest.cpp:1259-1265`).
+    fn recently_validated(&self, signing_name: &[u8], now: Duration) -> bool {
+        self.recent.get(signing_name).is_some_and(|(seen, _)| now.saturating_sub(*seen) < LIVENESS_WINDOW)
+    }
+
+    /// `noteUnknownSigner` (Q5 `Manifest.cpp:1267-1287`): LRU of at most 10 × the bound.
+    fn note_unknown_signer(&mut self, name: Vec<u8>, now: Duration) {
+        self.recent_stamp += 1;
+        let stamp = self.recent_stamp;
+        if let Some((seen, old)) = self.recent.get_mut(&name) {
+            self.recent_order.remove(&*old);
+            *seen = now;
+            *old = stamp;
+            self.recent_order.insert(stamp, name);
+            return;
+        }
+        if self.recent.len() >= self.max_recent() {
+            if let Some((_, oldest)) = self.recent_order.pop_first() {
+                self.recent.remove(&oldest);
+            }
+        }
+        self.recent_order.insert(stamp, name.clone());
+        self.recent.insert(name, (now, stamp));
+    }
+
+    /// `eraseManifest` (Q5 `Manifest.cpp:1289-1304`): the manifest and its signing key's entry; the reference map
+    /// loses the reference at the next [`publish`] (the generation changes).
+    fn erase_manifest(&mut self, master: &[u8]) {
+        if let Some(h) = self.map.remove(master) {
+            if let Some(s) = h.signing_key.as_deref() {
+                self.signing_to_master.remove(&name_of(s));
+            }
+            self.generation += 1;
+        }
+    }
+
+    fn unlink_probation(&mut self, master: &[u8]) {
+        if let Some(i) = self.probation_order.iter().position(|m| m == master) {
+            self.probation_order.remove(i);
+        }
+    }
+
+    /// `eraseUntrusted` (Q5 `Manifest.cpp:1306-1319`): the master leaves its tier; its manifest stays. True if it had one.
+    fn erase_untrusted(&mut self, master: &[u8]) -> bool {
+        let Some(st) = self.untrusted.remove(master) else { return false };
+        if st.tier == Tier::Live {
+            self.live_count -= 1;
+        } else {
+            self.unlink_probation(master);
+        }
+        true
+    }
+
+    /// `trimProbation` (Q5 `Manifest.cpp:1321-1345`): evict the oldest probation masters, manifest and all, down to
+    /// the bound.
+    fn trim_probation(&mut self) {
+        while self.probation_order.len() > self.max_probation() {
+            let Some(master) = self.probation_order.pop_front() else { break };
+            self.erase_manifest(&master);
+            self.untrusted.remove(&master);
+            self.totals.probation_evicted += 1;
+        }
+    }
+
+    /// `liveSlotAvailable` (Q5 `Manifest.cpp:1347-1370`): sweep when due (even with slots free), then whether a live
+    /// slot is free.
+    fn live_slot_available(&mut self, now: Duration) -> bool {
+        if self.last_sweep.is_none_or(|t| now.saturating_sub(t) >= UNTRUSTED_SWEEP_MIN_INTERVAL) {
+            self.last_sweep = Some(now);
+            self.sweep_live(now);
+        }
+        if self.live_count < self.max_untrusted {
+            return true;
+        }
+        self.totals.live_refused += 1;
+        false
+    }
+
+    /// `sweepLive` (Q5 `Manifest.cpp:1372-1439`): live masters silent for the liveness window go back to probation at
+    /// their `last_use` place, oldest first, then the probation tier is trimmed.
+    fn sweep_live(&mut self, now: Duration) {
+        let mut stale: Vec<(Duration, Vec<u8>)> = self
+            .untrusted
+            .iter()
+            .filter(|(_, st)| st.tier == Tier::Live && now.saturating_sub(st.last_use) >= LIVENESS_WINDOW)
+            .map(|(m, st)| (st.last_use, m.clone()))
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        stale.sort();
+        // The probation order is by last use, so with the stale masters sorted the insertion point only moves forward.
+        let mut pos = 0;
+        for (last_use, master) in stale {
+            while pos < self.probation_order.len() && self.untrusted[&self.probation_order[pos]].last_use <= last_use {
+                pos += 1;
+            }
+            self.probation_order.insert(pos, master.clone());
+            pos += 1;
+            let st = self.untrusted.get_mut(&master).expect("a stale master is tracked");
+            st.tier = Tier::Probation;
+            st.last_placed = last_use;
+            self.live_count -= 1;
+            self.totals.demoted += 1;
+        }
+        self.trim_probation();
+        self.served_seq += 1;
     }
 
     /// The manifest held for a master (by its name: a UOV master by its `F2`).
@@ -450,8 +901,10 @@ impl ManifestCache {
     /// One `TMManifests` message (`OverlayImpl::onManifests`, `OverlayImpl.cpp:681-799`): with `gossip` off every
     /// manifest is dropped (`[manifest_gossip] 0`, `:687-693`); each manifest must fit `maxManifestBytes` of the
     /// validated rules (`:711`) and have keys those rules allow (`:715-719`); a master a list names is `Uncapped`, any
-    /// other `Capped`, and at most [`MAX_UNTRUSTED`] untrusted ones are processed per message (`:699-739`). The engine
-    /// relays nothing.
+    /// other `Capped`, and at most [`MAX_UNTRUSTED`] untrusted ones are processed per message (`:699-739`). Under
+    /// [`UntrustedRules::Tiers`] the first `Invalid` manifest ends the message (Q5 `OverlayImpl.cpp:1012-1022`: the
+    /// sender is charged, the rest not processed). The engine relays nothing; [`GossipReport::relayed`] counts what
+    /// xrpld would.
     pub fn apply_gossip(&mut self, manifests: &[Vec<u8>], listed: &HashSet<Vec<u8>>, gossip: bool) -> GossipReport {
         let mut r = GossipReport { received: manifests.len(), ..Default::default() };
         if !gossip {
@@ -460,7 +913,7 @@ impl ManifestCache {
         }
         let bound = pq::max_manifest_bytes();
         let mut untrusted = 0;
-        for b in manifests {
+        for (i, b) in manifests.iter().enumerate() {
             let Some(m) = (b.len() <= bound).then(|| unl_verify::split_manifest(b)).flatten() else {
                 r.refused_unread += 1;
                 continue;
@@ -479,8 +932,16 @@ impl ManifestCache {
                 untrusted += 1;
             }
             let d = self.apply(b, if trusted { Cap::Uncapped } else { Cap::Capped }, Source::Gossip);
-            r.accepted += usize::from(d == Disposition::Accepted);
+            r.accepted += usize::from(d.stored());
+            r.relayed += usize::from(d == Disposition::Accepted);
+            r.probation += usize::from(d == Disposition::AcceptedProbation);
+            r.throttled += usize::from(d == Disposition::UntrustedThrottled);
+            let invalid = matches!(d, Disposition::Invalid(_));
             r.results.push((short(&master), d.name()));
+            if invalid && self.rules() == UntrustedRules::Tiers {
+                r.stopped_after_invalid = manifests.len() - (i + 1);
+                break;
+            }
         }
         r
     }
@@ -540,7 +1001,8 @@ impl ManifestCache {
                 Some((_, m)) if name_of(&m.master_key) != master => Some("names another master key".to_string()),
                 Some((_, m)) if !keys_enabled(&m) => Some("has a key the rules do not accept".to_string()),
                 Some((bytes, _)) => match self.apply(&bytes, if given { Cap::Uncapped } else { Cap::Capped }, Source::Ledger) {
-                    Disposition::Accepted => None,
+                    // Q5 counts a copy the tiers store as accepted (`Manifest.cpp:687-691`).
+                    d if d.stored() => None,
                     Disposition::Stale => {
                         r.not_newer += 1;
                         continue;
@@ -680,9 +1142,24 @@ pub fn reset() {
 }
 
 /// The masters the lists (or the config) name, by name (a UOV master by its `F2`): xrpld's trusted master keys, whose
-/// ledger copies are read and whose gossip is `Uncapped`.
+/// ledger copies are read and whose gossip is `Uncapped`. Each leaves the untrusted count and tiers
+/// ([`ManifestCache::promote_to_trusted`], as `ValidatorList::updatePublisherList` does, Q5 `ValidatorList.cpp:1082`).
 pub fn set_trusted(masters: Vec<Vec<u8>>) {
+    update(|c| masters.iter().for_each(|m| c.promote_to_trusted(m)));
     *trusted_masters().write().unwrap_or_else(|e| e.into_inner()) = masters;
+}
+
+/// A valid validation's signing key (the key it was checked with; a UOV key form or an ML-DSA-44 key named by a
+/// reference included): when its validator is not listed (neither its master, through the cache, nor the key itself
+/// is a trusted master), xrpld's `noteKeyUse` ([`ManifestCache::note_key_use`], `RCLValidations.cpp:205-226`). Returns
+/// the manifest xrpld would relay; the engine relays nothing.
+pub fn on_valid_validation(signing_key: &[u8]) -> Option<Vec<u8>> {
+    let name = name_of(signing_key);
+    let master = with(|c| c.master_of(&name).map(<[u8]>::to_vec)).unwrap_or(name);
+    if trusted().contains(&master) {
+        return None;
+    }
+    update(|c| c.note_key_use(signing_key))
 }
 
 pub fn trusted() -> Vec<Vec<u8>> {
