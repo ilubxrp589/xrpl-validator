@@ -164,7 +164,6 @@ impl Transactor for CredentialCreateTransactor {
             "Subject": hex::encode(subject),
             "Issuer": hex::encode(tx.account),
             "CredentialType": cred_type_str,
-            "Accepted": false,
             "Flags": 0,
         });
 
@@ -205,7 +204,6 @@ impl Transactor for CredentialCreateTransactor {
         cred_obj["IssuerNode"] = serde_json::Value::String(format!("{issuer_page:x}"));
         if subject == tx.account {
             cred_obj["Flags"] = serde_json::json!(LSF_ACCEPTED);
-            cred_obj["Accepted"] = serde_json::json!(true);
         } else {
             let subject_page = crate::ledger::directory::owner_dir_insert(sandbox, &subject, &cred_key);
             cred_obj["SubjectNode"] = serde_json::Value::String(format!("{subject_page:x}"));
@@ -756,10 +754,9 @@ impl Transactor for CredentialAcceptTransactor {
             }
         }
 
-        // Mark as accepted
-        cred["Accepted"] = serde_json::Value::Bool(true);
-
-        // Set the lsfAccepted flag (0x00010000)
+        // Mark as accepted: the lsfAccepted flag (0x00010000), the only record of it a Credential holds. (Until
+        // 2026-12-09 the engine also wrote a JSON-only `Accepted` key, which no ledger object has; the SDK's 0.1
+        // codec skipped it, its 0.9 refuses it as an unknown field, as rippled does.)
         let flags = cred["Flags"].as_u64().unwrap_or(0);
         cred["Flags"] = serde_json::Value::Number((flags | 0x00010000).into());
 
@@ -856,7 +853,8 @@ mod tests {
         // Verify not yet accepted
         let data = sandbox.read(&cred_key).unwrap();
         let cred: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        assert_eq!(cred["Accepted"].as_bool().unwrap(), false);
+        assert_eq!(cred["Flags"].as_u64().unwrap() & 0x00010000, 0);
+        assert!(cred.get("Accepted").is_none(), "no ledger object has an Accepted field");
 
         // Subject accepts
         let accept_tx = TxFields {
@@ -880,8 +878,8 @@ mod tests {
         // Verify accepted
         let data = sandbox.read(&cred_key).unwrap();
         let cred: serde_json::Value = serde_json::from_slice(&data).unwrap();
-        assert_eq!(cred["Accepted"].as_bool().unwrap(), true);
         assert_ne!(cred["Flags"].as_u64().unwrap() & 0x00010000, 0);
+        assert!(cred.get("Accepted").is_none(), "no ledger object has an Accepted field");
     }
 
     #[test]
