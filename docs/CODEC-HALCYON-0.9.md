@@ -9,16 +9,16 @@ cycle; not merged, not deployed, not pushed. James asked for it on 2026-12-09: "
 |---|---|
 | Codec | `xrpl-core = { version = "0.9", package = "halcyon-xrpl-core" }` from crates.io (lib `xrpl_core`), in place of the path dependency on the forked 0.1 codec (`../XRPL Rust SDK`, deployed from branch `validator-k256-vault` @48828ff, definitions sha256 `e14d41af6005`). Its definitions are rippled 3.5.0's, embedded in the crate (`xrpl_core::codec::definitions::DEFINITIONS_JSON`) |
 | Regressions | Every group of regressions the 2026-12-09 attempt found on the post-quantum branch that applies to `main` (1-5 and 7; 6 is post-quantum numbering), and one more the full suite found here, fixed in the engine, none by weakening a test (§3). The worst: `canon_for_encode` re-spelled the base-10 MPT amounts as hex, which 0.9 reads back as base 10, silently writing other numbers into ledger state |
-| MPT fix | Ported from `pq/algorithms` d7286d7e without its post-quantum parts: a transaction's own signature is checked over its bytes; a field the engine cannot read is refused as xrpld refuses it; RPC `submit` answers that `invalidTransaction` (§4) |
-| Gate | Final run, on the build machine with gate198's commands and `cargo +1.94.0`, faffe5e beside it: GREEN 36/36 ok both; SUITES **3,643 → 3,658** passed (+15 new tests), **0 failed** both; PORT 1,012/0 both; clippy **141 → 141** (the same findings); release `state_replay` built; `--features ffi` type-checks (§7) |
-| Signatures | The node's secp256k1 and Ed25519 signatures, and whole manifests, byte for byte the old codec's for three fixed seeds (a committed test); a released xrpld 3.5.0 accepts the switched engine's peer handshake (§6) |
+| MPT fix | Ported from `pq/algorithms` d7286d7e without its post-quantum parts: a transaction's own signature is checked over its bytes; a field the engine cannot read is refused as xrpld refuses it; RPC `submit` answers that, and a bad signature, `invalidTransaction` exactly as xrpld 3.5.0 does (§4) |
+| Gate | Final run, on the build machine with gate198's commands and `cargo +1.94.0`, faffe5e beside it: GREEN 36/36 ok both; SUITES **3,643 → 3,659** passed (+16 new tests), **0 failed** both; PORT 1,012/0 both; clippy **141 → 141** (the same findings); release `state_replay` built; `--features ffi` type-checks (§7) |
+| Signatures | **Byte-identical to `faffe5e`**: 2,288 full signed validations of 286 real mainnet ledgers (3 voting), 160 handshake proofs with their headers, 160 Ed25519 signatures and 8 manifests, 8 test seeds, old tree against new (§6a); a committed test pins three seeds' signatures; a released xrpld 3.5.0 accepts the switched engine's handshake (§6) |
 | Drill | Private network of the released xrpld 3.5.0, 24 transactions each judged by the engine after and before the switch: **24/24 agree with xrpld after, 24/24 as expected**; `MaximumAmount` of 7, 16, 19 and 3 digits `Valid` after (`temMALFORMED`, `sig=FAIL` before); an unknown field refused as xrpld refuses it (the old engine called it `Valid`); 50 ledgers replayed, whole state, every one `MATCH` xrpld's account hash (§7) |
 | SDK bug found | 0.9.0 (and 0.9.1's source) reads and writes `ConfidentialOutstandingAmount` as hex; rippled 3.5.0 renders and parses it base 10. Not on mainnet; reported, not fixed here (§5) |
 | The cycle | Cycle 199, after the validator session's "m3060 clear" (the no-xrpld launcher's shakedown) and James's tap. Ship the branch's `Cargo.lock`; crates.io (or a vendored copy) on the build box and m3060; drop the SDK_SRC/definitions checks; adapt RED; run a full-state codec census once; the cold-start drill after it covers the mirror build's audit and the peer catch-up (§8) |
 
 ## 1. What changed
 
-Eight commits on `faffe5e` (listed at the end). In files:
+Ten commits on `faffe5e` (listed at the end). In files:
 
 - **The dependency** (`Cargo.toml`): `halcyon-xrpl-core` `"0.9"` from crates.io; the lock pins 0.9.1 (§8).
 - **The API port** (§2): 81 mechanical `encode_transaction_json` calls in 62 files (engine, binaries, tests);
@@ -27,11 +27,12 @@ Eight commits on `faffe5e` (listed at the end). In files:
 - **The regressions** (§3): `ledger/canon.rs` (UInt64 fields pass through) and `bin/differential_probe.rs` (no private
   copy of the old table); `tx/credential.rs` (no `Accepted` key); `peer_source.rs` (`TransactionResult` by name);
   `native_apply.rs` (one test fixture rippled could not hold).
-- **The MPT fix** (§4): `mempool/stobject.rs` (new), `mempool/validate.rs`, `mempool/mod.rs`, `rpc/handlers.rs`.
+- **The MPT fix** (§4): `mempool/stobject.rs` (new), `mempool/validate.rs`, `mempool/mod.rs`, `rpc/handlers.rs`;
+  RPC `submit` answers a bad signature as xrpld does (`7c1319a`).
 - **Tests** (§7): `canon::uint64_tests`, `mempool::validate` (the not-signing set), `mempool::stobject` (the reader),
   `tests/mempool_checks.rs`, `tests/codec_corpus.rs`, `tests/node_signatures.rs` (all new).
 - **Drill tools**: `examples/mempool_check.rs`, `examples/handshake_check.rs` (new).
-- This file.
+- This file, and the signing-evidence harness beside it (`docs/codec-halcyon-0.9/`, §6a; not built into the engine).
 
 Nothing else: no engine rule, no transactor, no consensus code changed, apart from what the regressions name.
 
@@ -102,11 +103,17 @@ Ported from `pq/algorithms` d7286d7e (the AlphaNet soak's findings 1-3), without
   objects an array holds, array members' own headers included): `Invalid("invalidTransaction: Unknown field (type T, field
   F)")`, with no fields reported, so `live_viewer` shows it "undecoded", not `sig=FAIL`. "Can read" is "in the codec's
   definitions", which are now rippled 3.5.0's: the engine and xrpld 3.5.0 know the same fields;
-- **RPC `submit`** answers a reason that starts `invalidTransaction: ` as xrpld's `submit` does
-  (`{"error": "invalidTransaction", "error_exception": "Unknown field (type 7, field 99)"}`; rippled 3.5.0 `Submit.cpp`:
-  `error invalidTransaction`, `error_exception` the exception); before, `temMALFORMED`. A forged signature is still
-  answered `temMALFORMED` ("signature verification failed"), where xrpld says `invalidTransaction` ("fails local checks:
-  Invalid signature."): unchanged by this branch, noted in §9.
+- **RPC `submit`** answers what xrpld refuses before it applies anything as xrpld 3.5.0's `submit` does
+  (`Submit.cpp`: `error` `invalidTransaction`, `error_exception` the exception), field for field as the released xrpld
+  3.5.0 answered on 2026-12-09 (standalone, JSON-RPC, captured for this; HTTP 200): `{"error": "invalidTransaction",
+  "error_exception": …, "error_message": null, "request": {"command": "submit", "tx_blob": …}, "status": "error"}`, no
+  `error_code`. A field the engine cannot read: `error_exception` "Unknown field (type 7, field 99)" (xrpld's words are
+  "Unknown field"; the engine adds the code). **A signature that does not verify**, or a key of no type xrpld knows:
+  "fails local checks: Invalid signature." (`checkValidity` → `STTx::checkSign`, `singleSignHelper`; commit
+  `7c1319a`). Before, both were `temMALFORMED`. xrpld answers a second submission of the same ID "Transaction has bad
+  signature." (its HashRouter remembers the verdict; seen in the capture); the engine keeps no such cache and gives the
+  first answer every time. The mempool's own reason is unchanged ("signature verification failed",
+  `mempool::BAD_SIGNATURE`), as `live_viewer` shows and counts it.
 
 Two examples, used by the drill and kept as tools: `examples/mempool_check.rs` (one transaction per line: the mempool's
 verdict, what the feed shows, and what RPC `submit` answers; it builds unchanged on `faffe5e`, for before-and-after) and
@@ -151,6 +158,40 @@ signing hash (the same), and its manifest (both keys: `validation::build_manifes
 - Validations: their signature is `NodeIdentity::sign` over the 32-byte signing hash, covered by the vectors above
   (the validation's other bytes are the engine's own serializer, untouched). The live check is the cycle's (§8 item 10).
 
+## 6a. The signing path changed: byte-identical output, old tree against new
+
+Cycle 199 changes how the node signs (§2: `NodeIdentity` now calls the 0.9 core's curve functions; the key derivation,
+the seed file reader and ed25519-dalek 3.0 under it are new). So both trees were run on the same inputs and their
+complete outputs diffed. **Result: byte-identical. 2,625 lines from each, sha256 `f65e1517f8a76854…` for both; `cmp`
+finds no difference.**
+
+| What | Count | Path in the engine |
+|---|---|---|
+| **Full signed validations** (the complete serialized STValidation `sign_validation` returns, the bytes `live_viewer` sends: Flags, LedgerSequence, SigningTime, Cookie, ServerVersion and Amendments on voting ledgers, LedgerHash, ValidatedHash, SigningPubKey, Signature) | **2,288**: 8 test seeds × **286 real mainnet ledgers** (#106,605,215 to #107,381,775, the parent ledgers the repository's mainnet vectors record: hash, sequence, close time), **3 of them voting ledgers** (#106,868,991, #107,068,415, #107,068,671), whose validations carry the 45 amendment votes `amendment_votes()` gives | the node key (secp256k1), `NodeIdentity::sign` over SHA-512Half(`VAL\0` ‖ fields) |
+| **Handshake proofs** (the session signature over the shared value, the `Session-Signature` header built from it (base64), the `Public-Key` header (base58 node key), and the peer-side check `outbound_handshake` makes: the header decoded, `secp256k1::verify`) | **160**: 8 seeds × 20 fixed shared values (all zero, all 0xFF, SHA-512Half of 0 to 17); 160 verify | the node key (secp256k1) |
+| **Ed25519 signatures** (the master key, `master_sign`, over the same 20 values; and the check `outbound_handshake` makes of an Ed25519 peer's session signature, `ed25519::verify`) | **160**; 160 verify | the master key (Ed25519) |
+| **Manifests** (`build_manifest`: both signatures, default domain) | **8** | node key (secp256k1) and master key (Ed25519) |
+| Keys (node and master public keys) | 8 | `paths::load_or_create_seed` (a seed file, mode 600) → `NodeIdentity::from_seed`, the production path |
+
+**Key types.** The engine derives, from one 16-byte seed, a **secp256k1** node key (validations, handshakes, the
+manifest's signing signature) and an **Ed25519** master key (the manifest's master signature); there is no other signer
+(`NodeIdentity::from_seed`; `live_viewer` loads the seed through `observe::validator_identity` →
+`paths::load_or_create_seed`). No path signs a validation or a handshake with Ed25519 (xrpld refuses both,
+`sig_verify` and `handshake` tests), and none makes a secp256k1 master key; the Ed25519 rows above cover the Ed25519
+signer the engine has, and the verify side it has for an Ed25519 peer.
+
+**How.** Each side built from its own tree with its own codec and lock: `git archive faffe5e` with the SDK of
+`validator-k256-vault` @48828ff beside it and .39's lock (md5 `89f1b842…`), and `git archive 7c1319a` with this branch's
+lock (md5 `ca8ace3c…`); `cargo +1.94.0 test -p xrpl-node --lib zz_signing_evidence -- --test-threads 1` under the
+shared lock. The harness (kept beside this file, `docs/codec-halcyon-0.9/`, never compiled into the engine) is applied
+identically to both trees by `patch_tree.py`: it makes two **inputs** of `sign_validation` settable, the clock
+(`SigningTime`: each ledger's recorded close time + 3 s) and the per-process cookie (fixed), and appends one test module
+to `peer/handshake.rs` (identical in both trees after patching; it calls the handshake's own header helpers) that writes
+every output. After patching, `peer/handshake.rs` is the same file in both trees and `validation.rs` differs only in the
+one test of §3 group 4, so every byte compared comes from each tree's own signing code and codec. Test seeds only: four
+fixed (0x01, 0x5A, 0xC3, 0xFF repeated) and four SHA-512Half-derived; no production key was read. The outputs are kept
+with the build machine's logs and the lab's git-ignored evidence (`signing-evidence-old.txt`, `-new.txt`).
+
 ## 7. Tests: before and after
 
 Every build and test ran on the build machine (not .39, not the build box), from a copy of each tree checked against
@@ -158,13 +199,14 @@ the commit (base: `git archive faffe5e` with the SDK of `validator-k256-vault` @
 `Cargo.lock`, as the cycle builds; branch: the worktree, its lock), each cargo command under the shared build lock and
 the disk and RAM guard, with gate198's commands and toolchain (`cargo +1.94.0`). Differences from the build box: 6 jobs,
 no debug info, no incremental cache (the machine's disk rules), and no RED step (gate198's RED checked out faffe5e's
-files onto faffe5e: a no-op; §8 item 6 for this cycle's). The branch's final run is of the tree of `4824728`
-(checked file by file against it), with §8 item 1's lock.
+files onto faffe5e: a no-op; §8 item 6 for this cycle's). The branch's final run is of the tree of `7c1319a`
+(checked file by file against it), with §8 item 1's lock; the run before it, of `4824728`, gave the same numbers less
+that commit's one test (3,658).
 
 | Step (gate198) | gate198 on the build box, faffe5e | faffe5e here (baseline) | This branch here |
 |---|---|---|---|
 | GREEN (36 vector suites) | all ok | all ok | **all 36 ok** |
-| SUITES (`cargo test --workspace --exclude xrpl-ffi`) | 3,643 passed, 0 failed | **3,643 passed, 0 failed**, 12 ignored | **3,658 passed, 0 failed**, 12 ignored |
+| SUITES (`cargo test --workspace --exclude xrpl-ffi`) | 3,643 passed, 0 failed | **3,643 passed, 0 failed**, 12 ignored | **3,659 passed, 0 failed**, 12 ignored |
 | PORT SUITES (`XRPL_FLOW_ENGINE=port`) | 1,012 / 0 | **1,012 / 0** | **1,012 / 0** |
 | NETTESTS (public testnet, informational) | 1 / 1 | 0 / 2 | 1 / 1 |
 | CLIPPY (`-p xrpl-ledger -- -D warnings`, the gate's count) | 141 | **141** | **141** (the same 140 findings) |
@@ -177,8 +219,8 @@ The nettests read public Testnet over the network (`s.altnet`); they pass or fai
 clippy findings are the same 140 by file and kind on both trees (compared line by line); the branch's one more
 `xrpl-node` warning was a needless borrow in the new mempool code, fixed before the final run.
 
-**New tests: 15** (the SUITES difference): `canon::uint64_tests` 3, `mempool::validate` 1 (the not-signing set),
-`mempool::stobject` 3 (the reader), `tests/mempool_checks.rs` 5, `tests/codec_corpus.rs` 2, `tests/node_signatures.rs` 1.
+**New tests: 16** (the SUITES difference): `canon::uint64_tests` 3, `mempool::validate` 1 (the not-signing set),
+`mempool::stobject` 3 (the reader), `tests/mempool_checks.rs` 6, `tests/codec_corpus.rs` 2, `tests/node_signatures.rs` 1.
 **Changed tests:** `peer::identity::sign_and_verify` signs a 32-byte digest (§3 group 4),
 `validation`'s signature test passes its digest as `[u8; 32]` (the type only), `credential`'s two unit tests check the
 flag instead of the `Accepted` key (group 2), `native_apply`'s tefTOO_BIG fixture (§3), `seed_permissions` reads the
@@ -214,7 +256,7 @@ driver before the run.
 | 9 controls (fundings, a TrustSet, an IOU payment, two OfferCreates, an XRP payment) | applied | `Valid` | `Valid` |
 | 4 `MPTokenIssuanceCreate`, `MaximumAmount` 1,234,567 / 10^15 / 2^63 − 1 / 100, secp256k1 and Ed25519 | applied | **`Valid`**, RPC `tesSUCCESS`, `sig=OK` | `Invalid` (3 "encode_for_signing failed: invalid hex", 1 "signature verification failed"), RPC `temMALFORMED`, `sig=FAIL` |
 | 2 `MPTokenAuthorize`, 3 MPT payments (to `MaximumAmount` exactly; 2^63 − 1 at once), 1 `MPTokenIssuanceDestroy` | applied | `Valid` | `Valid` |
-| 3 forgeries (an amount byte, an Ed25519 signature byte, an MPT amount byte) | `invalidTransaction` | `Invalid`, "signature verification failed" | `Invalid` |
+| 3 forgeries (an amount byte, an Ed25519 signature byte, an MPT amount byte) | `invalidTransaction` ("fails local checks: Invalid signature.") | `Invalid`, "signature verification failed"; RPC `temMALFORMED` in the drilled build, `invalidTransaction` "fails local checks: Invalid signature." since `7c1319a` | `Invalid` |
 | 2 transactions with an unknown field put in after signing (top level, inside a Memo) | `invalidTransaction` ("Unknown field") | **`Invalid`, "invalidTransaction: Unknown field (type 7, field 99)"**, RPC error `invalidTransaction`, "undecoded" | **`Valid`** (its codec dropped the field; the signature over the rest verified) |
 
 **24 of 24 agree with xrpld after the switch; 24 of 24 as expected for both engines.** Both engines' peer handshakes
@@ -281,7 +323,8 @@ after their patch (today's file names are given only to say where each thing liv
    check --features ffi --all-targets` against a dummy `libxrpl_shim.a`: 0 errors).
 10. **The live node**: the warm restart's `[resume] OK` (`state.rocks` holds the ledger's binary objects, not codec JSON,
     so nothing the old codec wrote is read back), peers connecting (the handshake signature: §6, and the drill's
-    handshake against xrpld 3.5.0), validations accepted by the network (same bytes as before, §6), the soak. In
+    handshake against xrpld 3.5.0), validations accepted by the network (byte-identical to `faffe5e`'s for the same
+    inputs, §6a), the soak. In
     `live_viewer`'s feed, MPT issuances with a `MaximumAmount` should now show `sig=OK`, and `sig_fail` drop by their
     number.
 
@@ -300,9 +343,11 @@ after their patch (today's file names are given only to say where each thing liv
 
 - **`ConfidentialOutstandingAmount`** (§5): the SDK's radix differs from rippled's; fix in the SDK (0.9.2), then drop
   `CODEC_READS_HEX`. Nothing to do before ConfidentialTransfer reaches mainnet.
-- **A forged signature's RPC answer** stays `temMALFORMED` ("signature verification failed"); xrpld 3.5.0 answers
-  `invalidTransaction`, `error_exception` "fails local checks: Invalid signature." (`Submit.cpp`, `checkValidity`). Only
-  the unknown-field refusal was aligned here, as d7286d7e did; aligning the rest is a separate, small change.
+- **RPC `submit` and xrpld's other refusals**: a bad signature and an unknown field are answered as xrpld 3.5.0 does
+  (`7c1319a`, §4); the rest of the mempool's refusals (a blob too small or large, "decode failed", "invalid
+  SigningPubKey" for an empty key, the 10 XRP fee cap) are still `temMALFORMED`. xrpld answers those that it refuses
+  `invalidTransaction` with its deserializer's words ("Transaction length invalid", …) or "fails local checks: Empty
+  SigningPubKey."; the fee cap is the engine's own policy.
 - **`main`'s mempool checks the signature only** (no preflight, no multi-signers): a transaction xrpld refuses in
   preflight (a `MaximumAmount` of 0, for one) is still `Valid` to it. The post-quantum branch's fuller mempool
   (`b9da35c1` and after) is not part of this change.
@@ -323,4 +368,6 @@ On `faffe5e`, in order (each with its full message; the first alone fails the re
 | `0e7b747` | native_apply: the tefTOO_BIG test's root holds no VL longer than rippled can write |
 | `81e6158` | mempool: a transaction's signature over its own bytes; a field the engine cannot read refused as xrpld refuses it |
 | `4824728` | tests: every recorded object and transaction through the 0.9 codec; the node's signatures byte for byte the old codec's |
-| (this file) | docs: the codec switch to halcyon-xrpl-core 0.9 |
+| `d021e25` | docs: this file |
+| `7c1319a` | rpc: submit answers a signature that does not verify as xrpld 3.5.0 does: invalidTransaction, "fails local checks: Invalid signature." |
+| (this file's update) | docs: the RPC answer, the gate numbers, the signing path's byte-identical evidence |
