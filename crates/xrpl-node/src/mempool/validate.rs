@@ -9,12 +9,14 @@ use xrpl_core::types::Hash256;
 pub enum ValidationResult {
     /// Transaction is valid.
     Valid,
-    /// Transaction is invalid — reason provided.
+    /// Refused for good — reason provided, in xrpld's words where xrpld has them (a reason that starts with a result
+    /// code, e.g. `temDISABLED: …`, is that code: [`super::ter`]).
     Invalid(String),
-    /// Feature `pq`: not judged for good. The same blob may be valid later (a key reference the current state
-    /// cannot resolve, a `SetManifest` envelope before OnChainManifests or priced for another fee), so it is neither
-    /// added nor relayed, and not called invalid. xrpld neither applies nor relays such a peer transaction.
-    #[cfg(feature = "pq")]
+    /// Not judged for good. The same blob may be valid later (an account, a key reference or funds the current state
+    /// does not hold yet, a fee below the floor, a `SetManifest` envelope before OnChainManifests or priced for another
+    /// fee), so it is neither added nor relayed, and not called invalid. xrpld neither applies nor relays such a
+    /// transaction either (its `ter` and `tel` results). Feature `pq` only until 2026-12-09; every build since the fee
+    /// floor and the account check.
     Held(String),
 }
 
@@ -28,24 +30,17 @@ pub struct TxFields {
     pub last_ledger_seq: Option<u32>,
 }
 
-/// Validate a raw transaction blob: decode, verify signature, extract fields.
+/// Validate a raw transaction blob as xrpld judges a submitted or relayed one: decode, every signature, the local
+/// checks, the preflight subset and the preclaim subset ([`super::preflight`], [`super::preclaim`]).
 ///
-/// Returns the validation result and extracted fields (if decodable). With the `pq` feature, key references are
-/// resolved in the state [`crate::pq::read_state`] reads.
+/// Returns the validation result and extracted fields (if decodable). The ledger state is the one
+/// [`super::context::read_state`] reads (with feature `pq`, key references are resolved there too).
 pub fn validate_transaction(tx_blob: &[u8]) -> (ValidationResult, Hash256, Option<TxFields>) {
-    #[cfg(feature = "pq")]
-    return validate_transaction_with_state(tx_blob, &crate::pq::read_state);
-    #[cfg(not(feature = "pq"))]
-    validate(tx_blob)
+    validate_transaction_with_state(tx_blob, &super::context::read_state)
 }
 
-/// The state reader the `pq` paths take.
-#[cfg(feature = "pq")]
-type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
-
-/// Feature `pq`: [`validate_transaction`], reading `PQPublicKey` entries (and a `SetManifest` envelope's fee settings
-/// and account) from `state`: an entry's binary bytes by its key.
-#[cfg(feature = "pq")]
+/// [`validate_transaction`], reading ledger entries (`FeeSettings`, `AccountRoot`, with feature `pq` the `PQPublicKey`
+/// entries) from `state`: an entry's binary bytes by its key. Feature `pq` only until 2026-12-09.
 pub fn validate_transaction_with_state(
     tx_blob: &[u8],
     state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
@@ -53,7 +48,10 @@ pub fn validate_transaction_with_state(
     validate(tx_blob, state)
 }
 
-fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (ValidationResult, Hash256, Option<TxFields>) {
+/// The state reader the checks take.
+type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
+
+fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Option<TxFields>) {
     // Compute transaction hash: SHA512Half(TXN\0 || blob)
     let tx_hash = transaction_hash(tx_blob);
 
@@ -112,49 +110,57 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
     let signing_pub_key = decoded.get("SigningPubKey").and_then(|v| v.as_str());
     let txn_signature = decoded.get("TxnSignature").and_then(|v| v.as_str());
 
-    // Fee sanity: reject absurdly high fees (> 10 XRP = 10,000,000 drops)
-    if fee > 10_000_000 {
-        return (
-            ValidationResult::Invalid(format!("fee too high: {fee} drops")),
-            tx_hash,
-            None,
-        );
+    // The mempool's fee cap (default 10 XRP): a local policy, not an xrpld rule (`context::DEFAULT_MAX_FEE_DROPS`).
+    if let Some(cap) = super::context::max_fee_drops() {
+        if fee > cap {
+            return (ValidationResult::Invalid(super::context::fee_cap_reason(fee, cap)), tx_hash, None);
+        }
+    }
+
+    let fields = TxFields { tx_hash, fee, account, sequence, last_ledger_seq };
+    let refuse = |r: String| (ValidationResult::Invalid(r), tx_hash, Some(fields.clone()));
+
+    // The same transaction read from its bytes, field by field, as xrpld reads it: the signature checks build the
+    // exact bytes xrpld signs from it, whatever fields the codec knows.
+    let Some(top) = super::stobject::fields(tx_blob) else { return refuse("decode failed: unreadable fields".into()) };
+    if super::stobject::has_duplicate(&top) {
+        return refuse("decode failed: duplicate field".into());
+    }
+    let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
+    // What xrpld refuses when it builds the transaction (the role-signature fields' placement, a Batch's shape).
+    if let Err(r) = super::preflight::structure(&top, tt) {
+        return refuse(r);
+    }
+
+    // checkValidity (apply.cpp:116-249). First: an inner Batch transaction alone is never valid.
+    if super::preflight::is_inner_batch_txn(&top) {
+        return refuse(super::preflight::INNER_ALONE.into());
     }
 
     // Before Quantum, a Dilithium key in ANY signature object refuses the transaction without verifying anything
     // (rippled checkValidity → quantumGatesSignature, before checkSign). This covers multi-signers, the
-    // counterparty, the sponsor and batch signers, which the single-signature check below never reads.
+    // counterparty, the sponsor and batch signers.
     #[cfg(feature = "pq")]
     if quantum_gates_signature(&decoded) {
-        return (
-            ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into()),
-            tx_hash,
-            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-        );
+        return refuse("ML-DSA-44 (dilithium) key before Quantum".into());
     }
     // The same for a Falcon-512 key before QuantumFalcon (xrpld checks it right after the Quantum gate).
     #[cfg(feature = "pq")]
     if falcon_gates_signature(&decoded) {
-        return (
-            ValidationResult::Invalid(crate::pq::BEFORE_QUANTUM_FALCON.into()),
-            tx_hash,
-            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-        );
+        return refuse(crate::pq::BEFORE_QUANTUM_FALCON.into());
     }
     // On AlphaNet's rules, a UOV account reference in any signature object before QuantumUOV (checkValidity,
     // xrplf/alphanet-uov-falcon apply.cpp:177-186): refused unverified, no verdict cached.
     #[cfg(feature = "pq")]
     if uov_gates_signature(&decoded) {
-        return (
-            ValidationResult::Invalid(crate::pq::BEFORE_QUANTUM_UOV.into()),
-            tx_hash,
-            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-        );
+        return refuse(crate::pq::BEFORE_QUANTUM_UOV.into());
     }
 
-    // Feature pq: set when a key reference cannot be resolved in current state (the signature is not checked).
-    #[cfg(feature = "pq")]
+    // Set when a key reference cannot be resolved in current state (the signature is not checked).
+    #[allow(unused_mut)]
     let mut held = false;
+    // Whether the transaction's own single signature was verified here.
+    let mut main_verified = false;
 
     // Verify signature if both fields present
     if let (Some(pubkey_hex), Some(sig_hex)) = (signing_pub_key, txn_signature) {
@@ -212,11 +218,7 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                         // rippled STTx::checkSign → verify(): ML-DSA over the raw 'STX\0' ‖ fields, as Ed25519.
                         // Before Quantum, rippled refuses the key itself (Transactor.cpp:127).
                         if !crate::pq::quantum_enabled() {
-                            return (
-                                ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into()),
-                                tx_hash,
-                                Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                            );
+                            return refuse("ML-DSA-44 (dilithium) key before Quantum".into());
                         }
                         ok = crate::pq::verify(&pubkey, &prefixed, &signature);
                     }
@@ -235,11 +237,7 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                     // (STTx.cpp:505-508).
                     #[cfg(feature = "pq")]
                     if crate::pq::is_validator_reference(&pubkey) {
-                        return (
-                            ValidationResult::Invalid(super::pq_tx::F2_SIGNS_NOTHING.into()),
-                            tx_hash,
-                            Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                        );
+                        return refuse(super::pq_tx::F2_SIGNS_NOTHING.into());
                     }
                     // An account reference signs with the key of the PQPublicKey entry its key id names in current
                     // state (verifyAnyKey, STTx.cpp:452-488; on AlphaNet's rules a UOV key, AUF :487-541); no entry: not
@@ -247,12 +245,12 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                     #[cfg(feature = "pq")]
                     if crate::pq::is_account_reference(&pubkey) {
                         match super::pq_tx::verify_any_key(&pubkey, &prefixed, &signature, None, state) {
-                            super::pq_tx::KeyCheck::Good => ok = true,
-                            super::pq_tx::KeyCheck::Deferred => {
+                            super::sign::KeyCheck::Good => ok = true,
+                            super::sign::KeyCheck::Deferred => {
                                 held = true;
                                 ok = true;
                             }
-                            super::pq_tx::KeyCheck::Bad => {}
+                            super::sign::KeyCheck::Bad | super::sign::KeyCheck::NotBinding => {}
                         }
                     }
                     ok
@@ -263,46 +261,42 @@ fn validate(tx_blob: &[u8], #[cfg(feature = "pq")] state: State<'_>) -> (Validat
                         key_type = if pubkey[0] == 0xED { "ed25519" } else { "secp256k1" },
                         "signature verification failed"
                     );
-                    return (
-                        ValidationResult::Invalid("signature verification failed".into()),
-                        tx_hash,
-                        Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                    );
+                    return refuse("signature verification failed".into());
                 }
+                main_verified = true;
             }
             Err(e) => {
                 tracing::debug!("encode_for_signing failed: {e}");
-                return (
-                    ValidationResult::Invalid(format!("encode_for_signing failed: {e}")),
-                    tx_hash,
-                    Some(TxFields { tx_hash, fee, account, sequence, last_ledger_seq }),
-                );
+                return refuse(format!("encode_for_signing failed: {e}"));
             }
         }
     }
 
-    let fields = TxFields {
-        tx_hash,
-        fee,
-        account,
-        sequence,
-        last_ledger_seq,
-    };
-
-    // Feature pq: an account reference in any signature object (the multi-signers, a counterparty, a batch signer)
-    // must name an entry that holds its key; one the state cannot resolve holds the transaction, as xrpld neither
-    // applies nor relays it (hasUnresolvedPQKeyReference, apply.cpp:262-269; PeerImp.cpp:3252-3261). Their signatures
-    // are not verified here, for any key type (only the transaction's own signature is).
-    #[cfg(feature = "pq")]
-    match super::pq_tx::check_json_references(&decoded, state) {
-        Err(reason) => return (ValidationResult::Invalid(reason), tx_hash, Some(fields)),
-        Ok(unresolved) if unresolved || held => {
-            return (ValidationResult::Held(super::pq_tx::held_no_pq_key().into()), tx_hash, Some(fields));
-        }
-        Ok(_) => {}
+    // The rest of STTx::checkSign (STTx.cpp:277-330): the multi-signers (or an empty key with none), a counterparty's
+    // and a sponsor's signature, each batch signer, for every key type; references resolved in `state`, an unresolved
+    // one holding the transaction (sign.rs).
+    let ctx = super::sign::SignCtx { own: None, state, main_single_verified: main_verified };
+    match super::sign::check_sign(&top, &ctx) {
+        Err(r) => return refuse(r),
+        Ok(deferred) => held |= deferred,
     }
-
-    (ValidationResult::Valid, tx_hash, Some(fields))
+    // passesLocalChecks (STTx.cpp:1092-1120).
+    if let Err(r) = super::preflight::local_checks(&top) {
+        return refuse(r);
+    }
+    // preflight (Transactor.h:687-714).
+    match super::preflight::preflight(&top, tt, false, &|_, _| Ok(())) {
+        Err(super::preflight::Refusal::Invalid(r)) => return refuse(r),
+        Err(super::preflight::Refusal::Held(r)) => return (ValidationResult::Held(r), tx_hash, Some(fields.clone())),
+        Ok(()) => {}
+    }
+    // preclaim: the account, a used sequence, an unresolved reference, the fee floor and the balance.
+    let pc = super::preclaim::PreclaimCtx { tx_type: tt, state, deferred: held, fee_pinned: false, sequence_free: false };
+    match super::preclaim::preclaim(&top, &pc) {
+        Err(super::preflight::Refusal::Invalid(r)) => refuse(r),
+        Err(super::preflight::Refusal::Held(r)) => (ValidationResult::Held(r), tx_hash, Some(fields.clone())),
+        Ok(()) => (ValidationResult::Valid, tx_hash, Some(fields.clone())),
+    }
 }
 
 /// rippled `quantumGatesSignature` (`src/libxrpl/tx/apply.cpp`, xrplf/quantum @d3b91dc310, commits 5c919aaa4a,

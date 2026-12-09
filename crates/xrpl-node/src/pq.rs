@@ -305,38 +305,31 @@ pub fn on_chain_manifests_enabled() -> bool {
     crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(&ON_CHAIN_MANIFESTS_ID))
 }
 
-/// A reader of current ledger state: an entry's bytes (binary STObject) by its 32-byte key.
-pub type StateReader = dyn Fn(&[u8; 32]) -> Option<Vec<u8>> + Send + Sync;
+/// A reader of current ledger state: an entry's bytes (binary STObject) by its 32-byte key. Since 2026-12-09 the
+/// mempool's in every build ([`crate::mempool::context::StateReader`]); kept here under its old name.
+pub type StateReader = crate::mempool::context::StateReader;
 
-fn state_reader() -> &'static RwLock<Option<Box<StateReader>>> {
-    static READER: OnceLock<RwLock<Option<Box<StateReader>>>> = OnceLock::new();
-    READER.get_or_init(|| RwLock::new(None))
-}
-
-/// Where the mempool reads `PQPublicKey` entries (and, for a `SetManifest` envelope, the fee settings and the
-/// account's sequence): `live_viewer` gives it the state the engine holds. xrpld reads its open ledger
-/// (`PeerImp.cpp:3194-3196`); the engine has none, so a key published since the newest ledger it holds is not found
-/// yet, and the transaction is held, not refused. `None` (the default) finds nothing.
+/// Where the mempool reads `PQPublicKey` entries, the fee settings and accounts: `live_viewer` gives it the state the
+/// engine holds. Forwards to [`crate::mempool::context::set_state_reader`], which every build has now (the fee floor
+/// and the account check read it too).
 pub fn set_state_reader(reader: Option<Box<StateReader>>) {
-    *state_reader().write().unwrap_or_else(|e| e.into_inner()) = reader;
+    crate::mempool::context::set_state_reader(reader);
 }
 
 /// One read through the reader [`set_state_reader`] installed (None without one).
 pub fn read_state(key: &[u8; 32]) -> Option<Vec<u8>> {
-    state_reader().read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r(key))
+    crate::mempool::context::read_state(key)
 }
 
-static NETWORK_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// The network this node is on, for the `SetManifest` envelope's `NetworkID` rule (present only above 1024,
-/// `SetManifest.cpp:87-97`). 0 (mainnet) unless set.
+/// The network this node is on (the `SetManifest` envelope's `NetworkID` rule, the AlphaNet profile, and since
+/// 2026-12-09 the mempool's `NetworkID` rule in every build). Forwards to [`crate::mempool::context::set_network_id`].
 pub fn set_network_id(id: u32) {
-    NETWORK_ID.store(id, Ordering::Relaxed);
+    crate::mempool::context::set_network_id(id);
 }
 
 /// See [`set_network_id`].
 pub fn network_id() -> u32 {
-    NETWORK_ID.load(Ordering::Relaxed)
+    crate::mempool::context::network_id()
 }
 
 // ---- Falcon-512 (xrplf/alphanet-uov-falcon @8b755aec22, amendment QuantumFalcon) ------------------------------
@@ -515,6 +508,8 @@ pub struct Numbers {
     pub pq_public_key: (u8, u8),
     /// `PQKeySignature`, VL, not signed: 53 / 247 (`sfields.macro:342`).
     pub pq_key_signature: (u8, u8),
+    /// `PQKeyID`, UInt160, the key a `PQKeySet` deletes: 5 / 254 (`sfields.macro:174`).
+    pub pq_key_id: (u8, u8),
     /// `Manifest` (a `SetManifest`'s manifest), STObject: 40 / 240 (`sfields.macro:424`).
     pub manifest: (u8, u8),
     /// The top-level fields that are not signed (`kNotSigning`, `sfields.macro:295-453`): TxnSignature, Signature,
@@ -546,6 +541,7 @@ pub const QUANTUM_NUMBERS: Numbers = Numbers {
     pq_public_key_data: (7, 51),
     pq_public_key: (7, 52),
     pq_key_signature: (7, 53),
+    pq_key_id: (17, 5),
     manifest: (14, 40),
     not_signing: [(7, 4), (7, 6), (7, 18), (7, 53), (14, 37), (14, 38), (15, 3), (15, 31)],
     ter_no_pq_key: -80,
@@ -566,6 +562,7 @@ pub const ALPHANET_NUMBERS: Numbers = Numbers {
     pq_public_key_data: (7, 245),
     pq_public_key: (7, 246),
     pq_key_signature: (7, 247),
+    pq_key_id: (17, 254),
     manifest: (14, 240),
     not_signing: [(7, 4), (7, 6), (7, 18), (7, 247), (14, 37), (14, 38), (15, 3), (15, 31)],
     ter_no_pq_key: -1,

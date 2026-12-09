@@ -1,0 +1,493 @@
+//! Feature `pq`: the mempool's multi-signature, role-signature and batch-signature checks with every post-quantum key
+//! type (ML-DSA-44, Falcon-512, UOV by its `F1` account reference resolved in the state), the `PQKeySet` fee and
+//! preflight under both profiles, and the gates, as XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22 ("AUF") and
+//! `xrplf/quantum` @683bd971f0 decide them.
+//!
+//! The transactions are made here with real keys and signatures; the signing data is built with the engine's codec
+//! (and, for the two types it cannot encode, field by field), apart from the byte reader the mempool uses.
+//!   cargo test -p xrpl-node --features pq --test mempool_pq -- --nocapture
+#![cfg(feature = "pq")]
+
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+use ml_dsa::{ExpandedSigningKey, MlDsa44, B32};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha512};
+use xrpl_core::codec::encode_transaction_json;
+use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
+use xrpl_core::crypto::secp256k1;
+use xrpl_node::mempool::context;
+use xrpl_node::mempool::{validate_transaction_with_state, ValidationResult};
+use xrpl_node::pq::{self, Profile};
+
+static SERIAL: Mutex<()> = Mutex::new(());
+fn serial() -> MutexGuard<'static, ()> {
+    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    pq::force_profile(Some(Profile::AlphaNet));
+    pq::force_quantum(Some(true));
+    pq::force_quantum_uov(Some(true));
+    pq::force_quantum_falcon(Some(true));
+    pq::force_on_chain_manifests(Some(true));
+    context::force_amendments(None);
+    context::set_network_id(0);
+    context::set_max_fee_drops(None);
+    g
+}
+
+fn done() {
+    pq::force_profile(None);
+    for f in [pq::force_quantum, pq::force_quantum_uov, pq::force_quantum_falcon, pq::force_on_chain_manifests] {
+        f(None);
+    }
+    context::force_amendments(None);
+}
+
+// ---- keys -------------------------------------------------------------------------------------------------------
+
+/// A signer of any type the mempool verifies, as a transaction names it (its SigningPubKey) and as its account.
+enum Key {
+    Secp(Vec<u8>, Vec<u8>),
+    Ml(Box<ExpandedSigningKey<MlDsa44>>, Vec<u8>),
+    Falcon(xrpl_falcon::Keypair, Vec<u8>),
+    /// A UOV key: its secret and key form; it signs by its F1 reference.
+    Uov(Box<xrpl_uov::SecretKey>, Vec<u8>),
+}
+
+fn secp(seed: u8) -> Key {
+    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).unwrap();
+    Key::Secp(sk, pk)
+}
+
+fn ml(seed: u8) -> Key {
+    let mut xi = B32::default();
+    xi.copy_from_slice(&[seed; 32]);
+    let sk = ExpandedSigningKey::<MlDsa44>::from_seed(&xi);
+    let pk = sk.verifying_key().encode().to_vec();
+    Key::Ml(Box::new(sk), pk)
+}
+
+fn falcon(seed: u8) -> Key {
+    let pair = xrpl_falcon::keypair_from_xrpl_seed(&[seed; 16]).unwrap();
+    let pk = pair.1.to_vec();
+    Key::Falcon(pair, pk)
+}
+
+fn uov(seed: u8) -> Key {
+    let (pk, secret) = xrpl_uov::keypair(&[seed; 32]);
+    Key::Uov(Box::new(secret), xrpl_uov::key_form(&pk).unwrap())
+}
+
+impl Key {
+    /// What a SigningPubKey holds: the key, or for UOV the 21-byte `F1 ‖ key id`.
+    fn spk(&self) -> Vec<u8> {
+        match self {
+            Key::Secp(_, pk) | Key::Ml(_, pk) | Key::Falcon(_, pk) => pk.clone(),
+            Key::Uov(_, form) => [&[0xF1][..], &pq::uov_key_id(form)].concat(),
+        }
+    }
+    /// The account this key signs for: the account ID of the key (of the key form for UOV).
+    fn id(&self) -> [u8; 20] {
+        match self {
+            Key::Secp(_, pk) | Key::Ml(_, pk) | Key::Falcon(_, pk) => public_key_to_account_id(pk),
+            Key::Uov(_, form) => pq::uov_key_id(form),
+        }
+    }
+    fn addr(&self) -> String {
+        xrpl_core::address::encode_account_id(&self.id())
+    }
+    fn sign(&self, msg: &[u8]) -> Vec<u8> {
+        let h = Sha512::digest([b"mempool test ".as_slice(), msg].concat());
+        match self {
+            Key::Secp(sk, _) => secp256k1::sign(sk, &sha512_half(msg)).unwrap(),
+            Key::Ml(sk, _) => sk.sign_deterministic(msg, &[]).unwrap().encode().to_vec(),
+            Key::Falcon(pair, _) => {
+                xrpl_falcon::sign(&*pair.0, msg, &h[..40].try_into().unwrap(), &h[16..64].try_into().unwrap()).unwrap().to_vec()
+            }
+            Key::Uov(sk, _) => sk.sign_with_salt(msg, &h[..16].try_into().unwrap()).unwrap(),
+        }
+    }
+    fn algo(&self) -> &'static str {
+        match self {
+            Key::Secp(..) => "secp256k1",
+            Key::Ml(..) => "ML-DSA-44",
+            Key::Falcon(..) => "Falcon-512",
+            Key::Uov(..) => "UOV (F1)",
+        }
+    }
+}
+
+fn h(b: &[u8]) -> String {
+    hex::encode_upper(b)
+}
+
+fn signing(tx: &Value) -> Vec<u8> {
+    encode_transaction_json(tx, true).expect("encodes for signing")
+}
+
+fn blob(tx: &Value) -> Vec<u8> {
+    encode_transaction_json(tx, false).expect("encodes")
+}
+
+fn single(mut tx: Value, k: &Key) -> Value {
+    tx["SigningPubKey"] = json!(h(&k.spk()));
+    tx.as_object_mut().unwrap().remove("TxnSignature");
+    tx["TxnSignature"] = json!(h(&k.sign(&[&b"STX\0"[..], &signing(&tx)].concat())));
+    tx
+}
+
+fn signers(start: &[u8], keys: &[&Key]) -> Value {
+    let mut entries: Vec<([u8; 20], Value)> = keys
+        .iter()
+        .map(|k| {
+            let sig = k.sign(&[start, &k.id()].concat());
+            (k.id(), json!({"Signer": {"Account": k.addr(), "SigningPubKey": h(&k.spk()), "TxnSignature": h(&sig)}}))
+        })
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    json!(entries.into_iter().map(|(_, e)| e).collect::<Vec<_>>())
+}
+
+fn multi(mut tx: Value, keys: &[&Key]) -> Value {
+    tx["SigningPubKey"] = json!("");
+    tx.as_object_mut().unwrap().remove("TxnSignature");
+    let start = [&b"SMT\0"[..], &signing(&tx)].concat();
+    tx["Signers"] = signers(&start, keys);
+    tx
+}
+
+fn dest() -> String {
+    xrpl_core::address::encode_account_id(&[0x99; 20])
+}
+
+fn payment(from: &Key, fee: u64) -> Value {
+    json!({"TransactionType": "Payment", "Account": from.addr(), "Destination": dest(), "Amount": "1000000",
+           "Fee": fee.to_string(), "Sequence": 5, "Flags": 0})
+}
+
+// ---- state ------------------------------------------------------------------------------------------------------
+
+type State = HashMap<[u8; 32], Vec<u8>>;
+
+fn keylet(space: u8, id: &[u8]) -> [u8; 32] {
+    sha512_half(&[&[0x00, space][..], id].concat())
+}
+
+fn amount(drops: u64) -> [u8; 8] {
+    (0x4000_0000_0000_0000u64 | drops).to_be_bytes()
+}
+
+fn vl(len: usize) -> Vec<u8> {
+    if len <= 192 {
+        vec![len as u8]
+    } else if len <= 12_480 {
+        let a = len - 193;
+        vec![(193 + (a >> 8)) as u8, (a & 0xFF) as u8]
+    } else {
+        let a = len - 12_481;
+        vec![(241 + (a >> 16)) as u8, ((a >> 8) & 0xFF) as u8, (a & 0xFF) as u8]
+    }
+}
+
+/// FeeSettings with XRPFees: base 10 drops, reserve 1 XRP, increment 0.2 XRP; and these accounts at sequence 5.
+fn ledger(accounts: &[[u8; 20]]) -> State {
+    let mut s = State::new();
+    let mut fees = vec![0x11, 0x00, 0x73, 0x22, 0, 0, 0, 0];
+    for (f, d) in [(0x16, 10), (0x17, 1_000_000), (0x18, 200_000)] {
+        fees.extend_from_slice(&[0x60, f]);
+        fees.extend_from_slice(&amount(d));
+    }
+    s.insert(keylet(0x65, &[]), fees);
+    for id in accounts {
+        let mut e = vec![0x11, 0x00, 0x61, 0x22, 0, 0, 0, 0, 0x24, 0, 0, 0, 5, 0x20, 0x13, 0, 0, 0, 0, 0x62];
+        e.extend_from_slice(&amount(1_000_000_000));
+        e.extend_from_slice(&[0x81, 0x14]);
+        e.extend_from_slice(id);
+        s.insert(keylet(0x61, id), e);
+    }
+    s
+}
+
+/// A UOV key's PQPublicKey entry on AlphaNet's numbers (0x0214, space '8'), as `tests/pq_uov.rs` builds it.
+fn publish(s: &mut State, k: &Key) {
+    let Key::Uov(_, form) = k else { panic!("a UOV key") };
+    let data = &form[2..];
+    let mut e = vec![0x11, 0x02, 0x14, 0x22, 0, 0, 0, 0, 0x25, 0, 0, 0, 1, 0x34, 0, 0, 0, 0, 0, 0, 0, 0, 0x55];
+    e.extend_from_slice(&[0; 32]);
+    e.extend_from_slice(&[0x70, 0xF5]);
+    e.extend(vl(data.len()));
+    e.extend_from_slice(data);
+    e.extend_from_slice(&[0x82, 0x14]);
+    e.extend_from_slice(&k.id());
+    e.extend_from_slice(&[0x00, 0x10, 0xF7, 0x01]);
+    s.insert(keylet(0x38, &k.id()), e);
+}
+
+fn judge(tx: &Value, s: &State) -> ValidationResult {
+    validate_transaction_with_state(&blob(tx), &|k: &[u8; 32]| s.get(k).cloned()).0
+}
+
+fn judge_bytes(tx: &[u8], s: &State) -> ValidationResult {
+    validate_transaction_with_state(tx, &|k: &[u8; 32]| s.get(k).cloned()).0
+}
+
+#[track_caller]
+fn invalid(r: ValidationResult, starts: &str) {
+    assert!(matches!(&r, ValidationResult::Invalid(m) if m.starts_with(starts)), "want Invalid({starts}…), got {r:?}");
+}
+
+#[track_caller]
+fn held(r: ValidationResult, starts: &str) {
+    assert!(matches!(&r, ValidationResult::Held(m) if m.starts_with(starts)), "want Held({starts}…), got {r:?}");
+}
+
+fn flip(v: &mut Value, at: usize) {
+    let mut b = hex::decode(v.as_str().unwrap()).unwrap();
+    b[at] ^= 1;
+    *v = json!(h(&b));
+}
+
+// ---- multi-signatures, batch signers and counterparties of every post-quantum type ------------------------------
+
+#[test]
+fn multi_signers_of_every_post_quantum_type() {
+    let _g = serial();
+    let (a, m, f, u) = (secp(1), ml(2), falcon(3), uov(4));
+    let mut state = ledger(&[a.id()]);
+    publish(&mut state, &u);
+    let tx = multi(payment(&a, 40), &[&m, &f, &u]);
+    assert_eq!(judge(&tx, &state), ValidationResult::Valid, "ML-DSA-44, Falcon-512 and UOV F1 signers");
+    for k in [&m, &f, &u] {
+        let mut t = tx.clone();
+        let at = t["Signers"].as_array().unwrap().iter().position(|s| s["Signer"]["Account"] == k.addr()).unwrap();
+        flip(&mut t["Signers"][at]["Signer"]["TxnSignature"], 20);
+        invalid(judge(&t, &state), &format!("Invalid signature on account {}.", k.addr()));
+    }
+    // The UOV signer's key not published: not verified, held (terNO_PQ_KEY); another key at its keylet: refused.
+    let unpublished = ledger(&[a.id()]);
+    held(judge(&tx, &unpublished), "terNO_PQ_KEY");
+    let mut wrong = ledger(&[a.id()]);
+    let other = uov(5);
+    publish(&mut wrong, &other);
+    let moved = wrong.remove(&keylet(0x38, &other.id())).unwrap();
+    wrong.insert(keylet(0x38, &u.id()), moved);
+    invalid(judge(&tx, &wrong), &format!("PQ key reference does not match key. Account {}.", u.addr()));
+    // The fee: base × (1 + 3) = 40.
+    held(judge(&multi(payment(&a, 39), &[&m, &f, &u]), &state), "telINSUF_FEE_P");
+    // The gates still refuse first: a Falcon signer before QuantumFalcon, a UOV signer before QuantumUOV.
+    pq::force_quantum_falcon(Some(false));
+    invalid(judge(&tx, &state), pq::BEFORE_QUANTUM_FALCON);
+    pq::force_quantum_falcon(Some(true));
+    pq::force_quantum_uov(Some(false));
+    invalid(judge(&tx, &state), pq::BEFORE_QUANTUM_UOV);
+    done();
+    println!("multi-signers ML-DSA-44, Falcon-512, UOV F1: Valid; each forged signature names its signer; an unpublished UOV key held, another key at its keylet refused; the fee counts them; the gates first");
+}
+
+const TF_ALL_OR_NOTHING: u32 = 0x0001_0000;
+
+fn inner(from: &Key, seq: u32) -> Value {
+    json!({"RawTransaction": {"TransactionType": "Payment", "Account": from.addr(), "Destination": dest(),
+           "Amount": "1000000", "Fee": "0", "Sequence": seq, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})
+}
+
+#[test]
+fn batch_signers_of_every_post_quantum_type() {
+    let _g = serial();
+    let (a, m, f, u, m2, f2) = (secp(1), ml(2), falcon(3), uov(4), ml(6), falcon(7));
+    let mut state = ledger(&[a.id()]);
+    publish(&mut state, &u);
+    let inners = vec![inner(&a, 6), inner(&m, 1), inner(&f, 1), inner(&u, 1)];
+    let mut data = b"BCH\0".to_vec();
+    data.extend_from_slice(&a.id());
+    data.extend_from_slice(&5u32.to_be_bytes());
+    data.extend_from_slice(&TF_ALL_OR_NOTHING.to_be_bytes());
+    data.extend_from_slice(&(inners.len() as u32).to_be_bytes());
+    for i in &inners {
+        data.extend_from_slice(&sha512_half(&[&b"TXN\0"[..], &blob(&i["RawTransaction"])].concat()));
+    }
+    // M and F sign for themselves; U's batch signer is multi-signed by M2 and F2.
+    let one = |k: &Key| {
+        let sig = k.sign(&[&data[..], &k.id()].concat());
+        (k.id(), json!({"BatchSigner": {"Account": k.addr(), "SigningPubKey": h(&k.spk()), "TxnSignature": h(&sig)}}))
+    };
+    let start = [&data[..], &u.id()].concat();
+    let mut entries = vec![one(&m), one(&f), (u.id(), json!({"BatchSigner": {"Account": u.addr(), "SigningPubKey": "", "Signers": signers(&start, &[&m2, &f2])}}))];
+    entries.sort_by(|x, y| x.0.cmp(&y.0));
+    // Fee: 10 + 10 + 4 × 10 + 4 batch signatures × 10 = 100.
+    let tx = json!({"TransactionType": "Batch", "Account": a.addr(), "Sequence": 5, "Flags": TF_ALL_OR_NOTHING,
+                    "Fee": "100", "RawTransactions": inners,
+                    "BatchSigners": entries.into_iter().map(|(_, e)| e).collect::<Vec<_>>()});
+    let tx = single(tx, &a);
+    assert_eq!(judge(&tx, &state), ValidationResult::Valid, "batch signers ML-DSA-44, Falcon-512, and a UOV account multi-signed");
+    for i in 0..3 {
+        let mut t = tx.clone();
+        let bs = &mut t["BatchSigners"][i]["BatchSigner"];
+        if bs["SigningPubKey"] == "" {
+            flip(&mut bs["Signers"][0]["Signer"]["TxnSignature"], 30);
+            invalid(judge(&t, &state), "Invalid signature on account");
+        } else {
+            flip(&mut bs["TxnSignature"], 30);
+            invalid(judge(&t, &state), "Invalid signature.");
+        }
+    }
+    // A UOV key signing its own batch signer by its F1 reference (three batch signatures now: 90 drops), the key
+    // published or not.
+    let mut t = tx.clone();
+    let list = t["BatchSigners"].as_array_mut().unwrap();
+    let at = list.iter().position(|e| e["BatchSigner"]["Account"] == u.addr()).unwrap();
+    list[at] = one(&u).1;
+    let with_fee = |fee: &str| {
+        let mut x = t.clone();
+        x["Fee"] = json!(fee);
+        single(x, &a)
+    };
+    assert_eq!(judge(&with_fee("90"), &state), ValidationResult::Valid, "U signs its own batch signer by reference");
+    held(judge(&with_fee("90"), &ledger(&[a.id()])), "terNO_PQ_KEY");
+    held(judge(&with_fee("89"), &state), "telINSUF_FEE_P");
+    done();
+    println!("batch signers ML-DSA-44, Falcon-512, UOV F1 (single and multi-signed): Valid; forged refused; an unpublished UOV key held; the fee counts every batch signature");
+}
+
+#[test]
+fn counterparty_signatures_of_every_post_quantum_type() {
+    let _g = serial();
+    let (a, m, f, u) = (secp(1), ml(2), falcon(3), uov(4));
+    let mut state = ledger(&[a.id()]);
+    publish(&mut state, &u);
+    let loan = |cp: &[&Key], prefix: &[u8; 4], fee: u64| {
+        let mut tx = json!({"TransactionType": "LoanSet", "Account": a.addr(), "Sequence": 5, "Fee": fee.to_string(),
+                            "Flags": 0, "LoanBrokerID": h(&[7u8; 32]), "Counterparty": cp[0].addr(),
+                            "SigningPubKey": h(&a.spk())});
+        let data = [&prefix[..], &signing(&tx)].concat();
+        tx["CounterpartySignature"] = if cp.len() == 1 {
+            json!({"SigningPubKey": h(&cp[0].spk()), "TxnSignature": h(&cp[0].sign(&data))})
+        } else {
+            json!({"SigningPubKey": "", "Signers": signers(&data, cp)})
+        };
+        single(tx, &a)
+    };
+    for era in ["fixCleanup3_4_0 on", "fixCleanup3_4_0 off"] {
+        let new = era.ends_with("on");
+        context::force_amendments(Some(
+            if new { vec!["LendingProtocol", "fixCleanup3_4_0"] } else { vec!["LendingProtocol"] }.iter().map(|n| context::amendment_id(n)).collect(),
+        ));
+        let (s1, s2) = if new { (b"CPT\0", b"CPM\0") } else { (b"STX\0", b"SMT\0") };
+        let (o1, o2) = if new { (b"STX\0", b"SMT\0") } else { (b"CPT\0", b"CPM\0") };
+        for k in [&m, &f, &u] {
+            assert_eq!(judge(&loan(&[k], s1, 20), &state), ValidationResult::Valid, "{era}: {}", k.algo());
+            invalid(judge(&loan(&[k], o1, 20), &state), "Counterparty: Invalid signature.");
+        }
+        assert_eq!(judge(&loan(&[&m, &f, &u], s2, 40), &state), ValidationResult::Valid, "{era}: three counterparty signers");
+        invalid(judge(&loan(&[&m, &f, &u], o2, 40), &state), "Counterparty: Invalid signature on account");
+        held(judge(&loan(&[&m, &f, &u], s2, 39), &state), "telINSUF_FEE_P");
+    }
+    held(judge(&loan(&[&u], b"STX\0", 20), &ledger(&[a.id()])), "terNO_PQ_KEY");
+    done();
+    println!("counterparty signatures ML-DSA-44, Falcon-512, UOV F1, single and multi: each era's prefix verifies, the other's does not; the fee counts them; an unpublished UOV key held");
+}
+
+// ---- PQKeySet: the fee and preflight under both profiles --------------------------------------------------------
+
+/// A field's header (`STObject` field ID): type and field codes, each in the low nibble or a byte of its own.
+fn header(t: u8, f: u8) -> Vec<u8> {
+    match (t < 16, f < 16) {
+        (true, true) => vec![(t << 4) | f],
+        (false, true) => vec![f, t],
+        (true, false) => vec![t << 4, f],
+        (false, false) => vec![0, t, f],
+    }
+}
+
+/// A transaction from fields (type, field, value with any VL prefix), serialized in canonical order.
+fn assemble(mut fields: Vec<(u8, u8, Vec<u8>)>) -> Vec<u8> {
+    fields.sort_by_key(|x| (x.0, x.1));
+    fields.into_iter().flat_map(|(t, f, v)| [header(t, f), v].concat()).collect()
+}
+
+fn vl_field(b: &[u8]) -> Vec<u8> {
+    [vl(b.len()), b.to_vec()].concat()
+}
+
+/// A PQKeySet of the current profile: `account` publishes `form` (or names `key_id` to delete), signed by `signer`
+/// (its SigningPubKey `spk`), with an optional PQKeySignature by `form`'s key.
+fn pq_key_set(account: &[u8; 20], fee: u64, form: Option<&[u8]>, key_id: Option<[u8; 20]>, signer: &Key, pks: Option<&Key>) -> Vec<u8> {
+    let n = pq::numbers();
+    let mut fields = vec![
+        (1, 2, n.pq_key_set.to_be_bytes().to_vec()),
+        (2, 2, vec![0, 0, 0, 0]),
+        (2, 4, 5u32.to_be_bytes().to_vec()),
+        (6, 8, amount(fee).to_vec()),
+        (7, 3, vl_field(&signer.spk())),
+        (8, 1, vl_field(account)),
+    ];
+    if let Some(form) = form {
+        fields.push((n.pq_public_key.0, n.pq_public_key.1, vl_field(form)));
+    }
+    if let Some(id) = key_id {
+        fields.push((n.pq_key_id.0, n.pq_key_id.1, id.to_vec()));
+    }
+    let signed = assemble(fields.clone());
+    if let Some(k) = pks {
+        let s = k.sign(&[&b"SMT\0"[..], &signed, &account[..]].concat());
+        fields.push((n.pq_key_signature.0, n.pq_key_signature.1, vl_field(&s)));
+    }
+    let sig = signer.sign(&[&b"STX\0"[..], &signed].concat());
+    fields.push((7, 4, vl_field(&sig)));
+    assemble(fields)
+}
+
+#[test]
+fn pq_key_set_fee_and_preflight_under_both_profiles() {
+    let _g = serial();
+    // AlphaNet: a UOV key form (46,593 bytes) costs 10 + 1 drop per byte = 46,603 (AUF PQKeySet.cpp:50-60).
+    let (u, u2, s) = (uov(4), uov(5), secp(1));
+    let Key::Uov(_, form) = &u else { unreachable!() };
+    let state = ledger(&[u.id(), s.id()]);
+    let a = pq_key_set(&u.id(), 46_603, Some(&form[..]), None, &u, None);
+    assert_eq!(judge_bytes(&a, &state), ValidationResult::Valid, "proof (a) at 46,603 drops");
+    held(judge_bytes(&pq_key_set(&u.id(), 46_602, Some(&form[..]), None, &u, None), &state), "telINSUF_FEE_P");
+    let b = pq_key_set(&s.id(), 46_603, Some(&form[..]), None, &s, Some(&u));
+    assert_eq!(judge_bytes(&b, &state), ValidationResult::Valid, "proof (b): secp256k1 sender, PQKeySignature");
+    // Preflight (AUF PQKeySet.cpp:62-110): a key and a key id together; signed by another key without PQKeySignature.
+    invalid(judge_bytes(&pq_key_set(&u.id(), 46_603, Some(&form[..]), Some([1; 20]), &u, None), &state), "temMALFORMED");
+    let mut with_u2 = state.clone();
+    publish(&mut with_u2, &u2);
+    invalid(judge_bytes(&pq_key_set(&u.id(), 46_603, Some(&form[..]), None, &u2, None), &with_u2), "temMALFORMED");
+    // The delete form (a key id, no key): the base fee.
+    assert_eq!(judge_bytes(&pq_key_set(&s.id(), 10, None, Some(u.id()), &s, None), &state), ValidationResult::Valid);
+    // Before QuantumUOV: the secp256k1-signed proof (b) is temDISABLED (PQKeySet.cpp:43-47), as xrpld said in the drill.
+    pq::force_quantum_uov(Some(false));
+    invalid(judge_bytes(&b, &state), "temDISABLED");
+    pq::force_quantum_uov(Some(true));
+
+    // xrplf/quantum: an ML-DSA-44 key form (1,314 bytes) costs base + base × bytes / 10 = 10 + 1,314 = 1,324.
+    pq::force_profile(Some(Profile::Quantum));
+    let m = ml(9);
+    let Key::Ml(_, raw) = &m else { unreachable!() };
+    let qform = [&[0xF0, 0x02][..], raw].concat();
+    let id = pq::key_id(raw);
+    // Proof (a) signs by its own reference F1 ‖ key id, verified with the key it carries.
+    let by_reference = |fee: u64| {
+        let n = pq::numbers();
+        let mut fields = vec![
+            (1, 2, n.pq_key_set.to_be_bytes().to_vec()),
+            (2, 2, vec![0, 0, 0, 0]),
+            (2, 4, 5u32.to_be_bytes().to_vec()),
+            (6, 8, amount(fee).to_vec()),
+            (7, 3, vl_field(&[&[0xF1][..], &id].concat())),
+            (8, 1, vl_field(&id)),
+            (n.pq_public_key.0, n.pq_public_key.1, vl_field(&qform)),
+        ];
+        let sig = m.sign(&[&b"STX\0"[..], &assemble(fields.clone())].concat());
+        fields.push((7, 4, vl_field(&sig)));
+        assemble(fields)
+    };
+    let qstate = ledger(&[id]);
+    assert_eq!(judge_bytes(&by_reference(1_324), &qstate), ValidationResult::Valid, "quantum: proof (a) at 1,324 drops");
+    held(judge_bytes(&by_reference(1_323), &qstate), "telINSUF_FEE_P");
+    pq::force_quantum(Some(false));
+    invalid(judge_bytes(&by_reference(1_324), &qstate), "ML-DSA-44 (dilithium) key before Quantum");
+    done();
+    println!("PQKeySet: AlphaNet 46,603 drops for a UOV key, xrplf/quantum 1,324 for an ML-DSA-44 key, one drop under held; a key with a key id, or the wrong signer, temMALFORMED; the delete at the base fee; before QuantumUOV temDISABLED");
+}

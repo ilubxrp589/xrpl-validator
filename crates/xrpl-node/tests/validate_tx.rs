@@ -82,6 +82,10 @@ async fn validate_real_testnet_transaction() {
                 // Some transactions may use multi-signing or other patterns
                 // we don't fully support yet — that's OK
             }
+            ValidationResult::Held(ref reason) => {
+                // Not judged for good: no ledger state here, so only a reference or the like could hold it.
+                println!("  HELD: {reason}");
+            }
         }
     }
 

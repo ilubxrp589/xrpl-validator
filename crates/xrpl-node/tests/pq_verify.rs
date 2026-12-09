@@ -232,6 +232,14 @@ fn real_xrpld_validations_reach_quorum_in_our_tally() {
     println!("our tally reaches quorum on ledgers 24..=32 (23: one partial validation), each on the hash the Dilithium network validated");
 }
 
+/// The NetworkID a transaction carries (UInt32 field 1, right after its type: `12 tt tt 21 nn nn nn nn`), else 0.
+fn network_of(blob: &[u8]) -> u32 {
+    match blob {
+        [0x12, _, _, 0x21, a, b, c, d, ..] => u32::from_be_bytes([*a, *b, *c, *d]),
+        _ => 0,
+    }
+}
+
 #[test]
 fn real_dilithium_transactions_verify() {
     let _g = serial();
@@ -240,7 +248,11 @@ fn real_dilithium_transactions_verify() {
     let (mut ok, mut forged) = (0, 0);
     for t in v["transactions"].as_array().unwrap() {
         let blob = hex::decode(t["tx_blob"].as_str().unwrap()).unwrap();
+        // Since 2026-12-09 the mempool applies xrpld's NetworkID rule (preflight0): the two transactions validated on
+        // AlphaNet carry NetworkID 24100 (`21 00 00 5E 24` after the type), so they are judged as on that network.
+        pq::set_network_id(network_of(&blob));
         let (r, _, _) = validate_transaction(&blob);
+        pq::set_network_id(0);
         match t["expect"].as_str().unwrap() {
             "valid" => {
                 assert_eq!(r, ValidationResult::Valid, "{}", t["label"]);
@@ -254,7 +266,10 @@ fn real_dilithium_transactions_verify() {
     }
     pq::force_quantum(Some(false));
     for t in v["transactions"].as_array().unwrap().iter().filter(|t| t["expect"] == "valid") {
-        let (r, _, _) = validate_transaction(&hex::decode(t["tx_blob"].as_str().unwrap()).unwrap());
+        let blob = hex::decode(t["tx_blob"].as_str().unwrap()).unwrap();
+        pq::set_network_id(network_of(&blob));
+        let (r, _, _) = validate_transaction(&blob);
+        pq::set_network_id(0);
         assert_eq!(r, ValidationResult::Invalid("ML-DSA-44 (dilithium) key before Quantum".into()));
     }
     pq::force_quantum(None);
@@ -473,8 +488,16 @@ fn quantum_gates_every_signature_object() {
     assert_eq!(hex::encode_upper(h.0), ms["hash"].as_str().unwrap());
     assert_eq!(r, gate, "a Dilithium multi-signer before Quantum");
     pq::force_quantum(Some(true));
-    // The mempool does not check multi-signatures for any key type (pre-existing); with Quantum on it passes.
+    // Judged again once Quantum is on; since 2026-12-09 its Dilithium signer's signature is verified (SMT\0 ‖ fields ‖
+    // the signer's account), and it is genuine.
     assert_eq!(validate_transaction(&blob).0, ValidationResult::Valid, "judged again once Quantum is on");
+    let mut forged = blob.clone();
+    let sig = forged.windows(3).position(|w| w == [0x74, 0xC9, 0xB3]).expect("the signer's 2,420-byte TxnSignature") + 3;
+    forged[sig + 500] ^= 1;
+    assert!(
+        matches!(validate_transaction(&forged).0, ValidationResult::Invalid(ref m) if m.starts_with("Invalid signature on account")),
+        "a flipped byte in the Dilithium signer's signature"
+    );
 
     // Made here, from the same Payment with no signer at all.
     let mut base = xrpl_core::codec::decode_transaction_binary(&blob).expect("decode");
@@ -494,6 +517,7 @@ fn quantum_gates_every_signature_object() {
         let with = |obj: &Value| {
             let mut tx = base.clone();
             tx.as_object_mut().unwrap().insert(field.into(), obj.clone());
+            as_its_type(&mut tx);
             xrpl_core::codec::encode_transaction_json(&tx, false).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
         };
         let dilithium = with(&object);
@@ -516,6 +540,27 @@ fn quantum_gates_every_signature_object() {
     }
     pq::force_quantum(None);
     println!("quantum gate: a real multisigned Payment (one Dilithium signer, validated by xrpld) refused before Quantum, passes after; {n} made objects (counterparty, batch signer, each own key and multi-signer) refused before Quantum, their secp256k1 twins not; {} forgeries refused before Quantum without verifying", forged.len());
+}
+
+/// Since 2026-12-09 the mempool refuses what xrpld cannot build (its template): a CounterpartySignature belongs to a
+/// LoanSet, BatchSigners to a Batch (with RawTransactions). A made transaction carrying one is retyped so the object
+/// under test reaches the gates: a LoanSet, or a Batch of two inner Payments (one from the account, one from each batch
+/// signer's account, so the batch signers are exactly the ones its inner transactions need).
+fn as_its_type(tx: &mut Value) {
+    if tx.get("CounterpartySignature").is_some() {
+        tx["TransactionType"] = json!("LoanSet");
+    }
+    if let Some(signers) = tx.get("BatchSigners").and_then(Value::as_array).cloned() {
+        tx["TransactionType"] = json!("Batch");
+        tx["Flags"] = json!(0x0001_0000);
+        let inner = |account: &Value| {
+            json!({"RawTransaction": {"TransactionType": "Payment", "Account": account, "Destination": tx["Destination"],
+                   "Amount": "1000000", "Fee": "0", "Sequence": 1, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})
+        };
+        let mut raw = vec![inner(&tx["Account"])];
+        raw.extend(signers.iter().map(|s| inner(&s["BatchSigner"]["Account"])));
+        tx["RawTransactions"] = json!(raw);
+    }
 }
 
 // ---- catch-up 2 with XRPLF xrplf/quantum d3b91dc310..683bd971f0 (12-08): validator references ---------------
@@ -940,18 +985,21 @@ fn pq_key_set_proofs_verify_from_the_bytes() {
     // A byte of the published key flipped: the key id changes, so the reference no longer names the key the
     // transaction carries. With no entry it is held; with the entry of the old key, that key's signature no longer
     // covers the transaction.
+    // With no entry the old reference is not verified (deferred), and preflight then finds a PQKeySet without
+    // PQKeySignature that its own key does not sign (`PQKeySet::preflight`, xrplf/quantum PQKeySet.cpp:62-104):
+    // temMALFORMED, as xrpld (before 2026-12-09, with no preflight: held).
     let changed = flip(&a, value_at(&a, &[0x70, 0x34, 0xC5, 0x61, 0xF0, 0x02]) + 500);
-    assert_eq!(judge(&changed, &none), held());
+    assert!(is_invalid(&judge(&changed, &none), "temMALFORMED"));
     assert!(is_invalid(&judge(&changed, &state), "signature verification failed"));
     // Before Quantum: a reference or a 1312-byte key is refused at once. Proof (b) is signed by secp256k1 and passes
-    // the signature checks, as in xrpld's checkValidity; PQKeySet itself is temDISABLED at preflight, which this
-    // mempool does not run.
+    // the signature checks, as in xrpld's checkValidity; preflight then refuses PQKeySet itself, temDISABLED
+    // (transactions.macro: featureQuantum), as the mempool does since 2026-12-09 (before: Valid).
     pq::force_quantum(Some(false));
     assert_eq!(judge(&a, &none), gated());
     assert_eq!(judge(&blob(&v, "pqkeyset_delete_by_mldsa"), &none), gated());
-    assert_eq!(judge(&b, &none), ValidationResult::Valid);
+    assert!(is_invalid(&judge(&b, &none), "temDISABLED"));
     pq::force_quantum(None);
-    println!("PQKeySet (xrpld-applied): self-reference, PQKeySignature and both deletes Valid; flipped TxnSignature or PQKeySignature Invalid; a changed key held or Invalid; before Quantum the reference and the 1312-byte key refused");
+    println!("PQKeySet (xrpld-applied): self-reference, PQKeySignature and both deletes Valid; flipped TxnSignature or PQKeySignature Invalid; a changed key temMALFORMED or Invalid; before Quantum the reference and the 1312-byte key refused, proof (b) temDISABLED");
 }
 
 #[test]
@@ -963,13 +1011,18 @@ fn a_multisigned_reference_signer_resolves_or_is_held() {
     pq::force_quantum(Some(true));
     assert_eq!(judge(&tx, &state), ValidationResult::Valid);
     assert_eq!(judge(&tx, &State::new()), held());
+    // Another key at the keylet: since 2026-12-09 the multi-signer's signature is verified, in xrpld's words
+    // (`verifyAnyKey`, STTx.cpp:527-531; `multiSignHelper`, :757-766).
     let mut wrong = State::new();
     wrong.insert(keylet(0x6B, &keys[0].0), pq_entry(0x0092, 2, &keys[1].1, &keys[0].0, &[0; 32], 1));
-    assert!(is_invalid(&judge(&tx, &wrong), "signature verification failed"));
+    assert!(is_invalid(&judge(&tx, &wrong), "PQ key reference does not match key. Account"));
+    // A flipped byte in the multi-signer's signature (2,420 bytes: `74 C9 B3`).
+    let sig = value_at(&tx, &[0x74, 0xC9, 0xB3]);
+    assert!(is_invalid(&judge(&flip(&tx, sig + 900), &state), "Invalid signature on account"));
     pq::force_quantum(Some(false));
     assert_eq!(judge(&tx, &state), gated());
     pq::force_quantum(None);
-    println!("multi-signed by a reference (xrpld-applied): Valid with the entry, Held without, Invalid with a wrong entry, refused before Quantum");
+    println!("multi-signed by a reference (xrpld-applied): Valid with the entry, Held without, Invalid with a wrong entry or a forged signer, refused before Quantum");
 }
 
 #[test]
@@ -1036,13 +1089,26 @@ fn references_count_for_the_quantum_gate_and_a_validator_reference_signs_nothing
         t.as_object_mut().unwrap().insert(field.into(), val);
         xrpl_core::codec::encode_transaction_json(&t, false).expect("encode")
     };
+    // A counterparty or batch signer object: the transaction retyped to the one that carries it (a LoanSet, a Batch)
+    // and signed again by a secp256k1 key made here, so its own signature is good and the object is what is judged.
+    let (sk, pk) = secp256k1::derive_keypair(&[0x5A; 16]).unwrap();
+    let with_role = |field: &str, val: Value| {
+        let mut t = base.clone();
+        t.as_object_mut().unwrap().insert(field.into(), val);
+        as_its_type(&mut t);
+        t["SigningPubKey"] = json!(hex::encode_upper(&pk));
+        t.as_object_mut().unwrap().remove("TxnSignature");
+        let data = [&b"STX\0"[..], &xrpl_core::codec::encode_transaction_json(&t, true).expect("encode")].concat();
+        t["TxnSignature"] = json!(hex::encode_upper(secp256k1::sign(&sk, &sha512_half(&data)).unwrap()));
+        xrpl_core::codec::encode_transaction_json(&t, false).expect("encode")
+    };
     let junk = hex::encode_upper(vec![0xA5u8; pq::SIGNATURE_LEN]);
     let f2_key = hex::encode_upper(pq::validator_reference(&keys[0].1).unwrap());
     let f2 = with("SigningPubKey", json!(f2_key));
     let f1_missing = with("SigningPubKey", json!(f1(&[0x77; 20])));
     let form = with("SigningPubKey", json!(hex::encode_upper([&[0xF0u8, 0x02][..], &keys[0].1].concat())));
-    let counterparty = with("CounterpartySignature", json!({"SigningPubKey": f1(&keys[0].0), "TxnSignature": junk}));
-    let batch = with(
+    let counterparty = with_role("CounterpartySignature", json!({"SigningPubKey": f1(&keys[0].0), "TxnSignature": junk}));
+    let batch = with_role(
         "BatchSigners",
         json!([{"BatchSigner": {"Account": "rU6JPyxc6JJfEVCvSrp7xdhPSCv1crZz6a", "SigningPubKey": f1(&keys[1].0), "TxnSignature": junk}}]),
     );
@@ -1050,12 +1116,17 @@ fn references_count_for_the_quantum_gate_and_a_validator_reference_signs_nothing
     assert_eq!(judge(&f2, &state), ValidationResult::Invalid(F2_SIGNS_NOTHING.into()));
     assert_eq!(judge(&f1_missing, &state), held());
     assert!(is_invalid(&judge(&form, &state), "signature verification failed"), "a 1314-byte key form is no SigningPubKey");
-    // A reference in the counterparty's or a batch signer's object: resolved (or held); like every signature object
-    // but the transaction's own, its signature is not verified by this mempool, for any key type.
+    // A reference in the counterparty's or a batch signer's object: since 2026-12-09 resolved and verified, so with the
+    // entry in state the junk signature is refused in xrpld's words; with no entry it is not verified, and held.
+    xrpl_node::mempool::context::force_amendments(Some(
+        ["LendingProtocol", "BatchV1_1", "fixBatchV1_2"].iter().map(|n| xrpl_node::mempool::context::amendment_id(n)).collect(),
+    ));
+    assert_eq!(judge(&counterparty, &state), ValidationResult::Invalid("Counterparty: Invalid signature.".into()));
+    assert_eq!(judge(&batch, &state), ValidationResult::Invalid("Invalid signature.".into()));
     for (label, tx) in [("counterparty", &counterparty), ("batch signer", &batch)] {
-        assert_eq!(judge(tx, &state), ValidationResult::Valid, "{label}: the entry in state");
         assert_eq!(judge(tx, &none), held(), "{label}: no entry");
     }
+    xrpl_node::mempool::context::force_amendments(None);
     assert_eq!(judge(&secp_payment, &none), ValidationResult::Valid, "control: secp256k1");
     assert_eq!(judge(&blob(&v, "payment_mldsa"), &none), ValidationResult::Valid, "control: a 1312-byte key");
     // Before Quantum, xrpld's rules-free publicKeyType calls an F1 or F2 key Dilithium, so the gate refuses them all.
@@ -1065,5 +1136,5 @@ fn references_count_for_the_quantum_gate_and_a_validator_reference_signs_nothing
     }
     assert_eq!(judge(&secp_payment, &none), ValidationResult::Valid, "control: secp256k1");
     pq::force_quantum(None);
-    println!("F2 as SigningPubKey: temBAD_SIGNATURE; F1 to an unpublished key: held; a key form: Invalid; F1 in a counterparty or batch signer object: resolved or held; before Quantum every F1/F2 refused");
+    println!("F2 as SigningPubKey: temBAD_SIGNATURE; F1 to an unpublished key: held; a key form: Invalid; F1 in a counterparty or batch signer object: verified (a junk signature refused) or held; before Quantum every F1/F2 refused");
 }

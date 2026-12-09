@@ -19,6 +19,12 @@
 //! in `live_viewer`. The tool submits nothing and changes nothing; it only reads, from 127.0.0.1 or wherever `--rpc`
 //! points.
 //!
+//! Since 2026-12-09 the mempool also runs xrpld's multi-signature, role-signature and batch-signature checks, the
+//! preflight subset and the preclaim subset (the account, a used sequence, the fee floor at the base load, the
+//! balance): they read the same state and the same `Amendments` object, so nothing else changes here. The mempool's own
+//! fee cap (a local policy, 10 XRP unless `XRPL_MEMPOOL_MAX_FEE_DROPS` says otherwise) can be set with
+//! `--max-fee-drops <drops|off>`; the header line says which cap the run used.
+//!
 //! Input: one JSON object per line on stdin, `{"id": "<label>", "blob": "<hex>", "ledgers": ["validated", "current"]}`
 //! (`ledgers` optional, default `["validated"]`; `"validated"` is the newest validated ledger, the closest thing to the
 //! state the engine holds; `"current"` is xrpld's open ledger, which the engine does not have, recorded only to show
@@ -39,7 +45,17 @@ use xrpl_node::{amendment_guard, pq};
 const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
 
 /// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
-const NAMES: [&str; 6] = ["Quantum", "QuantumUOV", "QuantumFalcon", "OnChainManifests", "BatchV1_1", "WitnessSeparation"];
+const NAMES: [&str; 9] = [
+    "Quantum",
+    "QuantumUOV",
+    "QuantumFalcon",
+    "OnChainManifests",
+    "BatchV1_1",
+    "fixBatchV1_2",
+    "fixCleanup3_4_0",
+    "Sponsor",
+    "WitnessSeparation",
+];
 
 /// The ledger the current check reads ("validated" resolved to its number, or "current"), and what it read.
 static LEDGER: Mutex<String> = Mutex::new(String::new());
@@ -165,6 +181,14 @@ fn main() {
             "--network-id" => network_id = Some(value().parse::<u32>().unwrap_or_else(|e| die(&e.to_string()))),
             "--profile" => profile = Some(value()),
             "--blob" => one = Some(value()),
+            "--max-fee-drops" => {
+                let v = value();
+                xrpl_node::mempool::context::set_max_fee_drops(Some(if v == "off" {
+                    None
+                } else {
+                    Some(v.parse::<u64>().unwrap_or_else(|e| die(&format!("--max-fee-drops: {e}"))))
+                }));
+            }
             other => die(&format!("unknown argument {other}")),
         }
     }
@@ -216,6 +240,7 @@ fn main() {
         "profile": format!("{:?}", pq::profile()),
         "network_id": network_id,
         "server": info.get("build_version"),
+        "fee_cap_drops": xrpl_node::mempool::context::max_fee_drops(),
     });
     eprintln!("{header}");
     let run = |id: Value, blob_hex: &str, ledgers: Vec<String>| -> Value {

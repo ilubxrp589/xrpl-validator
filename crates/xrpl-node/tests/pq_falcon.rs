@@ -697,6 +697,7 @@ fn falcon_gates_every_signature_object() {
                     tx[f] = x.clone();
                 }
             }
+            as_its_type(&mut tx);
             xrpl_core::codec::encode_transaction_json(&tx, false).unwrap_or_else(|e| panic!("{label}: encode: {e}"))
         };
         let falcon_tx = with(&patch);
@@ -708,8 +709,8 @@ fn falcon_gates_every_signature_object() {
         assert_ne!(validate_transaction(&falcon_tx).0, gated, "{label}: not gated once QuantumFalcon is on");
         n += 1;
     }
-    // The multi-signed transaction: the mempool verifies no multi-signature, for any key type (as before): with
-    // QuantumFalcon on, it passes.
+    // The multi-signed transaction: since 2026-12-09 the mempool verifies every multi-signer (STTx.cpp:689-770). This
+    // one is the account itself, which may not multi-sign for itself: refused before its (made-up) signature is read.
     rules(Some(true), Some(false));
     let ms = {
         let mut tx = base.clone();
@@ -718,9 +719,29 @@ fn falcon_gates_every_signature_object() {
         tx["Signers"] = json!([{"Signer": signer(&fal)}]);
         xrpl_core::codec::encode_transaction_json(&tx, false).unwrap()
     };
-    assert_eq!(validate_transaction(&ms).0, ValidationResult::Valid);
+    assert_eq!(validate_transaction(&ms).0, ValidationResult::Invalid("Invalid multisigner.".into()));
     rules(None, None);
     println!("falcon gate: {n} signature objects with a Falcon key (the transaction's signers, a counterparty, a batch signer, each own key and multi-signer) refused before QuantumFalcon, their secp256k1 twins not, none after");
+}
+
+/// Since 2026-12-09 the mempool refuses what xrpld cannot build (its template): a CounterpartySignature belongs to a
+/// LoanSet, BatchSigners to a Batch (with RawTransactions). A made transaction carrying one is retyped so the object
+/// under test reaches the gates: a LoanSet, or a Batch of inner Payments from the account and each batch signer.
+fn as_its_type(tx: &mut Value) {
+    if tx.get("CounterpartySignature").is_some() {
+        tx["TransactionType"] = json!("LoanSet");
+    }
+    if let Some(signers) = tx.get("BatchSigners").and_then(Value::as_array).cloned() {
+        tx["TransactionType"] = json!("Batch");
+        tx["Flags"] = json!(0x0001_0000);
+        let inner = |account: &Value| {
+            json!({"RawTransaction": {"TransactionType": "Payment", "Account": account, "Destination": tx["Destination"],
+                   "Amount": "1000000", "Fee": "0", "Sequence": 1, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})
+        };
+        let mut raw = vec![inner(&tx["Account"])];
+        raw.extend(signers.iter().map(|s| inner(&s["BatchSigner"]["Account"])));
+        tx["RawTransactions"] = json!(raw);
+    }
 }
 
 /// Proposals and validations the engine's own peer code received from a private network of three XRPLF xrpld

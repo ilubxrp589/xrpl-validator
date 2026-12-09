@@ -2,9 +2,20 @@
 //!
 //! Validates incoming transactions, maintains a fee-priority queue,
 //! deduplicates, and relays to connected peers.
+//!
+//! Validation ([`validate::validate_transaction`]) follows xrpld's order for a submitted or relayed transaction:
+//! ingress (`checkValidity`: every signature, [`sign`]; the local checks), `preflight` ([`preflight`]), and the part of
+//! `preclaim` that reads the account and the fees ([`preclaim`]), against the state [`context`] reads. The mapping from
+//! xrpld's results to the three verdicts is in [`ter`].
 
+pub mod context;
+pub(crate) mod preclaim;
+pub(crate) mod preflight;
 pub mod queue;
 pub mod relay;
+pub(crate) mod sign;
+pub(crate) mod stobject;
+pub mod ter;
 pub mod validate;
 /// Feature `pq`: account references, `PQKeySet` and the `SetManifest` envelope, read from the bytes.
 #[cfg(feature = "pq")]
@@ -12,4 +23,4 @@ pub mod pq_tx;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
-pub use validate::{validate_transaction, TxFields, ValidationResult};
+pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult};

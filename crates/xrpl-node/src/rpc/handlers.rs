@@ -82,37 +82,54 @@ fn handle_submit(params: &Value, state: &AppState) -> Value {
                 "tx_hash": hash_hex,
             })
         }
+        // A reason that starts with an xrpld result code (`temDISABLED: …`, `tefPAST_SEQ: …`) answers with that code;
+        // any other refusal as before.
         ValidationResult::Invalid(reason) => {
+            let (token, code) = crate::mempool::ter::code_of(&reason).unwrap_or(("temMALFORMED", -299));
             json!({
                 "status": "error",
-                "engine_result": "temMALFORMED",
-                "engine_result_code": -299,
+                "engine_result": token,
+                "engine_result_code": code,
                 "engine_result_message": reason,
                 "tx_hash": hash_hex,
             })
         }
-        // Feature pq: not added and not relayed. An unresolved key reference is what xrpld's apply answers with
-        // terNO_PQ_KEY (Transactor.cpp:989-1020), whose code is the profile's: -80 under xrplf/quantum, -1 on
-        // AlphaNet's numbers (TER.h:241 there); a SetManifest envelope it cannot take yet is what its submit refuses as
-        // "fails local checks" (Submit.cpp:177-185).
-        #[cfg(feature = "pq")]
-        ValidationResult::Held(reason) => match reason.strip_prefix("terNO_PQ_KEY: ") {
-            Some(message) => json!({
-                "status": "success",
-                "engine_result": "terNO_PQ_KEY",
-                "engine_result_code": crate::pq::numbers().ter_no_pq_key,
-                "engine_result_message": message,
-                "applied": false,
-                "tx_blob": tx_blob_hex,
-                "tx_hash": hash_hex,
-            }),
-            None => json!({
-                "status": "error",
-                "error": "invalidTransaction",
-                "error_exception": format!("fails local checks: {reason}"),
-                "tx_hash": hash_hex,
-            }),
-        },
+        // Not added and not relayed. An unresolved key reference is what xrpld's apply answers with terNO_PQ_KEY
+        // (Transactor.cpp:989-1020), whose code is the profile's: -80 under xrplf/quantum, -1 on AlphaNet's numbers
+        // (TER.h:241 there); a `ter`/`tel` result of the preclaim or preflight subset (terNO_ACCOUNT, telINSUF_FEE_P, …)
+        // is answered with its code, not applied, as xrpld's submit answers it; a SetManifest envelope it cannot take
+        // yet is what its submit refuses as "fails local checks" (Submit.cpp:177-185).
+        ValidationResult::Held(reason) => {
+            #[cfg(feature = "pq")]
+            if let Some(message) = reason.strip_prefix("terNO_PQ_KEY: ") {
+                return json!({
+                    "status": "success",
+                    "engine_result": "terNO_PQ_KEY",
+                    "engine_result_code": crate::pq::numbers().ter_no_pq_key,
+                    "engine_result_message": message,
+                    "applied": false,
+                    "tx_blob": tx_blob_hex,
+                    "tx_hash": hash_hex,
+                });
+            }
+            match crate::mempool::ter::code_of(&reason) {
+                Some((token, code)) => json!({
+                    "status": "success",
+                    "engine_result": token,
+                    "engine_result_code": code,
+                    "engine_result_message": reason.split_once(": ").map_or(reason.as_str(), |(_, m)| m),
+                    "applied": false,
+                    "tx_blob": tx_blob_hex,
+                    "tx_hash": hash_hex,
+                }),
+                None => json!({
+                    "status": "error",
+                    "error": "invalidTransaction",
+                    "error_exception": format!("fails local checks: {reason}"),
+                    "tx_hash": hash_hex,
+                }),
+            }
+        }
     }
 }
 

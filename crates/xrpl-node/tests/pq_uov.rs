@@ -716,6 +716,18 @@ fn fee_settings(base: u64) -> Vec<u8> {
     e
 }
 
+/// An AccountRoot (0x0061) with 1,000 XRP for the account of a `SetManifest` envelope (its Account follows the empty
+/// SigningPubKey and TxnSignature, `73 00 74 00 81 14`), so the account check xrpld runs at preclaim finds it.
+fn envelope_account(state: &mut State, envelope: &[u8]) {
+    let at = at(envelope, &[0x73, 0x00, 0x74, 0x00, 0x81, 0x14]) + 6;
+    let account: [u8; 20] = envelope[at..at + 20].try_into().unwrap();
+    let mut e = vec![0x11, 0x00, 0x61, 0x22, 0, 0, 0, 0, 0x24, 0, 0, 0, 0, 0x20, 0x13, 0, 0, 0, 0, 0x62];
+    e.extend_from_slice(&amount(1_000_000_000));
+    e.extend_from_slice(&[0x81, 0x14]);
+    e.extend_from_slice(&account);
+    state.insert(keylet(0x61, &account), e);
+}
+
 /// The UOV key form a `PQKeySet` 242 carries in `PQPublicKey` (VL 246, `70 F6`, 46,593 bytes: `F1 85 40`).
 fn published_form(tx: &[u8]) -> Vec<u8> {
     let at = at(tx, &[0x70, 0xF6, 0xF1, 0x85, 0x40, 0xF0, 0x01]) + 5;
@@ -829,19 +841,21 @@ fn referee_uov_transactions_from_xrpld() {
         assert_eq!(judge(&tx(name), &state), gated, "{name}");
     }
     assert_eq!(judge(&flip(&pay, sig_at + 60), &state), gated);
-    assert_eq!(judge(&b, &none), valid, "proof (b) signs with secp256k1: no reference, no gate (preflight's temDISABLED is not run)");
+    // Proof (b) signs with secp256k1: no reference, no gate; preflight then refuses PQKeySet before QuantumUOV,
+    // temDISABLED (PQKeySet.cpp:43-47), which the mempool runs since 2026-12-09 (before: Valid).
+    assert!(matches!(judge(&b, &none), ValidationResult::Invalid(ref m) if m.starts_with("temDISABLED")));
     rules(Some(true), Some(false), Some(false));
     assert_eq!(judge(&pay, &state), valid, "Quantum off, QuantumUOV on");
 
-    // The same bytes under xrplf/quantum's rules. 242 is not PQKeySet there (96 is), so the engine does not read it as
-    // one: its codec decodes the fields by number, and the transaction's own F1 reference, which only a publishing
-    // PQKeySet resolves itself, is looked up in space 'k' and found nowhere: held, never Valid. An F1 reference names an
-    // ML-DSA-44 key there, gated on Quantum.
+    // The same bytes under xrplf/quantum's rules. 242 is not PQKeySet there (96 is), and no transaction type at all:
+    // xrpld cannot build it ("Invalid transaction type", STTx.cpp:57-69). Since 2026-12-09 the mempool's preflight
+    // says so (before: its codec decoded the fields by number and the F1 reference, found nowhere, held it; never
+    // Valid either way). An F1 reference names an ML-DSA-44 key there, gated on Quantum.
     profile(Profile::Quantum);
     rules(Some(true), Some(true), Some(true));
     let as_quantum = judge(&a, &none);
     println!("PQKeySet 242 judged under the quantum profile: {as_quantum:?}");
-    assert_eq!(as_quantum, ValidationResult::Held(xrpl_node::mempool::pq_tx::HELD_NO_PQ_KEY.into()));
+    assert_eq!(as_quantum, ValidationResult::Invalid("invalidTransaction: Invalid transaction type 242".into()));
     assert_eq!(judge(&pay, &state), ValidationResult::Held(xrpl_node::mempool::pq_tx::HELD_NO_PQ_KEY.into()));
     rules(Some(true), Some(false), Some(true));
     assert_eq!(judge(&pay, &state), ValidationResult::Invalid(BEFORE_QUANTUM.into()));
@@ -853,6 +867,10 @@ fn referee_uov_transactions_from_xrpld() {
     let mut fees = State::new();
     fees.insert(xrpl_ledger::ledger::keylet::fee_settings_key().0, fee_settings(10));
     let envelopes = ["setmanifest_uov_uov", "setmanifest_uov_revocation", "setmanifest_ed25519_uov", "setmanifest_secp256k1_uov"];
+    // Since 2026-12-09 the mempool runs preclaim's account check: each envelope's account exists, as it did in xrpld.
+    for name in envelopes {
+        envelope_account(&mut fees, &tx(name));
+    }
     let before = ValidationResult::Held("An amendment this SetManifest needs is not enabled.".into());
     for name in envelopes {
         let e = tx(name);
@@ -924,6 +942,7 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
                 tx[f] = x.clone();
             }
         }
+        as_its_type(&mut tx);
         xrpl_core::codec::encode_transaction_json(&tx, false).expect("encodes")
     };
     let cases: Vec<(&str, Value)> = vec![
@@ -963,6 +982,26 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
     println!("UOV gate: an F1 reference in each of {} signature objects refused before QuantumUOV, its secp256k1 twin not, none after (Quantum or not); F2 and the key form sign nothing; a raw ML-DSA-44 key waits for Quantum", cases.len());
 }
 
+/// Since 2026-12-09 the mempool refuses what xrpld cannot build (its template): a CounterpartySignature belongs to a
+/// LoanSet, BatchSigners to a Batch (with RawTransactions). A made transaction carrying one is retyped so the object
+/// under test reaches the gates: a LoanSet, or a Batch of inner Payments from the account and each batch signer.
+fn as_its_type(tx: &mut Value) {
+    if tx.get("CounterpartySignature").is_some() {
+        tx["TransactionType"] = json!("LoanSet");
+    }
+    if let Some(signers) = tx.get("BatchSigners").and_then(Value::as_array).cloned() {
+        tx["TransactionType"] = json!("Batch");
+        tx["Flags"] = json!(0x0001_0000);
+        let inner = |account: &Value| {
+            json!({"RawTransaction": {"TransactionType": "Payment", "Account": account, "Destination": tx["Destination"],
+                   "Amount": "1000000", "Fee": "0", "Sequence": 1, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})
+        };
+        let mut raw = vec![inner(&tx["Account"])];
+        raw.extend(signers.iter().map(|s| inner(&s["BatchSigner"]["Account"])));
+        tx["RawTransactions"] = json!(raw);
+    }
+}
+
 // ---- the live run: a private network of xrpld validators whose signing keys are UOV (real) -----------------
 
 /// The manifest a `SetManifest` 253 envelope carries on network 24199: the fixed fields are 48 bytes (TransactionType,
@@ -994,6 +1033,9 @@ fn real_xrpld_uov_proposals_validations_and_manifests() {
     pq::force_on_chain_manifests(Some(true));
     let mut fees = State::new();
     fees.insert(xrpl_ledger::ledger::keylet::fee_settings_key().0, fee_settings(10));
+    for x in net["validators"].as_array().unwrap() {
+        envelope_account(&mut fees, &hx(&x["set_manifest"]["tx_blob"]));
+    }
     // The three envelopes: Valid in the mempool on network 24199; the manifests they carry are the manifests we hold.
     let (mut signing_keys, mut unl, mut references) = (Vec::new(), Vec::new(), Vec::new());
     for x in net["validators"].as_array().unwrap() {

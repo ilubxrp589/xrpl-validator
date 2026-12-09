@@ -1,0 +1,94 @@
+//! The xrpld result codes the mempool answers with, and how its three verdicts map to them.
+//!
+//! A reason the mempool gives in xrpld's terms starts with the code's token and xrpld's own words (`TER.cpp`), e.g.
+//! `"telINSUF_FEE_P: Fee insufficient."`; the RPC `submit` answers with that code. The numbers are the same in rippled
+//! 3.5.0, `xrplf/quantum` @683bd971f0 and `xrplf/alphanet-uov-falcon` @8b755aec22 for every code here (`TER.h`; only
+//! `terNO_PQ_KEY` differs, −80 and −1, and is the profile's: [`crate::pq::Numbers::ter_no_pq_key`]).
+//!
+//! **The mapping** (xrpld's answer → the mempool's verdict):
+//!
+//! | xrpld | Mempool | Why |
+//! |---|---|---|
+//! | applied (`tes`, `tec`) or queued (`terQUEUED`): relayed | `Valid` | |
+//! | `invalidTransaction` at ingress (`checkValidity`: a bad signature, local checks) | `Invalid` | final: xrpld caches it bad |
+//! | `tem…` (preflight) | `Invalid` | final for these bytes under these rules (`temDISABLED` included: the mempool keeps no verdict, so the same blob is judged again once the amendment is on) |
+//! | `tef…` | `Invalid` | final |
+//! | `ter…` (`terNO_ACCOUNT`, `terNO_PQ_KEY`, `terINSUF_FEE_B`) | `Held` | not final: the account, key or funds may arrive |
+//! | `tel…` (`telINSUF_FEE_P`, the `NetworkID` codes) | `Held` | local, not final: xrpld neither applies nor relays it, and caches nothing |
+//!
+//! Neither `Invalid` nor `Held` is added or relayed; they differ in what they say (final or not).
+
+/// `(token, code, xrpld's message)` for each code the mempool names.
+const CODES: &[(&str, i32, &str)] = &[
+    ("telINSUF_FEE_P", -394, "Fee insufficient."),
+    ("telWRONG_NETWORK", -386, "Transaction specifies a Network ID that differs from that of the local node."),
+    ("telREQUIRES_NETWORK_ID", -385, "Transactions submitted to this node/network must include a correct NetworkID field."),
+    (
+        "telNETWORK_ID_MAKES_TX_NON_CANONICAL",
+        -384,
+        "Transactions submitted to this node/network must NOT include a NetworkID field.",
+    ),
+    ("temMALFORMED", -299, "Malformed transaction."),
+    ("temBAD_AMOUNT", -298, "Malformed: Bad amount."),
+    ("temBAD_FEE", -295, "Invalid fee, negative or not XRP."),
+    ("temBAD_REGKEY", -289, "Malformed: Regular key cannot be same as master key."),
+    ("temBAD_SIGNATURE", -282, "Malformed: Bad signature."),
+    ("temBAD_SRC_ACCOUNT", -281, "Malformed: Bad source account."),
+    ("temINVALID", -277, "The transaction is ill-formed."),
+    ("temINVALID_FLAG", -276, "The transaction has an invalid flag."),
+    ("temREDUNDANT", -275, "The transaction is redundant."),
+    ("temDISABLED", -273, "The transaction requires logic that is currently disabled."),
+    ("temBAD_SIGNER", -272, "Malformed: No signer may duplicate account or other signers."),
+    ("temUNKNOWN", -264, "The transaction requires logic that is not implemented yet."),
+    ("temSEQ_AND_TICKET", -263, "Transaction contains a TicketSequence and a non-zero Sequence."),
+    ("temARRAY_EMPTY", -253, "Malformed: Array is empty."),
+    ("temARRAY_TOO_LARGE", -252, "Malformed: Array is too large."),
+    ("temINVALID_INNER_BATCH", -250, "Malformed: Invalid inner batch transaction."),
+    ("tefPAST_SEQ", -190, "This sequence number has already passed."),
+    ("tefBAD_SIGNATURE", -186, "A signature is provided for a non-signer."),
+    ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),
+    ("terNO_ACCOUNT", -96, "The source account does not exist."),
+];
+
+/// `"token: xrpld's message"`.
+pub fn reason(token: &str) -> String {
+    match CODES.iter().find(|(t, _, _)| *t == token) {
+        Some((t, _, m)) => format!("{t}: {m}"),
+        None => token.to_string(),
+    }
+}
+
+/// `"token: detail"`, for a code whose cause the mempool can say more precisely than xrpld's generic message.
+pub fn reason_with(token: &str, detail: &str) -> String {
+    format!("{token}: {detail}")
+}
+
+/// The code a reason starts with, and its number: `("telINSUF_FEE_P", -394)` for `"telINSUF_FEE_P: …"`.
+pub fn code_of(reason: &str) -> Option<(&'static str, i32)> {
+    let token = reason.split(':').next()?;
+    CODES.iter().find(|(t, _, _)| *t == token).map(|(t, c, _)| (*t, *c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasons_carry_the_code_and_xrplds_words() {
+        assert_eq!(reason("telINSUF_FEE_P"), "telINSUF_FEE_P: Fee insufficient.");
+        assert_eq!(code_of(&reason("terNO_ACCOUNT")), Some(("terNO_ACCOUNT", -96)));
+        assert_eq!(code_of(&reason_with("temBAD_SIGNATURE", "the claim signature does not verify")), Some(("temBAD_SIGNATURE", -282)));
+        assert_eq!(code_of("signature verification failed"), None);
+        // Each class sits in its range (TER.h: tel -399.., tem -299.., tef -199.., ter -99..).
+        for (t, c, _) in CODES {
+            let range = match &t[..3] {
+                "tel" => -399..=-300,
+                "tem" => -299..=-200,
+                "tef" => -199..=-100,
+                "ter" => -99..=-1,
+                other => panic!("{other}"),
+            };
+            assert!(range.contains(c), "{t} {c}");
+        }
+    }
+}
