@@ -669,3 +669,75 @@ replaces the unit test of `b56b22e9` (the three only).
 It verifies no P-256 signature, in a claim or anywhere else, and AlphaNet enables `Passkey`. A claim by a P-256 key
 under `Passkey` is now held, never relayed: not X's answer (X verifies it), but no longer a final refusal of what X
 may accept. A transaction signed by a P-256 key is outside Q4 and not examined here.
+
+### 10.5 The drill's expected verdicts (written and committed before its first submission, 2026-12-14)
+
+Three private networks of X (the binary of §9, sha256 `e68e3674…`), each with three classic secp256k1 validators (the
+off run's keys), every port on 127.0.0.1, network 24199, `[features]` and `[amendments]` both set; an amendment not
+on is also in `[veto_amendments]` (all seven are `DefaultNo` at X, `features.macro:158-178`, so the veto only rules
+out a default vote). The drill (`three_drill.py run --mode kt-off|kt-on|kt-mix --name keytypes`) funds two classic
+accounts, CA and CB, from genesis, then for each key form, in this order:
+
+- **C*n***: `PaymentChannelCreate` CA → CB, 10 XRP, `PublicKey` = the key;
+- **L*n***: `PaymentChannelClaim` by CB of 1 XRP, `PublicKey` = the key, `Signature` = the key's own claim signature
+  (our SDK's `channel-claim`) over its channel, or, when C*n* was refused, over the secp256k1 channel C1 (the type is
+  checked before the channel is read). UOV and P-256 have no SDK claim signer: 64 bytes of `AB`;
+- **M*n***: `AccountSet` by CA, `MessageKey` = the key.
+
+Keys: secp256k1, Ed25519, ML-DSA-44, Falcon-512, ML-DSA-65, SLH-DSA and SHRINCS from our SDK (`keys-as` of a fresh
+seed; every claim signature checked by the SDK's `claim-verify` before it is sent); the two UOV references from our
+SDK's `uov-keygen`; P-256: `F6` and 64 random bytes (the shape only: neither side reads more before the signature).
+Every transaction is signed by CA or CB (secp256k1); the engine's verdict (`pq_mempool_check`, AlphaNet's profile,
+the rules read from the ledger) is taken before xrpld sees the transaction. Cells: xrpld's preliminary result → its
+final, then the engine's verdict. Pass = every row as written here: 0 mismatches.
+
+One difference is expected and written down: **L10 in net K-on**, a P-256 claim under `Passkey`. X verifies it (here
+a wrong signature: `temBAD_SIGNATURE`); the engine verifies no P-256 signature and holds it (§10.4). Its comparison is
+recorded `documented`, as the mapping's other known differences are.
+
+#### Net K-off: every key-type amendment off (and vetoed)
+
+| # | Key form | Rule | C (create) | L (claim) | M (MessageKey) |
+|---|---|---|---|---|---|
+| 1 | secp256k1 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 2 | Ed25519 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 3 | ML-DSA-44 | Quantum off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 4 | Falcon-512 | QuantumFalcon off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 5 | UOV account reference (F1) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 6 | UOV validator reference (F2) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 7 | ML-DSA-65 | QuantumMLDSA65 off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 8 | SLH-DSA-SHA2-128s | QuantumSphincs off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 9 | SHRINCS | QuantumShrincs off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 10 | P-256 | Passkey off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+
+#### Net K-on: all seven on (Quantum, QuantumUOV, QuantumFalcon, QuantumMLDSA65, QuantumSphincs, QuantumShrincs, Passkey)
+
+| # | Key form | Rule | C (create) | L (claim) | M (MessageKey) |
+|---|---|---|---|---|---|
+| 1 | secp256k1 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 2 | Ed25519 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 3 | ML-DSA-44 | Quantum on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 4 | Falcon-512 | QuantumFalcon on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 5 | UOV account reference (F1) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 6 | UOV validator reference (F2) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 7 | ML-DSA-65 | QuantumMLDSA65 on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 8 | SLH-DSA-SHA2-128s | QuantumSphincs on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 9 | SHRINCS | QuantumShrincs on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 10 | P-256 | Passkey on | tesSUCCESS → validated / `Valid` | temBAD_SIGNATURE / `Held:the engine does not verify P-256` | tesSUCCESS → validated / `Valid` |
+
+#### Net K-mix: Quantum, QuantumMLDSA65, QuantumShrincs on; QuantumUOV, QuantumFalcon, QuantumSphincs, Passkey off (and vetoed)
+
+| # | Key form | Rule | C (create) | L (claim) | M (MessageKey) |
+|---|---|---|---|---|---|
+| 1 | secp256k1 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 2 | Ed25519 | always | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 3 | ML-DSA-44 | Quantum on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 4 | Falcon-512 | QuantumFalcon off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 5 | UOV account reference (F1) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 6 | UOV validator reference (F2) | never | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 7 | ML-DSA-65 | QuantumMLDSA65 on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 8 | SLH-DSA-SHA2-128s | QuantumSphincs off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+| 9 | SHRINCS | QuantumShrincs on | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` | tesSUCCESS → validated / `Valid` |
+| 10 | P-256 | Passkey off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
+
+Each net: 2 fundings (`tesSUCCESS` / `Valid`) and 30 rows; 96 rows in all.
