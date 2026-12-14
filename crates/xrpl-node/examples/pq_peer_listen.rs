@@ -55,6 +55,18 @@
 //!   --expect-no-uov           require that no UOV proposal or validation arrives (xrpld's validators do not sign with a
 //!                             UOV key before QuantumUOV)
 //!
+//! SHRINCS (branch `pq/algorithms`, 2026-12-14; xrpld 5f17c29, amendment QuantumShrincs): AlphaNet's validators and its
+//! list publisher sign with SHRINCS (49-byte keys, `F7`), stateless signatures of 5,777 bytes over the 32-byte signing
+//! hash (`verifyDigest`).
+//!   --algo shrincs            require SHRINCS keys, from `--want-keys` validators
+//!   --quantum-shrincs on|off  (default on) the engine's QuantumShrincs, as `[features] QuantumShrincs` would set it.
+//!                             on: every SHRINCS proposal and validation Valid; a flipped signature byte Invalid; a
+//!                             signature one byte short Invalid; the same message judged with QuantumShrincs off
+//!                             Unsupported. off: every SHRINCS proposal and validation Unsupported, a flipped byte too.
+//!                             Either way **every** SHRINCS message is also judged with the switch the other way, and
+//!                             counted per validator under `by_validator_other_way`: one run gives both sets of counts.
+//!   --quantum-sphincs on|off, --quantum-mldsa65 on|off   (default on) QuantumSphincs and QuantumMLDSA65 likewise
+//!
 //! A public network (XRPLF's AlphaNet, network 24100; 2026-12-08). The listener joins it exactly as it joins the private
 //! network: one outbound connection, pongs to pings and nothing else (it relays nothing and sends no transaction,
 //! proposal, validation or request). It refuses any network but AlphaNet's ID unless the peer is on this machine.
@@ -99,6 +111,9 @@
 //! and the `v_later` events say how many were counted that way.
 //!   cargo test -p xrpl-node --features pq --example pq_peer_listen
 
+// The record is one `json!` literal, deeper than the macro's default limit since the SHRINCS fields.
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -131,6 +146,12 @@ enum Form {
     Uov,
     /// A 33-byte validator reference that they do not resolve.
     Unresolved,
+    /// A 49-byte SHRINCS key (`F7`), always written in full.
+    Shrincs,
+    /// A 33-byte SLH-DSA-SHA2-128s key (`F5`).
+    SlhDsa,
+    /// A 1952-byte ML-DSA-65 key (never a validator's in xrpld 5f17c29: counted, never Valid).
+    MlDsa65,
     /// Any other key (secp256k1, Ed25519, malformed).
     Classic,
 }
@@ -147,6 +168,12 @@ impl Form {
             Form::Full
         } else if pq::is_falcon_key(key) {
             Form::Falcon
+        } else if pq::is_shrincs_key(key) {
+            Form::Shrincs
+        } else if pq::is_slhdsa_key(key) {
+            Form::SlhDsa
+        } else if pq::is_mldsa65_key(key) {
+            Form::MlDsa65
         } else {
             Form::Classic
         }
@@ -158,6 +185,9 @@ impl Form {
             Form::Reference => "F2 reference",
             Form::Uov => "UOV F2 reference",
             Form::Unresolved => "F2 unresolved",
+            Form::Shrincs => "SHRINCS",
+            Form::SlhDsa => "SLH-DSA-SHA2-128s",
+            Form::MlDsa65 => "ML-DSA-65",
             Form::Classic => "classic",
         }
     }
@@ -173,7 +203,7 @@ fn key_label(key: &[u8]) -> (Form, String) {
     let named = match form {
         Form::Reference => pq::resolve_validator_reference(key).unwrap_or_default(),
         // A UOV validator is named by its reference (its key forms all start F0 01).
-        Form::Unresolved | Form::Uov => key.get(1..).unwrap_or_default().to_vec(),
+        Form::Unresolved | Form::Uov | Form::Shrincs | Form::SlhDsa => key.get(1..).unwrap_or_default().to_vec(),
         _ => key.to_vec(),
     };
     let kind = match form {
@@ -181,6 +211,9 @@ fn key_label(key: &[u8]) -> (Form, String) {
         Form::Uov => "UOV",
         Form::Falcon => "Falcon-512",
         Form::Unresolved => "ref",
+        Form::Shrincs => "SHRINCS",
+        Form::SlhDsa => "SLH-DSA",
+        Form::MlDsa65 => "ML-DSA-65",
         Form::Classic => "classic",
     };
     (form, format!("{kind} {}…", hex::encode_upper(&named[..named.len().min(6)])))
@@ -220,6 +253,14 @@ fn judged_uov(uov_on: bool, profile: pq::Profile, uov_was: bool, profile_was: pq
     let o = check();
     pq::force_quantum_uov(Some(uov_was));
     pq::force_profile(Some(profile_was));
+    o
+}
+
+/// Judge `check` again with QuantumShrincs forced to `on`, then put it back to `was`.
+fn judged_shrincs(on: bool, was: bool, check: impl FnOnce() -> SigOutcome) -> SigOutcome {
+    pq::force_quantum_shrincs(Some(on));
+    let o = check();
+    pq::force_quantum_shrincs(Some(was));
     o
 }
 
@@ -344,6 +385,9 @@ fn algo_of(key: &[u8]) -> &'static str {
         k if pq::is_dilithium_key(k) => "ML-DSA-44",
         k if pq::is_falcon_key(k) => "Falcon-512",
         k if pq::is_uov_key_form(k) => "UOV key form",
+        k if pq::is_shrincs_key(k) => "SHRINCS",
+        k if pq::is_slhdsa_key(k) => "SLH-DSA-SHA2-128s",
+        k if pq::is_mldsa65_key(k) => "ML-DSA-65",
         _ => "unknown",
     }
 }
@@ -513,16 +557,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifests_path = arg("--manifests", "");
     let stop_file = arg("--stop-file", "");
     let algo = arg("--algo", "ml-dsa");
-    if !["ml-dsa", "falcon", "uov"].contains(&algo.as_str()) {
-        return Err(format!("--algo is ml-dsa, falcon or uov, not {algo}").into());
+    if !["ml-dsa", "falcon", "uov", "shrincs"].contains(&algo.as_str()) {
+        return Err(format!("--algo is ml-dsa, falcon, uov or shrincs, not {algo}").into());
     }
     let falcon = algo == "falcon";
     let uov = algo == "uov";
+    let shrincs = algo == "shrincs";
     let expect_refused = args.iter().any(|a| a == "--expect-refused");
     let expect_no_falcon = args.iter().any(|a| a == "--expect-no-falcon");
     let expect_no_uov = args.iter().any(|a| a == "--expect-no-uov");
     // The post-quantum profile (which branch's rules and numbers): AlphaNet's for UOV, the only branch that has it.
-    let profile = match arg("--profile", if uov { "alphanet" } else { "quantum" }).as_str() {
+    let profile = match arg("--profile", if uov || shrincs { "alphanet" } else { "quantum" }).as_str() {
         "alphanet" => pq::Profile::AlphaNet,
         "quantum" => pq::Profile::Quantum,
         other => return Err(format!("--profile is alphanet or quantum, not {other}").into()),
@@ -541,6 +586,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // verifies only with it, as xrpld takes none before it.
     let uov_on = arg("--quantum-uov", "on") != "off";
     pq::force_quantum_uov(Some(uov_on));
+    // And the three of xrpld 5f17c29 (`[features] QuantumShrincs`, `QuantumSphincs`, `QuantumMLDSA65`).
+    let shrincs_on = arg("--quantum-shrincs", "on") != "off";
+    pq::force_quantum_shrincs(Some(shrincs_on));
+    let sphincs_on = arg("--quantum-sphincs", "on") != "off";
+    pq::force_quantum_sphincs(Some(sphincs_on));
+    let mldsa65_on = arg("--quantum-mldsa65", "on") != "off";
+    pq::force_quantum_mldsa65(Some(mldsa65_on));
     // OnChainManifests, only when told (AlphaNet has it enabled).
     match arg("--on-chain-manifests", "").as_str() {
         "on" => pq::force_on_chain_manifests(Some(true)),
@@ -688,6 +740,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut uov_ref_byte_flipped, mut uov_missing_proposal, mut uov_missing_validation) = (None, None, None);
     let (mut uov_off_proposal, mut uov_off_validation) = (None, None);
     let (mut uov_quantum_profile_proposal, mut uov_quantum_profile_validation) = (None, None);
+    // SHRINCS: a flipped signature byte, a signature one byte short, and the same message with QuantumShrincs the other
+    // way; every SHRINCS message is also counted, per validator, as judged the other way.
+    let (mut forged_shrincs_proposal, mut forged_shrincs_validation, mut short_shrincs_proposal) = (None, None, None);
+    let (mut shrincs_other_proposal, mut shrincs_other_validation) = (None, None);
+    let mut by_validator_other_way: BTreeMap<(String, &'static str, &'static str), u64> = BTreeMap::new();
     // (resolved key label) -> (ledger seq, form) of each distinct full validation.
     let mut timeline: BTreeMap<String, BTreeMap<u32, Form>> = BTreeMap::new();
     let mut stopped_by_file = false;
@@ -909,6 +966,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match who {
                             Some(v) => {
                                 first_resolved.entry(v.clone()).or_insert(now_ms);
+                                if shrincs && form == Form::Shrincs {
+                                    let other = judged_shrincs(!shrincs_on, shrincs_on, || check(&p.node_pub_key, &p.signature));
+                                    *by_validator_other_way.entry((v.clone(), "proposal", outcome(other))).or_default() += 1;
+                                }
                                 *by_validator.entry((v, "proposal", outcome(o))).or_default() += 1
                             }
                             None => {
@@ -936,6 +997,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(judged_with(false, false, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
                         quantum_only_proposal =
                             Some(judged_with(false, true, falcon_on, quantum_on, || check(&p.node_pub_key, &p.signature)));
+                    }
+                    if shrincs && form == Form::Shrincs && forged_shrincs_proposal.is_none() {
+                        forged_shrincs_proposal = Some(check(&p.node_pub_key, &flip_middle(&p.signature)));
+                        short_shrincs_proposal = Some(check(&p.node_pub_key, &p.signature[..p.signature.len().saturating_sub(1)]));
+                        shrincs_other_proposal = Some(judged_shrincs(!shrincs_on, shrincs_on, || check(&p.node_pub_key, &p.signature)));
                     }
                     if uov && form == Form::Uov && forged_uov_proposal.is_none() {
                         // QuantumUOV on: the forgery must be Invalid; off: Unsupported like the message itself.
@@ -984,6 +1050,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match who {
                             Some(name) => {
                                 first_resolved.entry(name.clone()).or_insert(now_ms);
+                                if shrincs && form == Form::Shrincs {
+                                    let other = judged_shrincs(!shrincs_on, shrincs_on, || verify_validation_blob(&v.validation));
+                                    *by_validator_other_way.entry((name.clone(), "validation", outcome(other))).or_default() += 1;
+                                }
                                 *by_validator.entry((name, "validation", outcome(o))).or_default() += 1
                             }
                             None => {
@@ -1016,6 +1086,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Some(judged_with(false, false, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
                         quantum_only_validation =
                             Some(judged_with(false, true, falcon_on, quantum_on, || verify_validation_blob(&v.validation)));
+                    }
+                    if shrincs && form == Form::Shrincs && forged_shrincs_validation.is_none() {
+                        forged_shrincs_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
+                        shrincs_other_validation = Some(judged_shrincs(!shrincs_on, shrincs_on, || verify_validation_blob(&v.validation)));
                     }
                     if uov && form == Form::Uov && forged_uov_validation.is_none() {
                         forged_uov_validation = Some(verify_validation_blob(&flip_validation_signature(&v.validation)));
@@ -1391,6 +1465,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checks.push((uov_quantum_profile_validation == Some(SigOutcome::Unsupported), format!("the same UOV validation under the quantum profile: {uov_quantum_profile_validation:?}")));
         // A UOV key is never a node identity (no base58 form): the peer's is classic.
         checks.push((peer_identity.len() == 33, format!("the peer's own identity is a 33-byte classic key ({})", key_label(&peer_identity).1)));
+    } else if shrincs {
+        let n_shrincs = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Shrincs).map(|(_, n)| n).sum::<u64>();
+        let want = if shrincs_on { "Valid" } else { "Unsupported" };
+        let forged_want = if shrincs_on { SigOutcome::Invalid } else { SigOutcome::Unsupported };
+        let other_want = if shrincs_on { SigOutcome::Unsupported } else { SigOutcome::Valid };
+        let not_want = counts.iter().filter(|((_, f, _, o), _)| *f == Form::Shrincs && *o != want).map(|(_, n)| n).sum::<u64>();
+        let invalid = counts.iter().filter(|((_, f, _, o), _)| f.is_pq() && *o == "Invalid").map(|(_, n)| n).sum::<u64>();
+        let (p, v) = (keys_with("proposal", &[Form::Shrincs], want), keys_with("validation", &[Form::Shrincs], want));
+        checks.push((n_shrincs > 0 && not_want == 0, format!("every SHRINCS proposal and validation {want} ({n_shrincs} arrived, {not_want} were not)")));
+        checks.push((invalid == 0, format!("no post-quantum proposal or validation Invalid on genuine traffic ({invalid})")));
+        checks.push((p >= want_keys, format!("proposals from {p} SHRINCS keys, {want} (want {want_keys})")));
+        checks.push((v >= want_keys, format!("validations from {v} SHRINCS keys, {want} (want {want_keys})")));
+        checks.push((forged_shrincs_proposal == Some(forged_want), format!("a SHRINCS proposal with one signature byte flipped: {forged_shrincs_proposal:?}")));
+        checks.push((forged_shrincs_validation == Some(forged_want), format!("a SHRINCS validation with one signature byte flipped: {forged_shrincs_validation:?}")));
+        checks.push((short_shrincs_proposal == Some(forged_want), format!("a SHRINCS proposal with its signature one byte short: {short_shrincs_proposal:?}")));
+        checks.push((shrincs_other_proposal == Some(other_want), format!("the same SHRINCS proposal with QuantumShrincs {}: {shrincs_other_proposal:?}", if shrincs_on { "off" } else { "on" })));
+        checks.push((shrincs_other_validation == Some(other_want), format!("the same SHRINCS validation with QuantumShrincs {}: {shrincs_other_validation:?}", if shrincs_on { "off" } else { "on" })));
+        if trusting {
+            let other_not: u64 = by_validator_other_way.iter().filter(|((_, _, o), _)| *o != outcome(other_want)).map(|(_, n)| n).sum();
+            let other_n: u64 = by_validator_other_way.values().sum();
+            checks.push((other_n > 0 && other_not == 0, format!("every trusted SHRINCS message judged with QuantumShrincs {}: {} ({other_n} judged, {other_not} were not)", if shrincs_on { "off" } else { "on" }, outcome(other_want))));
+        }
+        // A SHRINCS key is never a node identity: xrpld 5f17c29 takes secp256k1, ML-DSA-44 and, with QuantumFalcon,
+        // Falcon-512 (Handshake.cpp:295-303). AlphaNet's hub is Falcon-512. (Until 2026-12-14 this check wanted a
+        // 33-byte key, a wrong expectation: the first run's peer was Falcon-512 and the check failed on that alone.)
+        let node_type = peer_identity.len() == 33 || pq::is_dilithium_key(&peer_identity) || pq::is_falcon_key(&peer_identity);
+        checks.push((
+            node_type && !pq::is_shrincs_key(&peer_identity),
+            format!("the peer's own identity is a node key type xrpld takes (secp256k1, ML-DSA-44, Falcon-512), not SHRINCS ({})", key_label(&peer_identity).1),
+        ));
     } else if falcon && expect_no_falcon {
         let n_falcon = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Falcon).map(|(_, n)| n).sum::<u64>();
         let classic = counts.iter().filter(|((_, f, _, _), _)| *f == Form::Classic).map(|(_, n)| n).sum::<u64>();
@@ -1418,7 +1522,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         checks.push((validators_with("proposal", &pq_forms) >= want_keys, format!("proposals from {} ML-DSA-44 keys (want {want_keys})", validators_with("proposal", &pq_forms))));
         checks.push((validators_with("validation", &pq_forms) >= want_keys, format!("validations from {} ML-DSA-44 keys (want {want_keys})", validators_with("validation", &pq_forms))));
     }
-    if !falcon && !uov && (expect_f2 != "yes" || seen_form(Form::Full)) {
+    if !falcon && !uov && !shrincs && (expect_f2 != "yes" || seen_form(Form::Full)) {
         checks.push((forged_proposal == Some(SigOutcome::Invalid), format!("a full-key proposal with one signature byte flipped: {forged_proposal:?}")));
         checks.push((forged_validation == Some(SigOutcome::Invalid), format!("a full-key validation with one signature byte flipped: {forged_validation:?}")));
     }
@@ -1455,6 +1559,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  by validator (the {n_trusted} trusted):");
         for ((name, kind, o), n) in &by_validator {
             println!("    {name:<16} {kind:<10} {o:<11} {n}");
+        }
+        if shrincs {
+            println!("  by validator, judged with QuantumShrincs {}:", if shrincs_on { "off" } else { "on" });
+            for ((name, kind, o), n) in &by_validator_other_way {
+                println!("    {name:<16} {kind:<10} {o:<11} {n}");
+            }
         }
         println!("  from keys the list does not name: {}", if untrusted.is_empty() { "none".to_string() } else { format!("{untrusted:?}") });
         let full_by_ledger: BTreeMap<u32, usize> =
@@ -1542,6 +1652,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let record = json!({
         "what": if !is_local(&peer) {
             "proposals and validations received, listen-only, by the engine's own peer code from XRPLF's public AlphaNet (network 24100)"
+        } else if shrincs {
+            "SHRINCS proposals and validations received by the engine's own peer code from XRPLF's xrpld (5f17c29) on the private network"
         } else if uov {
             "UOV proposals and validations (by 33-byte validator references) received by the engine's own peer code from XRPLF's xrpld (xrplf/alphanet-uov-falcon @8b755aec22) on the private network"
         } else if falcon {
@@ -1552,6 +1664,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "peer": peer, "network_id": network_id, "secs": secs, "ran_secs": ran, "stopped_by_file": stopped_by_file,
         "expect_f2": expect_f2, "algo": algo, "quantum": quantum_on, "quantum_falcon": falcon_on,
         "quantum_uov": uov_on, "profile": format!("{profile:?}"),
+        "quantum_shrincs": shrincs_on, "quantum_sphincs": sphincs_on, "quantum_mldsa65": mldsa65_on,
         "peer_identity": hex::encode_upper(&peer_identity),
         "manifests": manifest_log, "references_held": held,
         "counts": counts.iter().map(|((k, f, key, o), n)| json!({"kind": k, "form": f.name(), "key": key, "outcome": o, "n": n})).collect::<Vec<_>>(),
@@ -1580,12 +1693,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "uov_validation_quantum_uov_off": opt(uov_off_validation),
             "uov_proposal_quantum_profile": opt(uov_quantum_profile_proposal),
             "uov_validation_quantum_profile": opt(uov_quantum_profile_validation),
+            "shrincs_proposal_signature_flipped": opt(forged_shrincs_proposal),
+            "shrincs_validation_signature_flipped": opt(forged_shrincs_validation),
+            "shrincs_proposal_signature_one_byte_short": opt(short_shrincs_proposal),
+            "shrincs_proposal_quantum_shrincs_other_way": opt(shrincs_other_proposal),
+            "shrincs_validation_quantum_shrincs_other_way": opt(shrincs_other_validation),
         },
         "validator_runs": runs_json,
         "connections": connections, "crawl_private": crawl_private,
         "distinct_proposals": distinct.0, "distinct_validations": distinct.1,
         "validations_counted": counted.len(), "validations_counted_from_a_later_copy": counted_from_later_copy,
         "by_validator": by_validator.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
+        "by_validator_other_way": by_validator_other_way.iter().map(|((v, k, o), n)| json!({"validator": v, "kind": k, "outcome": o, "n": n})).collect::<Vec<_>>(),
         "untrusted": untrusted.iter().map(|((key, k, a, o), n)| json!({"key": key, "kind": k, "algo": a, "outcome": o, "n": n})).collect::<Vec<_>>(),
         "tally": tally_json,
         "manifest_messages": manifest_messages, "manifests_received": manifests_seen,

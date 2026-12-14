@@ -1,8 +1,8 @@
 # ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS in the engine (branch `pq/algorithms`): 2026-12-14
 
 **Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
-unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it; §9.1,
-Phase E's expected verdicts, written and committed before that run.
+unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it; §8, Phase D
+(AlphaNet's live traffic); §9.1, Phase E's expected verdicts, written and committed before that run.
 
 AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
 behind its own amendment, all three enabled on AlphaNet:
@@ -282,6 +282,104 @@ branch.
 
 Phase D (the AlphaNet listener) and Phase E (X's own build and a private network) were drafted in §5. Their results are
 §8 and §9.
+
+## 8. Phase D: the engine on AlphaNet's live traffic (2026-12-14)
+
+**What was run.** The engine's listen-only peer (`examples/pq_peer_listen.rs`, now with `--algo shrincs` and the
+switches `--quantum-shrincs`, `--quantum-sphincs`, `--quantum-mldsa65`), as on 8 and 13 December: one outbound
+connection to AlphaNet's public peer port through the engine's own handshake, a throwaway secp256k1 node identity,
+`Crawl: private`. It answers pings and sends nothing else. It checks every proposal and validation with the engine's
+code (this branch, feature `pq`, AlphaNet's profile), counts the trusted validators' full validations in the engine's
+own tally, and holds every ledger that reached quorum against AlphaNet's public RPC (`compare_ledgers.py`). Every
+SHRINCS message is also judged a second time with `QuantumShrincs` the other way, and counted. The validator list comes
+from AlphaNet's list site; its publisher key (SHRINCS) is pinned by its SHA-256, as served on 2026-12-14 14:14 UTC
+(`tests/vectors/alphanet_vl_2026-12-14.json`).
+
+| | |
+|---|---|
+| Listener | this branch at `063a97da` plus this commit's listener changes, debug build, sha256 `f1df2cda2e80e395…` |
+| Peer | AlphaNet's hub, `3.5.0-alphanet.3+5f17c29`, network 24100; its own node identity is Falcon-512 (897 bytes) |
+| AlphaNet at the start | validated ledger 1,109,812; the six validators (`vnode1`-`vnode6`) proposing; every post-quantum amendment enabled in the `Amendments` object (recorded) |
+| The list | publisher `F7F4E275ED8B…` (SHRINCS), sequence 1,797,013,071, 6 validators, 0 manifests refused, verified; quorum 5 |
+| Runs | **on**: the engine as AlphaNet's rules are (`QuantumShrincs` on), 1,800 s, 16:12-16:42 UTC. **off**: `QuantumShrincs` forced off, 600 s, 16:49-16:59 UTC |
+
+### 8.1 QuantumShrincs on: 6,650 messages, all Valid
+
+Per validator (master key) and message type, as the engine judged them, and the same messages judged with
+`QuantumShrincs` off:
+
+| Validator (master) | Signing key | Proposals | Validations | Judged with QuantumShrincs on | Judged with it off |
+|---|---|---|---|---|---|
+| `F73B48C92299…` | `F7C5BEF1F334…` | 557 | 553 | 1,110 Valid | 1,110 Unsupported |
+| `F742DC61BA92…` | `F78A3AF2CAF8…` | 553 | 553 | 1,106 Valid | 1,106 Unsupported |
+| `F75198A42FB9…` | `F76E4BDB78FE…` | 558 | 553 | 1,111 Valid | 1,111 Unsupported |
+| `F784786C8686…` | `F7C4C7786162…` | 554 | 553 | 1,107 Valid | 1,107 Unsupported |
+| `F7C5A6DAFF50…` | `F789366C105E…` | 557 | 553 | 1,110 Valid | 1,110 Unsupported |
+| `F7E1EF82982D…` | `F75C2F1B2B49…` | 553 | 553 | 1,106 Valid | 1,106 Unsupported |
+| **All six** | | **3,332** | **3,318** | **6,650 Valid, 0 Invalid, 0 Unsupported** | **6,650 Unsupported** |
+
+Every message was signed by the validator's SHRINCS signing key (six distinct keys, each a full `F7` key, none by
+reference) and every validation was a full validation. **0 Invalid on genuine traffic: pass.**
+
+- **Forgeries** made from the captured messages: one signature byte flipped in a proposal and in a validation, and a
+  proposal's signature one byte short: all three `Invalid`. The same proposal and validation with `QuantumShrincs` off:
+  `Unsupported`.
+- **The tally**: trusted full validations for 553 ledgers (1,109,813-1,110,365), all 553 reached quorum (5); of the
+  551 between the run's edges, all 551 with all six validators.
+- **Ledger agreement**: all 553 ledgers the tally validated have the hash AlphaNet's public RPC reports as validated (553 agree, 0 differ, 0 unanswered).
+- **Manifests**: one `TMManifests` message, 42 manifests, every one verified by the engine: the six validators'
+  SHRINCS/SHRINCS manifests (6,511 bytes each; "Stale", since the list had already given the same sequence) and 36
+  more from other AlphaNet nodes, accepted: 6 Falcon-512 (3,168 bytes), 6 ML-DSA-44 (7,506), 6 UOV key forms
+  (93,498), 12 secp256k1, 6 Ed25519 masters with secp256k1 signing keys. One `ValidatorListCollection` (the list
+  above). Other messages: 1,105 `StatusChange`, 17 `GetLedger`, 12 `Endpoints`. No transactions were relayed to a
+  listen-only peer.
+- **One check failed, and it was the check that was wrong.** The listener asserted that the peer's own node identity
+  was a 33-byte classic key. AlphaNet's hub identifies itself with a Falcon-512 key, and X accepts secp256k1, ML-DSA-44
+  and (with `QuantumFalcon`) Falcon-512 node keys (`Handshake.cpp:295-303`); the point of the check is only that a
+  SHRINCS key is never one. The check now reads that way; on the recorded identity (Falcon-512, 897 bytes, the session
+  signature verified at the handshake) it passes. The binary that ran had the old check, so both runs print it as
+  `FAIL` and the listener exits 1; no other check failed.
+
+### 8.2 QuantumShrincs forced off
+
+The engine with `QuantumShrincs` forced off, everything else as AlphaNet has it, 600 s from validated ledger
+1,110,503. Expected (§5): the list refused, every SHRINCS message `Unsupported`, none `Invalid`.
+
+- **The list was refused**, before any connection: the publisher's manifest has a SHRINCS master, which these rules do
+  not accept. With no list nothing is trusted, so the run has no tally and no ledgers to compare.
+- **Every message `Unsupported`**: 2,219 from the same six SHRINCS signing keys, 0 `Invalid`, 0 `Valid`:
+
+  | Validator (master) | Signing key | Proposals | Validations | Judged with it off |
+  |---|---|---|---|---|
+  | `F73B48C92299…` | `F7C5BEF1F334…` | 184 | 185 | 369 Unsupported |
+  | `F742DC61BA92…` | `F78A3AF2CAF8…` | 185 | 185 | 370 Unsupported |
+  | `F75198A42FB9…` | `F76E4BDB78FE…` | 185 | 185 | 370 Unsupported |
+  | `F784786C8686…` | `F7C4C7786162…` | 185 | 185 | 370 Unsupported |
+  | `F7C5A6DAFF50…` | `F789366C105E…` | 185 | 185 | 370 Unsupported |
+  | `F7E1EF82982D…` | `F75C2F1B2B49…` | 185 | 185 | 370 Unsupported |
+  | **All six** | | **1,109** | **1,110** | **2,219 Unsupported** |
+
+  (The masters are named from the six manifests in the list; with the list refused, the engine itself knew only the
+  signing keys.) With nothing trusted, the run judged only one proposal and one validation the other way
+  (`QuantumShrincs` on): both `Valid`.
+- **Forgeries**: the flipped and the shortened signatures are `Unsupported`, not `Invalid`: the gate comes before the
+  signature is read, as in xrpld (`apply.cpp`'s gates; for messages, the key type is refused before verification).
+- **Manifests**: the same 42 by gossip. The engine's gossip path (`ManifestCache::apply_gossip`) refused the six
+  SHRINCS ones unread, for their keys (X's `validatorKeysEnabled`, `OverlayImpl.cpp:715-719`: skipped, no charge), and
+  accepted the other 36. One wording note: the listener's own per-manifest diagnostic, and the list's error, say
+  "master signature invalid" for a SHRINCS master under these rules, because the signature check refuses a key type
+  the rules do not allow without saying so. The decision is X's; only the text is imprecise.
+- The peer-identity check failed here too, for the reason in §8.1; no other check failed.
+
+### 8.3 What Phase D shows
+
+- With AlphaNet's rules the engine verified **every** proposal and validation the six SHRINCS validators sent in 30
+  minutes (6,650, 0 `Invalid`, 0 `Unsupported`), counted quorum on every ledger, and agreed with AlphaNet's RPC on
+  all 553 ledger hashes. **0 Invalid on genuine traffic: pass**, in both runs.
+- With `QuantumShrincs` off it refused the SHRINCS list and judged every SHRINCS message `Unsupported` (never
+  `Invalid`), forgeries included; judged the other way, the same messages flip to the other verdict in both runs.
+- The one failing check was the listener's own expectation about the hub's node identity; it is corrected in this
+  commit. The record of both runs is kept on the build machine, not in the repository (80 MB).
 
 ## 9. Phase E: a private network of X
 
