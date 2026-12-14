@@ -816,15 +816,13 @@ fn channel_and_message_keys_of_every_key_type() {
     let mut wrong: Vec<String> = Vec::new();
     let mut check = |rules: &str, name: &str, k: &[u8], enabled: bool| {
         let got = [create(k), claim(k), message(k)].map(|tx| judge(&single(tx, &a), &s));
-        let p256_held = name == "P-256" && enabled;
         let refused_as =
             |r: &ValidationResult, code: &str| matches!(r, ValidationResult::Invalid(m) if m.starts_with(code));
         let ok = [
             if enabled { got[0] == ValidationResult::Valid } else { refused_as(&got[0], "temMALFORMED") },
-            if p256_held {
-                // The engine verifies no P-256 signature: held, never relayed (not xrpld's answer; mapping §10.4).
-                matches!(&got[1], ValidationResult::Held(m) if m.contains("P-256"))
-            } else if enabled {
+            // Every enabled type is verified, P-256 too since 2026-12-14 (`docs/post-quantum/passkey-2026-12-14.md`):
+            // this claim's signature is not one.
+            if enabled {
                 refused_as(&got[1], "temBAD_SIGNATURE")
             } else {
                 refused_as(&got[1], "temMALFORMED")

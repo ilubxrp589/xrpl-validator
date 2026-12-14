@@ -143,10 +143,15 @@ fn recorded(t: &Value) -> ValidationResult {
 /// - **The codec switch, read and then a type the branch does not have**: the same, on a type of AlphaNet's other
 ///   branches: read now, then refused for its type (as b9da35c1 above), or, two of them, for a `CounterpartySignature`
 ///   outside `LoanSet` (b9da35c1's structure check), instead of for an unknown field.
+/// - **Passkey (2026-12-14)**: a `PasskeyListSet` (type 201, xrpld 5f17c29), refused live for its unknown fields and
+///   since b9da35c1 for its type, is read and judged: `Valid`, as AlphaNet applied it.
 fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str> {
     let live = recorded(t);
     if *now == live {
         return None;
+    }
+    if t["type_code"] == 201 && *now == ValidationResult::Valid && applied(t) {
+        return Some("passkey (2026-12-14): PasskeyListSet, a type the engine now has, Valid");
     }
     let type_refusal = |r: &ValidationResult| match r {
         ValidationResult::Invalid(why) => {
@@ -190,9 +195,12 @@ fn auf() -> &'static xrpl_core::codec::definitions::Definitions {
 }
 
 /// A transaction the engine judges: one of AUF's types (every field of AlphaNet's is read with AlphaNet's numbering since
-/// the codec switch). AlphaNet's other branches' types are refused as a type the branch does not have.
+/// the codec switch), and since 2026-12-14 Passkey's `PasskeyListSet` (201, xrpld 5f17c29; the engine doc
+/// `docs/post-quantum/passkey-2026-12-14.md`). AlphaNet's other branches' types are refused as a type the branch does not
+/// have.
 fn judged(t: &Value) -> bool {
-    auf().transaction_type_name(t["type_code"].as_u64().and_then(|c| u16::try_from(c).ok()).expect("a type code")).is_some()
+    let code = t["type_code"].as_u64().and_then(|c| u16::try_from(c).ok()).expect("a type code");
+    auf().transaction_type_name(code).is_some() || code == 201
 }
 
 fn applied(t: &Value) -> bool {
@@ -248,10 +256,12 @@ fn every_vector_is_judged_as_it_was_live() {
     assert_eq!(changed.get("finding 1 fixed: Valid"), Some(&10));
     assert_eq!(changed.get("finding 4 fixed: Valid"), Some(&1));
     assert_eq!(changed.get("the codec switch: read with AlphaNet's numbering, Valid"), Some(&32));
-    assert_eq!(changed.get("the codec switch: read, then a type the branch does not have"), Some(&38));
+    assert_eq!(changed.get("the codec switch: read, then a type the branch does not have"), Some(&37));
+    let passkey = "passkey (2026-12-14): PasskeyListSet, a type the engine now has, Valid";
+    assert_eq!(changed.get(passkey), Some(&1));
     assert_eq!(changed.values().sum::<usize>(), 93);
     let judged_n: usize = by_set.values().map(|x| x.1).sum();
-    assert_eq!((txs.len(), judged_n), (194, 144), "every vector, and the ones of AUF's types");
+    assert_eq!((txs.len(), judged_n), (194, 145), "every vector; AUF's types and PasskeyListSet");
 }
 
 #[test]
@@ -570,7 +580,7 @@ fn types_the_branch_does_not_have_are_recorded_not_judged() {
     let _g = serial();
     let v = vectors();
     let others: Vec<&Value> = v["transactions"].as_array().unwrap().iter().filter(|t| !judged(t)).collect();
-    assert_eq!(others.len(), 50);
+    assert_eq!(others.len(), 49);
     for t in others {
         let blob = hx(&t["tx_blob"]);
         let d = an().decode(&blob).expect("AlphaNet's numbering reads it");

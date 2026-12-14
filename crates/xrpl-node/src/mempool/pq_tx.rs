@@ -206,6 +206,12 @@ pub(crate) fn verify_any_key(
     if key.len() == 33 && matches!(key[0], 0xED | 0x02 | 0x03) {
         return sign::verify_classic(key, data, signature);
     }
+    // P-256 on AlphaNet's profile (xrpld 5f17c29 `verifySignature`, `STTx.cpp:769-791`): a plain signature, DER and
+    // low S over SHA-256, whatever the rules. (A passkey stands only beside a transaction's own key:
+    // `sign::check_object`.)
+    if super::passkey::is_p256_key(key) {
+        return check(super::passkey::verify_p256(key, data, signature));
+    }
     if pq::is_dilithium_key(key) {
         return check(pq::quantum_enabled() && pq::verify(key, data, signature));
     }
@@ -347,6 +353,8 @@ pub(crate) fn type_preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
         Ok(())
     } else if tt == n.set_manifest {
         Err(Refusal::Invalid(super::ter::reason("temMALFORMED")))
+    } else if tt == super::passkey::TT_PASSKEY_LIST_SET && super::passkey::applies() {
+        super::passkey::list_set_preflight(top)
     } else {
         Ok(())
     }
@@ -441,6 +449,8 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
         None => return invalid("missing SigningPubKey".into(), Some(tf)),
         // Multi-signed (STTx.cpp:619-640): every signer is verified by `sign::check_sign` below.
         Some([]) => {}
+        // A P-256 key: `sign::check_sign` below verifies it, with its PasskeySignature when it has one.
+        Some(key) if super::passkey::is_p256_key(key) => {}
         Some(key) => {
             if get(&top, 15, 3).is_some() {
                 return invalid("Cannot both single- and multi-sign.".into(), Some(tf));

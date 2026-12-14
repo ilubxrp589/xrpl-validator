@@ -1,7 +1,8 @@
 //! xrpld's signature check of a whole transaction (`STTx::checkSign`), read from the transaction's bytes: the
 //! transaction's own signature (single or multi), its `CounterpartySignature` and `SponsorSignature`, and each
 //! `BatchSigner`, for every key type the engine knows (secp256k1 and Ed25519 in every build; with feature `pq` also
-//! ML-DSA-44, Falcon-512, and `F1` account references resolved in the state, [`super::pq_tx::verify_any_key`]).
+//! ML-DSA-44, Falcon-512, and `F1` account references resolved in the state, [`super::pq_tx::verify_any_key`]; and on
+//! AlphaNet's profile P-256, plain or as a passkey, [`super::passkey`]).
 //!
 //! Citations are `file:line` in XRPLF `xrplf/alphanet-uov-falcon` @8b755aec22 ("AUF"); rippled 3.5.0 (tag `3.5.0`) has
 //! the same functions, the same order and the same messages, without the post-quantum key types (`STTx.cpp`,
@@ -69,7 +70,7 @@ pub(crate) fn not_signing() -> Vec<(u8, u8)> {
     #[cfg(feature = "pq")]
     {
         let mut v = NOT_SIGNING_CLASSIC.to_vec();
-        for f in crate::pq::numbers().not_signing {
+        for &f in crate::pq::numbers().not_signing {
             if !v.contains(&f) {
                 v.push(f);
             }
@@ -217,6 +218,12 @@ fn check_object(
     }
     if get(obj, 15, 3).is_some() {
         return Err("Cannot both single- and multi-sign.".into());
+    }
+    // A P-256 key (xrpld 5f17c29 `verifySignature`, `STTx.cpp:769-791`): verified here, with its `PasskeySignature`
+    // when it has one, whatever the rules (preflight refuses it while Passkey is off). The codec path leaves it here.
+    #[cfg(feature = "pq")]
+    if super::passkey::is_p256_key(key) {
+        return if super::passkey::verify_object(obj, key, single) { Ok(()) } else { Err("Invalid signature.".into()) };
     }
     let sig = get(obj, 7, 4).map(|f| f.value);
     if verified && sig.is_some() {

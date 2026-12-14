@@ -82,6 +82,10 @@ fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
         if tt == n.set_manifest {
             return Ok(Some("OnChainManifests"));
         }
+        // xrpld 5f17c29 `transactions.macro:1391-1395`: PasskeyListSet, 201, under Passkey (AlphaNet's profile).
+        if tt == super::passkey::TT_PASSKEY_LIST_SET && super::passkey::applies() {
+            return Ok(Some("Passkey"));
+        }
     }
     let post_quantum_branch = cfg!(feature = "pq");
     Ok(match tt {
@@ -124,8 +128,11 @@ fn universal_mask(tt: u16) -> bool {
 /// `STTx.cpp:71-94`) that the signature checks depend on: `CounterpartySignature` belongs to `LoanSet` only, and
 /// `RawTransactions` and `BatchSigners` to `Batch` only (`transactions.macro:773-774`, `:869`); a `Batch` has
 /// `RawTransactions`, at most 8 of them, none itself a `Batch` (`buildBatchTxns`, `STTx.cpp:839-877`). xrpld throws:
-/// "invalidTransaction" at submit.
+/// "invalidTransaction" at submit. With `pq`, on AlphaNet's profile, also where a `PasskeySignature` may stand and
+/// what it holds, and a `PasskeyListSet`'s `Passkeys` ([`super::passkey::structure`]).
 pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
+    #[cfg(feature = "pq")]
+    super::passkey::structure(top, tt)?;
     if get(top, 14, 37).is_some() && tt != TT_LOAN_SET {
         return Err("invalidTransaction: CounterpartySignature is not a field of this transaction type".into());
     }
@@ -233,6 +240,15 @@ pub(crate) fn preflight(
     match tt {
         TT_PAYCHAN_CLAIM => paychan_claim(top)?,
         TT_BATCH => batch(top, type_preflight)?,
+        TT_LOAN_SET => {
+            // `LoanSet.cpp:164-169`: the CounterpartySignature's key (`preflightCheckSigningKey`), with `pq` its
+            // Passkey gates. (The temBAD_SIGNER checks before it, `:139-162`, are not run here.)
+            #[cfg(feature = "pq")]
+            if let Some(c) = get(top, 14, 37).and_then(super::stobject::inner) {
+                super::passkey::check_passkey(&c)?;
+            }
+            type_preflight(top, tt)?
+        }
         TT_SET_REGULAR_KEY => {
             // `SetRegularKey.cpp:37-47`.
             if get(top, 8, 8).is_some() && get(top, 8, 8).map(|f| f.value) == get(top, 8, 1).map(|f| f.value) {
@@ -297,6 +313,16 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
         }
         _ => {}
     }
+    // With `pq`, on AlphaNet's profile: the Passkey gates of the transaction's own signature and of its
+    // SponsorSignature (xrpld 5f17c29 `Transactor.cpp:367-375`, `preflightCheckSigningKey` and
+    // `preflightCheckPasskey`).
+    #[cfg(feature = "pq")]
+    {
+        super::passkey::check_passkey(top)?;
+        if let Some(sponsor) = get(top, 14, 38).and_then(super::stobject::inner) {
+            super::passkey::check_passkey(&sponsor)?;
+        }
+    }
     // A Ticket and AccountTxnID together (`:283-284`).
     let seq = get(top, 2, 4).and_then(|f| be_u32(f.value)).unwrap_or(0);
     if seq == 0 && get(top, 2, 41).is_some() && get(top, 5, 9).is_some() {
@@ -313,8 +339,9 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
 }
 
 /// The key types a channel claim may name (`enabledPublicKeyType`, `PublicKey.cpp:300-308`): secp256k1 and Ed25519;
-/// with `pq`, an ML-DSA-44 key under Quantum and a Falcon-512 key under QuantumFalcon (never UOV). Verified over the
-/// raw data (`verify`; secp256k1 over its SHA-512Half).
+/// with `pq`, an ML-DSA-44 key under Quantum and a Falcon-512 key under QuantumFalcon (never UOV), and on AlphaNet's
+/// profile P-256 under Passkey. Verified over the raw data (`verify`; secp256k1 over its SHA-512Half, P-256 over its
+/// SHA-256 as strict low-S DER).
 fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
     if key.len() == 33 && matches!(key[0], 0x02 | 0x03 | 0xED) {
         return Some(super::sign::verify_classic(key, data, sig) == super::sign::KeyCheck::Good);
@@ -331,6 +358,10 @@ fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
         // amendments (else temMALFORMED), `verify` over `CLM\0` ‖ channel ‖ amount: SHRINCS over its SHA-512Half.
         if let Some(algo) = crate::pq::Algo::of(key) {
             return algo.enabled().then(|| crate::pq::algo_verify(key, data, sig) == Some(true));
+        }
+        // xrpld 5f17c29 `verify`, `PublicKey.cpp:594-606`.
+        if super::passkey::is_p256_key(key) {
+            return Some(super::passkey::verify_p256(key, data, sig));
         }
     }
     let _ = (data, sig);
@@ -375,17 +406,11 @@ fn key_type_enabled(key: &[u8]) -> bool {
         if let Some(algo) = pq::Algo::of(key) {
             return algo.enabled();
         }
-        if is_p256_key(key) {
+        if super::passkey::is_p256_key(key) {
             return amendment_enabled("Passkey") != Some(false);
         }
     }
     false
-}
-
-/// A P-256 key as xrpld's `publicKeyType` decides it: 65 bytes, the first `F6` (5f17c29 `PublicKey.cpp:305-306`).
-#[cfg(feature = "pq")]
-fn is_p256_key(key: &[u8]) -> bool {
-    key.len() == 65 && key[0] == 0xF6
 }
 
 /// The two transaction fields besides a claim's `PublicKey` that xrpld holds to `enabledPublicKeyType` (5f17c29): a
@@ -443,14 +468,9 @@ fn paychan_claim(top: &[Field<'_>]) -> Result<(), Refusal> {
         if !key_type_enabled(pk.value) {
             return Err(invalid("temMALFORMED"));
         }
-        match claim_key_verifies(pk.value, &msg, sig.value) {
-            // A type the rules enable that the engine cannot verify: P-256 under Passkey. Held, never relayed, and not
-            // xrpld's answer (xrpld verifies it); the mapping, §10.
-            None => {
-                return Err(Refusal::Held("the engine does not verify P-256 (Passkey) claim signatures".to_string()))
-            }
-            Some(false) => return Err(invalid_because("temBAD_SIGNATURE", "the claim signature does not verify")),
-            Some(true) => {}
+        // Every type the rules enable is verified (P-256 since 2026-12-14, `docs/post-quantum/passkey-2026-12-14.md`).
+        if claim_key_verifies(pk.value, &msg, sig.value) != Some(true) {
+            return Err(invalid_because("temBAD_SIGNATURE", "the claim signature does not verify"));
         }
     }
     // credentials::checkFields (`CredentialHelpers.cpp:132-165`): 1 to 8 IDs, none zero (fixCleanup3_4_0), no repeat.
@@ -483,6 +503,11 @@ fn batch(top: &[Field<'_>], type_preflight: &dyn Fn(&[Field<'_>], u16) -> Result
     }
     if get(top, 15, 31).and_then(inner).is_some_and(|s| s.len() > 24) {
         return Err(invalid("temARRAY_TOO_LARGE"));
+    }
+    // With `pq`, on AlphaNet's profile: each BatchSigner's Passkey gates (xrpld 5f17c29 `Batch.cpp:270-277`).
+    #[cfg(feature = "pq")]
+    for signer in get(top, 15, 31).and_then(inner).unwrap_or_default() {
+        super::passkey::check_passkey(&inner(&signer).unwrap_or_default())?;
     }
     // An inner transaction's signature fields (`:282-310`).
     let signature_fields = |sig: &[Field<'_>]| -> Result<(), Refusal> {

@@ -20,6 +20,9 @@ pub mod validate;
 /// Feature `pq`: account references, `PQKeySet` and the `SetManifest` envelope, read from the bytes.
 #[cfg(feature = "pq")]
 pub mod pq_tx;
+/// Feature `pq`, AlphaNet's profile: P-256 keys and passkey (WebAuthn) signatures, and the Passkey gates.
+#[cfg(feature = "pq")]
+pub(crate) mod passkey;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;

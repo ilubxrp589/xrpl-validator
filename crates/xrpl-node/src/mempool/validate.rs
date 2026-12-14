@@ -189,8 +189,15 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     // Whether the transaction's own single signature was verified here.
     let mut main_verified = false;
 
+    // A P-256 key (AlphaNet's profile) is verified by `sign::check_sign` below, with its PasskeySignature when it has
+    // one (xrpld 5f17c29 `verifySigObject`, `STTx.cpp:732-755`): not here.
+    #[cfg(feature = "pq")]
+    let p256 = signing_pub_key.and_then(|k| hex::decode(k).ok()).is_some_and(|k| super::passkey::is_p256_key(&k));
+    #[cfg(not(feature = "pq"))]
+    let p256 = false;
+
     // Verify signature if both fields present
-    if let (Some(pubkey_hex), Some(sig_hex)) = (signing_pub_key, txn_signature) {
+    if let (false, Some(pubkey_hex), Some(sig_hex)) = (p256, signing_pub_key, txn_signature) {
         let pubkey = match hex::decode(pubkey_hex) {
             Ok(k) if !k.is_empty() => k,
             _ => {

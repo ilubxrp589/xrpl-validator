@@ -513,8 +513,9 @@ pub struct Numbers {
     /// `Manifest` (a `SetManifest`'s manifest), STObject: 40 / 240 (`sfields.macro:424`).
     pub manifest: (u8, u8),
     /// The top-level fields that are not signed (`kNotSigning`, `sfields.macro:295-453`): TxnSignature, Signature,
-    /// MasterSignature, PQKeySignature, CounterpartySignature, SponsorSignature, Signers, BatchSigners.
-    pub not_signing: [(u8, u8); 8],
+    /// MasterSignature, PQKeySignature, CounterpartySignature, SponsorSignature, Signers, BatchSigners; on AlphaNet's
+    /// numbers also PasskeySignature (OBJECT 254, xrpld 5f17c29 `sfields.macro:456`).
+    pub not_signing: &'static [(u8, u8)],
     /// `terNO_PQ_KEY`: −80 / −1 (`TER.h:241`).
     pub ter_no_pq_key: i32,
     /// The key-form type byte a `PQPublicKey` entry may hold: 2 (ML-DSA-44) / 1 (UOV OV-Ip, `PQPublicKey.h:80`).
@@ -543,7 +544,7 @@ pub const QUANTUM_NUMBERS: Numbers = Numbers {
     pq_key_signature: (7, 53),
     pq_key_id: (17, 5),
     manifest: (14, 40),
-    not_signing: [(7, 4), (7, 6), (7, 18), (7, 53), (14, 37), (14, 38), (15, 3), (15, 31)],
+    not_signing: &[(7, 4), (7, 6), (7, 18), (7, 53), (14, 37), (14, 38), (15, 3), (15, 31)],
     ter_no_pq_key: -80,
     key_form_type: ML_DSA_44_TYPE,
     no_pq_key_message: "The key that the signature references is not in the ledger.",
@@ -564,7 +565,7 @@ pub const ALPHANET_NUMBERS: Numbers = Numbers {
     pq_key_signature: (7, 247),
     pq_key_id: (17, 254),
     manifest: (14, 240),
-    not_signing: [(7, 4), (7, 6), (7, 18), (7, 247), (14, 37), (14, 38), (15, 3), (15, 31)],
+    not_signing: &[(7, 4), (7, 6), (7, 18), (7, 247), (14, 37), (14, 38), (15, 3), (15, 31), (14, 254)],
     ter_no_pq_key: -1,
     key_form_type: UOV_TYPE,
     no_pq_key_message: "The UOV key that the signature references is not in the ledger.",
@@ -1173,10 +1174,12 @@ mod tests {
         assert_eq!((QUANTUM_NUMBERS.manifest_entry, ALPHANET_NUMBERS.manifest_entry), (0x004D, 0x021A));
         assert_eq!((QUANTUM_NUMBERS.manifest_space, ALPHANET_NUMBERS.manifest_space), (b'M', b'&'));
         assert_eq!((QUANTUM_NUMBERS.manifest_id, ALPHANET_NUMBERS.manifest_id), ((5, 43), (5, 239)));
-        // Each set lists its own PQKeySignature as unsigned, and nothing else differs there.
+        // Each set lists its own PQKeySignature as unsigned, and AlphaNet's also PasskeySignature; nothing else
+        // differs.
         let differ: Vec<_> =
             QUANTUM_NUMBERS.not_signing.iter().zip(ALPHANET_NUMBERS.not_signing.iter()).filter(|(a, b)| a != b).collect();
         assert_eq!(differ, vec![(&(7, 53), &(7, 247))]);
+        assert_eq!(ALPHANET_NUMBERS.not_signing[QUANTUM_NUMBERS.not_signing.len()..], [(14, 254)]);
     }
 
     // ---- ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS (xrpld 5f17c29) ----
