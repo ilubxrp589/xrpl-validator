@@ -164,6 +164,15 @@ pub fn enabled() -> Option<(u32, Vec<[u8; 32]>)> {
     ENABLED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Forget every Amendments object read so far, as at start-up: [`enabled`] answers `None` again and the guard has no
+/// reading. For tests only, which share this process-wide state: `pq_uov`'s amendment test leaves an empty set behind,
+/// and a later test in the same process then read `BatchV1_1` as off (2026-12-14). Nothing else calls it.
+#[doc(hidden)]
+pub fn forget() {
+    *ENABLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Record ledger `seq`'s Amendments object (its engine-JSON bytes, None when the state has none). Logs only
 /// when the verdict changes, so a reading every ledger costs one small parse.
 pub fn observe(seq: u32, sle_json: Option<&[u8]>) {

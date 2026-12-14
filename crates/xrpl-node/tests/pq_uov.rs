@@ -49,6 +49,8 @@ fn profile(p: Profile) {
 }
 
 fn reset() {
+    // The Amendments object a test recorded (`amendment_guard::observe`) would outlive it.
+    xrpl_node::amendment_guard::forget();
     rules(None, None, None);
     pq::force_profile(None);
     pq::force_on_chain_manifests(None);
