@@ -1,7 +1,8 @@
 # ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS in the engine (branch `pq/algorithms`): 2026-12-14
 
 **Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
-unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it.
+unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it; §9.1,
+Phase E's expected verdicts, written and committed before that run.
 
 AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
 behind its own amendment, all three enabled on AlphaNet:
@@ -279,4 +280,125 @@ branch.
 
 ### 7.6 Not run yet
 
-Phase D (the AlphaNet listener) and Phase E (X's own build and a private network) are drafted in §5 and wait.
+Phase D (the AlphaNet listener) and Phase E (X's own build and a private network) were drafted in §5. Their results are
+§8 and §9.
+
+## 9. Phase E: a private network of X
+
+### 9.1 The expected verdicts (written before the run, 2026-12-14)
+
+**The network.** X built here from XRPLF/rippled @5f17c293ab (`3.5.0-alphanet.3+5f17c29`, AlphaNet's build), with
+`OnChainManifests` forced supported as AlphaNet's compose builds it. Three validators, every port on 127.0.0.1,
+`[peer_private] 1`, network ID 24199, `--quorum 2 --start`, the amendments voted into genesis (`[amendments]`). The
+validator keys are made the way AlphaNet's are: SHRINCS validator tokens from XRPLF's validator-keys tool of
+`xrplf/alphanet-shrincs-validator-keys` @3bcfc371 (`create_keys --key-type shrincs`, then `create_token`: a SHRINCS
+master key that signs statefully, a SHRINCS signing key that signs statelessly), run with `[validator_key_type] shrincs`.
+Every transaction is signed by our SDK's `pq_referee` (`pq/shrincs` @e8df739, features
+`falcon,mldsa65,slhdsa,shrincs,shrincs-leaf-file`, told the network with `--profile alphanet --network-id 24199`).
+
+**Each transaction**, as in the 12-08 mempool drill: first the engine's mempool verdict (`examples/pq_mempool_check`,
+feature `pq`, profile AlphaNet, the amendments read from the network's validated ledger, no `XRPL_FEATURE_*` set),
+against the newest validated ledger; then xrpld's answer (`submit` on n1's admin port) followed to its final result.
+The two are compared by the 12-08 mapping (applied or queued ↔ `Valid`; refused at ingress, `tem` or `tef` ↔
+`Invalid`, with xrpld's code when the engine names one; `ter`/`tel` ↔ `Held`), plus one row added here: **`submit
+{manifest}` refused by the RPC itself** (`invalidParams`, "The manifest does not parse or verify, or it has no canonical
+Fee.", `Submit.cpp:116-130`: X builds no transaction) ↔ `Invalid` on the envelope the driver built. **Pass: 0
+mismatches against the tables below.** A difference counts as known only if a row here predicts it; none does.
+
+**One engine change before the run.** Reading X's `SetManifest::preflight` for these tables (`SetManifest.cpp:244-260`)
+showed two checks the engine did not make on a `SetManifest` envelope: the manifest within the peer bound
+(`maxManifestBytes`) and every key of a type the rules enable (`validatorKeysEnabled`), else `temMALFORMED`. The engine
+took such an envelope whenever its signatures verified. Added on AlphaNet's profile, with a test that fails without it
+(`set_manifest_envelopes_of_the_three`); rows Q5 and Q6 below expect the engine with it.
+
+Accounts, made by the SDK, funded from genesis: **MA, MB** ML-DSA-65; **SA, SB** SLH-DSA; **HA** SHRINCS, signing
+statelessly (5,777 bytes); **LB** SHRINCS with a leaf file, signing statefully (548 bytes and up); keys without an
+account of their own: **K1** SLH-DSA, **K2** ML-DSA-65, **K3** SHRINCS (leaf file); classic **CA, CB** secp256k1
+(net 2). "tes" is `tesSUCCESS`; "never validated": not in any validated ledger once its `LastLedgerSequence` passed.
+
+#### Net 1: the three on (with Quantum, QuantumUOV, QuantumFalcon, OnChainManifests, BatchV1_1)
+
+| Row | Transaction | X: submit → final | Engine |
+|---|---|---|---|
+| A1-A8 | fund MA, MB, SA, SB, HA, LB and the two SetManifest masters (Q1, Q2) from genesis (secp256k1) | tes → tes | `Valid` |
+| P1 | Payment MA → SA, ML-DSA-65 (1,952-byte key, 3,309-byte signature) | tes → tes | `Valid` |
+| P2 | Payment SA → HA, SLH-DSA (33, 7,856) | tes → tes | `Valid` |
+| P3 | Payment HA → MB, SHRINCS stateless (49, 5,777) | tes → tes | `Valid` |
+| P4 | Payment LB → MA, SHRINCS stateful (leaf 0) | tes → tes | `Valid` |
+| R1, R2 | MA sets K1 (SLH-DSA) as regular key; a payment from MA signed by K1 | tes → tes, tes → tes | `Valid`, `Valid` |
+| R3, R4 | SA sets K3 (SHRINCS); a payment from SA signed by K3 statefully (K3's leaf 0) | tes → tes, tes → tes | `Valid`, `Valid` |
+| R5, R6 | HA sets K2 (ML-DSA-65); a payment from HA signed by K2 | tes → tes, tes → tes | `Valid`, `Valid` |
+| M1 | MB's SignerListSet: MA (ML-DSA-65), SB (SLH-DSA), LB (SHRINCS), quorum 3 | tes → tes | `Valid` |
+| M3 | forgery: M2 with SB's `Signer` signature one byte flipped (sent before M2) | invalidTransaction → never validated | `Invalid` |
+| M2 | Payment from MB multi-signed by MA, SB and LB (stateful) | tes → tes | `Valid` |
+| B1 | Batch, outer ML-DSA-65 (MA), BatchSigner SLH-DSA (SA), 2 inner payments | tes → tes (inners tes) | `Valid` |
+| B2 | Batch, outer SHRINCS stateful (LB), BatchSigner ML-DSA-65 (MB) | tes → tes | `Valid` |
+| B4 | forgery: B3 with its BatchSigner signature one byte flipped (sent before B3) | invalidTransaction → never validated | `Invalid` |
+| B3 | Batch, outer SLH-DSA (SB), BatchSigner SHRINCS stateless (HA) | tes → tes | `Valid` |
+| C1 | PaymentChannelCreate SA → MA, channel key SLH-DSA | tes → tes | `Valid` |
+| C2 | forgery: MA claims C1 with the SLH-DSA claim signature one byte flipped | temBAD_SIGNATURE → never validated | `Invalid` (temBAD_SIGNATURE) |
+| C3 | MA claims 2 XRP of C1 with the genuine claim signature | tes → tes | `Valid` |
+| C4, C5 | channel MB → SB with an ML-DSA-65 key; SB claims 2 XRP | tes → tes, tes → tes | `Valid`, `Valid` |
+| C6, C7 | channel LB → MA with a SHRINCS key; MA claims 2 XRP with LB's stateful claim signature | tes → tes, tes → tes | `Valid`, `Valid` |
+| X1-X4 | forgeries of G1 (ML-DSA-65 payment): a byte flipped; signature cut by one byte; one byte added (3,310); amount raised by one drop under the same signature | invalidTransaction → never validated | `Invalid` |
+| X5-X9 | forgeries of G2 (SLH-DSA): flipped; cut; one byte added (7,857); key header `F5` → `F7`; amount raised | invalidTransaction → never validated | `Invalid` |
+| X10-X14 | forgeries of G3 (SHRINCS stateless): flipped; cut; one byte added (5,778); key header `F7` → `F5`; amount raised | invalidTransaction → never validated | `Invalid` |
+| X15-X17 | forgeries of G4 (SHRINCS stateful): flipped; leaf index changed; amount raised | invalidTransaction → never validated | `Invalid` |
+| G1-G4 | the four genuine payments the forgeries were made from (sent after them) | tes → tes | `Valid` |
+| Q1 | `submit {manifest}`: SHRINCS master + Falcon-512 signing key, at the canonical fee | tes → tes | `Valid` (the SDK's identical envelope) |
+| Q2 | `submit {manifest}`: SLH-DSA master + Falcon-512 signing key | tes → tes | `Valid` |
+| Q3 | `submit {manifest}`: Q1's manifest with its master key replaced by an ML-DSA-65 key | invalidParams (the RPC builds nothing) | `Invalid` (the driver's envelope: "not canonical") |
+| Q4 | the same envelope as Q3, `submit` as a blob | invalidTransaction ("Manifest-authorized envelope is not canonical") → never validated | `Invalid` (the same words) |
+
+In Q3 and Q4 the signatures no longer cover the bytes. Neither side gets that far: X refuses the key type first
+(`manifestKey`, `Manifest.cpp:83-85`; `manifestMasterKey`, `SetManifest.cpp:118-120`), and so does the engine
+(`canonical_envelope`, `pq_tx.rs`).
+
+**The validators' own messages (V).** `pq_peer_listen --algo shrincs` joins n1 as a peer for about ten minutes, with the
+three validators' manifests (`--manifests`, from their tokens' public part):
+- every proposal and validation is from a SHRINCS key of one of the three validators, and every one is `Valid`;
+- each is also judged with `QuantumShrincs` off, and is `Unsupported` then;
+- a flipped byte is `Invalid`, and so is a signature one byte short;
+- the manifests n1 gossips (`TMManifests`) are accepted, because `QuantumUOV` is on (bound 96,000).
+
+Pass: 0 `Invalid` on genuine traffic, and each of the three validators seen.
+
+#### Net 2: the three off (Quantum, QuantumUOV, QuantumFalcon, OnChainManifests and BatchV1_1 on)
+
+Three classic validators (secp256k1, `[validation_seed]`; with `QuantumShrincs` off a SHRINCS validator's manifest is
+refused, so none can validate here).
+
+| Row | Transaction | X: submit → final | Engine |
+|---|---|---|---|
+| A | fund MA, SA, HA, LB, CA, CB from genesis | tes → tes | `Valid` |
+| N1 | Payment, ML-DSA-65 (MA) | invalidTransaction ("Invalid signature.", the gate) → never validated | `Invalid` ("ML-DSA-65 key before QuantumMLDSA65") |
+| N2 | Payment, SLH-DSA (SA) | the same | `Invalid` ("SLH-DSA-SHA2-128s (sphincs) key before QuantumSphincs") |
+| N3 | Payment, SHRINCS stateless (HA) | the same | `Invalid` ("SHRINCS key before QuantumShrincs") |
+| N4 | Payment, SHRINCS stateful (LB) | the same | `Invalid` ("SHRINCS key before QuantumShrincs") |
+| N5 | CA sets K1 (SLH-DSA) as regular key (an account ID; no key in it) | tes → tes | `Valid` |
+| N6 | Payment from CA signed by K1 | invalidTransaction (the gate) → never validated | `Invalid` (QuantumSphincs) |
+| N7 | CA's SignerListSet: MA and CB, quorum 2 (account IDs) | tes → tes | `Valid` |
+| N8 | Payment from CA multi-signed by MA (ML-DSA-65) and CB (secp256k1) | invalidTransaction (the gate sees the `Signers`) → never validated | `Invalid` (QuantumMLDSA65) |
+| N9 | Batch, outer CB (secp256k1), BatchSigner HA (SHRINCS) | invalidTransaction (the gate sees the `BatchSigners`) → never validated | `Invalid` (QuantumShrincs) |
+| N10-N12 | PaymentChannelCreate by CB with channel key SLH-DSA; SHRINCS; ML-DSA-65 | temMALFORMED → never validated | `Invalid` (temMALFORMED) |
+| N13, N14 | AccountSet by CB with `MessageKey` a SHRINCS key; a SLH-DSA key | telBAD_PUBLIC_KEY → never validated | `Held` (telBAD_PUBLIC_KEY) |
+| Q5 | `submit {manifest}`: SHRINCS master + Falcon-512 signing key | temMALFORMED (preflight: `validatorKeysEnabled`) → never validated | `Invalid` (temMALFORMED: the manifest's keys) |
+| Q6 | `submit {manifest}`: SLH-DSA master + Falcon-512 signing key | temMALFORMED → never validated | `Invalid` (temMALFORMED) |
+| Q7 | `submit {manifest}`: an ML-DSA-65 master (as Q3) | invalidParams | `Invalid` |
+
+#### Net 3: Q3, the bound of a manifest from a peer
+
+The same three SHRINCS validators. Expected from X's code (`maxManifestBytes`, `Manifest.cpp:293-298`, does not read the
+three amendments; `OverlayImpl::onManifests` holds a peer's manifest to it):
+
+| Net | Amendments at genesis | Peer bound | The validators' manifests (≈6.5 kB) | Expected |
+|---|---|---|---|---|
+| 3a | QuantumShrincs alone | 358 | over it | each node refuses the others' manifests from its peers, so it knows no signing key but its own. Their proposals and validations are untrusted, and **the network does not form** (as with Falcon on 12-09) |
+| 3b | QuantumShrincs + Quantum | 7,616 | under it | the network forms (control) |
+| 3c | QuantumShrincs + QuantumUOV | 96,000 | under it | the network forms (control) |
+
+Recorded for each: whether the nodes reach `proposing` with validated ledgers, `validators` (trusted keys), and the
+log lines that name a manifest (verbatim, counted). In 3a the engine's listener joins n1 for a few minutes with the same
+switches (`--quantum-shrincs on --quantum-uov off --quantum off`), no `--manifests`. Expected: its gossip path
+(`ManifestCache::apply_gossip`, bound `pq::max_manifest_bytes`, X's) refuses every SHRINCS manifest n1 sends, unread
+(`refused_unread`), as n1 refuses them from its peers.
