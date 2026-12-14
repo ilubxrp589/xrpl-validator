@@ -2,7 +2,8 @@
 
 **Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
 unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it; §8, Phase D
-(AlphaNet's live traffic); §9.1, Phase E's expected verdicts, written and committed before that run.
+(AlphaNet's live traffic); §9.1, Phase E's expected verdicts, written and committed before that run; §9.2-§9.3,
+its results.
 
 AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
 behind its own amendment, all three enabled on AlphaNet:
@@ -500,3 +501,89 @@ log lines that name a manifest (verbatim, counted). In 3a the engine's listener 
 switches (`--quantum-shrincs on --quantum-uov off --quantum off`), no `--manifests`. Expected: its gossip path
 (`ManifestCache::apply_gossip`, bound `pq::max_manifest_bytes`, X's) refuses every SHRINCS manifest n1 sends, unread
 (`refused_unread`), as n1 refuses them from its peers.
+
+### 9.2 Results (2026-12-14, 18:32-19:04 UTC)
+
+**0 mismatches.** Every row went as §9.1 predicted, on both sides, and no difference needed explaining:
+
+| Net | Rows | Checked by both | xrpld as §9.1 | Engine as §9.1 | Agree | Mismatches |
+|---|---|---|---|---|---|---|
+| 1: the three on | 63 (57 submitted, the 6 inner transactions of three `Batch`es) | 57 | 63/63 | 57/57 | 57 | **0** |
+| 2: the three off | 23 | 23 | 23/23 | 23/23 | 23 | **0** |
+| **Both** | **86** | **80** | **86/86** | **80/80** | **80** | **0** |
+
+By algorithm (a row counts for each algorithm that signs any part of it; the rows checked by both):
+
+| Algorithm | Net 1: rows, applied / refused, all agree | Net 2: rows, all refused, all agree |
+|---|---|---|
+| SHRINCS (stateless and stateful) | 22: 12 / 10 | 4 |
+| ML-DSA-65 | 20: 12 / 8 | 3 |
+| SLH-DSA-SHA2-128s | 19: 11 / 8 | 3 |
+| Falcon-512 (the SetManifest signing keys) | 4: 2 / 2 | 3 |
+| secp256k1 | 8: 8 / 0 | 15: 8 applied (funding, and the two classic controls N5, N7), 7 refused |
+
+- **Net 1.** Each algorithm signed in every role and xrpld applied it: single signature, regular key, multi-signature,
+  a `Batch` (outer signature and `BatchSigner`s), channel create and claim, SHRINCS stateless and stateful (the leaf
+  file signed 6 transactions for LB and 1 for K3). SetManifest with a SHRINCS master (7,406-byte manifest) and an
+  SLH-DSA master (9,469 bytes) applied, and both envelopes were byte for byte the SDK's. All 17 forgeries (X1-X17: a
+  flipped byte, a cut, an added byte, the F7 header changed to F5, a changed leaf index, an amount raised under the
+  signature) were refused by xrpld (`invalidTransaction`, never validated) and judged `Invalid` by the engine, as was
+  the ML-DSA-65 manifest (Q3 `invalidParams`, Q4 `invalidTransaction`; the engine: "Manifest-authorized envelope is
+  not canonical"). The channel claim with a bad signature (C2) was `temBAD_SIGNATURE` on both sides.
+- **Net 2.** Each gate, in every role, refused as X's `apply.cpp` refuses it (`invalidTransaction`), and the engine
+  gave the gate's reason ("SHRINCS key before QuantumShrincs" ×3, ML-DSA-65 ×2, SLH-DSA ×2); a channel key of the
+  three was `temMALFORMED` on both sides (×3); a MessageKey of the three `telBAD_PUBLIC_KEY` ↔ `Held` (×2);
+  SetManifest with a SHRINCS or an SLH-DSA master `temMALFORMED` ↔ `Invalid` with the same code (Q5, Q6, the check
+  added in `063a97da`; xrpld logged "SetManifest: manifest keys not accepted under these rules." 16 times), and the
+  ML-DSA-65 manifest `invalidParams` (Q7).
+- **The validators' own messages (net 1, row V).** The engine's listener on n1 for 600 s: 569 proposals and 564
+  validations from the three SHRINCS validators, **1,133 `Valid`, 0 `Invalid`**, every validation a full one, ledgers
+  5-192 from each; a flipped or shortened signature `Invalid`, the same messages with `QuantumShrincs` off
+  `Unsupported`. The three manifests it received by gossip were held already (`Stale`).
+- **Isolation.** Every socket of every node, before and after each run, on 127.0.0.1 (0 others); every node stopped
+  by its own PID at the end of each run; no xrpld left running.
+
+**Two corrections to the harness before net 1 ran, neither after a submission:**
+1. XRPLF's validator-keys tool prints a note after the token, with its own `[validator_key_type]` example; the script
+   copied it into the configuration, and xrpld refused to start ("it names more than one key type"). The script now
+   copies the token only.
+2. The nodes had the amendments in `[amendments]` (the votes, so genesis holds them) but not in `[features]`. Until it
+   has a validated ledger, X's rules are `Rules(config().features)` (`LedgerMaster.cpp:1606-1616`), so each node held
+   its peers' 6,439-byte SHRINCS manifests to 358 bytes ("Malformed manifest #1", kept as evidence), learnt no
+   signing key but its own, and the network never validated a ledger. With both sections, as in the Falcon run of
+   2026-12-09, it formed in 39 s. §9.1 named `[amendments]` only; this is the one change to its setup.
+
+Also unlike §9.1's setup line: the build reports `0.0.0-dev+5f17c29`, not `3.5.0-alphanet.3+5f17c29`. It is the same
+commit, whose tree is the tree of AlphaNet's compose head `a867de5e6` (`a91d9378c370`); built without AlphaNet's version
+stamp, X's `cmake/XrplVersion.cmake` names it `0.0.0-dev+<rev>`. The validator tokens hold SHRINCS/SHRINCS manifests of
+6,439 bytes (AlphaNet's are 6,511, with a domain): master signature 548 bytes (stateful), signing signature 5,777.
+
+| Binary | sha256 |
+|---|---|
+| xrpld 5f17c29 | `e68e3674bf9c3797e46ccba65e2cbcb6848e3638fb2b025c2bbc0904acf7e555` |
+| validator-keys @3bcfc371 | `c2f197ec1532acf3d336436739d82e3ebb24f32910b075addef512b06c712305` |
+| `pq_referee` (SDK `pq/shrincs` @e8df739) | `05b76edc8c3deddf…` |
+| `pq_mempool_check` (this branch with `063a97da`) | `e3ddc0119732cfe9…` |
+| `pq_peer_listen` (as §8) | `f1df2cda2e80e395…` |
+
+### 9.3 Q3: answered
+
+**Yes: with `QuantumShrincs` alone, X refuses a SHRINCS validator's manifest from a peer for its size, and the
+validators never form a network.** Net 3, the same three SHRINCS validators, `[features]` and `[amendments]` both set:
+
+| Net | Amendments | Peer bound | Formed? | Validated ledger | Signing keys each node knew | Each node's log |
+|---|---|---|---|---|---|---|
+| 3a | QuantumShrincs | 358 | **no, not in 240 s** | **0 on every node** | **its own only** (3 trusted) | `Malformed manifest #1: <its peer's 6,439-byte manifest>` per peer manifest; no other manifest error |
+| 3b | + Quantum | 7,616 | yes, in 38 s | 13 when stopped | 3 | `AcceptedNew` ×3, `Stale` copies |
+| 3c | + QuantumUOV | 96,000 | yes, in 40 s | 13 when stopped | 3 | `AcceptedNew` ×3, `Stale` copies |
+
+In 3a every node kept `proposing` alone (`last_close.proposers` 0, 15 s rounds) with no handshake failure and no
+`ERR` line; it trusts all three masters but cannot tie a peer's validation to one, so it counts only its own (quorum
+2). The cause is the one found for Falcon on 2026-12-09: `OverlayImpl::onManifests` parses a peer's manifest within
+`maxManifestBytes(rules)` (`OverlayImpl.cpp:711`), and `maxManifestBytes` (`Manifest.cpp:293-298`) reads only
+`QuantumUOV` (96,000) and `Quantum` (7,616), else 358, though X has `kMaxShrincsManifestBytes = 11802`
+(`Manifest.h:302`) and uses it for validator lists (`maxListedValidatorManifestBytes`, `Manifest.h:380-395`). The
+`TMManifests` message bound (`PeerImp.cpp:246-255`) is (300 + 300) × (358 + framing), so the message itself passed and
+each manifest was refused alone. AlphaNet enables `QuantumUOV`, so it is not affected. The engine's listener on n1 with
+3a's rules (120 s) refused the one manifest n1 sent, unread (`apply_gossip`: received 1, `refused_unread` 1), as n1
+refused its peers'. The evidence is kept with the records (`q3-2026-12-14-three.json` in the lab draft).
