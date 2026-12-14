@@ -1,7 +1,7 @@
 # ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS in the engine (branch `pq/algorithms`): 2026-12-14
 
 **Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
-unchanged. **Status:** written before any run; the results sections below the mapping are filled in after the runs.
+unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it.
 
 AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
 behind its own amendment, all three enabled on AlphaNet:
@@ -194,5 +194,89 @@ beside them, network ID 24199, `XRPL_DEFINITIONS` from the network's own `server
   bound from peers and can reach other servers only through a list. The engine follows X. Worth telling XRPLF?
 - **Q4.** `PaymentChannelCreate`'s `PublicKey` and `AccountSet`'s `MessageKey` are refused by X for **any** key type the
   rules do not enable. The engine checked neither field before; this work adds the check for the three algorithms only.
-  Whether to add the full `enabledPublicKeyType` check for every key type is a separate change.
+  Whether to add the full `enabledPublicKeyType` check for every key type is a separate change. (Tested: §7.1.)
 - **Q5.** `ConfidentialAdds` (§4.6).
+
+## 7. Results (Phase C, 2026-12-14)
+
+Run on the build machine, in two separate checkouts: "before" at `cc614e97` and "after" at this branch. Both use the
+lockfile the branch was last tested with (2026-12-09), so the two trees differ in their dependencies only by the two
+crates this work adds: `halcyon-xrpl-shrincs` 0.9.2 (the SDK at `e8df739`) and `slh-dsa` 0.2.0.
+
+### 7.1 The whole suite
+
+| `cargo test -p xrpl-node --lib --bins --tests` | before (`cc614e97`) | after |
+|---|---|---|
+| with `--features pq` | 2,547 passed, **1 failed**, 7 ignored (§7.5) | **2,562 passed, 0 failed**, 7 ignored |
+| without `pq` | 2,428 passed, 0 failed, 6 ignored | **2,428 passed, 0 failed**, 6 ignored (unchanged) |
+
+`cargo build -p xrpl-node --features pq --bin live_viewer --examples` and `cargo build -p xrpl-node --bin live_viewer`
+both exit 0. No new warnings.
+
+The **14 new tests**: the 6 of `tests/pq_three_algorithms.rs`; 5 in `pq.rs` (the amendment IDs, the key types by their
+bytes, the signature lengths, xrpld's own stateful SHRINCS vector, the gates independent of each other); 1 in
+`peer/handshake.rs` (no node identity of the three); 1 in `amendment_guard.rs` (the three alarm by name); 1 in
+`mempool/preflight.rs` (a channel's `PublicKey` and an `AccountSet`'s `MessageKey` wait for their amendment:
+temMALFORMED, and telBAD_PUBLIC_KEY, which the engine holds as it holds every `tel` code). The three lib tests that
+set the three switches hold one lock (`pq::THREE_SWITCHES_TEST_LOCK`): the switches are process-wide and the tests run
+on several threads.
+
+### 7.2 Recorded AlphaNet transactions: the engine against xrpld
+
+The 102 transactions of the lab's three AlphaNet drills (ML-DSA-65 + SLH-DSA 31, SHRINCS stateless 21, SHRINCS stateful
+50), each with xrpld's answer at the time, judged with AlphaNet's amendments on. **102 of 102 agree.**
+
+| xrpld | Transactions | Engine |
+|---|---|---|
+| `tesSUCCESS` | 87 | `Valid` |
+| refused, "invalidTransaction" (forgeries: a flipped byte, a cut signature, a wrong key header, a changed SHRINCS leaf index, an amount raised under the same signature) | 12 | "signature verification failed" |
+| `temBAD_SIGNATURE` (channel claims with a flipped claim signature) | 3 | `temBAD_SIGNATURE` |
+
+The signature objects in them: ML-DSA-65 28, SHRINCS 59, SLH-DSA 19. xrpl.js's SLH-DSA payment fixture: its signature
+verifies; the engine then holds it `telREQUIRES_NETWORK_ID`, because the fixture carries no `NetworkID` (the rule for a
+network above 1024; this fixture was not sent to xrpld).
+
+**Correction to §5:** with no ledger state the engine does not "stop later, at the account". Without a `FeeSettings`
+entry it skips the ledger checks, so an accepted transaction is exactly `Valid`, and the test asserts that.
+
+With **each amendment off** and the others on:
+
+| Off | Refused by its gate (xrpld: "Invalid signature.") | Channel key: temMALFORMED | Unchanged |
+|---|---|---|---|
+| `QuantumMLDSA65` | 28 | 1 | 73 |
+| `QuantumSphincs` | 19 | 2 | 81 |
+| `QuantumShrincs` | 58 | 4 | 40 |
+
+These are what X's code gives (§4.5); they were not run against xrpld with the amendments off (Phase E, net 2).
+
+### 7.3 AlphaNet's live validator list
+
+Fetched once (2026-12-14T14:14:07Z, SHA-256 `e1c0c153…500931`, saved in `tests/vectors/`): a SHRINCS publisher and six
+SHRINCS validators. **All 15 signatures verify** (the publisher's manifest 2, the blob 1, the six validators' manifests
+12); 6 entries, each with its signing key; nothing rejected, nothing waiting. Refused: the blob's signature flipped or
+one byte short; any manifest's master signature flipped; the publisher's key with another header. With
+`QuantumShrincs` off the list is refused and every master waits. Each manifest is 6,511 bytes, inside the listed bound
+(11,802 with `QuantumShrincs`; 15,928 with `QuantumSphincs`).
+
+Before this work the engine refused this list outright (§1).
+
+### 7.4 Proposals, validations, manifests
+
+Signed here with known keys (no seeds of any network): SLH-DSA and SHRINCS (stateless 5,777 bytes and stateful)
+proposals and validations `Valid`; a flipped byte, a cut signature, a changed SHRINCS leaf index `Invalid`; amendment
+off `Unsupported`; ML-DSA-65 `Invalid` under every rule set (never a validator key in X). Manifests by their amendment;
+ML-DSA-65 refused always.
+
+### 7.5 The one failure before: a test-order flake, not this work
+
+`pq_uov::referee_uov_transactions_from_xrpld` failed once in the "before" tree's whole-suite run ("batch: left
+Invalid(temDISABLED…) right Valid"). Re-run on its own seven times (before ×3 in parallel, before ×1 on one thread,
+after ×3): 10/10 every time. The cause, read in the code: `uov_byte_rules_profiles_and_the_amendment` records an
+Amendments object without `BatchV1_1` (`amendment_guard::observe`), the file's `reset()` does not clear it and nothing
+can, and the referee test then reads `BatchV1_1` as off when the scheduler runs it second. It exists at `cc614e97`, this
+work does not touch that file, and it is left as found: a fix (let the tests clear the observed set) belongs on its own
+branch.
+
+### 7.6 Not run yet
+
+Phase D (the AlphaNet listener) and Phase E (X's own build and a private network) are drafted in §5 and wait.

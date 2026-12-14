@@ -985,6 +985,11 @@ fn amendment_state(force: &AtomicU8, feature: &OnceLock<bool>, var: &str, id: &[
     crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(id))
 }
 
+/// Tests only: the three switches below are process-wide and the unit tests run on several threads, so every unit test
+/// that sets them holds this lock (`pq.rs`, `peer/handshake.rs`, `mempool/preflight.rs`).
+#[cfg(test)]
+pub(crate) static THREE_SWITCHES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Force [`quantum_mldsa65_enabled`] for a test or a tool (`None` = follow the ledger again).
 pub fn force_quantum_mldsa65(on: Option<bool>) {
     store_force(&FORCE_MLDSA65, on);
@@ -1284,6 +1289,7 @@ mod tests {
     /// Each gate reads its own amendment only.
     #[test]
     fn the_three_gates_are_independent() {
+        let _g = THREE_SWITCHES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut slh = vec![0xF5];
         slh.extend_from_slice(&[7; 32]);
         let mut shr = vec![0xF7];

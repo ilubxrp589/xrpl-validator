@@ -338,7 +338,9 @@ fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
     None
 }
 
+#[cfg(feature = "pq")]
 const TT_ACCOUNT_SET: u16 = 3;
+#[cfg(feature = "pq")]
 const TT_PAYCHAN_CREATE: u16 = 13;
 
 /// xrpld 5f17c29 refuses a key of a type `enabledPublicKeyType(key, rules)` refuses in two more fields: a
@@ -561,5 +563,64 @@ mod tests {
     fn memo_characters_are_rfc_3986() {
         assert!(b"text/plain;charset=utf-8".iter().all(|c| url_char(*c)));
         assert!(!url_char(b' ') && !url_char(b'"') && !url_char(0x80));
+    }
+}
+
+/// xrpld 5f17c29: `PaymentChannelCreate::preflight` refuses a `PublicKey` whose type the rules do not enable
+/// (temMALFORMED) and `AccountSet::preflight` a non-empty `MessageKey` of such a type (telBAD_PUBLIC_KEY, -396); an
+/// empty `MessageKey` clears it and is never checked. The three algorithms only (open question Q4 of the mapping).
+#[cfg(all(test, feature = "pq"))]
+mod three_algorithms {
+    use super::*;
+
+    fn field(t: u8, f: u8, value: &[u8]) -> Field<'_> {
+        Field { t, f, raw: &[], value }
+    }
+
+    #[test]
+    fn channel_public_key_and_message_key_wait_for_their_amendment() {
+        let _g = crate::pq::THREE_SWITCHES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slh = vec![0xF5];
+        slh.extend_from_slice(&[0x11; 32]);
+        let mut shr = vec![0xF7];
+        shr.extend_from_slice(&[0x22; 48]);
+        let ml = vec![0x33; 1952];
+        let mut secp = vec![0x02];
+        secp.extend_from_slice(&[0x44; 32]);
+        let all = |on: Option<bool>| {
+            crate::pq::force_quantum_mldsa65(on);
+            crate::pq::force_quantum_sphincs(on);
+            crate::pq::force_quantum_shrincs(on);
+        };
+        let channel = |key: &[u8]| algo_key_fields(&[field(7, 1, key)], TT_PAYCHAN_CREATE);
+        let message = |key: &[u8]| algo_key_fields(&[field(7, 2, key)], TT_ACCOUNT_SET);
+        let malformed = || -> Result<(), Refusal> {
+            Err(invalid_because("temMALFORMED", "the channel's PublicKey waits for its amendment"))
+        };
+        let bad_key = || -> Result<(), Refusal> {
+            Err(Refusal::Held(ter::reason_with("telBAD_PUBLIC_KEY", "the MessageKey waits for its amendment")))
+        };
+
+        all(Some(false));
+        for key in [&slh, &shr, &ml] {
+            assert_eq!(channel(key), malformed());
+            assert_eq!(message(key), bad_key());
+            // Only those two fields of those two types: a PublicKey on an AccountSet is not read here.
+            assert_eq!(algo_key_fields(&[field(7, 1, key)], TT_ACCOUNT_SET), Ok(()));
+        }
+        assert_eq!(message(&[]), Ok(()), "an empty MessageKey clears it");
+        assert_eq!((channel(&secp), message(&secp)), (Ok(()), Ok(())), "secp256k1 is not the three's to judge");
+        assert_eq!(ter::code_of(&ter::reason("telBAD_PUBLIC_KEY")), Some(("telBAD_PUBLIC_KEY", -396)));
+
+        // Each amendment frees its own type only.
+        crate::pq::force_quantum_shrincs(Some(true));
+        assert_eq!((channel(&shr), message(&shr)), (Ok(()), Ok(())));
+        assert_eq!((channel(&slh), message(&ml)), (malformed(), bad_key()));
+
+        all(Some(true));
+        for key in [&slh, &shr, &ml] {
+            assert_eq!((channel(key), message(key)), (Ok(()), Ok(())));
+        }
+        all(None);
     }
 }

@@ -85,8 +85,9 @@ struct Slh {
 
 fn slh(seed: u8) -> Slh {
     let sk = SigningKey::<Sha2_128s>::slh_keygen_internal(&[seed; 16], &[seed ^ 0x5A; 16], &[seed ^ 0xA5; 16]);
+    let vk: &slh_dsa::VerifyingKey<Sha2_128s> = sk.as_ref();
     let mut pk = vec![0xF5];
-    pk.extend_from_slice(&sk.as_ref().to_bytes());
+    pk.extend_from_slice(&vk.to_bytes());
     Slh { sk, pk }
 }
 
@@ -152,8 +153,10 @@ fn reason_of(r: &ValidationResult) -> String {
     }
 }
 
-/// Judged with no ledger state: the signature checks need none, so a transaction whose signatures are good stops later
-/// (its account is not found), and one whose signature is bad stops there.
+/// Judged with no ledger state. Decoding, the gates, every signature, the local checks and preflight need none; with
+/// no `FeeSettings` entry the engine skips its state checks (preclaim: the account, its sequence, the fee floor and the
+/// balance), so a transaction whose signatures are good is `Valid` here, and one whose signature is bad is refused
+/// there.
 fn judge(blob: &[u8]) -> ValidationResult {
     validate_transaction_with_state(blob, &|_k: &[u8; 32]| None).0
 }
@@ -212,7 +215,10 @@ fn recorded_alphanet_transactions_engine_against_xrpld() {
         let r = judge(&blob);
         let xrpld = t["xrpld_prelim"].as_str().unwrap();
         match xrpld {
-            "tesSUCCESS" => assert!(!refused_by_signature(text(&r)), "{name}: xrpld applied it, the engine says {}", reason_of(&r)),
+            "tesSUCCESS" => {
+                assert!(!refused_by_signature(text(&r)), "{name}: xrpld applied it, the engine says {}", reason_of(&r));
+                assert_eq!(r, ValidationResult::Valid, "{name}: every check that needs no ledger state passes");
+            }
             "invalidTransaction" => assert_eq!(text(&r), BAD_SIGNATURE, "{name}: xrpld refused its signature"),
             "temBAD_SIGNATURE" => assert!(text(&r).starts_with("temBAD_SIGNATURE"), "{name}: {}", reason_of(&r)),
             other => panic!("{name}: an answer this test does not know: {other}"),
@@ -232,6 +238,9 @@ fn recorded_alphanet_transactions_engine_against_xrpld() {
     assert_eq!(hex::encode_upper(transaction_hash(&blob).0), x["hash"].as_str().unwrap());
     let r = judge(&blob);
     assert!(!refused_by_signature(text(&r)), "xrpl.js's SLH-DSA payment: {}", reason_of(&r));
+    // It carries no NetworkID (an xrpl.js fixture, not an AlphaNet transaction): its signatures pass, then network
+    // 24100 needs one, as xrpld answers (`telREQUIRES_NETWORK_ID`, held: local, not final).
+    assert!(matches!(&r, ValidationResult::Held(s) if s.starts_with("telREQUIRES_NETWORK_ID")), "{}", reason_of(&r));
     println!("xrpl.js SLH-DSA payment → engine {}", reason_of(&r));
     three(Some(true));
 }

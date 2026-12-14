@@ -814,6 +814,7 @@ mod falcon_identity_tests {
     #[cfg(feature = "pq")]
     #[test]
     fn no_node_identity_of_the_three_algorithms() {
+        let _g = crate::pq::THREE_SWITCHES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let shared = [0x5Au8; 32];
         let mut slhdsa = vec![0xF5];
         slhdsa.extend_from_slice(&[0x11; 32]);
