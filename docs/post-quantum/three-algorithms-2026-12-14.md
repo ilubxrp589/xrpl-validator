@@ -741,3 +741,57 @@ recorded `documented`, as the mapping's other known differences are.
 | 10 | P-256 | Passkey off | temMALFORMED / `Invalid:temMALFORMED` | temMALFORMED / `Invalid:temMALFORMED` | telBAD_PUBLIC_KEY / `Held:telBAD_PUBLIC_KEY` |
 
 Each net: 2 fundings (`tesSUCCESS` / `Valid`) and 30 rows; 96 rows in all.
+
+### 10.6 Results (2026-12-14)
+
+**Suites** (the build machine, under the memory and disk guards, nice 19, idle I/O, one job at a time; the tree of
+`f7dee398`, checked file by file against it):
+
+| Suite | Before (§7.1) | Now | Why the count moved |
+|---|---|---|---|
+| `cargo test -p xrpl-node --features pq --lib --bins --tests` | 2,562 passed, 0 failed, 7 ignored | **2,563 passed, 0 failed, 7 ignored** | +1 from `063a97da` (the SetManifest envelope test); this change +1 (`mempool_pq`) −1 (the unit test of `b56b22e9`) |
+| `cargo test -p xrpl-node --lib --bins --tests` | 2,428 passed, 0 failed, 6 ignored | **2,429 passed, 0 failed, 6 ignored** | +1 (`mempool_codec`) |
+
+`pq_mempool_check` rebuilt from the same tree (debug, feature `pq`): sha256 `f86d4efda910b1f5…`. Reused unchanged and
+hashed again: xrpld 5f17c29 `e68e3674bf9c3797e46ccba65e2cbcb6848e3638fb2b025c2bbc0904acf7e555`, our SDK's
+`pq_referee` (`pq/shrincs` @`e8df739`) `05b76edc8c3deddf3f401f060e5f260b55fa99cd70be525a14a7b37b0efdec91`.
+
+**The drill: 96 of 96 as §10.5 wrote, 0 mismatches.** Three nets, one after another (K-off 20:20-20:22 UTC, K-on
+20:22-20:25, K-mix 20:26-20:28), each formed with its three classic validators. The `feature` RPC confirmed each
+net's amendments before the first submission (all seven off; all seven on; Quantum, QuantumMLDSA65 and QuantumShrincs
+alone). Each net: 2 fundings and 30 rows, all 32 as expected on both sides. 95 agree; 1 is the documented
+difference written down in advance (L10 in K-on); 0 mismatches. No socket left 127.0.0.1; no record holds a seed.
+
+| # | Key form | K-off: C · L · M | K-on: C · L · M | K-mix: C · L · M |
+|---|---|---|---|---|
+| 1 | secp256k1 | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid |
+| 2 | Ed25519 | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid |
+| 3 | ML-DSA-44 | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid |
+| 4 | Falcon-512 | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · applied / Valid · applied / Valid | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held |
+| 5 | UOV account reference (F1) | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held |
+| 6 | UOV validator reference (F2) | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held |
+| 7 | ML-DSA-65 | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid |
+| 8 | SLH-DSA-SHA2-128s | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · applied / Valid · applied / Valid | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held |
+| 9 | SHRINCS | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · applied / Valid · applied / Valid | applied / Valid · applied / Valid · applied / Valid |
+| 10 | P-256 | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held | applied / Valid · temBAD_SIGNATURE / Held (documented) · applied / Valid | temMALFORMED / Invalid · temMALFORMED / Invalid · telBAD_PUBLIC_KEY / Held |
+
+Cells: xrpld's answer ("applied": `tesSUCCESS`, in a validated ledger; otherwise its preliminary result, and the
+transaction never reached a validated ledger) / the engine's verdict, given before xrpld saw the transaction. The
+engine's reasons name xrpld's code (`temMALFORMED: the channel's PublicKey is of a key type these rules do not
+enable`, `telBAD_PUBLIC_KEY: the MessageKey is of a key type these rules do not enable`, `temMALFORMED` for a claim).
+
+What it shows:
+- **The gates are independent, on both sides.** In K-mix, ML-DSA-44, ML-DSA-65 and SHRINCS keys were applied in all
+  three fields while Falcon-512, SLH-DSA and P-256 keys were refused in all three, with their amendments off and
+  the others on. The engine read each type's own amendment from the ledger.
+- **UOV is never a channel key or a message key in X**, even with `QuantumUOV` on (K-on): both references refused
+  in every field, as `enabledPublicKeyType` reads (§10.1).
+- **P-256 under `Passkey`** (K-on) is taken as a channel key and as a message key by both. Its claim, with 64 bytes
+  that are no P-256 signature, X refused as `temBAD_SIGNATURE`: it read the type as enabled and verified the
+  signature. The engine held it (§10.4).
+- The claims of refused types named the secp256k1 channel C1; those of our SDK's types carried a real signature by
+  their own key over it (UOV and P-256: 64 bytes of `AB`). X refused them all as `temMALFORMED`, by type, before any
+  signature or channel check, and so did the engine.
+
+The records (transactions with both answers, metadata and blobs; the ledgers) are in the lab
+(`privnet/drill-transactions-2026-12-14-keytypes-{off,on,mix}.json`, `privnet/drill-ledgers-2026-12-14-keytypes-*.json`).
