@@ -77,6 +77,9 @@ pub fn amendment_enabled(name: &str) -> Option<bool> {
         "Quantum" => return Some(crate::pq::quantum_enabled()),
         "QuantumUOV" => return Some(crate::pq::quantum_uov_enabled()),
         "QuantumFalcon" => return Some(crate::pq::quantum_falcon_enabled()),
+        "QuantumMLDSA65" => return Some(crate::pq::quantum_mldsa65_enabled()),
+        "QuantumSphincs" => return Some(crate::pq::quantum_sphincs_enabled()),
+        "QuantumShrincs" => return Some(crate::pq::quantum_shrincs_enabled()),
         "OnChainManifests" => return Some(crate::pq::on_chain_manifests_enabled()),
         _ => {}
     }

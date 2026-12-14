@@ -255,11 +255,15 @@ pub fn name_of(key: &[u8]) -> Vec<u8> {
 
 /// xrpld's `validatorKeysEnabled` (`Manifest.cpp:211-274`) with the engine's amendments: a UOV key (a master or a
 /// signing key held as a key form) needs QuantumUOV on AlphaNet's rules, a UOV master signs only for a UOV signing key,
-/// a Falcon key needs QuantumFalcon, an ML-DSA-44 key Quantum; secp256k1 and Ed25519 always.
+/// a Falcon key needs QuantumFalcon, an ML-DSA-44 key Quantum; secp256k1 and Ed25519 always. xrpld 5f17c29
+/// (`manifestKeysEnabled`, `Manifest.cpp:213-243`): a SHRINCS key needs QuantumShrincs, a SLH-DSA key QuantumSphincs;
+/// an ML-DSA-65 key is no manifest key at all (`manifestKey`, `:74-86`).
 pub fn keys_enabled(m: &unl_verify::SplitManifest) -> bool {
     let key_ok = |k: &[u8]| {
         if pq::is_uov_key_form(k) {
             pq::uov_enabled()
+        } else if let Some(algo) = pq::Algo::of(k) {
+            algo != pq::Algo::MlDsa65 && algo.enabled()
         } else if pq::is_falcon_key(k) {
             pq::quantum_falcon_enabled()
         } else if pq::is_dilithium_key(k) {

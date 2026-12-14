@@ -20,9 +20,10 @@ live-tests = []
 ffi = ["dep:xrpl-ffi"]
 # TEST BRANCH pq/verify-dilithium, then pq/algorithms: verify ML-DSA-44 ("dilithium", amendment Quantum),
 # Falcon-512 ("falcon", amendment QuantumFalcon) and UOV ("uov", amendment QuantumUOV) signatures on proposals,
-# validations, manifests, validator lists, peer identities and transactions. Off by default: without it the engine is
-# unchanged. See src/pq.rs.
-pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov"]
+# validations, manifests, validator lists, peer identities and transactions; since 2026-12-14 also ML-DSA-65
+# (QuantumMLDSA65), SLH-DSA-SHA2-128s (QuantumSphincs) and SHRINCS (QuantumShrincs). Off by default: without it the
+# engine is unchanged. See src/pq.rs.
+pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs"]
 
 [dependencies]
 # The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
@@ -35,6 +36,11 @@ xrpl-falcon = { workspace = true, optional = true }
 # UOV (feature `pq`): the SDK branch pq/algorithms's crate `halcyon-xrpl-uov` (safe Rust, no C). The engine only calls
 # `verify` and reads key forms; the tests also make keys and signatures with it.
 xrpl-uov = { workspace = true, optional = true }
+# SLH-DSA-SHA2-128s (feature `pq`): RustCrypto `slh-dsa`, the version the SDK's `pq/mldsa65-slhdsa` branch checked
+# against NIST's ACVP vectors and xrpld's own signatures. The engine only verifies; the tests also sign.
+slh-dsa = { version = "=0.2.0", default-features = false, optional = true }
+# SHRINCS (feature `pq`): see the workspace Cargo.toml. The engine only calls `verify`; the tests also sign.
+xrpl-shrincs = { workspace = true, optional = true }
 xrpl-core = { workspace = true }
 xrpl-ledger = { path = "../xrpl-ledger" }
 xrpl-ffi = { path = "../xrpl-ffi", optional = true }

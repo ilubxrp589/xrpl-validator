@@ -213,6 +213,12 @@ pub(crate) fn verify_any_key(
     if pq::is_falcon_key(key) {
         return check(pq::quantum_falcon_enabled() && pq::falcon_verify(key, data, signature));
     }
+    // ML-DSA-65, SLH-DSA and SHRINCS (xrpld 5f17c29 `verifyAnyKey`, STTx.cpp:538-560): `enabledPublicKeyType(key,
+    // rules)` (each needs its own amendment, PublicKey.cpp:329-334), then `verify(PublicKey(key), data, sig)`: ML-DSA-65
+    // and SLH-DSA over the raw data, SHRINCS over SHA-512Half(data) (PublicKey.cpp:611-616). None has a reference form.
+    if let Some(algo) = pq::Algo::of(key) {
+        return check(algo.enabled() && pq::algo_verify(key, data, signature) == Some(true));
+    }
     if !references_enabled() || !pq::is_account_reference(key) {
         return KeyCheck::Bad; // a key form, a validator reference, or anything else names no signer
     }
@@ -228,6 +234,18 @@ pub(crate) fn verify_any_key(
         Resolved::Missing => KeyCheck::Deferred,
         Resolved::NotBinding => KeyCheck::NotBinding,
     }
+}
+
+/// xrpld 5f17c29's three gates after `falconGatesSignature`, in its order (`checkValidity`, `apply.cpp:160-169`):
+/// `shrincsGatesSignature`, `sphincsGatesSignature`, `mldsa65GatesSignature`, each `!rules.enabled(feature) &&
+/// pq::signsWith…(tx)` (`:354-370`; `STTx.cpp:467-496` reads every signature object, as `keys` holds them). xrpld
+/// answers "Invalid signature." without verifying anything and caches no verdict (`sigBadIsFinal`, `:264-279`); the
+/// engine answers with the gate's name ([`pq::BEFORE_QUANTUM_SHRINCS`] and the others). None: no gate refuses.
+pub(crate) fn algo_gate<K: AsRef<[u8]>>(keys: &[K]) -> Option<&'static str> {
+    [pq::Algo::Shrincs, pq::Algo::SlhDsa, pq::Algo::MlDsa65]
+        .into_iter()
+        .find(|&a| !a.enabled() && keys.iter().any(|k| pq::Algo::of(k.as_ref()) == Some(a)))
+        .map(pq::Algo::before)
 }
 
 /// The `SigningPubKey` of each signature object of a decoded transaction (the JSON form of [`signature_keys`]).
@@ -402,6 +420,10 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
     if keys.iter().any(|k| pq::falcon_key_waits(k)) {
         return invalid(pq::BEFORE_QUANTUM_FALCON.into(), Some(tf));
     }
+    // xrpld 5f17c29: the SHRINCS, SLH-DSA and ML-DSA-65 gates (apply.cpp:160-169), in that order.
+    if let Some(reason) = algo_gate(&keys) {
+        return invalid(reason.into(), Some(tf));
+    }
     // AlphaNet's rules: a UOV account reference before QuantumUOV (apply.cpp:177-186).
     if pq::profile() == pq::Profile::AlphaNet && !pq::quantum_uov_enabled() && keys.iter().any(|k| pq::is_account_reference(k)) {
         return invalid(pq::BEFORE_QUANTUM_UOV.into(), Some(tf));
@@ -477,9 +499,12 @@ fn canonical_envelope<'a>(blob: &[u8], top: &[Field<'a>]) -> Option<(&'a [u8], &
     let master = get(&mfields, 7, 1)?.value;
     // publicKeyType without rules: a 33-byte secp256k1 or Ed25519 key, a 1312-byte key, or a reference; AlphaNet's
     // branch also names a Falcon key and a UOV key form (`manifestMasterKey`, AUF SetManifest.cpp:110-118).
+    // xrpld 5f17c29 (`manifestMasterKey`, SetManifest.cpp:112-120) also names a SLH-DSA or SHRINCS key, and refuses an
+    // ML-DSA-65 one ("an account key: no manifest names one").
     let typed = (master.len() == 33 && matches!(master[0], 0x02 | 0x03 | 0xED))
         || pq::is_dilithium_or_reference(master)
-        || (alphanet && (pq::is_falcon_key(master) || pq::is_uov_key_form(master)));
+        || (alphanet && (pq::is_falcon_key(master) || pq::is_uov_key_form(master)))
+        || (alphanet && matches!(pq::Algo::of(master), Some(pq::Algo::SlhDsa | pq::Algo::Shrincs)));
     if !typed {
         return None;
     }

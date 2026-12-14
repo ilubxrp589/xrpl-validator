@@ -241,6 +241,8 @@ pub(crate) fn preflight(
         }
         _ => type_preflight(top, tt)?,
     }
+    #[cfg(feature = "pq")]
+    algo_key_fields(top, tt)?;
     // preflight2: the signature (checked already at ingress; never for an inner transaction). Then
     // preflightSigValidated.
     if tt == TT_BATCH {
@@ -326,9 +328,34 @@ fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
         if crate::pq::is_dilithium_key(key) {
             return crate::pq::quantum_enabled().then(|| crate::pq::verify(key, data, sig));
         }
+        // xrpld 5f17c29 (PaymentChannelClaim.cpp:102-109): ML-DSA-65, SLH-DSA and SHRINCS keys under their own
+        // amendments (else temMALFORMED), `verify` over `CLM\0` ‖ channel ‖ amount: SHRINCS over its SHA-512Half.
+        if let Some(algo) = crate::pq::Algo::of(key) {
+            return algo.enabled().then(|| crate::pq::algo_verify(key, data, sig) == Some(true));
+        }
     }
     let _ = (data, sig);
     None
+}
+
+const TT_ACCOUNT_SET: u16 = 3;
+const TT_PAYCHAN_CREATE: u16 = 13;
+
+/// xrpld 5f17c29 refuses a key of a type `enabledPublicKeyType(key, rules)` refuses in two more fields: a
+/// `PaymentChannelCreate`'s `PublicKey` (`temMALFORMED`, `PaymentChannelCreate.cpp:96-97`) and a non-empty `AccountSet`
+/// `MessageKey` (`telBAD_PUBLIC_KEY`, `AccountSet.cpp:143-150`). The engine checked neither field before; this is the
+/// three algorithms' part only: one of them before its amendment (docs/post-quantum/three-algorithms-2026-12-14.md,
+/// Q4). An inner Batch transaction runs it too, with its preflight.
+#[cfg(feature = "pq")]
+fn algo_key_fields(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
+    if tt == TT_PAYCHAN_CREATE && get(top, 7, 1).is_some_and(|f| crate::pq::algo_key_waits(f.value)) {
+        return Err(invalid_because("temMALFORMED", "the channel's PublicKey waits for its amendment"));
+    }
+    if tt == TT_ACCOUNT_SET && get(top, 7, 2).is_some_and(|f| !f.value.is_empty() && crate::pq::algo_key_waits(f.value)) {
+        // A `tel` code: local, not final (the amendment may come), so held, as `ter.rs` maps every `tel`.
+        return Err(Refusal::Held(ter::reason_with("telBAD_PUBLIC_KEY", "the MessageKey waits for its amendment")));
+    }
+    Ok(())
 }
 
 /// `PaymentChannelClaim::preflight` (`PaymentChannelClaim.cpp:42-89`).

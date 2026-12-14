@@ -107,6 +107,15 @@ fn verify_key_sig(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         // `xrplf/quantum` has no UOV.
         return crate::pq::uov_enabled() && crate::pq::uov_verify(key, msg, sig);
     }
+    #[cfg(feature = "pq")]
+    if let Some(algo) = crate::pq::Algo::of(key) {
+        // xrpld 5f17c29: `Manifest::verify` and the list's blob check call `verify` (Manifest.cpp:324-360;
+        // ValidatorList.cpp:66-77): SLH-DSA over the raw message, SHRINCS over its SHA-512Half (PublicKey.cpp:611-614).
+        // A SHRINCS key counts only once QuantumShrincs is enabled, a SLH-DSA key once QuantumSphincs is
+        // (`manifestKeysEnabled`, Manifest.cpp:213-243; ValidatorList.cpp:1228). An ML-DSA-65 key is no manifest key
+        // (`manifestKey`, Manifest.cpp:74-86), and so signs no list either.
+        return algo != crate::pq::Algo::MlDsa65 && algo.enabled() && crate::pq::algo_verify(key, msg, sig) == Some(true);
+    }
     false
 }
 
@@ -250,11 +259,14 @@ pub fn verify_set_manifest_manifest(bytes: &[u8]) -> Result<SplitManifest, Strin
     // ValidatorSigning|PublisherKey, so secp256k1, Ed25519 (PublisherKey) and ML-DSA-44 (key_algorithms.macro:35-68).
     // AlphaNet's branch also compiles Falcon-512 and UOV: `manifestKey` takes a UOV key form and every key
     // `publicKeyType` knows, a Falcon key among them (xrplf/alphanet-uov-falcon Manifest.cpp:71-86, PublicKey.cpp:270-296).
+    // xrpld 5f17c29 compiles SLH-DSA and SHRINCS too: `manifestKey` takes either, and refuses an ML-DSA-65 key
+    // (Manifest.cpp:74-86).
     let alphanet = crate::pq::profile() == crate::pq::Profile::AlphaNet;
     let known = |k: &[u8]| {
         (k.len() == 33 && matches!(k[0], 0x02 | 0x03 | 0xED))
             || crate::pq::is_dilithium_key(k)
             || (alphanet && (crate::pq::is_falcon_key(k) || crate::pq::is_uov_key_form(k)))
+            || (alphanet && matches!(crate::pq::Algo::of(k), Some(crate::pq::Algo::SlhDsa | crate::pq::Algo::Shrincs)))
     };
     if !known(&m.master_key) {
         return Err("manifest: master key of no known type".into());
@@ -290,6 +302,10 @@ fn verify_key_sig_compiled(key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
         }
         if crate::pq::is_uov_key_form(key) {
             return crate::pq::uov_verify(key, msg, sig);
+        }
+        // xrpld 5f17c29: SLH-DSA and SHRINCS with no amendment read (`checkManifestAuthority`, apply.cpp:102-112).
+        if matches!(crate::pq::Algo::of(key), Some(crate::pq::Algo::SlhDsa | crate::pq::Algo::Shrincs)) {
+            return crate::pq::algo_verify(key, msg, sig) == Some(true);
         }
     }
     verify_key_sig(key, msg, sig)
@@ -398,6 +414,13 @@ pub fn verify_vl_at(body: &Value, pinned_master_hex: Option<&str>, now_ripple: u
         #[cfg(feature = "pq")]
         if hex::decode(&master_hex).is_ok_and(|k| crate::pq::master_key_waits(&k)) {
             masters_waiting += 1;
+            continue;
+        }
+        // xrpld 5f17c29: an ML-DSA-65 master is left out under every rule set ("Invalid node identity",
+        // `parseListEntries`, ValidatorList.cpp:87-140), its manifest with it (no manifest names an ML-DSA-65 key).
+        #[cfg(feature = "pq")]
+        if hex::decode(&master_hex).is_ok_and(|k| crate::pq::master_key_never(&k)) {
+            manifests_rejected += 1;
             continue;
         }
         let signing = v

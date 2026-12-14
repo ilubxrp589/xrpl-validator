@@ -69,8 +69,11 @@ pub fn amendment_id(name: &str) -> String {
 /// Feature `pq` (branch `pq/algorithms`): XRPLF's `QuantumFalcon` and `QuantumUOV` (`xrplf/alphanet-uov-falcon`
 /// @8b755aec22, `features.macro:18-19`). The branch checks their Falcon-512 and UOV signatures but builds no ledger rule
 /// for either, so switched on each is still an alarm, named. Without `pq` the guard names exactly what it named before.
+///
+/// Since 2026-12-14 also xrpld 5f17c29's `QuantumMLDSA65`, `QuantumSphincs` and `QuantumShrincs` (`features.macro:172-174`):
+/// their signatures are checked, no ledger rule of theirs is built, so each still alarms, named.
 #[cfg(feature = "pq")]
-const PQ_NAMES: &[&str] = &["QuantumFalcon", "QuantumUOV"];
+const PQ_NAMES: &[&str] = &["QuantumFalcon", "QuantumUOV", "QuantumMLDSA65", "QuantumSphincs", "QuantumShrincs"];
 #[cfg(not(feature = "pq"))]
 const PQ_NAMES: &[&str] = &[];
 
@@ -341,6 +344,25 @@ mod tests {
         let r = assess(1, &enabled);
         assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &vec!["QuantumFalcon".to_string()]), "{r:?}");
         assert!(enabled_ids(&enabled).contains(&crate::pq::QUANTUM_FALCON_ID));
+    }
+
+    /// Feature `pq`: xrpld 5f17c29's three (2026-12-14) are named, and still alarm: no ledger rule of theirs is built.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn the_three_alarm_by_name() {
+        for (name, id) in [
+            ("QuantumMLDSA65", crate::pq::QUANTUM_MLDSA65_ID),
+            ("QuantumSphincs", crate::pq::QUANTUM_SPHINCS_ID),
+            ("QuantumShrincs", crate::pq::QUANTUM_SHRINCS_ID),
+        ] {
+            assert_eq!(amendment_id(name), hex::encode_upper(id));
+            assert!(!ENGINE_KNOWN.contains(&name) && !KNOWN_GAP.contains(&name));
+            let mut enabled = live();
+            enabled["Amendments"].as_array_mut().unwrap().push(json!(hex::encode_upper(id)));
+            let r = assess(1, &enabled);
+            assert_eq!((r.status(), &r.unknown_enabled), ("alarm", &vec![name.to_string()]), "{r:?}");
+            assert!(enabled_ids(&enabled).contains(&id));
+        }
     }
 
     /// Feature `pq`: `QuantumUOV` (B397C96A…542C) is named too, and still alarms: no ledger rule of it is built.

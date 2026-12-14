@@ -23,6 +23,11 @@ members = [
 xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 xrpl-falcon = { package = "halcyon-xrpl-falcon", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 xrpl-uov = { package = "halcyon-xrpl-uov", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
+# - `halcyon-xrpl-shrincs` (feature `pq` only, 2026-12-14): SHRINCS as xrpld 5f17c29 verifies it, AppliedPQC's
+#   shrincs-rs at the commit xrpld pins (4bef57d3b9), no C, sha2 0.10 only. From the SDK's test branch `pq/shrincs`
+#   (e8df739), the only crate taken from that commit: xrpl-core, xrpl-falcon and xrpl-uov stay at a5cd7d7, so nothing
+#   else changes (docs/post-quantum/three-algorithms-2026-12-14.md, section 2).
+xrpl-shrincs = { package = "halcyon-xrpl-shrincs", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "e8df7396ac97acee313db12b8cd481da60ce9f94" }
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -78,4 +83,13 @@ async-stream = "0.3"
 # signature does far more. Unoptimised (the debug and test profiles) that takes seconds per key in the tests; this one
 # crate is built optimised in them too. It changes no result, only the time.
 [profile.dev.package.halcyon-xrpl-uov]
+opt-level = 3
+
+# Feature `pq` (2026-12-14): SLH-DSA-SHA2-128s and SHRINCS hash millions of times to sign, and the tests sign with
+# both; built optimised in the debug and test profiles too. Both crates are `pq` only, so the default build is
+# untouched; it changes no result, only the time.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.halcyon-xrpl-shrincs]
 opt-level = 3

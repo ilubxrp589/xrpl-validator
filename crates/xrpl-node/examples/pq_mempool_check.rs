@@ -51,10 +51,13 @@ use xrpl_node::{amendment_guard, pq};
 const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
 
 /// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
-const NAMES: [&str; 9] = [
+const NAMES: [&str; 12] = [
     "Quantum",
     "QuantumUOV",
     "QuantumFalcon",
+    "QuantumMLDSA65",
+    "QuantumSphincs",
+    "QuantumShrincs",
     "OnChainManifests",
     "BatchV1_1",
     "fixBatchV1_2",
@@ -164,6 +167,9 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
             "quantum": pq::quantum_enabled(),
             "quantum_uov": pq::quantum_uov_enabled(),
             "quantum_falcon": pq::quantum_falcon_enabled(),
+            "quantum_mldsa65": pq::quantum_mldsa65_enabled(),
+            "quantum_sphincs": pq::quantum_sphincs_enabled(),
+            "quantum_shrincs": pq::quantum_shrincs_enabled(),
             "on_chain_manifests": pq::on_chain_manifests_enabled(),
         },
         "verdict": name,
@@ -199,7 +205,15 @@ fn main() {
             other => die(&format!("unknown argument {other}")),
         }
     }
-    for v in ["XRPL_FEATURE_QUANTUM", "XRPL_FEATURE_QUANTUM_UOV", "XRPL_FEATURE_QUANTUM_FALCON", "XRPL_FEATURE_ON_CHAIN_MANIFESTS"] {
+    for v in [
+        "XRPL_FEATURE_QUANTUM",
+        "XRPL_FEATURE_QUANTUM_UOV",
+        "XRPL_FEATURE_QUANTUM_FALCON",
+        "XRPL_FEATURE_QUANTUM_MLDSA65",
+        "XRPL_FEATURE_QUANTUM_SPHINCS",
+        "XRPL_FEATURE_QUANTUM_SHRINCS",
+        "XRPL_FEATURE_ON_CHAIN_MANIFESTS",
+    ] {
         if std::env::var_os(v).is_some() {
             die(&format!("{v} is set: it would force its amendment on; the ledger's Amendments object decides here"));
         }

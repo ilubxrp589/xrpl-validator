@@ -694,17 +694,40 @@ pub fn quantum_gated(key: &[u8]) -> bool {
 /// `PublicKey.cpp:322-344`): an ML-DSA-44 key before `Quantum`, a Falcon-512 key before `QuantumFalcon`, and on AlphaNet a
 /// UOV validator reference before `QuantumUOV`. `xrplf/quantum` leaves an ML-DSA-44 master out the same way
 /// (`ValidatorList.cpp:65-81` there).
+///
+/// Since 2026-12-14 (xrpld 5f17c29, `validatorMasterKeyEnabled`, `PublicKey.cpp:365-380`): a SHRINCS key before
+/// `QuantumShrincs` and a SLH-DSA key before `QuantumSphincs` wait too. An ML-DSA-65 key never waits: no rule ever makes
+/// it a validator's ([`master_key_never`]).
 pub fn master_key_waits(key: &[u8]) -> bool {
     (is_dilithium_key(key) && !quantum_enabled())
         || falcon_key_waits(key)
         || (profile() == Profile::AlphaNet && is_validator_reference(key) && !quantum_uov_enabled())
+        || matches!(Algo::of(key), Some(a @ (Algo::SlhDsa | Algo::Shrincs)) if !a.enabled())
+}
+
+/// Whether a validator list's master key is one no rule ever accepts, so the list leaves it out under every rule set
+/// ("Invalid node identity", `parseListEntries`, xrpld 5f17c29 `ValidatorList.cpp:87-140`): an ML-DSA-65 key, an
+/// account key only (`validatorMasterKeyEnabled` falls to the rules-less `enabledPublicKeyType`, which refuses it,
+/// `PublicKey.cpp:339-380`).
+pub fn master_key_never(key: &[u8]) -> bool {
+    Algo::of(key) == Some(Algo::MlDsa65)
 }
 
 /// The largest validator manifest a list may carry (`maxListedValidatorManifestBytes`, `Manifest.h:304-338`): 7,616
 /// bytes with `Quantum`, 3,278 with `QuantumFalcon` alone, 358 otherwise. "A list carries no manifest with a uov key:
 /// a validator's peers relay it" (`Manifest.h:307`): the smallest UOV manifest is 46,841 bytes. Every classic,
 /// ML-DSA-44 or Falcon manifest an amendment allows fits its bound.
+///
+/// Since 2026-12-14 (xrpld 5f17c29, `Manifest.h:386-399`), checked first: 15,928 bytes with `QuantumSphincs`
+/// (`kMaxSphincsManifestBytes`, `:326`), else 11,802 with `QuantumShrincs` (`kMaxShrincsManifestBytes`, `:302`).
+/// AlphaNet's SHRINCS validators' manifests are 6,511 bytes.
 pub fn max_listed_validator_manifest_bytes() -> usize {
+    if quantum_sphincs_enabled() {
+        return 15_928;
+    }
+    if quantum_shrincs_enabled() {
+        return 11_802;
+    }
     match (quantum_enabled(), quantum_falcon_enabled()) {
         (true, _) => 7616,
         (false, true) => 3278,
@@ -716,6 +739,10 @@ pub fn max_listed_validator_manifest_bytes() -> usize {
 /// with `Quantum`, else 358, whatever `QuantumFalcon` says (`maxManifestBytes`, AUF `Manifest.cpp:276-282`,
 /// `Manifest.h:221, 249, 302`; read by `OverlayImpl::onManifests`, `OverlayImpl.cpp:705-711`). `xrplf/quantum` has the
 /// same 7,616 and 358 (`maxManifestBytes(EnabledAlgorithms)`, its `Manifest.h:239-250`).
+///
+/// xrpld 5f17c29 keeps this bound as it was (`maxManifestBytes`, `Manifest.cpp:293-298`): none of `QuantumMLDSA65`,
+/// `QuantumSphincs` and `QuantumShrincs` changes it, so without `QuantumUOV` a SHRINCS or SLH-DSA manifest from a peer is
+/// over it (docs/post-quantum/three-algorithms-2026-12-14.md, Q3).
 pub fn max_manifest_bytes() -> usize {
     if uov_enabled() {
         96_000
@@ -724,6 +751,280 @@ pub fn max_manifest_bytes() -> usize {
     } else {
         358
     }
+}
+
+// ---- ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS (xrpld 5f17c29, AlphaNet's build since 2026-12-13) ----------------
+//
+// Line numbers below are those of XRPLF/rippled @5f17c293ab ("X", `3.5.0-alphanet.3+5f17c29`), unless they say
+// otherwise. docs/post-quantum/three-algorithms-2026-12-14.md maps every site.
+
+/// An ML-DSA-65 public key: 1952 bytes, no header; `publicKeyType` knows it by its length alone (`PublicKey.cpp:314-315`).
+pub const MLDSA65_PUBLIC_KEY_LEN: usize = 1952;
+/// An ML-DSA-65 signature: exactly 3309 bytes (pq-crystals `verify_internal` refuses any other length).
+pub const MLDSA65_SIGNATURE_LEN: usize = 3309;
+/// A SLH-DSA-SHA2-128s public key: 33 bytes, `F5` ‖ the 32-byte FIPS 205 key (`PublicKey.cpp:293-294`).
+pub const SLHDSA_PUBLIC_KEY_LEN: usize = 33;
+/// The first byte of a SLH-DSA public key (`kSphincsPublicKeyHeader`, `Protocol.h:719`).
+pub const SLHDSA_PUBLIC_KEY_HEADER: u8 = 0xF5;
+/// A SLH-DSA-SHA2-128s signature: exactly 7856 bytes (`sphincsVerify`, `sphincs_keys.cpp:73-90`).
+pub const SLHDSA_SIGNATURE_LEN: usize = 7856;
+/// A SHRINCS public key: 49 bytes, `F7` ‖ the 48-byte key (`PublicKey.cpp:311-312`).
+pub const SHRINCS_PUBLIC_KEY_LEN: usize = 49;
+/// The first byte of a SHRINCS public key (`kShrincsPublicKeyHeader`, `Protocol.h:724`).
+pub const SHRINCS_PUBLIC_KEY_HEADER: u8 = 0xF7;
+/// The shortest SHRINCS signature xrpld takes: a stateful one (`kShrincsMinSignatureSize`, `PublicKey.h:135`).
+pub const SHRINCS_MIN_SIGNATURE_LEN: usize = 548;
+/// The longest stateful SHRINCS signature xrpld takes (`kShrincsMaxStatefulSignatureSize`, `PublicKey.h:140`).
+pub const SHRINCS_MAX_STATEFUL_SIGNATURE_LEN: usize = 4619;
+/// A stateless SHRINCS signature (`kShrincsStatelessSignatureSize`, `PublicKey.h:145`).
+pub const SHRINCS_STATELESS_SIGNATURE_LEN: usize = 5777;
+
+/// `QuantumMLDSA65`'s ID: SHA-512Half("QuantumMLDSA65") (`features.macro:172`).
+pub const QUANTUM_MLDSA65_ID: [u8; 32] = [
+    0x87, 0xF1, 0xA4, 0x98, 0x5B, 0xEF, 0x4F, 0xA7, 0x0A, 0xBF, 0xAE, 0x6D, 0xEA, 0x5C, 0x9A, 0x52, 0x53, 0xEB,
+    0xD2, 0x82, 0x0A, 0x07, 0x5C, 0xF4, 0xDA, 0x4D, 0xF9, 0xEF, 0x80, 0xA0, 0xC2, 0x4E,
+];
+/// `QuantumSphincs`'s ID: SHA-512Half("QuantumSphincs") (`features.macro:173`).
+pub const QUANTUM_SPHINCS_ID: [u8; 32] = [
+    0x62, 0x04, 0x44, 0x1C, 0x29, 0xCB, 0x39, 0xB9, 0xD3, 0xCE, 0x30, 0xB1, 0xBC, 0xFA, 0xE3, 0x1A, 0xC4, 0xDE,
+    0x9E, 0x37, 0xD9, 0x68, 0xC5, 0x04, 0x5F, 0x92, 0xCD, 0x30, 0x07, 0x64, 0x82, 0x23,
+];
+/// `QuantumShrincs`'s ID: SHA-512Half("QuantumShrincs") (`features.macro:174`).
+pub const QUANTUM_SHRINCS_ID: [u8; 32] = [
+    0xD9, 0x5A, 0x16, 0x51, 0x16, 0x7E, 0xC3, 0xC3, 0x4C, 0x8B, 0x60, 0x3B, 0x85, 0x0C, 0x71, 0x0B, 0x85, 0xEA,
+    0xA8, 0x8F, 0xEF, 0x20, 0x7D, 0x84, 0x05, 0x09, 0x70, 0x64, 0xFE, 0x76, 0x0B, 0x89,
+];
+
+/// What the mempool answers for a transaction refused because `QuantumMLDSA65` is off. xrpld says "Invalid signature."
+/// without verifying anything and caches no verdict (`mldsa65GatesSignature`, `apply.cpp:168-169`, `:366-370`).
+pub const BEFORE_QUANTUM_MLDSA65: &str = "ML-DSA-65 key before QuantumMLDSA65";
+/// The same for `QuantumSphincs` (`sphincsGatesSignature`, `apply.cpp:164-165`, `:360-364`).
+pub const BEFORE_QUANTUM_SPHINCS: &str = "SLH-DSA-SHA2-128s (sphincs) key before QuantumSphincs";
+/// The same for `QuantumShrincs` (`shrincsGatesSignature`, `apply.cpp:160-161`, `:354-358`).
+pub const BEFORE_QUANTUM_SHRINCS: &str = "SHRINCS key before QuantumShrincs";
+
+/// One of the three algorithms X added, as its `publicKeyType` names a key (`PublicKey.cpp:280-318`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Algo {
+    /// `KeyType::MLDSA65`: an account key only. Never a validator's, a manifest's, a publisher's or a node's.
+    MlDsa65,
+    /// `KeyType::Sphincs`: SLH-DSA-SHA2-128s.
+    SlhDsa,
+    /// `KeyType::Shrincs`.
+    Shrincs,
+}
+
+impl Algo {
+    /// Which of the three `key` is, if any: exactly 1952 bytes; 33 bytes starting `F5`; 49 bytes starting `F7`.
+    pub fn of(key: &[u8]) -> Option<Self> {
+        match key.len() {
+            MLDSA65_PUBLIC_KEY_LEN => Some(Self::MlDsa65),
+            SLHDSA_PUBLIC_KEY_LEN if key[0] == SLHDSA_PUBLIC_KEY_HEADER => Some(Self::SlhDsa),
+            SHRINCS_PUBLIC_KEY_LEN if key[0] == SHRINCS_PUBLIC_KEY_HEADER => Some(Self::Shrincs),
+            _ => None,
+        }
+    }
+
+    /// Whether its amendment is enabled now ([`quantum_mldsa65_enabled`] and the others).
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::MlDsa65 => quantum_mldsa65_enabled(),
+            Self::SlhDsa => quantum_sphincs_enabled(),
+            Self::Shrincs => quantum_shrincs_enabled(),
+        }
+    }
+
+    /// The mempool's reason for a transaction its gate refuses ([`BEFORE_QUANTUM_MLDSA65`] and the others).
+    pub fn before(self) -> &'static str {
+        match self {
+            Self::MlDsa65 => BEFORE_QUANTUM_MLDSA65,
+            Self::SlhDsa => BEFORE_QUANTUM_SPHINCS,
+            Self::Shrincs => BEFORE_QUANTUM_SHRINCS,
+        }
+    }
+
+    /// Its name in the engine's logs and tools.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::MlDsa65 => "ML-DSA-65",
+            Self::SlhDsa => "SLH-DSA-SHA2-128s",
+            Self::Shrincs => "SHRINCS",
+        }
+    }
+}
+
+/// Whether `key` is an ML-DSA-65 key (1952 bytes).
+pub fn is_mldsa65_key(key: &[u8]) -> bool {
+    Algo::of(key) == Some(Algo::MlDsa65)
+}
+
+/// Whether `key` is a SLH-DSA-SHA2-128s key (33 bytes, `F5`).
+pub fn is_slhdsa_key(key: &[u8]) -> bool {
+    Algo::of(key) == Some(Algo::SlhDsa)
+}
+
+/// Whether `key` is a SHRINCS key (49 bytes, `F7`).
+pub fn is_shrincs_key(key: &[u8]) -> bool {
+    Algo::of(key) == Some(Algo::Shrincs)
+}
+
+/// The SHRINCS signature lengths xrpld takes: 548 to 4619 bytes (stateful) or exactly 5777 (stateless)
+/// (`shrincsVerify`, `shrincs_keys.cpp:75-84`; the proposal check, `PeerImp.cpp:132-137`).
+pub fn shrincs_signature_len_ok(len: usize) -> bool {
+    (SHRINCS_MIN_SIGNATURE_LEN..=SHRINCS_MAX_STATEFUL_SIGNATURE_LEN).contains(&len) || len == SHRINCS_STATELESS_SIGNATURE_LEN
+}
+
+/// xrpld's ML-DSA-65 check (`xrpl_mldsa65_verify(sig, m, pk)`, `PublicKey.cpp:436-437`, `:615-616`): FIPS 204
+/// ML-DSA.Verify, pure, empty context, over `message` as given, both for `verify` (the raw data) and `verifyDigest` (the
+/// 32-byte digest). False for a key that is not 1952 bytes, a signature that is not exactly 3309 bytes or does not
+/// decode, and a signature that does not match. Never panics.
+pub fn mldsa65_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    use ml_dsa::MlDsa65;
+    if key.len() != MLDSA65_PUBLIC_KEY_LEN || signature.len() != MLDSA65_SIGNATURE_LEN {
+        return false;
+    }
+    let (Ok(encoded_key), Ok(encoded_sig)) = (
+        EncodedVerifyingKey::<MlDsa65>::try_from(key),
+        EncodedSignature::<MlDsa65>::try_from(signature),
+    ) else {
+        return false;
+    };
+    let Some(sig) = Signature::<MlDsa65>::decode(&encoded_sig) else {
+        return false;
+    };
+    VerifyingKey::<MlDsa65>::decode(&encoded_key).verify_with_context(message, &[], &sig)
+}
+
+/// xrpld's `sphincsVerify(pk, m, sig)` (`sphincs_keys.cpp:73-90`): the signature exactly 7856 bytes, then FIPS 205
+/// `slh_verify` (pure: M' = `00 00` ‖ M, empty context) with the 32 bytes after the `F5`, over `message` as given. xrpld
+/// passes the raw data from `verify` (`PublicKey.cpp:613-614`) and the 32-byte digest from `verifyDigest` (`:434-435`).
+/// Never panics.
+pub fn slhdsa_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    use slh_dsa::{Sha2_128s, Signature as SlhSignature, VerifyingKey as SlhVerifyingKey};
+    if !is_slhdsa_key(key) || signature.len() != SLHDSA_SIGNATURE_LEN {
+        return false;
+    }
+    let (Ok(vk), Ok(sig)) = (
+        SlhVerifyingKey::<Sha2_128s>::try_from(&key[1..]),
+        SlhSignature::<Sha2_128s>::try_from(signature),
+    ) else {
+        return false;
+    };
+    vk.try_verify_with_context(message, &[], &sig).is_ok()
+}
+
+/// xrpld's `detail::shrincsVerify(pk, m, sig)` (`shrincs_keys.cpp:75-84`): the length gate
+/// ([`shrincs_signature_len_ok`]), then `shrincs::verify(m, sig, b"", pk[1..])` (`crates/shrincs/src/lib.rs`) over
+/// `message` **as given**. This is `verifyDigest`'s check (proposals, validations: `message` is the 32-byte digest,
+/// `PublicKey.cpp:432-433`); for data use [`shrincs_verify`]. Never panics.
+pub fn shrincs_verify_message(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    if !is_shrincs_key(key) || !shrincs_signature_len_ok(signature.len()) {
+        return false;
+    }
+    let Ok(pk) = <&[u8; 48]>::try_from(&key[1..]) else {
+        return false;
+    };
+    xrpl_shrincs::verify(message, signature, b"", pk)
+}
+
+/// xrpld's `verify(pk, data, sig)` for a SHRINCS key (`PublicKey.cpp:611-612`): `verifyDigest(pk, SHA-512Half(data),
+/// sig)`, so the SHRINCS message is the 32-byte SHA-512Half of the data (a transaction's `STX\0` ‖ fields, a manifest's
+/// `MAN\0` ‖ fields, a list blob, a claim's `CLM\0` ‖ …).
+pub fn shrincs_verify(key: &[u8], data: &[u8], signature: &[u8]) -> bool {
+    shrincs_verify_message(key, &xrpl_core::crypto::signing::sha512_half(data), signature)
+}
+
+/// xrpld's `verify(pk, data, sig)` for the three (`PublicKey.cpp:611-616`): None when `key` is none of them. No
+/// amendment is read: each caller gates as xrpld does at its site.
+pub fn algo_verify(key: &[u8], data: &[u8], signature: &[u8]) -> Option<bool> {
+    Some(match Algo::of(key)? {
+        Algo::MlDsa65 => mldsa65_verify(key, data, signature),
+        Algo::SlhDsa => slhdsa_verify(key, data, signature),
+        Algo::Shrincs => shrincs_verify(key, data, signature),
+    })
+}
+
+/// xrpld's `verifyDigest(pk, digest, sig)` for the three (`PublicKey.cpp:432-437`): the 32 digest bytes are the message
+/// for each. None when `key` is none of them. No amendment is read.
+pub fn algo_verify_digest(key: &[u8], digest: &[u8; 32], signature: &[u8]) -> Option<bool> {
+    Some(match Algo::of(key)? {
+        Algo::MlDsa65 => mldsa65_verify(key, digest, signature),
+        Algo::SlhDsa => slhdsa_verify(key, digest, signature),
+        Algo::Shrincs => shrincs_verify_message(key, digest, signature),
+    })
+}
+
+/// 0 = follow the ledger (and the environment), 1 = forced off, 2 = forced on; one for each amendment.
+static FORCE_MLDSA65: AtomicU8 = AtomicU8::new(0);
+static FORCE_SPHINCS: AtomicU8 = AtomicU8::new(0);
+static FORCE_SHRINCS: AtomicU8 = AtomicU8::new(0);
+
+fn store_force(force: &AtomicU8, on: Option<bool>) {
+    force.store(
+        match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Ordering::Relaxed,
+    );
+}
+
+/// The amendment's state as [`quantum_falcon_enabled`] reads `QuantumFalcon`'s: a force, else `var=1` in the
+/// environment (for `[features]` with no validated ledger), else its ID in the Amendments object the native shadow
+/// read last.
+fn amendment_state(force: &AtomicU8, feature: &OnceLock<bool>, var: &str, id: &[u8; 32]) -> bool {
+    match force.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    if *feature.get_or_init(|| std::env::var(var).is_ok_and(|v| v == "1")) {
+        return true;
+    }
+    crate::amendment_guard::enabled().is_some_and(|(_, ids)| ids.contains(id))
+}
+
+/// Force [`quantum_mldsa65_enabled`] for a test or a tool (`None` = follow the ledger again).
+pub fn force_quantum_mldsa65(on: Option<bool>) {
+    store_force(&FORCE_MLDSA65, on);
+}
+
+/// Force [`quantum_sphincs_enabled`] for a test or a tool (`None` = follow the ledger again).
+pub fn force_quantum_sphincs(on: Option<bool>) {
+    store_force(&FORCE_SPHINCS, on);
+}
+
+/// Force [`quantum_shrincs_enabled`] for a test or a tool (`None` = follow the ledger again).
+pub fn force_quantum_shrincs(on: Option<bool>) {
+    store_force(&FORCE_SHRINCS, on);
+}
+
+/// Whether ML-DSA-65 keys count now, as xrpld's `rules.enabled(featureQuantumMLDSA65)` in its validated rules; or
+/// `XRPL_FEATURE_QUANTUM_MLDSA65=1`. Independent of every other amendment (`PublicKey.cpp:333-334`).
+pub fn quantum_mldsa65_enabled() -> bool {
+    static FEATURE: OnceLock<bool> = OnceLock::new();
+    amendment_state(&FORCE_MLDSA65, &FEATURE, "XRPL_FEATURE_QUANTUM_MLDSA65", &QUANTUM_MLDSA65_ID)
+}
+
+/// Whether SLH-DSA keys count now (`featureQuantumSphincs`, `PublicKey.cpp:331-332`); or
+/// `XRPL_FEATURE_QUANTUM_SPHINCS=1`.
+pub fn quantum_sphincs_enabled() -> bool {
+    static FEATURE: OnceLock<bool> = OnceLock::new();
+    amendment_state(&FORCE_SPHINCS, &FEATURE, "XRPL_FEATURE_QUANTUM_SPHINCS", &QUANTUM_SPHINCS_ID)
+}
+
+/// Whether SHRINCS keys count now (`featureQuantumShrincs`, `PublicKey.cpp:329-330`); or
+/// `XRPL_FEATURE_QUANTUM_SHRINCS=1`.
+pub fn quantum_shrincs_enabled() -> bool {
+    static FEATURE: OnceLock<bool> = OnceLock::new();
+    amendment_state(&FORCE_SHRINCS, &FEATURE, "XRPL_FEATURE_QUANTUM_SHRINCS", &QUANTUM_SHRINCS_ID)
+}
+
+/// Whether `key` is one of the three and its amendment is off: what xrpld's `enabledPublicKeyType(key, rules)` refuses
+/// of these keys (`PublicKey.cpp:329-334`).
+pub fn algo_key_waits(key: &[u8]) -> bool {
+    Algo::of(key).is_some_and(|a| !a.enabled())
 }
 
 #[cfg(test)]
@@ -871,5 +1172,137 @@ mod tests {
         let differ: Vec<_> =
             QUANTUM_NUMBERS.not_signing.iter().zip(ALPHANET_NUMBERS.not_signing.iter()).filter(|(a, b)| a != b).collect();
         assert_eq!(differ, vec![(&(7, 53), &(7, 247))]);
+    }
+
+    // ---- ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS (xrpld 5f17c29) ----
+
+    /// Each ID is SHA-512Half of the amendment's name (`features.macro:172-174`), and the guard computes the same.
+    #[test]
+    fn the_three_amendment_ids() {
+        for (name, id) in [
+            ("QuantumMLDSA65", QUANTUM_MLDSA65_ID),
+            ("QuantumSphincs", QUANTUM_SPHINCS_ID),
+            ("QuantumShrincs", QUANTUM_SHRINCS_ID),
+        ] {
+            assert_eq!(xrpl_core::crypto::signing::sha512_half(name.as_bytes()), id, "{name}");
+            assert_eq!(crate::amendment_guard::amendment_id(name), hex::encode_upper(id));
+        }
+    }
+
+    /// `publicKeyType`'s exact bytes (`PublicKey.cpp:280-318`), and their neighbours, which are none of the three.
+    #[test]
+    fn the_three_key_types_by_their_bytes() {
+        let key = |first: u8, len: usize| {
+            let mut k = vec![0x42; len];
+            k[0] = first;
+            k
+        };
+        assert_eq!(Algo::of(&key(0x42, 1952)), Some(Algo::MlDsa65));
+        assert_eq!(Algo::of(&key(0xF5, 1952)), Some(Algo::MlDsa65), "ML-DSA-65 by its length alone");
+        assert_eq!(Algo::of(&key(0xF5, 33)), Some(Algo::SlhDsa));
+        assert_eq!(Algo::of(&key(0xF7, 49)), Some(Algo::Shrincs));
+        for k in [
+            key(0x42, 1951),
+            key(0x42, 1953),
+            key(0xF7, 33),
+            key(0xF2, 33),
+            key(0xED, 33),
+            key(0x02, 33),
+            key(0xF5, 32),
+            key(0xF5, 34),
+            key(0xF5, 49),
+            key(0xF6, 49),
+            key(0xF7, 48),
+            key(0xF7, 50),
+            key(0x09, 897),
+            key(0x42, 1312),
+        ] {
+            assert_eq!(Algo::of(&k), None, "{} bytes starting {:02X}", k.len(), k[0]);
+        }
+        assert!(Algo::of(&[]).is_none());
+        // ML-DSA-44, Falcon-512 and UOV keys are still theirs.
+        assert!(is_dilithium_key(&key(0x42, 1312)) && is_falcon_key(&key(0x09, 897)));
+    }
+
+    /// The length rules come before any decoding (`shrincs_keys.cpp:75-84`; `sphincs_keys.cpp:73-90`; ML-DSA-65's
+    /// `verify_internal`): a wrong length is false whatever the bytes.
+    #[test]
+    fn the_three_signature_lengths() {
+        for (len, ok) in [(547, false), (548, true), (4619, true), (4620, false), (5776, false), (5777, true), (5778, false)] {
+            assert_eq!(shrincs_signature_len_ok(len), ok, "{len}");
+        }
+        let mut slh = vec![0xF5];
+        slh.extend_from_slice(&[7; 32]);
+        let mut shr = vec![0xF7];
+        shr.extend_from_slice(&[7; 48]);
+        let ml = vec![7; 1952];
+        for n in [0, 3308, 3310] {
+            assert!(!mldsa65_verify(&ml, b"m", &vec![0; n]));
+        }
+        for n in [0, 7855, 7857] {
+            assert!(!slhdsa_verify(&slh, b"m", &vec![0; n]));
+        }
+        for n in [0, 547, 4620, 5776, 5778] {
+            assert!(!shrincs_verify(&shr, b"m", &vec![0; n]));
+        }
+        // A well-sized signature of zeros does not verify either, and nothing panics.
+        assert!(!mldsa65_verify(&ml, b"m", &[0; 3309]));
+        assert!(!slhdsa_verify(&slh, b"m", &[0; 7856]));
+        assert!(!shrincs_verify(&shr, b"m", &[0; 5777]));
+        assert!(!shrincs_verify(&shr, b"m", &[0; 548]));
+        // The dispatchers name no other key.
+        assert_eq!(algo_verify(&[0x02; 33], b"m", &[0; 64]), None);
+        assert_eq!(algo_verify_digest(&[0x09; 897], &[0; 32], &[0; 666]), None);
+    }
+
+    /// xrpld's own SHRINCS vector (its tests at `a867de5e6`, `PublicKey_test`): the account key's stateful signature at
+    /// counter 0 (548 bytes), over SHA-512Half("SHRINCS stateful"), which `verify` takes as data. Public key and
+    /// signature only; no seed is carried.
+    #[test]
+    fn xrplds_stateful_shrincs_vector() {
+        let pk = hex::decode(XRPLD_SHRINCS_ACCOUNT_KEY).unwrap();
+        let sig = hex::decode(XRPLD_SHRINCS_STATEFUL_SIGNATURE).unwrap();
+        assert_eq!((pk.len(), sig.len()), (49, 548));
+        assert!(shrincs_verify(&pk, b"SHRINCS stateful", &sig));
+        let digest = xrpl_core::crypto::signing::sha512_half(b"SHRINCS stateful");
+        assert_eq!(algo_verify_digest(&pk, &digest, &sig), Some(true), "verify = verifyDigest of the SHA-512Half");
+        assert!(!shrincs_verify_message(&pk, b"SHRINCS stateful", &sig), "the raw message is not what was signed");
+        let mut bad = sig.clone();
+        bad[300] ^= 1;
+        assert!(!shrincs_verify(&pk, b"SHRINCS stateful", &bad));
+        assert!(!shrincs_verify(&pk, b"SHRINCS stateful", &sig[..547]));
+        let mut other_header = pk.clone();
+        other_header[0] = 0xF6;
+        assert!(!shrincs_verify(&other_header, b"SHRINCS stateful", &sig));
+    }
+
+    /// The account key of xrpld's SHRINCS test vectors (`rp4sjGtLGKoMGNri5vHmhx93U3hMW7gkAj`), structure `00 1F`.
+    const XRPLD_SHRINCS_ACCOUNT_KEY: &str = "F74526AC2F0C2CAEE6FD6CE52E362E8B09ADCB2C1D64112F1A037BBDC3659CAF3C758F54C69FB4F52AC9D82880941A69A2";
+    /// Its stateful signature at counter 0 of SHA-512Half("SHRINCS stateful").
+    const XRPLD_SHRINCS_STATEFUL_SIGNATURE: &str = "FECAC3326F79F3DB43703C89B7BF0B344E010044BE5B8745F93045034C53C1687FABD6ADC0D4E9BEE7AB6BB4963A9FC079F0F928232ED360970FAA7C8D1F9591DE04EA56182EEB7EAB6CC34969F91F57192473E0FCD6587C664CC4811444046E2CED159425B2A520049D33C30D1A4D0F231041FE523915192E6C91735F24A07C72FF8163D751B6DDA91E4CCEA443EB306B6E8C86A3A19BBB07C78657EAFE52E6B93209EB8183B35D7C85E76587F0F16EE76C49397A36AF3C8764D8F2FE099D77B0C597B1618463028B429D48C951883F28D050CB8F4DE9DCA9D4AE179BE1909A9056CA6CB1172C2B3E379609788A7162571ECDA3F57E6FC50312C483D6D67A118C5D83C16C39F2C1E127B922FCA5C4324FC61271B0FEB6D432D78171C6C53542D0148C2C3FAC0D3F49DDED0B6F10711C1946FFBAEE81C931202DE542E15357E4588710B38F492380A584D66A940F09DE7A22852FCD137E2270EE12B31B456214FE51C72651AB2CC368621C6DB209C5C1494FE05AC4A3C2A5985EEBBAEB4428E1A586963554ADFA1A222286CBA90DF3C564D86A3D48BE007C181DADB18D57309365124387E1B58706B99B7231C064CD1DEF35C3C80368B8FC6A49FEBC7BE324031A2BC89584BB55B5183891BB004953508F4D70A7E7C47199490DB21CBF1B94372697EEB8E32A380269ACA65BF146991A31F692F1215299DFC9382D0B57C2155F19BDA670403568AD5FFAB1D14CE96D12E8046B1EB89B58F3B2EDFE3443E7471F726A0ECF";
+
+    /// Each gate reads its own amendment only.
+    #[test]
+    fn the_three_gates_are_independent() {
+        let mut slh = vec![0xF5];
+        slh.extend_from_slice(&[7; 32]);
+        let mut shr = vec![0xF7];
+        shr.extend_from_slice(&[7; 48]);
+        let ml = vec![7; 1952];
+        let all = |on: Option<bool>| {
+            force_quantum_mldsa65(on);
+            force_quantum_sphincs(on);
+            force_quantum_shrincs(on);
+        };
+        all(Some(false));
+        assert!(algo_key_waits(&ml) && algo_key_waits(&slh) && algo_key_waits(&shr));
+        assert!(master_key_waits(&slh) && master_key_waits(&shr) && !master_key_waits(&ml));
+        assert!(master_key_never(&ml) && !master_key_never(&slh) && !master_key_never(&shr));
+        force_quantum_shrincs(Some(true));
+        assert!(!algo_key_waits(&shr) && algo_key_waits(&slh) && algo_key_waits(&ml));
+        assert!(!master_key_waits(&shr) && master_key_waits(&slh));
+        all(Some(true));
+        assert!(!algo_key_waits(&ml) && !algo_key_waits(&slh) && !algo_key_waits(&shr));
+        all(None);
     }
 }

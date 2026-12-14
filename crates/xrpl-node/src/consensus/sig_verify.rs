@@ -219,6 +219,34 @@ fn verify_proposal_inner(
             SigOutcome::Invalid
         };
     }
+    #[cfg(feature = "pq")]
+    if let Some(algo) = crate::pq::Algo::of(node_pub_key) {
+        // xrpld 5f17c29 `proposalKeyAndSignatureValid` (PeerImp.cpp:119-143) switches on `enabledPublicKeyType(key,
+        // validated rules)`. ML-DSA-65 has no case under any rules (`default: return false`): "Proposal: malformed",
+        // charged (:1982-1987); here Invalid, an account key never signs a proposal. A SHRINCS or SLH-DSA key before its
+        // amendment is none, malformed too; here Unsupported, as a Falcon key before QuantumFalcon.
+        if algo == crate::pq::Algo::MlDsa65 {
+            return SigOutcome::Invalid;
+        }
+        if !algo.enabled() {
+            return SigOutcome::Unsupported;
+        }
+        // With it: SHRINCS 5777 bytes or 548..=4619, SLH-DSA exactly 7856 (:132-139), then `checkSign` whatever the peer
+        // (:3357-3368) → `verifyDigest` over the 32-byte signing hash (RCLCxPeerPos.cpp:43-52; PublicKey.cpp:432-435).
+        // The length rules are the verify functions' own.
+        let (Ok(prev), Ok(set)) = (
+            <&[u8; 32]>::try_from(prev_ledger),
+            <&[u8; 32]>::try_from(tx_set_hash),
+        ) else {
+            return SigOutcome::Invalid;
+        };
+        let digest = proposal_signing_hash(propose_seq, close_time, prev, set);
+        return if crate::pq::algo_verify_digest(node_pub_key, &digest, signature) == Some(true) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        };
+    }
     if !(node_pub_key.len() == 33 && (node_pub_key[0] == 0x02 || node_pub_key[0] == 0x03)) {
         return SigOutcome::Invalid;
     }
@@ -537,13 +565,34 @@ fn verify_validation_inner(blob: &[u8]) -> ValidationCheck {
             SigOutcome::Invalid
         });
     }
+    #[cfg(feature = "pq")]
+    if let Some(algo) = crate::pq::Algo::of(key) {
+        // xrpld 5f17c29: the STValidation constructor takes a SHRINCS or SLH-DSA key under any rules and throws for an
+        // ML-DSA-65 one, "Invalid public key in validation" (STValidation.h:263-284; PeerImp charges it as an
+        // exception): Invalid here. PeerImp drops a SHRINCS or SLH-DSA validation before its amendment, charged
+        // (`enabledPublicKeyType(signer, validated rules)`, PeerImp.cpp:2638-2645): Unsupported here, as a Falcon key
+        // before QuantumFalcon. With it, `isValid` → `verifyDigest` over the 32-byte signing hash SHA-512Half('VAL\0' ‖
+        // fields) (STValidation.cpp:144-150; PublicKey.cpp:432-435).
+        if algo == crate::pq::Algo::MlDsa65 {
+            return checked(SigOutcome::Invalid);
+        }
+        if !algo.enabled() {
+            return checked(SigOutcome::Unsupported);
+        }
+        let digest = sha512_half(&split.signing_preimage);
+        return checked(if crate::pq::algo_verify_digest(key, &digest, &split.signature) == Some(true) {
+            SigOutcome::Valid
+        } else {
+            SigOutcome::Invalid
+        });
+    }
     checked(SigOutcome::Invalid)
 }
 
 /// The help line of `xrpl_proposal_sig_unsupported_total`: what `Unsupported` can mean in this build. Without `pq`
 /// it is the text it always was.
 #[cfg(feature = "pq")]
-const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, a Falcon-512 key before QuantumFalcon, a UOV validator reference before QuantumUOV, or an unresolved validator reference (feature pq).";
+const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, a Falcon-512 key before QuantumFalcon, a SHRINCS key before QuantumShrincs, a SLH-DSA key before QuantumSphincs, a UOV validator reference before QuantumUOV, or an unresolved validator reference (feature pq).";
 #[cfg(not(feature = "pq"))]
 const PROPOSAL_UNSUPPORTED_HELP: &str = "Proposals not checked: an ML-DSA-44 key before Quantum, or an unresolved validator reference (feature pq).";
 

@@ -293,7 +293,17 @@ pub async fn outbound_handshake(
 /// UOV never is a node identity: it has no base58 form, so a `Public-Key` token cannot carry one, and AUF's
 /// `enabledPublicKeyType` refuses UOV under every rule set (`PublicKey.cpp:40-100`, `:298-306`). A 33-byte token whose
 /// key starts `0xF2` (a UOV validator reference) is therefore no key here either: it never verifies.
+///
+/// ML-DSA-65, SLH-DSA and SHRINCS (xrpld 5f17c29, `Handshake.cpp:288-310`) are never a node identity, under any rules:
+/// "Unsupported public key type". A SLH-DSA or SHRINCS validator keeps a secp256k1 node key.
 fn session_signature_valid(peer_public_key: &[u8], shared_value: &[u8; 32], sig_bytes: &[u8]) -> Result<bool, NodeError> {
+    #[cfg(feature = "pq")]
+    if let Some(algo) = crate::pq::Algo::of(peer_public_key) {
+        return Err(NodeError::HandshakeFailed(format!(
+            "{} node identity: Unsupported public key type (xrpld takes secp256k1, ML-DSA-44 with Quantum, Falcon-512 with QuantumFalcon)",
+            algo.name()
+        )));
+    }
     let valid = if peer_public_key.len() == 33 {
         if peer_public_key[0] == 0x02 || peer_public_key[0] == 0x03 {
             xrpl_core::crypto::secp256k1::verify(peer_public_key, shared_value, sig_bytes)
@@ -797,5 +807,30 @@ mod falcon_identity_tests {
         let (ssk, spk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7u8; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
         let ssig = xrpl_core::crypto::secp256k1::sign(&ssk, &shared).unwrap();
         assert!(session_signature_valid(&spk, &shared, &ssig).unwrap());
+    }
+
+    /// xrpld 5f17c29 (`Handshake.cpp:288-310`): an ML-DSA-65, SLH-DSA or SHRINCS node identity is "Unsupported public key
+    /// type" whatever the rules; the error names it. Only the key's type is read, so any signature bytes do.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn no_node_identity_of_the_three_algorithms() {
+        let shared = [0x5Au8; 32];
+        let mut slhdsa = vec![0xF5];
+        slhdsa.extend_from_slice(&[0x11; 32]);
+        let mut shrincs = vec![0xF7];
+        shrincs.extend_from_slice(&[0x22; 48]);
+        let mldsa65 = vec![0x33; 1952];
+        for (key, name) in [(&slhdsa, "SLH-DSA-SHA2-128s"), (&shrincs, "SHRINCS"), (&mldsa65, "ML-DSA-65")] {
+            for on in [false, true] {
+                crate::pq::force_quantum_mldsa65(Some(on));
+                crate::pq::force_quantum_sphincs(Some(on));
+                crate::pq::force_quantum_shrincs(Some(on));
+                let err = session_signature_valid(key, &shared, &[0u8; 64]).expect_err("refused");
+                assert!(err.to_string().contains(name) && err.to_string().contains("Unsupported public key type"), "{err}");
+            }
+        }
+        crate::pq::force_quantum_mldsa65(None);
+        crate::pq::force_quantum_sphincs(None);
+        crate::pq::force_quantum_shrincs(None);
     }
 }

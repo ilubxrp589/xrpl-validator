@@ -170,6 +170,12 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     if falcon_gates_signature(&decoded) {
         return refuse(crate::pq::BEFORE_QUANTUM_FALCON.into());
     }
+    // xrpld 5f17c29: then a SHRINCS, a SLH-DSA and an ML-DSA-65 key before its amendment, in that order
+    // (`checkValidity`, apply.cpp:160-169): refused unverified, no verdict cached.
+    #[cfg(feature = "pq")]
+    if let Some(reason) = super::pq_tx::algo_gate(&super::pq_tx::json_signature_keys(&decoded)) {
+        return refuse(reason.into());
+    }
     // On AlphaNet's rules, a UOV account reference in any signature object before QuantumUOV (checkValidity,
     // xrplf/alphanet-uov-falcon apply.cpp:177-186): refused unverified, no verdict cached.
     #[cfg(feature = "pq")]
@@ -248,6 +254,13 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
             #[cfg(feature = "pq")]
             if crate::pq::is_falcon_key(&pubkey) {
                 ok = crate::pq::quantum_falcon_enabled() && crate::pq::falcon_verify(&pubkey, &prefixed, &signature);
+            }
+            // ML-DSA-65, SLH-DSA and SHRINCS (the gates above refused each before its amendment): STTx::checkSign →
+            // `verifyAnyKey` → `verify` (xrpld 5f17c29 STTx.cpp:538-560; PublicKey.cpp:611-616): ML-DSA-65 and SLH-DSA over
+            // the raw 'STX\0' ‖ fields, SHRINCS over its SHA-512Half, the signing hash.
+            #[cfg(feature = "pq")]
+            if let Some(algo) = crate::pq::Algo::of(&pubkey) {
+                ok = algo.enabled() && crate::pq::algo_verify(&pubkey, &prefixed, &signature) == Some(true);
             }
             // Under xrplf/quantum, Quantum is on here (the gate above refused references before it). A
             // validator reference names no account (PQPublicKey.h:136-147): xrpld's preflight says

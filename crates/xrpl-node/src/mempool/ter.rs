@@ -20,6 +20,7 @@
 
 /// `(token, code, xrpld's message)` for each code the mempool names.
 const CODES: &[(&str, i32, &str)] = &[
+    ("telBAD_PUBLIC_KEY", -396, "Public key is not valid."),
     ("telINSUF_FEE_P", -394, "Fee insufficient."),
     ("telWRONG_NETWORK", -386, "Transaction specifies a Network ID that differs from that of the local node."),
     ("telREQUIRES_NETWORK_ID", -385, "Transactions submitted to this node/network must include a correct NetworkID field."),
