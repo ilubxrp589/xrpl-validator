@@ -1,0 +1,198 @@
+# ML-DSA-65, SLH-DSA-SHA2-128s and SHRINCS in the engine (branch `pq/algorithms`): 2026-12-14
+
+**Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
+unchanged. **Status:** written before any run; the results sections below the mapping are filled in after the runs.
+
+AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
+behind its own amendment, all three enabled on AlphaNet:
+
+| Algorithm | xrpld's key type | Amendment | ID (SHA-512Half of the name) |
+|---|---|---|---|
+| ML-DSA-65 (FIPS 204) | `MLDSA65` | `QuantumMLDSA65` | `87F1A4985BEF4FA70ABFAE6DEA5C9A5253EBD2820A075CF4DA4DF9EF80A0C24E` |
+| SLH-DSA-SHA2-128s (FIPS 205) | `Sphincs` | `QuantumSphincs` | `6204441C29CB39B9D3CE30B1BCFAE31AC4DE9E37D968C5045F92CD3007648223` |
+| SHRINCS (draft BIP, `shrincs-rs`) | `Shrincs` | `QuantumShrincs` | `D95A1651167EC3C34C8B603B850C710B85EAA88FEF207D8405097064FE760B89` |
+
+The engine verified ML-DSA-44, Falcon-512 and UOV. It knew none of these three, and AlphaNet's six validators and
+its list publisher all sign with **SHRINCS** now, so the engine could not follow AlphaNet at all (§1).
+
+**The rules followed** are those of the xrpld AlphaNet runs: XRPLF/rippled at `5f17c293ab9a84bf7057388e1e1af7321a7593e3`
+("X"; its tree is the `alphanet` compose head `a867de5e6`). Every xrpld citation below is a `file:line` in X. The
+lab's specs (`research/rippled-mldsa65-slhdsa-spec.md`, `research/rippled-shrincs-spec.md` in the post-quantum lab)
+were the starting point; every rule below was read again at X.
+
+## 1. Before this work (feature `pq` on, `pq/algorithms` @cc614e97)
+
+- A SHRINCS or SLH-DSA proposal or validation fell through to the secp256k1 check: **`Invalid`**, counted as a forgery.
+  An ML-DSA-65 one the same.
+- AlphaNet's validator list (a SHRINCS publisher, six SHRINCS validators) was **refused**: "manifest: master signature
+  invalid".
+- A transaction signed with any of the three: "signature verification failed" (`BAD_SIGNATURE`), whatever the
+  amendments. The same for a multi-signer, a batch signer, a counterparty or sponsor, and a channel claim.
+- A manifest with any of the three keys: refused, under every rule set.
+
+## 2. The byte rules (X)
+
+| Rule | ML-DSA-65 | SLH-DSA-SHA2-128s | SHRINCS |
+|---|---|---|---|
+| Public key | **1952 bytes**, raw, no header | **33 bytes**: `F5` ‖ 32-byte FIPS 205 key | **49 bytes**: `F7` ‖ 48-byte key |
+| Recognised by (`publicKeyType`, `PublicKey.cpp:280-318`) | length 1952 alone (`:314-315`) | length 33 and first byte `F5` (`:293-294`) | length 49 and first byte `F7` (`:311-312`) |
+| Signature length | exactly **3309** (`verify_internal` refuses any other) | exactly **7856** (`sphincs_keys.cpp:73-90`) | **548 to 4619** (stateful) or exactly **5777** (stateless) (`shrincs_keys.cpp:75-84`) |
+| Mode | pure, empty context (pq-crystals mode 3) | pure, empty context: M′ = `00 00` ‖ M (`slh_verify(…, ctx=nullptr, 0, …)`) | empty context (`shrincs::verify(m, sig, b"", pk[1..])`, `crates/shrincs/src/lib.rs`) |
+| Message for a transaction, manifest or list blob (`verify`, `PublicKey.cpp:569-622`, `:611-616`) | the raw data | the raw data | **SHA-512Half(data)** |
+| Message for a proposal, validation or handshake (`verifyDigest`, `:411-460`, `:432-437`) | the 32-byte digest | the 32-byte digest | the 32-byte digest |
+| Sizes (`PublicKey.h:130-160`) | `kMLDSA65Size` 1952 | `kSphincsSize` 33, sig 7856 | `kShrincsSize` 49, min 548, max stateful 4619, stateless 5777 |
+| Amendment (`features.macro:172-174`) | `QuantumMLDSA65` | `QuantumSphincs` | `QuantumShrincs` |
+
+Each amendment is independent: none enables another's keys (`enabledPublicKeyType(slice, rules)`, `:321-337`). The
+rules-less `enabledPublicKeyType(slice)` (`:339-353`) refuses all three.
+
+**The code the engine verifies with.** The engine does **not** move to the SDK's newer revision: the SDK branch that
+carries these algorithms (`pq/shrincs` @`e8df739`) also changes `address.rs`, `signing.rs`, `secp256k1.rs` and
+`dilithium.rs` since the engine's pin `a5cd7d7`, and the default build must not change. Only the verify primitives come
+in, each behind `pq`:
+- ML-DSA-65: `ml-dsa =0.1.2` (already a `pq` dependency), type `MlDsa65`, `verify_with_context(m, &[], sig)`;
+- SLH-DSA: RustCrypto `slh-dsa =0.2.0` (the version the SDK branch pins), `Sha2_128s`, `try_verify_with_context(m, &[], sig)`;
+- SHRINCS: `halcyon-xrpl-shrincs` (lib `xrpl_shrincs`) from the SDK at `e8df739`: AppliedPQC's `shrincs-rs` at the
+  commit xrpld pins (`4bef57d3b9`), no C, `sha2 0.10` only. The engine calls `xrpl_shrincs::verify(m, sig, b"", pk)`.
+
+The engine's functions put xrpld's own wrappers around these (the length gates, the header byte, SHA-512Half for
+SHRINCS data), in `src/pq.rs`, so a wrong length is refused before any decoding, as xrpld refuses it.
+
+## 3. The gates
+
+`pq::quantum_mldsa65_enabled()`, `pq::quantum_sphincs_enabled()` and `pq::quantum_shrincs_enabled()` stand for xrpld's
+`rules.enabled(feature…)` in its validated rules, read exactly as `quantum_falcon_enabled()` is: a test's or tool's
+force (`pq::force_quantum_mldsa65` and the others), else `XRPL_FEATURE_QUANTUM_MLDSA65=1` /
+`XRPL_FEATURE_QUANTUM_SPHINCS=1` / `XRPL_FEATURE_QUANTUM_SHRINCS=1` (standing for `[features]` with no validated
+ledger), else the amendment's ID in the Amendments object the native shadow read last. The mempool's amendment names
+(`mempool::context::amendment_enabled`) and the amendment guard's names learn the three.
+
+## 4. The mapping (written before any run)
+
+`Unsupported` keeps its meaning from `pq/verify-dilithium`: not checked, not evidence of forgery (a key xrpld refuses
+only under the current rules). `Invalid`: malformed, forged, or a key that may never sign this message.
+
+### 4.1 Proposals (`TMProposeSet`) — `consensus/sig_verify.rs::verify_proposal_inner`
+
+| Case | xrpld (X) | Engine |
+|---|---|---|
+| SHRINCS key, `QuantumShrincs` on | `proposalKeyAndSignatureValid` (`PeerImp.cpp:119-143`): sig 5777, or 548..=4619, else "Proposal: malformed" (charged, `:1982-1987`); then `checkSign` whatever the peer (`:3357-3368`): `verifyDigest(pk, signingHash, sig)` (`RCLCxPeerPos.cpp:43-52`) | the same length rule, then `xrpl_shrincs::verify(signingHash, sig, b"", pk[1..])`: `Valid` / `Invalid` |
+| SHRINCS key, `QuantumShrincs` off | `enabledPublicKeyType` → none → `Ed25519` → `default: false` → "Proposal: malformed", charged | **`Unsupported`** (not counted): Falcon's rule before `QuantumFalcon`, kept for the same reason (see §6, Q1) |
+| SLH-DSA key, `QuantumSphincs` on | sig exactly 7856, then `verifyDigest` → `sphincsVerify(pk, digest, sig)` | the same: `Valid` / `Invalid` |
+| SLH-DSA key, `QuantumSphincs` off | "Proposal: malformed", charged | **`Unsupported`** |
+| ML-DSA-65 key, any rules | `enabledPublicKeyType` gives `MLDSA65` or none; neither has a `case`: `default: return false`, "Proposal: malformed", charged | **`Invalid`**: an account key never signs a proposal |
+| `PROPOSAL_UNSUPPORTED_HELP` | — | names the two new gated types |
+
+### 4.2 Validations (`TMValidation`) — `consensus/sig_verify.rs::verify_validation_inner`
+
+| Case | xrpld (X) | Engine |
+|---|---|---|
+| SHRINCS / SLH-DSA key, amendment on | `STValidation` takes the key (`STValidation.h:263-284`); the gate `enabledPublicKeyType(signer, validatedRules)` passes (`PeerImp.cpp:2638-2645`); `isValid` → `verifyDigest(pk, signingHash, sig)` (`STValidation.cpp:102-150`) | `Valid` / `Invalid` by the same check over the signing hash |
+| SHRINCS / SLH-DSA key, amendment off | dropped at the gate, charged (`kFeeInvalidData`; its log line still says "Dilithium key before featureQuantum") | **`Unsupported`** (Falcon's rule) |
+| ML-DSA-65 key, any rules | `STValidation`'s constructor throws "Invalid public key in validation" (`STValidation.h:280-283`): "Validation: Exception", charged | **`Invalid`** |
+
+### 4.3 Manifests and the validator list — `unl_verify.rs`, `manifests.rs`, `pq.rs`
+
+| Site | xrpld (X) | Engine |
+|---|---|---|
+| A manifest's key | `manifestKey` (`Manifest.cpp:74-86`): an ML-DSA-65 key is no manifest key ("an account key: no manifest names one"); SHRINCS and SLH-DSA are | `verify_key_sig`: never ML-DSA-65 |
+| Keys allowed by the rules | `manifestKeysEnabled` (`Manifest.cpp:213-243`): a SHRINCS key needs `QuantumShrincs`, a SLH-DSA key `QuantumSphincs`, for master and signing key alike | `keys_enabled` (manifests.rs) and `verify_key_sig` (unl_verify.rs): the same |
+| The signatures | `Manifest::verify` → `xrpl::verify(st, HashPrefix::Manifest, key, sig)` (`:324-360`): SHRINCS over SHA-512Half(`MAN\0` ‖ fields), SLH-DSA over the raw bytes | the same |
+| The list blob's signature | `listSignatureValid` → `xrpl::verify(signingKey, blob, sig)` (`ValidatorList.cpp:66-77`): SHRINCS over SHA-512Half(blob) | the same |
+| A listed master key | `parseListEntries` → `validatorMasterKeyEnabled(key, quantum, uov, falcon, shrincs, sphincs)` (`ValidatorList.cpp:87-140`; `PublicKey.cpp:365-380`): SHRINCS waits for `QuantumShrincs`, SLH-DSA for `QuantumSphincs`; ML-DSA-65 never ("Invalid node identity") | `pq::master_key_waits` learns SHRINCS and SLH-DSA; an ML-DSA-65 master is left out as one that never counts |
+| The bound of a listed manifest | `maxListedValidatorManifestBytes(quantum, falcon, shrincs, sphincs)` (`Manifest.h:386-399`): 15,928 with `QuantumSphincs`, else 11,802 with `QuantumShrincs`, else 3,278 with `QuantumFalcon` alone, else 7,616 with `Quantum`, else 358 | `pq::max_listed_validator_manifest_bytes`: the same order |
+| The bound of a manifest from a peer | `maxManifestBytes(rules)` (`Manifest.cpp:293-298`): 96,000 with `QuantumUOV`, 7,616 with `Quantum`, else 358; **the three new amendments do not change it** | unchanged (see §6, Q3) |
+| A publisher's manifest | kept unapplied until its keys are enabled (`ValidatorList.cpp:1228`) | the list is refused; the next fetch tries again (as for UOV, Falcon) |
+| `SetManifest`'s manifest | `checkManifestAuthority` (`apply.cpp:102-112`): `deserializeManifest` and `verify` with every compiled algorithm, no amendment read; ML-DSA-65 still no manifest key. Preflight (`SetManifest.cpp:246-261`): the peer bound and `validatorKeysEnabled` (temMALFORMED) | `verify_set_manifest_manifest`: SHRINCS and SLH-DSA known on AlphaNet's profile, verified with no amendment read; ML-DSA-65 refused |
+
+### 4.4 Peers — `peer/handshake.rs`
+
+| Case | xrpld (X) | Engine |
+|---|---|---|
+| Node identity of any of the three | `Handshake.cpp:288-310`: a node key is secp256k1, Dilithium (with `Quantum`) or Falcon (with `QuantumFalcon`); any other type "Unsupported public key type". `NodeIdentity` makes only secp256k1 or Falcon node keys; a SHRINCS or SLH-DSA validator keeps a secp256k1 node identity | refused under every rule set, with that reason; a 33-byte `F5` token now says so rather than failing the signature check |
+| Squelch of a validator key | `squelchValidatorKeyValid` → `validatorMasterKeyEnabled(key, rules)` (`PeerImp.cpp:145-149`) | no squelch handling in the engine: nothing to change |
+
+### 4.5 Transactions — the mempool (`mempool/validate.rs`, `pq_tx.rs`, `sign.rs`, `preflight.rs`)
+
+| Site | xrpld (X) | Engine |
+|---|---|---|
+| Gates, before any signature is checked | `checkValidity` (`apply.cpp:117-240`): after the Quantum and Falcon gates, `shrincsGatesSignature` (`:160-161`), `sphincsGatesSignature` (`:164-165`), `mldsa65GatesSignature` (`:168-169`), each `!rules.enabled(feature) && pq::signsWith…(tx)` (`:354-370`): "Invalid signature.", no verdict cached (`sigBadIsFinal`, `:264-279`) | three gates in the same order, in both paths (`validate.rs` and `pq_tx::validate`), each refusing with a named reason (`"SHRINCS key before QuantumShrincs"`, and the two others) |
+| Which keys a gate looks at | `pq::signsWith…` (`STTx.cpp:467-496`) through `forEachSigningPubKey`: the transaction's own key, each `Signers` entry, `CounterpartySignature` and `SponsorSignature` with their `Signers`, each `BatchSigners` entry with its `Signers` | `pq_tx::json_signature_keys`, which the Quantum and Falcon gates already use |
+| The transaction's own signature | `STTx::checkSign` → `verifyAnyKey` (`STTx.cpp:538-560`): `enabledPublicKeyType(key, rules)`, then `verify(PublicKey(key), data, sig)`; `data` = `STX\0` ‖ signing fields | `validate.rs`'s dispatch: ML-DSA-65 and SLH-DSA over the raw `STX\0` ‖ fields, SHRINCS over the signing hash; a bad one `BAD_SIGNATURE` |
+| Multi-signers, batch signers, counterparty, sponsor | the same `verifyAnyKey` with their data (`SMT\0` ‖ fields ‖ account, `BCH\0` ‖ …) | `pq_tx::verify_any_key`, which `sign.rs` calls for every one of them |
+| `PaymentChannelCreate` `PublicKey` | `!enabledPublicKeyType(PublicKey, rules)` → `temMALFORMED` (`PaymentChannelCreate.cpp:96-97`) | **new, narrow**: a channel key of the three before its amendment → `temMALFORMED` (an ML-DSA-65 key with `QuantumMLDSA65` is allowed, as in xrpld). The engine had no check of this field at all (§6, Q4) |
+| `PaymentChannelClaim` signature | `CLM\0` ‖ channel ‖ amount, `verify(pk, msg, sig)` (`PaymentChannelClaim.cpp:102-109`): `temBAD_SIGNATURE` | `preflight::claim_key_verifies` learns the three: SHRINCS over SHA-512Half(msg) |
+| `AccountSet` `MessageKey` | a non-empty key whose type `enabledPublicKeyType(…, rules)` refuses: `telBAD_PUBLIC_KEY` (`AccountSet.cpp:143-150`) | **new, narrow**: a message key of the three before its amendment → refused with `telBAD_PUBLIC_KEY` (§6, Q4) |
+| `SetManifest` envelope | the `canonical_envelope` typed-master check: a SetManifest's master key is a manifest key | the three: SHRINCS and SLH-DSA allowed as for `manifestKey`; ML-DSA-65 never |
+| Cluster trust of a transaction | `PeerImp.cpp:1445-1456`: a cluster peer's word never stands in for a post-quantum signature (`hasPostQuantumSignature`, which counts the three) | the engine trusts no cluster: nothing to change |
+
+### 4.6 Numbering
+
+AlphaNet's live `server_definitions` hash to `42FEACC3…AEA7`. That is the SDK's bundled AlphaNet set (`3E5A4A09…8E2B`,
+which the engine uses for `Profile::AlphaNet`) plus one field, `ConfidentialAdds` (UInt8, 245), from
+`ConfidentialTransferLattice`. None of the three algorithms needs a new field or type: their keys and signatures travel in
+the existing `SigningPubKey`, `TxnSignature`, `PublicKey`, `Signature` and `MasterSignature` blobs. **Decision: the
+numbering does not change.** A private network of X uses its own `server_definitions` through `XRPL_DEFINITIONS`, as
+before. A transaction carrying `ConfidentialAdds` is refused as a field the engine does not know: a numbering item, not
+a post-quantum one, and outside this work (§6, Q5).
+
+### 4.7 What is not touched
+
+The default build, mainnet, `live_viewer`, and every rule of ML-DSA-44, Falcon-512 and UOV. Nothing is deployed.
+
+## 5. The test plan (written before any run)
+
+**Phase B (offline, in the suite):**
+1. Unit tests in `pq.rs`: the three amendment IDs equal SHA-512Half of their names; each recogniser's exact bytes
+   (1952; 33 + `F5`; 49 + `F7`; neighbours refused); each length gate's edges (3308/3309/3310; 7855/7856/7857;
+   547/548/4619/4620/5776/5777/5778); the forces and the environment.
+2. `tests/pq_three_algorithms.rs`:
+   - recorded AlphaNet transactions (`tests/vectors/pq_alphanet_three_2026-12-14.json`: 102 blobs from the lab's three
+     drills of 2026-12-13/14, with xrpld's answers; public chain data, no seeds), judged with the amendments on: every
+     transaction xrpld accepted passes every signature check here (with no ledger state, the engine stops later, at the
+     account), every forgery xrpld refused is refused here at its signature; then with each amendment off, every
+     transaction with a key of that type refused by its gate;
+   - AlphaNet's live validator list (fetched once, saved with its SHA-256 and the fetch time): all **15** signatures
+     verify (the publisher's two, the blob's, and two for each of the six validators), with `QuantumShrincs` on; with it
+     off the list is refused and every master waits; tampered copies (a flipped bit in each signature, a cut signature, a
+     wrong key header) refused;
+   - proposals and validations signed here with known keys (SLH-DSA, SHRINCS stateless and stateful) Valid; a flipped
+     byte, a cut signature, a wrong length, a wrong header, a changed SHRINCS leaf index Invalid; amendment off
+     Unsupported; ML-DSA-65 Invalid under every rule set;
+   - manifests: SHRINCS and SLH-DSA by their amendment; ML-DSA-65 refused always; the listed bounds;
+   - the handshake: all three node identities refused;
+   - channels and `MessageKey`.
+
+**Phase C (the build machine):** the whole suite with and without `pq`, counts before (`cc614e97`) and after.
+
+**Phase D (drafted, not run now): AlphaNet listener, about 30 minutes, read-only.** `pq_peer_listen` taught the three
+(`--algo shrincs`, `--algo slh-dsa`), connected to AlphaNet as a peer with a secp256k1 node key. Expected: every
+proposal and validation of the six SHRINCS validators `Valid`, from keys the list names; each SHRINCS manifest a peer
+sends accepted (`QuantumUOV` is on there, so the peer bound is 96,000); with the engine's `QuantumShrincs` forced off,
+the same messages `Unsupported`; a flipped byte `Invalid`; no `Invalid` on genuine traffic. Pass: zero divergences.
+
+**Phase E (drafted, not run now): a private network of X.** Three X validators (SHRINCS validator keys) and the engine
+beside them, network ID 24199, `XRPL_DEFINITIONS` from the network's own `server_definitions`:
+- **Net 1, the three amendments on.** Expected before the run: every proposal and validation `Valid`; every manifest
+  accepted; recorded transactions of each algorithm `Valid` in the engine and applied by X. Forgeries, each sent to both
+  X and the engine, each expected refused by both at its signature: a flipped byte; a cut signature; a wrong length
+  (one byte added); a wrong key header (`F5`↔`F7`); a SHRINCS signature whose leaf index was changed; a payment whose
+  amount was changed after signing.
+- **Net 2, the three amendments off.** Expected: X refuses every transaction of the three with "Invalid signature."
+  (the gates) and the engine with the gate's named reason; proposals and validations of SHRINCS validators `Unsupported`
+  in the engine (X: not validating with them); an ML-DSA-65 manifest refused by both under both nets.
+
+## 6. Open questions
+
+- **Q1.** Before its amendment, X charges a peer for a SHRINCS or SLH-DSA proposal or validation ("malformed"); the
+  engine calls it `Unsupported`, not counted and not a forgery, as it does for Falcon before `QuantumFalcon`. The
+  engine has no peer charges, so nothing differs on the wire; only the word differs. Kept.
+- **Q2.** X's validators sign proposals and validations with stateless SHRINCS (5777 bytes), yet X accepts the stateful
+  lengths (548..=4619) there too. The engine accepts exactly what X accepts.
+- **Q3.** The bound of a manifest **from a peer** (96,000 / 7,616 / 358) does not know the three amendments: on a network
+  with `QuantumShrincs` but without `QuantumUOV`, a SHRINCS validator's manifest (6,511 bytes on AlphaNet) is over the
+  bound from peers and can reach other servers only through a list. The engine follows X. Worth telling XRPLF?
+- **Q4.** `PaymentChannelCreate`'s `PublicKey` and `AccountSet`'s `MessageKey` are refused by X for **any** key type the
+  rules do not enable. The engine checked neither field before; this work adds the check for the three algorithms only.
+  Whether to add the full `enabledPublicKeyType` check for every key type is a separate change.
+- **Q5.** `ConfidentialAdds` (§4.6).
