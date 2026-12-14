@@ -299,3 +299,60 @@ fn submit_answers_a_bad_signature_as_xrpld() {
                     "Sequence": 5, "Amount": "1000000"});
     assert_eq!(submit(&state, &signed(tx, &a))["engine_result"], json!("tesSUCCESS"));
 }
+
+/// Without feature `pq`, the three fields mainline xrpld holds to `publicKeyType` (`develop` b099b259f): a
+/// `PaymentChannelCreate`'s `PublicKey` (`PaymentChannelCreate.cpp:66-67`, `temMALFORMED`), a `PaymentChannelClaim`'s
+/// `PublicKey` with a `Signature` (`PaymentChannelClaim.cpp:80-81`, `temMALFORMED`; then the signature,
+/// `temBAD_SIGNATURE`) and a non-empty `AccountSet` `MessageKey` (`AccountSet.cpp:145-149`, `telBAD_PUBLIC_KEY`).
+/// Mainline's `publicKeyType` (`PublicKey.cpp:208-219`) knows secp256k1 and Ed25519 only: every other shape is refused,
+/// the post-quantum ones and P-256 included. The keys are of the right shape only (these checks read no more).
+#[cfg(not(feature = "pq"))]
+#[test]
+fn channel_and_message_keys_hold_to_mainline_key_types() {
+    let a = secp(1);
+    let shaped = |len: usize, first: u8| {
+        let mut k = vec![0x5A; len];
+        k[0] = first;
+        k
+    };
+    let keys = [
+        ("secp256k1", secp(2).pk, true),
+        ("Ed25519", ed(3).pk, true),
+        ("1312 bytes (ML-DSA-44's shape)", shaped(1312, 0x31), false),
+        ("897 bytes, 09 (Falcon-512's)", shaped(897, 0x09), false),
+        ("65 bytes, F6 (P-256's)", shaped(65, 0xF6), false),
+        ("33 bytes, F5 (SLH-DSA's)", shaped(33, 0xF5), false),
+        ("49 bytes, F7 (SHRINCS's)", shaped(49, 0xF7), false),
+        ("1952 bytes (ML-DSA-65's)", shaped(1952, 0x32), false),
+        ("21 bytes, F1 (a UOV reference)", shaped(21, 0xF1), false),
+        ("33 bytes, 05", shaped(33, 0x05), false),
+    ];
+    let mut wrong = Vec::new();
+    for (name, k, enabled) in &keys {
+        let key = hex::encode_upper(k);
+        let create = json!({"TransactionType": "PaymentChannelCreate", "Account": a.addr(), "Destination":
+                            secp(9).addr(), "Amount": "1000000", "SettleDelay": 86400, "PublicKey": key,
+                            "Fee": "12", "Sequence": 5});
+        let claim = json!({"TransactionType": "PaymentChannelClaim", "Account": a.addr(), "Channel": "AB".repeat(32),
+                           "Balance": "1000", "Amount": "1000", "PublicKey": key,
+                           "Signature": "CD".repeat(64), "Fee": "12", "Sequence": 5});
+        let message = json!({"TransactionType": "AccountSet", "Account": a.addr(), "MessageKey": key, "Fee": "12",
+                             "Sequence": 5});
+        let got = [create, claim, message].map(|tx| validate_transaction(&signed(tx, &a)).0);
+        let want = |r: &ValidationResult, i: usize| match (i, enabled) {
+            (0 | 2, true) => *r == ValidationResult::Valid,
+            (1, true) => matches!(r, ValidationResult::Invalid(m) if m.starts_with("temBAD_SIGNATURE")),
+            (0 | 1, false) => matches!(r, ValidationResult::Invalid(m) if m.starts_with("temMALFORMED")),
+            (_, false) => matches!(r, ValidationResult::Held(m) if m.starts_with("telBAD_PUBLIC_KEY")),
+            _ => unreachable!(),
+        };
+        for (i, field) in ["channel create", "channel claim", "MessageKey"].iter().enumerate() {
+            if !want(&got[i], i) {
+                let want = if *enabled { "taken" } else { "refused" };
+                wrong.push(format!("{name} in a {field}: want {want}, got {:?}", got[i]));
+            }
+        }
+    }
+    let n = 3 * keys.len();
+    assert!(wrong.is_empty(), "{} of {n} answers differ from mainline xrpld's:\n{}", wrong.len(), wrong.join("\n"));
+}

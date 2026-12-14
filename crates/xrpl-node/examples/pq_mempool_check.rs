@@ -51,7 +51,8 @@ use xrpl_node::{amendment_guard, pq};
 const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
 
 /// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
+    "Passkey",
     "Quantum",
     "QuantumUOV",
     "QuantumFalcon",

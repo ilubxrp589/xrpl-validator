@@ -3,7 +3,7 @@
 **Branch:** `pq/algorithms` (TEST BRANCH, not for merge). **Feature:** `pq`, off by default; without it the engine is
 unchanged. **Status:** §1–§6 written before any run; §7, the results of Phase C (build and tests), after it; §8, Phase D
 (AlphaNet's live traffic); §9.1, Phase E's expected verdicts, written and committed before that run; §9.2-§9.3,
-its results.
+its results; §10, Q4 (every key type): the rule, the change and its tests, the drill.
 
 AlphaNet (network 24100) has run `3.5.0-alphanet.3+5f17c29` since 2026-12-13. That build adds three algorithms, each
 behind its own amendment, all three enabled on AlphaNet:
@@ -197,6 +197,7 @@ beside them, network ID 24199, `XRPL_DEFINITIONS` from the network's own `server
 - **Q4.** `PaymentChannelCreate`'s `PublicKey` and `AccountSet`'s `MessageKey` are refused by X for **any** key type the
   rules do not enable. The engine checked neither field before; this work adds the check for the three algorithms only.
   Whether to add the full `enabledPublicKeyType` check for every key type is a separate change. (Tested: §7.1.)
+  **Answered in §10 (2026-12-14): the engine now checks every key type, in both builds and both profiles.**
 - **Q5.** `ConfidentialAdds` (§4.6).
 
 ## 7. Results (Phase C, 2026-12-14)
@@ -587,3 +588,84 @@ In 3a every node kept `proposing` alone (`last_close.proposers` 0, 15 s rounds) 
 each manifest was refused alone. AlphaNet enables `QuantumUOV`, so it is not affected. The engine's listener on n1 with
 3a's rules (120 s) refused the one manifest n1 sent, unread (`apply_gossip`: received 1, `refused_unread` 1), as n1
 refused its peers'. The evidence is kept with the records (`q3-2026-12-14-three.json` in the lab draft).
+
+## 10. Q4: every key type, as X's `enabledPublicKeyType` (2026-12-14)
+
+Q4 (§6) asked whether the engine refuses a key of a type the rules do not enable wherever X does. `b56b22e9` did it
+for the three algorithms only. This section reads the rule and every caller again, for every key type, and closes the
+gap. §10.1-§10.4 and the change were written and tested before the drill; §10.5, the drill's expected verdicts, was
+committed before its first submission; §10.6, its results, after it.
+
+### 10.1 The rule
+
+`publicKeyType(slice)` names a key by its shape (`PublicKey.cpp:279-318`). `enabledPublicKeyType(slice, rules)`
+(`:320-336`) returns nullopt for a type the rules do not enable:
+
+| Key type | Shape (`publicKeyType`) | Enabled under X's rules (AlphaNet's profile) | Under `xrplf/quantum` @683bd971f0 (the quantum profile) | Without feature `pq` (mainline `develop` b099b259f) |
+|---|---|---|---|---|
+| secp256k1 | 33 bytes, `02`/`03` (`:287-288`) | always | always | always |
+| Ed25519 | 33 bytes, `ED` (`:284-285`) | always | always | always |
+| ML-DSA-44 | 1312 bytes (`:300-302`) | `Quantum` (`:324`) | `Quantum` | never |
+| UOV validator reference | 33 bytes, `F2` (`:290-291`) | **never**: `KeyType::UOV` is nullopt under every rule set (`:324`) | never | never |
+| UOV account reference | 21 bytes, `F1` (`:296-298`) | **never** (`:324`) | never | never |
+| UOV key form | 46,593 bytes, `F0 01`: no case | **never** (`:317`) | never | never |
+| P-256 | 65 bytes, `F6` (`:305-306`) | `Passkey` (`:325`) | never | never |
+| Falcon-512 | 897 bytes, `09` (`:308-309`) | `QuantumFalcon` (`:327-328`) | never | never |
+| SHRINCS | 49 bytes, `F7` (`:311-312`) | `QuantumShrincs` (`:329-330`) | never | never |
+| SLH-DSA-SHA2-128s | 33 bytes, `F5` (`:293-294`) | `QuantumSphincs` (`:331-332`) | never | never |
+| ML-DSA-65 | 1952 bytes (`:314-315`) | `QuantumMLDSA65` (`:333-334`) | never | never |
+| anything else | nullopt (`:317`) | never | never | never |
+
+**The profile question.** `xrplf/quantum` is in the tree read here, so its own code was read: at @683bd971f0 the
+same three fields call `publicKeyType(key, rules)` (`AccountSet.cpp:146`, `PaymentChannelCreate.cpp:66`,
+`PaymentChannelClaim.cpp:80`), which returns the row of its algorithm table for the role `Account` when the rules
+enable it (`PublicKey.cpp:201-207`, `KeyAlgorithm.cpp:45`). The table (`key_algorithms.macro:35-68`) has three rows:
+secp256k1 and Ed25519 with no amendment, ML-DSA-44 under `Quantum`. The quantum profile now follows that table, not
+X's. **Mainline** (`develop` b099b259f, for the build without `pq`): `publicKeyType` knows secp256k1 and Ed25519 only
+(`PublicKey.cpp:208-219`), called at `PaymentChannelCreate.cpp:66-67`, `PaymentChannelClaim.cpp:80-81` and
+`AccountSet.cpp:145`. Mainline has no `Passkey`.
+
+**AlphaNet has `Passkey` enabled** (its `Amendments` object at ledger 1,109,812, recorded in Phase D), so P-256 keys
+are enabled there.
+
+### 10.2 The callers
+
+| Site in X | What X does | The engine before | Now |
+|---|---|---|---|
+| `AccountSet` `MessageKey` (`AccountSet.cpp:145-149`) | a non-empty key of a type not enabled: `telBAD_PUBLIC_KEY` | the three only (`b56b22e9`); no check without `pq` | **every type**, both builds (`preflight.rs` `key_fields`) |
+| `PaymentChannelCreate` `PublicKey` (`PaymentChannelCreate.cpp:96-97`) | `temMALFORMED` | the three only; no check without `pq` | **every type**, both builds |
+| `PaymentChannelClaim` `PublicKey`, with a `Signature` (`PaymentChannelClaim.cpp:102-103`, then the signature: `temBAD_SIGNATURE`) | `temMALFORMED` | right on AlphaNet's profile and without `pq`, but for P-256 under `Passkey`: `temMALFORMED` (X verifies it). Under the quantum profile it verified Falcon-512, ML-DSA-65, SLH-DSA and SHRINCS keys (`temBAD_SIGNATURE` or `Valid`) where `xrplf/quantum` says `temMALFORMED` | the same gate first, by profile and build; a P-256 key under `Passkey` is **held** (§10.4) |
+| `UNLModify` (`Change.cpp:325-326`) | `tefFAILURE` unless `validatorMasterKeyEnabled` or `enabledPublicKeyType` | a pseudo-transaction: never in the mempool (xrpld will not submit one). The engine's ledger code (`xrpl-ledger` `tx/pseudo.rs`) takes a classic key only. That is mainnet's rule: none of these amendments exists there, and the engine applies mainnet ledgers only | unchanged: does not apply |
+| Node identity (`Handshake.cpp:294-303`) | Falcon-512 taken (`enabledPublicKeyType` is nullopt without `QuantumFalcon`); anything not secp256k1 or ML-DSA-44: "Unsupported public key type" | `peer/handshake.rs`: secp256k1; ML-DSA-44 under `Quantum`; Falcon-512 under `QuantumFalcon`; Ed25519 and the three refused; P-256 and UOV are no node key and never verify | matches: unchanged |
+| Proposals (`PeerImp.cpp:124`) | by `enabledPublicKeyType(key, rules).value_or(Ed25519)`: secp256k1, ML-DSA-44, Falcon-512, SHRINCS and SLH-DSA, each with its signature length; anything else (Ed25519, P-256, ML-DSA-65, a type not enabled): malformed | `consensus/sig_verify.rs` `verify_proposal`: the same per type (a gated type before its amendment `Unsupported`; Ed25519, P-256 and ML-DSA-65 `Invalid`) | matches: unchanged |
+| Validations (`PeerImp.cpp:2641`; `STValidation.h:272-283`) | the constructor throws for any signing key but secp256k1, ML-DSA-44, Falcon-512, SHRINCS, SLH-DSA or a UOV reference; then a type not enabled is dropped and charged | `check_validation_blob`: the same types; Ed25519, P-256 and ML-DSA-65 fall to `Invalid` | matches: unchanged |
+
+The other callers are not these fields: a transaction's own signatures (`STTx.cpp:556`, `PQPublicKey.cpp:405`; the
+gates of `b56b22e9` and before), manifests (`Manifest.cpp:233`; `manifests::keys_enabled`) and the `wallet_propose`
+RPC (`Wallet.cpp:86`; no engine counterpart).
+
+### 10.3 The change and its tests: red, then green
+
+`mempool/preflight.rs`: `key_type_enabled` (the table above, by build and profile; `Passkey` read from the ledger like
+any amendment, so unknown rules refuse nothing), `key_fields` (create and `MessageKey`, both builds; it replaces the
+three-only `algo_key_fields`) and, in the claim, the same gate before the signature. Two tests, each written first and
+run on the code before the change:
+
+| Test | Build | Answers | Before the change | After |
+|---|---|---|---|---|
+| `mempool_pq::channel_and_message_keys_of_every_key_type` | `pq` | 12 shapes (the eight types, the three UOV forms, one 33-byte non-key) × 3 fields × 10 rule sets (AlphaNet: all on, each of five gates off alone, `Passkey` off, all off; the quantum profile with and without `Quantum`) = 360 | **FAILED: 128 of 360 differ** | ok, 360 of 360 |
+| `mempool_codec::channel_and_message_keys_hold_to_mainline_key_types` | default | 10 shapes × 3 fields = 30 | **FAILED: 16 of 30 differ** | ok, 30 of 30 |
+
+The 128 before: 114 refusals the engine took (`Valid`): every UOV form and the non-key under every rule set; Falcon-512
+with `QuantumFalcon` off ("AlphaNet, Falcon-512's amendment off: Falcon-512 in a channel create: want refused, got
+Valid", the example the task named); ML-DSA-44 with `Quantum` off; P-256 with `Passkey` off; and, under the quantum
+profile, every type outside its table. 8 claims refused by the wrong check (`temBAD_SIGNATURE` for `temMALFORMED`):
+Falcon-512 and the three under the quantum profile. 6 P-256 claims under `Passkey` refused as `temMALFORMED`, where X
+verifies the signature. The 16 without `pq`: every non-classic shape as a channel key or a `MessageKey`. The new test
+replaces the unit test of `b56b22e9` (the three only).
+
+### 10.4 What the engine still does not do
+
+It verifies no P-256 signature, in a claim or anywhere else, and AlphaNet enables `Passkey`. A claim by a P-256 key
+under `Passkey` is now held, never relayed: not X's answer (X verifies it), but no longer a final refusal of what X
+may accept. A transaction signed by a P-256 key is outside Q4 and not examined here.

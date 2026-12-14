@@ -731,3 +731,168 @@ fn submit_answers_a_bad_post_quantum_signature_as_xrpld() {
     done();
     println!("RPC submit, a flipped signature answered as xrpld: {checked:?}; a UOV reference under xrplf/quantum held terNO_PQ_KEY");
 }
+
+// ---- every key type in the fields xrpld holds to `enabledPublicKeyType` ------------------------------------------
+
+/// xrpld 5f17c29 holds three transaction fields to `enabledPublicKeyType(key, rules)` (`PublicKey.cpp:320-336`): a
+/// `PaymentChannelCreate`'s `PublicKey` (`temMALFORMED`, `PaymentChannelCreate.cpp:96-97`), a `PaymentChannelClaim`'s
+/// `PublicKey` when it carries a `Signature` (`temMALFORMED`, `PaymentChannelClaim.cpp:102-103`, then the signature:
+/// `temBAD_SIGNATURE`) and a non-empty `AccountSet` `MessageKey` (`telBAD_PUBLIC_KEY`, `AccountSet.cpp:143-150`). The
+/// function takes secp256k1 and Ed25519 always; ML-DSA-44 under Quantum; Falcon-512 under QuantumFalcon; ML-DSA-65,
+/// SLH-DSA and SHRINCS under their own amendments; P-256 under Passkey; never a UOV reference or key form, never
+/// anything else. `xrplf/quantum` @683bd971f0 (the quantum profile) takes only its table's rows: secp256k1, Ed25519,
+/// ML-DSA-44 under Quantum (`key_algorithms.macro:35-68`, `PublicKey.cpp:201-207`). The keys here are of the right
+/// shape only (these checks read no more); every mismatch is collected, then reported together.
+#[test]
+fn channel_and_message_keys_of_every_key_type() {
+    let _g = serial();
+    let a = secp(1);
+    let s = ledger(&[a.id(), [0x99; 20]]);
+    let shaped = |len: usize, first: u8| {
+        let mut k = vec![0x5A; len];
+        k[0] = first;
+        k
+    };
+    let ed = shaped(33, 0xED);
+    let ml44 = shaped(1312, 0x31);
+    let fal = shaped(897, 0x09);
+    let uov_account_ref = shaped(21, 0xF1);
+    let uov_validator_ref = shaped(33, 0xF2);
+    let mut uov_form = shaped(46_593, 0xF0);
+    uov_form[1] = 0x01;
+    let ml65 = shaped(1952, 0x32);
+    let slh = shaped(33, 0xF5);
+    let shr = shaped(49, 0xF7);
+    let p256 = shaped(65, 0xF6);
+    let not_a_key = shaped(33, 0x05);
+    let keys: Vec<(&str, Vec<u8>)> = vec![
+        ("secp256k1", a.spk()),
+        ("Ed25519", ed),
+        ("ML-DSA-44", ml44),
+        ("Falcon-512", fal),
+        ("UOV account reference", uov_account_ref),
+        ("UOV validator reference", uov_validator_ref),
+        ("UOV key form", uov_form),
+        ("ML-DSA-65", ml65),
+        ("SLH-DSA", slh),
+        ("SHRINCS", shr),
+        ("P-256", p256),
+        ("not a key (33 bytes, 0x05)", not_a_key),
+    ];
+    let create = |k: &[u8]| {
+        json!({"TransactionType": "PaymentChannelCreate", "Account": a.addr(), "Destination": dest(),
+               "Amount": "1000000", "SettleDelay": 86400, "PublicKey": h(k), "Fee": "10", "Sequence": 5, "Flags": 0})
+    };
+    let claim = |k: &[u8]| {
+        json!({"TransactionType": "PaymentChannelClaim", "Account": a.addr(), "Channel": "AB".repeat(32),
+               "Balance": "1000", "Amount": "1000", "PublicKey": h(k), "Signature": "CD".repeat(64), "Fee": "10",
+               "Sequence": 5, "Flags": 0})
+    };
+    let message = |k: &[u8]| {
+        json!({"TransactionType": "AccountSet", "Account": a.addr(), "MessageKey": h(k), "Fee": "10", "Sequence": 5,
+               "Flags": 0})
+    };
+    let passkey = |on: bool| {
+        let id = xrpl_node::amendment_guard::amendment_id("Passkey");
+        let mut b = [0u8; 32];
+        hex::decode_to_slice(&id, &mut b).unwrap();
+        context::force_amendments(Some(if on { vec![b] } else { vec![] }));
+    };
+    let switches = |all: bool| {
+        let gates: [fn(Option<bool>); 5] = [
+            pq::force_quantum,
+            pq::force_quantum_falcon,
+            pq::force_quantum_mldsa65,
+            pq::force_quantum_sphincs,
+            pq::force_quantum_shrincs,
+        ];
+        for f in gates {
+            f(Some(all));
+        }
+        pq::force_quantum_uov(Some(true));
+        passkey(all);
+    };
+    // What xrpld answers for a key of each type, the three fields at once: enabled or not.
+    let mut wrong: Vec<String> = Vec::new();
+    let mut check = |rules: &str, name: &str, k: &[u8], enabled: bool| {
+        let got = [create(k), claim(k), message(k)].map(|tx| judge(&single(tx, &a), &s));
+        let p256_held = name == "P-256" && enabled;
+        let refused_as =
+            |r: &ValidationResult, code: &str| matches!(r, ValidationResult::Invalid(m) if m.starts_with(code));
+        let ok = [
+            if enabled { got[0] == ValidationResult::Valid } else { refused_as(&got[0], "temMALFORMED") },
+            if p256_held {
+                // The engine verifies no P-256 signature: held, never relayed (not xrpld's answer; mapping §10.4).
+                matches!(&got[1], ValidationResult::Held(m) if m.contains("P-256"))
+            } else if enabled {
+                refused_as(&got[1], "temBAD_SIGNATURE")
+            } else {
+                refused_as(&got[1], "temMALFORMED")
+            },
+            if enabled {
+                got[2] == ValidationResult::Valid
+            } else {
+                matches!(&got[2], ValidationResult::Held(m) if m.starts_with("telBAD_PUBLIC_KEY"))
+            },
+        ];
+        for (i, field) in ["channel create", "channel claim", "MessageKey"].iter().enumerate() {
+            if !ok[i] {
+                let want = if enabled { "taken" } else { "refused" };
+                wrong.push(format!("{rules}: {name} in a {field}: want {want}, got {:?}", got[i]));
+            }
+        }
+    };
+
+    // AlphaNet's profile (xrpld 5f17c29): every gate on, then each gate off alone (the others on: independent).
+    let gate: [(&str, fn(Option<bool>)); 5] = [
+        ("ML-DSA-44", pq::force_quantum),
+        ("Falcon-512", pq::force_quantum_falcon),
+        ("ML-DSA-65", pq::force_quantum_mldsa65),
+        ("SLH-DSA", pq::force_quantum_sphincs),
+        ("SHRINCS", pq::force_quantum_shrincs),
+    ];
+    let never = |n: &str| n.starts_with("UOV") || n.starts_with("not a key");
+    switches(true);
+    for (n, k) in &keys {
+        check("AlphaNet, all on", n, k, !never(n));
+    }
+    for (g, f) in gate {
+        switches(true);
+        f(Some(false));
+        for (n, k) in &keys {
+            check(&format!("AlphaNet, {g}'s amendment off"), n, k, !never(n) && *n != g);
+        }
+    }
+    switches(true);
+    passkey(false);
+    for (n, k) in &keys {
+        check("AlphaNet, Passkey off", n, k, !never(n) && *n != "P-256");
+    }
+    switches(false);
+    for (n, k) in &keys {
+        check("AlphaNet, all off", n, k, matches!(*n, "secp256k1" | "Ed25519"));
+    }
+    let empty = judge(&single(message(&[]), &a), &s);
+
+    // xrplf/quantum's profile: its table's rows only, whatever the other switches say.
+    pq::force_profile(Some(Profile::Quantum));
+    switches(true);
+    for (n, k) in &keys {
+        check("quantum profile, all on", n, k, matches!(*n, "secp256k1" | "Ed25519" | "ML-DSA-44"));
+    }
+    pq::force_quantum(Some(false));
+    for (n, k) in &keys {
+        check("quantum profile, Quantum off", n, k, matches!(*n, "secp256k1" | "Ed25519"));
+    }
+
+    if empty != ValidationResult::Valid {
+        wrong.push(format!("AlphaNet, all off: an empty MessageKey (it clears the key): want Valid, got {empty:?}"));
+    }
+    for f in [pq::force_quantum_mldsa65, pq::force_quantum_sphincs, pq::force_quantum_shrincs] {
+        f(None);
+    }
+    done();
+    let n = 3 * keys.len() * 10;
+    assert!(wrong.is_empty(), "{} of {n} answers differ from xrpld's rule:\n{}", wrong.len(), wrong.join("\n"));
+    println!("every key type, three fields, ten rule sets: {n} answers as xrpld's enabledPublicKeyType");
+}

@@ -241,8 +241,7 @@ pub(crate) fn preflight(
         }
         _ => type_preflight(top, tt)?,
     }
-    #[cfg(feature = "pq")]
-    algo_key_fields(top, tt)?;
+    key_fields(top, tt)?;
     // preflight2: the signature (checked already at ingress; never for an inner transaction). Then
     // preflightSigValidated.
     if tt == TT_BATCH {
@@ -338,24 +337,70 @@ fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
     None
 }
 
-#[cfg(feature = "pq")]
 const TT_ACCOUNT_SET: u16 = 3;
-#[cfg(feature = "pq")]
 const TT_PAYCHAN_CREATE: u16 = 13;
 
-/// xrpld 5f17c29 refuses a key of a type `enabledPublicKeyType(key, rules)` refuses in two more fields: a
-/// `PaymentChannelCreate`'s `PublicKey` (`temMALFORMED`, `PaymentChannelCreate.cpp:96-97`) and a non-empty `AccountSet`
-/// `MessageKey` (`telBAD_PUBLIC_KEY`, `AccountSet.cpp:143-150`). The engine checked neither field before; this is the
-/// three algorithms' part only: one of them before its amendment (docs/post-quantum/three-algorithms-2026-12-14.md,
-/// Q4). An inner Batch transaction runs it too, with its preflight.
-#[cfg(feature = "pq")]
-fn algo_key_fields(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
-    if tt == TT_PAYCHAN_CREATE && get(top, 7, 1).is_some_and(|f| crate::pq::algo_key_waits(f.value)) {
-        return Err(invalid_because("temMALFORMED", "the channel's PublicKey waits for its amendment"));
+/// The engine's reason when a channel's `PublicKey` is of a type the rules do not enable.
+pub const CHANNEL_KEY_NOT_ENABLED: &str = "the channel's PublicKey is of a key type these rules do not enable";
+/// The engine's reason when a `MessageKey` is of a type the rules do not enable.
+pub const MESSAGE_KEY_NOT_ENABLED: &str = "the MessageKey is of a key type these rules do not enable";
+
+/// Whether the rules enable `key`'s type, as xrpld's `enabledPublicKeyType(key, rules)` decides it (open question Q4,
+/// `docs/post-quantum/three-algorithms-2026-12-14.md` §10). xrpld 5f17c29 (`PublicKey.cpp:279-336`): secp256k1 (33
+/// bytes, `02`/`03`) and Ed25519 (33 bytes, `ED`) always; ML-DSA-44 (1312 bytes) under Quantum; Falcon-512 (897 bytes,
+/// `09`) under QuantumFalcon; SHRINCS (49 bytes, `F7`), SLH-DSA (33 bytes, `F5`) and ML-DSA-65 (1952 bytes) under their
+/// own amendments; P-256 (65 bytes, `F6`) under Passkey; a UOV reference never (the function returns nullopt for
+/// `KeyType::UOV` under every rule set), a UOV key form never (`publicKeyType` has no case for it), anything else
+/// never. `xrplf/quantum` @683bd971f0, the quantum profile, holds the same fields to `publicKeyType(key, rules)`,
+/// whose algorithm table has three rows (`key_algorithms.macro:35-68`, `PublicKey.cpp:201-207`,
+/// `KeyAlgorithm.cpp:45-52`): secp256k1, Ed25519, ML-DSA-44 under Quantum. Without feature `pq`, mainline xrpld's
+/// rule (`develop` b099b259f, `PublicKey.cpp:208-219`): secp256k1 and Ed25519 only; mainline has no Passkey. Passkey
+/// follows the mempool's rule for any amendment: unknown rules refuse nothing.
+fn key_type_enabled(key: &[u8]) -> bool {
+    if key.len() == 33 && matches!(key[0], 0x02 | 0x03 | 0xED) {
+        return true;
     }
-    if tt == TT_ACCOUNT_SET && get(top, 7, 2).is_some_and(|f| !f.value.is_empty() && crate::pq::algo_key_waits(f.value)) {
+    #[cfg(feature = "pq")]
+    {
+        use crate::pq;
+        if pq::profile() == pq::Profile::Quantum {
+            return pq::is_dilithium_key(key) && pq::quantum_enabled();
+        }
+        if pq::is_dilithium_key(key) {
+            return pq::quantum_enabled();
+        }
+        if pq::is_falcon_key(key) {
+            return pq::quantum_falcon_enabled();
+        }
+        if let Some(algo) = pq::Algo::of(key) {
+            return algo.enabled();
+        }
+        if is_p256_key(key) {
+            return amendment_enabled("Passkey") != Some(false);
+        }
+    }
+    false
+}
+
+/// A P-256 key as xrpld's `publicKeyType` decides it: 65 bytes, the first `F6` (5f17c29 `PublicKey.cpp:305-306`).
+#[cfg(feature = "pq")]
+fn is_p256_key(key: &[u8]) -> bool {
+    key.len() == 65 && key[0] == 0xF6
+}
+
+/// The two transaction fields besides a claim's `PublicKey` that xrpld holds to `enabledPublicKeyType` (5f17c29): a
+/// `PaymentChannelCreate`'s `PublicKey` (`temMALFORMED`, `PaymentChannelCreate.cpp:96-97`) and a non-empty
+/// `AccountSet` `MessageKey` (`telBAD_PUBLIC_KEY`, `AccountSet.cpp:143-150`; an empty one clears the key and is not
+/// read). Until 2026-12-14 the engine checked only the three algorithms of 5f17c29 here (with feature `pq`), so it
+/// took, for example, a Falcon-512 channel key before QuantumFalcon, which xrpld refuses. An inner Batch transaction
+/// runs it too, with its preflight.
+fn key_fields(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
+    if tt == TT_PAYCHAN_CREATE && get(top, 7, 1).is_some_and(|f| !key_type_enabled(f.value)) {
+        return Err(invalid_because("temMALFORMED", CHANNEL_KEY_NOT_ENABLED));
+    }
+    if tt == TT_ACCOUNT_SET && get(top, 7, 2).is_some_and(|f| !f.value.is_empty() && !key_type_enabled(f.value)) {
         // A `tel` code: local, not final (the amendment may come), so held, as `ter.rs` maps every `tel`.
-        return Err(Refusal::Held(ter::reason_with("telBAD_PUBLIC_KEY", "the MessageKey waits for its amendment")));
+        return Err(Refusal::Held(ter::reason_with("telBAD_PUBLIC_KEY", MESSAGE_KEY_NOT_ENABLED)));
     }
     Ok(())
 }
@@ -394,8 +439,16 @@ fn paychan_claim(top: &[Field<'_>]) -> Result<(), Refusal> {
         let mut msg = b"CLM\0".to_vec();
         msg.extend_from_slice(channel.unwrap_or(&[0; 32]));
         msg.extend_from_slice(&auth.to_be_bytes());
+        // `PaymentChannelClaim.cpp:102-103`: the key's type first, then the signature.
+        if !key_type_enabled(pk.value) {
+            return Err(invalid("temMALFORMED"));
+        }
         match claim_key_verifies(pk.value, &msg, sig.value) {
-            None => return Err(invalid("temMALFORMED")),
+            // A type the rules enable that the engine cannot verify: P-256 under Passkey. Held, never relayed, and not
+            // xrpld's answer (xrpld verifies it); the mapping, §10.
+            None => {
+                return Err(Refusal::Held("the engine does not verify P-256 (Passkey) claim signatures".to_string()))
+            }
             Some(false) => return Err(invalid_because("temBAD_SIGNATURE", "the claim signature does not verify")),
             Some(true) => {}
         }
@@ -563,64 +616,5 @@ mod tests {
     fn memo_characters_are_rfc_3986() {
         assert!(b"text/plain;charset=utf-8".iter().all(|c| url_char(*c)));
         assert!(!url_char(b' ') && !url_char(b'"') && !url_char(0x80));
-    }
-}
-
-/// xrpld 5f17c29: `PaymentChannelCreate::preflight` refuses a `PublicKey` whose type the rules do not enable
-/// (temMALFORMED) and `AccountSet::preflight` a non-empty `MessageKey` of such a type (telBAD_PUBLIC_KEY, -396); an
-/// empty `MessageKey` clears it and is never checked. The three algorithms only (open question Q4 of the mapping).
-#[cfg(all(test, feature = "pq"))]
-mod three_algorithms {
-    use super::*;
-
-    fn field(t: u8, f: u8, value: &[u8]) -> Field<'_> {
-        Field { t, f, raw: &[], value }
-    }
-
-    #[test]
-    fn channel_public_key_and_message_key_wait_for_their_amendment() {
-        let _g = crate::pq::THREE_SWITCHES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut slh = vec![0xF5];
-        slh.extend_from_slice(&[0x11; 32]);
-        let mut shr = vec![0xF7];
-        shr.extend_from_slice(&[0x22; 48]);
-        let ml = vec![0x33; 1952];
-        let mut secp = vec![0x02];
-        secp.extend_from_slice(&[0x44; 32]);
-        let all = |on: Option<bool>| {
-            crate::pq::force_quantum_mldsa65(on);
-            crate::pq::force_quantum_sphincs(on);
-            crate::pq::force_quantum_shrincs(on);
-        };
-        let channel = |key: &[u8]| algo_key_fields(&[field(7, 1, key)], TT_PAYCHAN_CREATE);
-        let message = |key: &[u8]| algo_key_fields(&[field(7, 2, key)], TT_ACCOUNT_SET);
-        let malformed = || -> Result<(), Refusal> {
-            Err(invalid_because("temMALFORMED", "the channel's PublicKey waits for its amendment"))
-        };
-        let bad_key = || -> Result<(), Refusal> {
-            Err(Refusal::Held(ter::reason_with("telBAD_PUBLIC_KEY", "the MessageKey waits for its amendment")))
-        };
-
-        all(Some(false));
-        for key in [&slh, &shr, &ml] {
-            assert_eq!(channel(key), malformed());
-            assert_eq!(message(key), bad_key());
-            // Only those two fields of those two types: a PublicKey on an AccountSet is not read here.
-            assert_eq!(algo_key_fields(&[field(7, 1, key)], TT_ACCOUNT_SET), Ok(()));
-        }
-        assert_eq!(message(&[]), Ok(()), "an empty MessageKey clears it");
-        assert_eq!((channel(&secp), message(&secp)), (Ok(()), Ok(())), "secp256k1 is not the three's to judge");
-        assert_eq!(ter::code_of(&ter::reason("telBAD_PUBLIC_KEY")), Some(("telBAD_PUBLIC_KEY", -396)));
-
-        // Each amendment frees its own type only.
-        crate::pq::force_quantum_shrincs(Some(true));
-        assert_eq!((channel(&shr), message(&shr)), (Ok(()), Ok(())));
-        assert_eq!((channel(&slh), message(&ml)), (malformed(), bad_key()));
-
-        all(Some(true));
-        for key in [&slh, &shr, &ml] {
-            assert_eq!((channel(key), message(key)), (Ok(()), Ok(())));
-        }
-        all(None);
     }
 }
