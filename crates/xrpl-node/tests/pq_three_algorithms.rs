@@ -528,3 +528,86 @@ fn manifests_of_the_three() {
     assert!(pq::master_key_never(&[0x33; 1952]));
     three(Some(true));
 }
+
+// ---- SetManifest envelopes -----------------------------------------------------------------------------
+
+/// The canonical `SetManifest` envelope of `manifest` on AlphaNet's numbers (253), written out here apart from the
+/// engine's code: TransactionType, NetworkID, Sequence 0, the fee, empty SigningPubKey and TxnSignature, the account of
+/// the master's name, the manifest (`canonicalSetManifest`, xrpld 5f17c29 `SetManifest.cpp`).
+fn envelope(manifest: &[u8], master: &[u8], fee: u64) -> Vec<u8> {
+    let mut e = vec![0x12, 0x00, 0xFD, 0x21];
+    e.extend_from_slice(&24_100u32.to_be_bytes());
+    e.extend_from_slice(&[0x24, 0, 0, 0, 0, 0x68]);
+    e.extend_from_slice(&(0x4000_0000_0000_0000u64 | fee).to_be_bytes());
+    e.extend_from_slice(&[0x73, 0x00, 0x74, 0x00, 0x81, 0x14]);
+    e.extend_from_slice(&pq::key_id(master));
+    e.extend_from_slice(&[0xE0, 0xF0]);
+    e.extend_from_slice(manifest);
+    e.push(0xE1);
+    e
+}
+
+/// FeeSettings (base fee 10 drops) and the master's AccountRoot with 1,000 XRP, keyed SHA-512Half(0x00 ‖ space ‖ id).
+fn envelope_state(master: &[u8]) -> BTreeMap<[u8; 32], Vec<u8>> {
+    let amount = |d: u64| (0x4000_0000_0000_0000u64 | d).to_be_bytes();
+    let mut fees = vec![0x11, 0x00, 0x73, 0x22, 0, 0, 0, 0];
+    for (f, d) in [(0x16, 10), (0x17, 1_000_000), (0x18, 200_000)] {
+        fees.extend_from_slice(&[0x60, f]);
+        fees.extend_from_slice(&amount(d));
+    }
+    let account = pq::key_id(master);
+    let mut root = vec![0x11, 0x00, 0x61, 0x22, 0, 0, 0, 0, 0x24, 0, 0, 0, 0, 0x20, 0x13, 0, 0, 0, 0, 0x62];
+    root.extend_from_slice(&amount(1_000_000_000));
+    root.extend_from_slice(&[0x81, 0x14]);
+    root.extend_from_slice(&account);
+    let mut s = BTreeMap::new();
+    s.insert(xrpl_ledger::ledger::keylet::fee_settings_key().0, fees);
+    s.insert(sha512_half(&[&[0x00, 0x61][..], &account].concat()), root);
+    s
+}
+
+/// xrpld 5f17c29 `SetManifest::preflight` (`SetManifest.cpp:244-260`): after the envelope's shape, the manifest must be
+/// within `maxManifestBytes` (96,000 with QuantumUOV, else 7,616 with Quantum, else 358; none of the three changes it)
+/// and its keys of types these rules enable (`validatorKeysEnabled`), else temMALFORMED. Found reading xrpld for the
+/// private-network drill (2026-12-14): before it the engine took such an envelope whenever its signatures verified.
+#[test]
+fn set_manifest_envelopes_of_the_three() {
+    let _g = serial();
+    let master = shr(11, 4);
+    let signing = shr(12, 0);
+    let s = slh(13);
+    let m = manifest(1, &master.pk, &signing.pk, |p| master.sign_at(&sha512_half(p), 0), |p| signing.sign(&sha512_half(p)));
+    let ms = manifest(1, &s.pk, &signing.pk, |p| s.sign(p), |p| signing.sign(&sha512_half(p)));
+    assert!(m.len() <= 7_616 && ms.len() > 7_616, "{} {}", m.len(), ms.len());
+    let run = |man: &[u8], master_pk: &[u8]| {
+        let blob = envelope(man, master_pk, 10 * (100 + 10 * man.len() as u64));
+        let state = envelope_state(master_pk);
+        validate_transaction_with_state(&blob, &|k: &[u8; 32]| state.get(k).cloned()).0
+    };
+    let keys = |r: ValidationResult| assert_eq!(text(&r), "temMALFORMED: the manifest's keys are not accepted under these rules");
+    let bound = |r: ValidationResult| {
+        assert_eq!(text(&r), "temMALFORMED: the manifest is over the bound of a manifest from a peer under these rules")
+    };
+
+    // AlphaNet's rules: both envelopes pass, as xrpld applied the lab's SHRINCS and SLH-DSA SetManifests.
+    assert_eq!(run(&m, &master.pk), ValidationResult::Valid, "SHRINCS master and signing key");
+    assert_eq!(run(&ms, &s.pk), ValidationResult::Valid, "SLH-DSA master, SHRINCS signing key");
+
+    // Each key waits for its own amendment.
+    pq::force_quantum_sphincs(Some(false));
+    keys(run(&ms, &s.pk));
+    assert_eq!(run(&m, &master.pk), ValidationResult::Valid, "no SLH-DSA key in it");
+    pq::force_quantum_shrincs(Some(false));
+    keys(run(&m, &master.pk));
+    pq::force_quantum_sphincs(Some(true));
+    keys(run(&ms, &s.pk));
+    pq::force_quantum_shrincs(Some(true));
+
+    // Without QuantumUOV the bound is Quantum's 7,616 bytes, whatever the three say; without Quantum too, 358.
+    pq::force_quantum_uov(Some(false));
+    assert_eq!(run(&m, &master.pk), ValidationResult::Valid, "{} bytes fit in 7,616", m.len());
+    bound(run(&ms, &s.pk));
+    pq::force_quantum(Some(false));
+    bound(run(&m, &master.pk));
+    alphanet();
+}

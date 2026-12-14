@@ -596,8 +596,21 @@ fn set_manifest_envelope(
             return held("Sequence is not the SetManifest sequence for this server's open ledger", tf);
         }
     }
-    if crate::unl_verify::verify_set_manifest_manifest(manifest).is_err() {
+    let Ok(split) = crate::unl_verify::verify_set_manifest_manifest(manifest) else {
         return invalid("Manifest signature is bad", tf);
+    };
+    // AlphaNet's SetManifest::preflight (xrpld 5f17c29 SetManifest.cpp:244-260): the manifest within the bound of a
+    // manifest from a peer under these rules (`maxManifestBytes`), and every key of a type these rules enable for a
+    // manifest (`validatorKeysEnabled`: a SHRINCS key needs QuantumShrincs, a SLH-DSA key QuantumSphincs, a Falcon key
+    // QuantumFalcon, ...), else temMALFORMED. Found reading xrpld for the three-algorithm drill (2026-12-14): before
+    // it the engine took such an envelope whenever its signatures verified. `xrplf/quantum`'s preflight is not read
+    // here, so its profile keeps the checks it had.
+    if alphanet && manifest.len() > pq::max_manifest_bytes() {
+        let why = "the manifest is over the bound of a manifest from a peer under these rules";
+        return invalid(&super::ter::reason_with("temMALFORMED", why), tf);
+    }
+    if alphanet && !crate::manifests::keys_enabled(&split) {
+        return invalid(&super::ter::reason_with("temMALFORMED", "the manifest's keys are not accepted under these rules"), tf);
     }
     // preclaim: the master's account must exist (checkSeqProxy and SetManifest::preclaim, AUF Transactor.cpp:709-716,
     // SetManifest.cpp:279-286), and pay the fee. The fee is pinned above; the sequence is not the account's to check
