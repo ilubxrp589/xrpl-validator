@@ -64,6 +64,10 @@ const DESTINATION_AMOUNT: F = (7, 41);
 const DESTINATION: F = (8, 3);
 const DESTINATION_TAG: F = (2, 14);
 const CREDENTIAL_IDS: F = (19, 5);
+const SUBJECT: F = (8, 24);
+const CREDENTIAL_TYPE: F = (7, 31);
+const EXPIRATION: F = (2, 10);
+const LSF_ACCEPTED: u32 = 0x0001_0000;
 const CONFIDENTIAL_ADDS: F = (16, 245);
 const IMMUTABLE_FLAGS: F = (2, 53);
 const DOMAIN_ID: F = (5, 34);
@@ -109,6 +113,7 @@ const TF_FULLY_CANONICAL_SIG: u32 = 0x8000_0000;
 // Ledger entry types (42FEACC3 `LEDGER_ENTRY_TYPES`).
 const LT_ACCOUNT_ROOT: u16 = 0x61;
 const LT_DEPOSIT_PREAUTH: u16 = 0x70;
+const LT_CREDENTIAL: u16 = 0x81;
 const LT_MPTOKEN_ISSUANCE: u16 = 0x7E;
 const LT_MPTOKEN: u16 = 0x7F;
 
@@ -690,6 +695,77 @@ pub fn set_parent_close_time(seconds: Option<u32>) {
     PARENT_CLOSE_TIME.store(seconds.map_or(u64::MAX, u64::from), Ordering::Relaxed);
 }
 
+fn parent_close_time() -> Option<u32> {
+    u32::try_from(PARENT_CLOSE_TIME.load(Ordering::Relaxed)).ok()
+}
+
+/// One credential a transaction names (L7): its issuer, type and expiration.
+struct Credential {
+    issuer: [u8; 20],
+    kind: Vec<u8>,
+    expiration: Option<u32>,
+}
+
+/// `credentials::valid` (`CH:167-206`): each of `CredentialIDs` names a Credential (a typed read: another entry at the
+/// key is none) whose Subject is `subject` and which is accepted, else `tecBAD_CREDENTIALS`; the expiry waits for
+/// `doApply`. A zero ID was refused in preflight under fixCleanup3_4_0 (`CH:53-71`); without it, it names nothing.
+/// `None`: the transaction names no credentials.
+fn valid_credentials(c: &Ctx<'_>, top: &[Field<'_>], subject: &[u8; 20]) -> Result<Option<Vec<Credential>>, Prediction> {
+    let Some(ids) = val(top, CREDENTIAL_IDS) else { return Ok(None) };
+    let mut out = Vec::new();
+    for id in ids.chunks(32) {
+        let key: [u8; 32] = id.try_into().map_err(|_| unknown("a credential ID is not 32 bytes (refused in preflight)"))?;
+        let Some(raw) = read(c.state, &key, LT_CREDENTIAL) else {
+            return Err(tec("tecBAD_CREDENTIALS", "a credential does not exist"));
+        };
+        let f = fields(&raw).unwrap_or_default();
+        need(acct(&f, SUBJECT) == Some(*subject), "tecBAD_CREDENTIALS", "a credential is not the sender's")?;
+        need(flags_of(&f) & LSF_ACCEPTED != 0, "tecBAD_CREDENTIALS", "a credential is not accepted")?;
+        let (Some(issuer), Some(kind)) = (acct(&f, ISSUER), val(&f, CREDENTIAL_TYPE)) else {
+            return Err(unknown("a credential without its Issuer or CredentialType (both required)"));
+        };
+        out.push(Credential { issuer, kind: kind.to_vec(), expiration: u32_of(&f, EXPIRATION) });
+    }
+    Ok(Some(out))
+}
+
+/// `checkDepositPreauth` (`CH:372-401`) for a sender that is not the destination: a destination under DepositAuth takes
+/// the sender preauthorized by account, or, when the transaction names credentials, by their sorted, distinct
+/// (Issuer, CredentialType) pairs (`authorizedDepositPreauth`, `CH:226-252`; `keylet::depositPreauth(owner, sorted)`);
+/// else `tecNO_PERMISSION`.
+fn deposit_preauth(c: &Ctx<'_>, dest: &[u8; 20], sender: &[u8; 20], creds: Option<&[Credential]>) -> Result<(), Prediction> {
+    if read(c.state, &xrpl_ledger::ledger::keylet::deposit_preauth_key(dest, sender).0, LT_DEPOSIT_PREAUTH).is_some() {
+        return Ok(());
+    }
+    let Some(creds) = creds else {
+        return Err(tec("tecNO_PERMISSION", "the destination has not preauthorized the sender"));
+    };
+    let mut sorted: Vec<([u8; 20], Vec<u8>)> = creds.iter().map(|x| (x.issuer, x.kind.clone())).collect();
+    sorted.sort();
+    let n = sorted.len();
+    sorted.dedup();
+    if sorted.len() != n {
+        // Two credentials of one subject with one issuer and type are one key: unreachable after valid().
+        return Err(unknown("two credentials with one issuer and type (xrpld: tefINTERNAL)"));
+    }
+    let key = xrpl_ledger::ledger::keylet::deposit_preauth_credentials_key(dest, &sorted);
+    need(read(c.state, &key.0, LT_DEPOSIT_PREAUTH).is_some(), "tecNO_PERMISSION", "the destination has not preauthorized these credentials")
+}
+
+/// `doApply`'s `cleanupExpiredCredentials` (`T/ConfidentialMPTSend.cpp:418-423`, `CH:404-418`, `checkExpired`
+/// `CH:39-46`): a credential whose `Expiration` is before the parent close time is deleted and the result is
+/// `tecEXPIRED` (xrpld keeps the deletion). Unknown when a credential expires and the close time is not known.
+fn expired_credentials(creds: Option<&[Credential]>) -> Result<bool, Prediction> {
+    let expirations: Vec<u32> = creds.unwrap_or_default().iter().filter_map(|x| x.expiration).collect();
+    if expirations.is_empty() {
+        return Ok(false);
+    }
+    let Some(now) = parent_close_time() else {
+        return Err(unknown("a credential's Expiration needs the parent close time, which is not known here"));
+    };
+    Ok(expirations.iter().any(|e| now > *e))
+}
+
 /// The lattice verifications this process has made (L4): how many, and their time measured inside the check.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VerifyTiming {
@@ -1057,14 +1133,12 @@ fn send_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     c.check_frozen(&dest)?;
     c.require_auth(account)?;
     c.require_auth(&dest)?;
-    if has(top, CREDENTIAL_IDS) {
-        return Err(unknown("credentials (credentials::valid) are not ported"));
-    }
+    // L7: the credentials (`:376-386`): valid, then the deposit preauthorization before the proof; the expiry in doApply.
+    let creds = valid_credentials(c, top, account)?;
     let dest_root = root(c.state, &dest).unwrap_or_default();
     let dest_flags = flags_of(&fields(&dest_root).unwrap_or_default());
     if dest_flags & LSF_DEPOSIT_AUTH != 0 && *account != dest {
-        let preauth = read(c.state, &xrpl_ledger::ledger::keylet::deposit_preauth_key(&dest, account).0, LT_DEPOSIT_PREAUTH);
-        need(preauth.is_some(), "tecNO_PERMISSION", "the destination has not preauthorized the sender")?;
+        deposit_preauth(c, &dest, account, creds.as_deref())?;
     }
     need(dest_flags & LSF_DEPOSIT_AUTH != 0, "tecNO_PERMISSION", "a lattice destination needs DepositAuth")?;
     let ok = key_ok(&s, HOLDER_KEY)
@@ -1089,6 +1163,9 @@ fn send_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     let context = xrpl_lattice::context::send(account, &c.id, seq_proxy(top), &dest, version(&s));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
     let ok = timed(|| xrpl_lattice::verify::send(proof, &context, &sender_key, &dest_key, &issuer_key, &spending, &send));
+    if ok && expired_credentials(creds.as_deref())? {
+        return Ok(tec("tecEXPIRED", "a credential has expired (xrpld deletes it and keeps the deletion)"));
+    }
     Ok(proof_verdict("send", ok))
 }
 

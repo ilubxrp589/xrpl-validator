@@ -160,6 +160,15 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         .map(|n| (n.to_string(), json!(enabled.contains(&amendment_guard::amendment_id(n)))))
         .collect();
 
+    // L7: the parent close time of the ledger the transaction would apply in, for a credential's Expiration: a closed
+    // ledger's close_time (the next ledger's parent), the open ledger's parent_close_time.
+    let header = rpc.call("ledger", json!({"ledger_index": ledger_param(&ledger)}))?;
+    let closed = header.pointer("/ledger/closed").and_then(Value::as_bool).unwrap_or(false);
+    let close_time = header
+        .pointer(if closed { "/ledger/close_time" } else { "/ledger/parent_close_time" })
+        .and_then(Value::as_u64)
+        .and_then(|t| u32::try_from(t).ok());
+    xrpl_node::mempool::set_parent_close_time(close_time);
     *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = ledger.clone();
     READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // With the predicted result (Lether L2): what the engine says xrpld will apply to a confidential transaction it
@@ -198,6 +207,7 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
             Prediction::Unknown(w) => json!({"unknown": w}),
         },
         "verify_us": verify_us,
+        "parent_close_time": close_time,
     }))
 }
 
