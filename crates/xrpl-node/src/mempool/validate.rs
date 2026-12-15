@@ -64,6 +64,7 @@ pub fn validate_transaction_predicted(
     tx_blob: &[u8],
     state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
 ) -> (ValidationResult, Hash256, Option<TxFields>, super::Prediction) {
+    super::authority::forget_note();
     let (result, hash, fields) = validate(tx_blob, state);
     let mut predicted = super::Prediction::None;
     if result == ValidationResult::Valid {
