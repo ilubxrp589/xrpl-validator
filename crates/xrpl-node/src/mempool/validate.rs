@@ -70,6 +70,10 @@ pub fn validate_transaction_predicted(
         if let Some(top) = super::stobject::fields(tx_blob) {
             let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
             predicted = super::confidential::predict(&top, tt, state);
+            // Who may sign was not decided (`authority.rs`): xrpld may refuse before the type's own checks.
+            if let (super::Prediction::Code(_), Some(why)) = (&predicted, super::authority_note()) {
+                predicted = super::Prediction::Unknown(format!("who may sign: {why}"));
+            }
         }
     }
     (result, hash, fields, predicted)

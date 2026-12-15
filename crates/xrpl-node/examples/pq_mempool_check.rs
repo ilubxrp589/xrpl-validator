@@ -208,6 +208,8 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         },
         "verify_us": verify_us,
         "parent_close_time": close_time,
+        // L8: why the signing-authority check (`--signing-authority on`) could not decide, when it could not.
+        "authority_note": xrpl_node::mempool::authority_note(),
     }))
 }
 
@@ -224,6 +226,12 @@ fn main() {
             "--profile" => profile = Some(value()),
             "--blob" => one = Some(value()),
             "--definitions" => definitions = Some(value()),
+            // L8: who may sign (xrpld's checkSingleSign / checkMultiSign); off unless asked for.
+            "--signing-authority" => match value().as_str() {
+                "on" => xrpl_node::mempool::set_signing_authority(true),
+                "off" => xrpl_node::mempool::set_signing_authority(false),
+                v => die(&format!("--signing-authority is on or off, got {v}")),
+            },
             "--max-fee-drops" => {
                 let v = value();
                 xrpl_node::mempool::context::set_max_fee_drops(Some(if v == "off" {

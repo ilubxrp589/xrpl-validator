@@ -47,8 +47,12 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temINVALID_INNER_BATCH", -250, "Malformed: Invalid inner batch transaction."),
     // xrpld 5f17c29 (`TER.h:135`, `TER.cpp:248`): the confidential transactions' ciphertexts (feature `pq`'s rules).
     ("temBAD_CIPHERTEXT", -248, "Malformed: Invalid ciphertext."),
+    ("tefBAD_AUTH", -196, "Transaction's public key is not authorized."),
     ("tefPAST_SEQ", -190, "This sequence number has already passed."),
+    ("tefMASTER_DISABLED", -188, "Master key is disabled."),
     ("tefBAD_SIGNATURE", -186, "A signature is provided for a non-signer."),
+    ("tefBAD_QUORUM", -185, "Signatures provided do not meet the quorum."),
+    ("tefNOT_MULTI_SIGNING", -184, "Account has no appropriate list of multi-signers."),
     ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),
     ("terNO_ACCOUNT", -96, "The source account does not exist."),
 ];

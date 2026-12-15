@@ -27,10 +27,16 @@ pub(crate) mod passkey;
 /// (template, gates, preflight, fees, the state checks behind the predicted result, and since L4 the lattice proofs).
 #[cfg(feature = "pq")]
 pub(crate) mod confidential;
+/// Feature `pq`, behind a switch: who may sign (xrpld 5f17c29's `checkSingleSign` and `checkMultiSign`;
+/// `docs/post-quantum/signing-authority-2026-12-15.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod authority;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
+#[cfg(feature = "pq")]
+pub use authority::{authority_note, set_signing_authority};
 #[cfg(feature = "pq")]
 pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]

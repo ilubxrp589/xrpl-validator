@@ -75,7 +75,7 @@ const LSF_PASSWORD_SPENT: u32 = 0x0001_0000;
 
 /// The account a SigningPubKey speaks for (`pq::signingKeyAccountID`): a key's own account ID, an account reference's
 /// key id; none for an empty key (multi-signed).
-fn signing_key_account(key: &[u8]) -> Option<[u8; 20]> {
+pub(crate) fn signing_key_account(key: &[u8]) -> Option<[u8; 20]> {
     if key.is_empty() {
         return None;
     }
@@ -206,6 +206,9 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     if ctx.deferred {
         return Err(held_no_key());
     }
+    // checkSign's authority half, with `pq` and switched on: who may sign (`authority.rs`).
+    #[cfg(feature = "pq")]
+    super::authority::check(top, ctx.tx_type, ctx.state)?;
     // checkFee (`Transactor.cpp:522-626`): the minimum at the base load, then the payer's balance.
     let fee = get(top, 6, 8).and_then(|f| xrp_drops(f.value)).unwrap_or(0);
     if !ctx.fee_pinned && fee < base_fee(top, ctx.tx_type, fees, Some(&root)) {
