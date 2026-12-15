@@ -16,6 +16,11 @@
 //! it and ask for the prediction alone (`predict_unchecked`: a changed transaction no longer matches its signature):
 //! a flipped proof byte, another sequence, a ticket, a moved version, swapped parts, another account's proof, another
 //! amount. Each is `tecBAD_PROOF`, except the ticket with the same number, which is the same context.
+//!
+//! The credentials (`credentials_on_the_genuine_send`, L7): the genuine Send with `CredentialIDs` added (its context does
+//! not hold them, so its proof stays genuine), against credentials and preauthorizations put in the state before it:
+//! the codes xrpld gives before the proof (`credentials::valid`, `checkDepositPreauth`) and after it (`doApply`'s
+//! `cleanupExpiredCredentials`: `tecEXPIRED` at the parent close time).
 //!   cargo test -p xrpl-node --features pq --test pq_lattice_record -- --nocapture
 #![cfg(feature = "pq")]
 
@@ -24,7 +29,10 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use serde_json::{json, Value};
 use xrpl_core::codec::definitions::Definitions;
-use xrpl_node::mempool::{context, lattice_verify_timing, predict_unchecked, validate_transaction_predicted, Prediction, ValidationResult};
+use xrpl_node::mempool::{
+    context, lattice_verify_timing, predict_unchecked, set_parent_close_time, validate_transaction_predicted, Prediction,
+    ValidationResult,
+};
 use xrpl_node::pq::{self, Profile};
 
 static DEFS: LazyLock<Definitions> = LazyLock::new(|| {
@@ -323,5 +331,114 @@ fn forged_proofs_and_wrong_contexts_are_bad_proofs() {
     );
     teardown();
     assert!(t.count > 0 && t.max_ns > 0, "no verification was timed");
+    assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+}
+
+fn id_of(address: &Value) -> [u8; 20] {
+    xrpl_core::address::decode_account_id(address.as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn credentials_on_the_genuine_send() {
+    use xrpl_ledger::ledger::keylet;
+    let _g: MutexGuard<'_, ()> = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    setup(false);
+    let steps = replay();
+    let s = steps.iter().find(|s| s.name == "send").unwrap();
+    let (alice, bob) = (id_of(&s.tx["Account"]), id_of(&s.tx["Destination"]));
+    let issuer = [0x5A; 20];
+    let index = |k: xrpl_core::types::Hash256| hex::encode_upper(k.0);
+    let by_account = index(keylet::deposit_preauth_key(&bob, &alice));
+    assert!(s.entries.contains_key(&by_account), "the record's Bob preauthorizes Alice");
+    // A credential of `subject` from `issuer`, its index and entry.
+    let cred = |subject: &[u8; 20], ty: &[u8], flags: u32, expiration: Option<u32>| {
+        let mut c = json!({"LedgerEntryType": "Credential", "Subject": xrpl_core::address::encode_account_id(subject),
+            "Issuer": xrpl_core::address::encode_account_id(&issuer), "CredentialType": hex::encode_upper(ty),
+            "Flags": flags, "IssuerNode": "0", "SubjectNode": "0"});
+        if let Some(e) = expiration {
+            c["Expiration"] = json!(e);
+        }
+        (index(keylet::credential_key(subject, &issuer, ty)), c)
+    };
+    // Bob's DepositPreauth of (issuer, types) (sorted, as keylet::depositPreauth takes them).
+    let cred_preauth = |types: &[&[u8]]| {
+        let mut sorted: Vec<([u8; 20], Vec<u8>)> = types.iter().map(|t| (issuer, t.to_vec())).collect();
+        sorted.sort();
+        let list: Vec<Value> = sorted
+            .iter()
+            .map(|(i, t)| json!({"Credential": {"Issuer": xrpl_core::address::encode_account_id(i), "CredentialType": hex::encode_upper(t)}}))
+            .collect();
+        (index(keylet::deposit_preauth_credentials_key(&bob, &sorted)),
+         json!({"LedgerEntryType": "DepositPreauth", "Account": xrpl_core::address::encode_account_id(&bob),
+                "AuthorizeCredentials": list, "OwnerNode": "0"}))
+    };
+    let with = |ids: &[&str], tx: &Value| {
+        let mut t = tx.clone();
+        t["CredentialIDs"] = json!(ids);
+        t
+    };
+    let entries = |add: Vec<(String, Value)>, drop_account_preauth: bool| {
+        let mut e = s.entries.clone();
+        if drop_account_preauth {
+            e.remove(&by_account);
+        }
+        for (k, v) in add {
+            e.insert(k, v);
+        }
+        e
+    };
+    const ACCEPTED: u32 = 0x0001_0000;
+    let close = 800_000_000u32;
+    let (k_ok, c_ok) = cred(&alice, b"LETHER", ACCEPTED, None);
+    let (k_bob, c_bob) = cred(&bob, b"LETHER", ACCEPTED, None);
+    let (k_pending, c_pending) = cred(&alice, b"PENDING", 0, None);
+    let (k_old, c_old) = cred(&alice, b"SOON", ACCEPTED, Some(close - 1));
+    let (k_now, c_now) = cred(&alice, b"SOON", ACCEPTED, Some(close));
+    let lether = cred_preauth(&[b"LETHER".as_slice()]);
+    let soon = cred_preauth(&[b"SOON".as_slice()]);
+    let missing = "AB".repeat(32);
+    let tx = &s.tx;
+    // (what, the transaction, the entries, the parent close time, the expected prediction)
+    let cases: Vec<(&str, Value, HashMap<String, Value>, Option<u32>, &str)> = vec![
+        ("an accepted credential, Bob preauthorizes Alice by account", with(&[&k_ok], tx),
+            entries(vec![(k_ok.clone(), c_ok.clone())], false), None, "code tesSUCCESS"),
+        ("Bob preauthorizes (issuer, LETHER) only (D12)", with(&[&k_ok], tx),
+            entries(vec![(k_ok.clone(), c_ok.clone()), lether.clone()], true), None, "code tesSUCCESS"),
+        ("no preauthorization of Alice or of the credential", with(&[&k_ok], tx),
+            entries(vec![(k_ok.clone(), c_ok.clone())], true), None, "code tecNO_PERMISSION"),
+        ("Bob preauthorizes (issuer, SOON), not LETHER", with(&[&k_ok], tx),
+            entries(vec![(k_ok.clone(), c_ok.clone()), soon.clone()], true), None, "code tecNO_PERMISSION"),
+        ("the credential missing", with(&[&missing], tx), entries(vec![], false), None, "code tecBAD_CREDENTIALS"),
+        ("Bob's credential (another subject)", with(&[&k_bob], tx),
+            entries(vec![(k_bob.clone(), c_bob.clone())], false), None, "code tecBAD_CREDENTIALS"),
+        ("a credential not accepted", with(&[&k_pending], tx),
+            entries(vec![(k_pending.clone(), c_pending.clone())], false), None, "code tecBAD_CREDENTIALS"),
+        ("expired at the parent close time (Expiration one second before)", with(&[&k_old], tx),
+            entries(vec![(k_old.clone(), c_old.clone()), soon.clone()], true), Some(close), "code tecEXPIRED"),
+        ("expired, preauthorized by account", with(&[&k_old], tx),
+            entries(vec![(k_old.clone(), c_old.clone())], false), Some(close), "code tecEXPIRED"),
+        ("Expiration equal to the parent close time (not expired)", with(&[&k_now], tx),
+            entries(vec![(k_now.clone(), c_now.clone()), soon.clone()], true), Some(close), "code tesSUCCESS"),
+        ("expired, the proof flipped (the proof first)", with(&[&k_old], &flipped(tx, 0)),
+            entries(vec![(k_old.clone(), c_old.clone()), soon.clone()], true), Some(close), "code tecBAD_PROOF"),
+        ("an Expiration, the parent close time unknown", with(&[&k_old], tx),
+            entries(vec![(k_old.clone(), c_old.clone()), soon.clone()], true), None, "unknown"),
+    ];
+    let mut wrong = Vec::new();
+    for (what, tx, entries, close_time, want) in &cases {
+        set_parent_close_time(*close_time);
+        let state = state_of("send", entries);
+        let blob = DEFS.encode(tx).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let got = shown(&predict_unchecked(&blob, &|k: &[u8; 32]| state.get(k).cloned()));
+        let ok = got.starts_with(want);
+        let line = format!("{} | send | {what} | {got}", if ok { "same" } else { "DIFF" });
+        println!("{line}");
+        if !ok {
+            wrong.push(line);
+        }
+    }
+    set_parent_close_time(None);
+    println!("credentials: {} cases, {} differ", cases.len(), wrong.len());
+    teardown();
     assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
 }

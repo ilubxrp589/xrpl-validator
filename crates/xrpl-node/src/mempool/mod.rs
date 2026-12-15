@@ -32,6 +32,6 @@ pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
 #[cfg(feature = "pq")]
-pub use confidential::{verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
+pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]
 pub use validate::{predict_unchecked, validate_transaction_predicted};

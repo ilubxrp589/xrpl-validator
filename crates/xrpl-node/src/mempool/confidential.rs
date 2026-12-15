@@ -679,6 +679,17 @@ fn unknown(why: &str) -> Prediction {
 }
 
 
+/// The parent close time of the ledger a transaction would apply in, in seconds since the XRPL epoch (L7): xrpld's
+/// `view.header().parentCloseTime`, which judges a credential's `Expiration` in `doApply` (`CH:39-46`). The engine's
+/// state has no ledger header; whoever installs the state gives its close time (`pq_mempool_check`: the closed ledger's
+/// `close_time`, the open ledger's `parent_close_time`). `u64::MAX`: not known.
+static PARENT_CLOSE_TIME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// See [`PARENT_CLOSE_TIME`]: `None` when not known.
+pub fn set_parent_close_time(seconds: Option<u32>) {
+    PARENT_CLOSE_TIME.store(seconds.map_or(u64::MAX, u64::from), Ordering::Relaxed);
+}
+
 /// The lattice verifications this process has made (L4): how many, and their time measured inside the check.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VerifyTiming {

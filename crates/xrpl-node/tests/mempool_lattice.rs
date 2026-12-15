@@ -179,6 +179,10 @@ struct World {
     mpts: BTreeMap<String, ([u8; 20], Value)>,
     preauth: Vec<([u8; 20], [u8; 20])>,
     issuer: [u8; 20],
+    /// Credentials (L7), by key.
+    creds: Vec<([u8; 32], Value)>,
+    /// DepositPreauth by credentials (L7): the destination, the (Issuer, CredentialType) pairs.
+    cred_preauth: Vec<([u8; 20], Vec<([u8; 20], Vec<u8>)>)>,
 }
 
 impl World {
@@ -204,6 +208,20 @@ impl World {
             let p = json!({"LedgerEntryType": "DepositPreauth", "Account": xrpl_core::address::encode_account_id(dst),
                            "Authorize": xrpl_core::address::encode_account_id(src), "OwnerNode": "0"});
             s.insert(keylet::deposit_preauth_key(dst, src).0, DEFS.encode(&p).unwrap());
+        }
+        for (key, c) in &self.creds {
+            s.insert(*key, DEFS.encode(c).expect("Credential encodes"));
+        }
+        for (dst, pairs) in &self.cred_preauth {
+            let mut sorted = pairs.clone();
+            sorted.sort();
+            let list: Vec<Value> = sorted
+                .iter()
+                .map(|(i, t)| json!({"Credential": {"Issuer": xrpl_core::address::encode_account_id(i), "CredentialType": h(t)}}))
+                .collect();
+            let p = json!({"LedgerEntryType": "DepositPreauth", "Account": xrpl_core::address::encode_account_id(dst),
+                           "AuthorizeCredentials": list, "OwnerNode": "0"});
+            s.insert(keylet::deposit_preauth_credentials_key(dst, &sorted).0, DEFS.encode(&p).unwrap());
         }
         s
     }
@@ -253,7 +271,27 @@ fn world(p: &People) -> World {
         (p.c.id(), json!({"LedgerEntryType": "MPToken", "Account": p.c.addr(), "MPTokenIssuanceID": id, "Flags": 0,
                           "OwnerNode": "0", "MPTAmount": "50"})),
     );
-    World { roots, issuance: Some(issuance), mpts, preauth: vec![(p.b.id(), p.a.id())], issuer: p.i.id() }
+    World {
+        roots,
+        issuance: Some(issuance),
+        mpts,
+        preauth: vec![(p.b.id(), p.a.id())],
+        issuer: p.i.id(),
+        creds: vec![],
+        cred_preauth: vec![],
+    }
+}
+
+const ACCEPTED: u32 = 0x0001_0000;
+
+/// A Credential (L7) of `subject` from `issuer`, with its key (`keylet::credential`).
+fn cred(subject: &Secp, issuer: &Secp, ty: &[u8], flags: u32, expiration: Option<u32>) -> ([u8; 32], Value) {
+    let mut c = json!({"LedgerEntryType": "Credential", "Subject": subject.addr(), "Issuer": issuer.addr(),
+                       "CredentialType": h(ty), "Flags": flags, "IssuerNode": "0", "SubjectNode": "0"});
+    if let Some(e) = expiration {
+        c["Expiration"] = json!(e);
+    }
+    (keylet::credential_key(&subject.id(), &issuer.id(), ty).0, c)
 }
 
 // ---- verdicts -------------------------------------------------------------------------------------------------------
@@ -401,7 +439,7 @@ fn the_template_and_the_gates() {
         &[(R::CtOff, X::Tem("temDISABLED")), (R::On, X::Valid(BAD)), (R::Unknown, X::Valid(P::Unknown("the rules are unknown")))]);
     let cred = json!([h(&[7; 32])]);
     t.row("Send with CredentialIDs, Credentials off", &sign(send(json!({"CredentialIDs": cred})), &p.a), &w,
-        &[(R::NoCreds, X::Tem("temDISABLED")), (R::On, X::Valid(P::Unknown("credentials")))]);
+        &[(R::NoCreds, X::Tem("temDISABLED")), (R::On, X::Valid(P::Code("tecBAD_CREDENTIALS")))]);
     let mirror = tx("ConfidentialMPTMirrorUpdate", &p.a, 100, json!({"MPTokenIssuanceID": id, "ZKProof": h(&proof(64))}));
     t.row("MirrorUpdate", &sign(mirror, &p.a), &w,
         &[(R::RotOnly, X::Tem("temDISABLED")), (R::On, X::Tem("temDISABLED")), (R::Off, X::Valid(OFF))]);
@@ -628,6 +666,37 @@ fn send() {
     t.row("A's spending with a coefficient >= q", &ab(json!({})),
         &w.clone().mpt("A", |m| m["ConfidentialBalanceSpending"] = json!(h(&unreduced(CT)))), &code("tecNO_PERMISSION"));
     t.row("the mirrors' epoch stale", &ab(json!({})), &w.clone().iss(|i| i["IssuerKeyEpoch"] = json!(2)), &code("tecNO_PERMISSION"));
+    // L7: CredentialIDs in preclaim (`T/ConfidentialMPTSend.cpp:376-386`): credentials::valid (`CH:167-206`), then
+    // checkDepositPreauth (`CH:372-401`, authorizedDepositPreauth `CH:226-252`), then the lattice rules and the proof.
+    // The proofs here are junk, so a Send that passes them is tecBAD_PROOF; an expired credential is judged after the
+    // proof (doApply), so it is tecBAD_PROOF here too (the genuine cases: tests/pq_lattice_record.rs).
+    let (ka, ca) = cred(&p.a, &p.i, b"LETHER", ACCEPTED, None);
+    let (kb, cb) = cred(&p.b, &p.i, b"LETHER", ACCEPTED, None);
+    let (kp, cp) = cred(&p.a, &p.i, b"PENDING", 0, None);
+    let (ke, ce) = cred(&p.a, &p.i, b"SOON", ACCEPTED, Some(100));
+    let wc = World { creds: vec![(ka, ca), (kb, cb), (kp, cp), (ke, ce)], ..w.clone() };
+    let ids = |ks: &[[u8; 32]]| json!({"CredentialIDs": ks.iter().map(|k| h(k)).collect::<Vec<_>>()});
+    let w_np = World { preauth: vec![], ..wc.clone() };
+    let cp_of = |pairs: &[&[u8]]| World {
+        cred_preauth: vec![(p.b.id(), pairs.iter().map(|t| (p.i.id(), t.to_vec())).collect())],
+        ..w_np.clone()
+    };
+    t.row("credential missing", &ab(ids(&[[9; 32]])), &wc, &code("tecBAD_CREDENTIALS"));
+    t.row("credential ID of an AccountRoot", &ab(ids(&[keylet::account_root_key(&p.a.id()).0])), &wc, &code("tecBAD_CREDENTIALS"));
+    t.row("credential of another subject (B's)", &ab(ids(&[kb])), &wc, &code("tecBAD_CREDENTIALS"));
+    t.row("credential not accepted", &ab(ids(&[kp])), &wc, &code("tecBAD_CREDENTIALS"));
+    t.row("a good and a missing credential", &ab(ids(&[ka, [9; 32]])), &wc, &code("tecBAD_CREDENTIALS"));
+    t.row("credential not accepted, no preauth (valid first)", &ab(ids(&[kp])), &w_np, &code("tecBAD_CREDENTIALS"));
+    t.row("credential valid, A preauthorized by account", &ab(ids(&[ka])), &wc, &on(X::Valid(BAD)));
+    t.row("credential valid, no preauth of A or of it", &ab(ids(&[ka])), &w_np, &code("tecNO_PERMISSION"));
+    t.row("credential valid, B preauthorizes (I, LETHER)", &ab(ids(&[ka])), &cp_of(&[b"LETHER".as_slice()]), &on(X::Valid(BAD)));
+    t.row("credential valid, B preauthorizes (I, PENDING) only", &ab(ids(&[ka])), &cp_of(&[b"PENDING".as_slice()]), &code("tecNO_PERMISSION"));
+    t.row("two credentials, B preauthorizes one of them", &ab(ids(&[ka, ke])), &cp_of(&[b"LETHER".as_slice()]), &code("tecNO_PERMISSION"));
+    t.row("two credentials, B preauthorizes both (sorted)", &ab(ids(&[ke, ka])), &cp_of(&[b"SOON".as_slice(), b"LETHER".as_slice()]), &on(X::Valid(BAD)));
+    t.row("an expired credential, preauthorized: the proof first", &ab(ids(&[ke])), &cp_of(&[b"SOON".as_slice()]), &on(X::Valid(BAD)));
+    t.row("credential valid, B without DepositAuth (lattice)", &ab(ids(&[ka])), &wc.clone().root_flags("B", 0), &code("tecNO_PERMISSION"));
+    t.row("credential valid, B at adds 23", &ab(ids(&[ka])), &wc.clone().mpt("B", |m| m["ConfidentialAdds"] = json!(23)), &code("tecLIMIT_EXCEEDED"));
+    t.row("credential missing, B locked (the lock first)", &ab(ids(&[[9; 32]])), &wc.clone().mpt("B", |m| m["Flags"] = json!(1)), &code("tecLOCKED"));
     t.finish("Send");
     done();
 }
