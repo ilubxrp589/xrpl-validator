@@ -130,7 +130,8 @@ fn the_mempool_reads_with_the_networks_numbering() {
     let key = payment(vec![(7, 35, [vec![33], vec![0x02; 33]].concat())]);
     let date = payment(vec![(2, 75, 7u32.to_be_bytes().to_vec())]);
     // AlphaNet's numbering (the profile's): every one read, the signature checked over the bytes.
-    assert_eq!(numbering::active().hash(), Some(xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_HASH));
+    // xrpld 5f17c29's set since 2026-12-14 (Lether L2): the SDK's bundled one plus ConfidentialAdds.
+    assert_eq!(numbering::active().hash(), Some(numbering::ALPHANET_5F17C29_HASH));
     for b in [&vote, &key, &date] {
         assert_eq!(judge(b), ValidationResult::Valid);
     }

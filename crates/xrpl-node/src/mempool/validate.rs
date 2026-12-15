@@ -54,6 +54,27 @@ pub fn validate_transaction_with_state(
     validate(tx_blob, state)
 }
 
+/// Feature `pq`: [`validate_transaction_with_state`] and, for a transaction it calls `Valid`, the result the engine
+/// predicts xrpld will apply (E6's plumbing, `docs/post-quantum/lether-l2-2026-12-14.md` §6): on AlphaNet's profile,
+/// a confidential MPT transaction's `preclaim` state checks up to its proof ([`super::confidential::predict`]). A
+/// refused transaction, or any other, predicts nothing ([`super::Prediction::None`]); the verdict is the same as
+/// [`validate_transaction_with_state`]'s.
+#[cfg(feature = "pq")]
+pub fn validate_transaction_predicted(
+    tx_blob: &[u8],
+    state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+) -> (ValidationResult, Hash256, Option<TxFields>, super::Prediction) {
+    let (result, hash, fields) = validate(tx_blob, state);
+    let mut predicted = super::Prediction::None;
+    if result == ValidationResult::Valid {
+        if let Some(top) = super::stobject::fields(tx_blob) {
+            let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
+            predicted = super::confidential::predict(&top, tt, state);
+        }
+    }
+    (result, hash, fields, predicted)
+}
+
 /// The state reader the checks take.
 type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
 

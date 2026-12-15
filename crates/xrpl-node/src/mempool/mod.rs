@@ -23,7 +23,15 @@ pub mod pq_tx;
 /// Feature `pq`, AlphaNet's profile: P-256 keys and passkey (WebAuthn) signatures, and the Passkey gates.
 #[cfg(feature = "pq")]
 pub(crate) mod passkey;
+/// Feature `pq`, AlphaNet's profile: the confidential MPT transactions with and without `ConfidentialTransferLattice`
+/// (template, gates, preflight, fees, and the state checks behind the predicted result; no proof is verified).
+#[cfg(feature = "pq")]
+pub(crate) mod confidential;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
+#[cfg(feature = "pq")]
+pub use confidential::Prediction;
+#[cfg(feature = "pq")]
+pub use validate::validate_transaction_predicted;

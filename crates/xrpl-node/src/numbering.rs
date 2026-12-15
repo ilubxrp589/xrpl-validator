@@ -87,6 +87,10 @@ pub fn rippled() -> &'static Definitions {
     &RIPPLED
 }
 
+/// The hash of AlphaNet's `server_definitions` at xrpld 5f17c29 (Lether L2; red-phase stub: not read yet).
+#[cfg(feature = "pq")]
+pub const ALPHANET_5F17C29_HASH: &str = "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7";
+
 static ALPHANET: LazyLock<Definitions> = LazyLock::new(|| {
     serde_json::from_str::<Value>(ALPHANET_DEFINITIONS_JSON)
         .map_err(|e| CoreError::CodecError(e.to_string()))
