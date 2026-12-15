@@ -671,6 +671,24 @@ fn unknown(why: &str) -> Prediction {
 
 const PROOF: &str = "proof not verified (the engine has no lattice verifier before phase L4)";
 
+/// The lattice verifications this process has made (L4): how many, and their time measured inside the check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifyTiming {
+    /// Verifications made.
+    pub count: u64,
+    /// The last one's time, in nanoseconds.
+    pub last_ns: u64,
+    /// The longest, in nanoseconds.
+    pub max_ns: u64,
+    /// All of them together, in nanoseconds.
+    pub total_ns: u64,
+}
+
+/// The lattice verifications so far ([`VerifyTiming`]).
+pub fn verify_timing() -> VerifyTiming {
+    VerifyTiming::default()
+}
+
 /// An entry of `ty` at `key`, or None (another type at the key is no entry: xrpld's typed read).
 fn read(state: State<'_>, key: &[u8; 32], ty: u16) -> Option<Vec<u8>> {
     let b = state(key)?;

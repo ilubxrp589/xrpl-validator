@@ -24,7 +24,7 @@ pub mod pq_tx;
 #[cfg(feature = "pq")]
 pub(crate) mod passkey;
 /// Feature `pq`, AlphaNet's profile: the confidential MPT transactions with and without `ConfidentialTransferLattice`
-/// (template, gates, preflight, fees, and the state checks behind the predicted result; no proof is verified).
+/// (template, gates, preflight, fees, the state checks behind the predicted result, and since L4 the lattice proofs).
 #[cfg(feature = "pq")]
 pub(crate) mod confidential;
 
@@ -32,6 +32,6 @@ pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
 #[cfg(feature = "pq")]
-pub use confidential::Prediction;
+pub use confidential::{verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]
-pub use validate::validate_transaction_predicted;
+pub use validate::{predict_unchecked, validate_transaction_predicted};

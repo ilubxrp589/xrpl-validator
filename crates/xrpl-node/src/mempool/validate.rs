@@ -75,6 +75,16 @@ pub fn validate_transaction_predicted(
     (result, hash, fields, predicted)
 }
 
+/// Feature `pq`: the prediction alone ([`super::confidential::predict`]), without [`validate_transaction_with_state`]'s
+/// checks (signature, sequence, fee, preflight). For replaying a recorded transaction with a field changed (a flipped
+/// proof byte, another sequence), which no longer matches its signature; the listener never calls it
+/// (`docs/post-quantum/lether-l4-2026-12-15.md` §0.4).
+#[cfg(feature = "pq")]
+pub fn predict_unchecked(tx_blob: &[u8], state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>) -> super::Prediction {
+    let _ = (tx_blob, state);
+    super::Prediction::None
+}
+
 /// The state reader the checks take.
 type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
 

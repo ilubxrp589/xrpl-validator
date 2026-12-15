@@ -1,8 +1,10 @@
 //! Feature `pq`, AlphaNet's profile: the confidential MPT transactions (56, 85-89, 92, 93) with
 //! `ConfidentialTransferLattice` on, off, with `ConfidentialTransfer` off, and with the rules unknown. Every rule of
 //! `docs/post-quantum/lether-l2-2026-12-14.md` §1-§5 is a row: xrpld 5f17c29's verdict and, for a transaction it
-//! applies, the result the engine predicts (E6's plumbing). No proof is verified (phase L2): a row whose next step is a
-//! proof expects `Unknown("proof not verified …")`.
+//! applies, the result the engine predicts (E6). Since phase L4 the engine verifies the proofs
+//! (`docs/post-quantum/lether-l4-2026-12-15.md`); the proofs here are junk, so a row whose next step is its proof
+//! expects `tecBAD_PROOF` (L2 expected `Unknown("proof not verified …")`). Genuine proofs are in `pq_lattice_record.rs`
+//! and in the private-network drill.
 //!
 //! Transactions are secp256k1-signed and encoded with the vendored 42FEACC3 numbering; the lattice fields are bytes of
 //! the right lengths (0x11 everywhere is a reduced polynomial: each 44-bit coefficient is 0x111_1111_1111 < q), the
@@ -278,7 +280,8 @@ enum P {
     Unknown(&'static str),
 }
 
-const PROOF: P = P::Unknown("proof not verified");
+/// A junk proof at the end of preclaim (L4; L2 expected `Unknown("proof not verified")` here).
+const BAD: P = P::Code("tecBAD_PROOF");
 const OFF: P = P::Unknown("the lattice rules are off");
 
 fn agrees(x: X, r: &ValidationResult, p: &Prediction) -> bool {
@@ -395,7 +398,7 @@ fn the_template_and_the_gates() {
 
     // E2: the type's amendment, checkExtraFeatures.
     t.row("Convert, ConfidentialTransfer off", &sign(convert(100), &p.c), &w,
-        &[(R::CtOff, X::Tem("temDISABLED")), (R::On, X::Valid(PROOF)), (R::Unknown, X::Valid(P::Unknown("the rules are unknown")))]);
+        &[(R::CtOff, X::Tem("temDISABLED")), (R::On, X::Valid(BAD)), (R::Unknown, X::Valid(P::Unknown("the rules are unknown")))]);
     let cred = json!([h(&[7; 32])]);
     t.row("Send with CredentialIDs, Credentials off", &sign(send(json!({"CredentialIDs": cred})), &p.a), &w,
         &[(R::NoCreds, X::Tem("temDISABLED")), (R::On, X::Valid(P::Unknown("credentials")))]);
@@ -429,7 +432,7 @@ fn convert() {
 
     // Preflight, lattice on (`T/ConfidentialMPTConvert.cpp:118-152`) and off (`:154-184`).
     t.row("C register 50", &c(reg(&p.c, "50", 100)), &w,
-        &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED")), (R::Unknown, X::Valid(P::Unknown("the rules")))]);
+        &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED")), (R::Unknown, X::Valid(P::Unknown("the rules")))]);
     t.row("the issuer converts", &sign(reg(&p.i, "50", 100), &p.i), &w, &on(X::Tem("temMALFORMED")));
     t.row("2^32", &c(reg(&p.c, "4294967296", 100)), &w, &on(X::Tem("temBAD_AMOUNT")));
     t.row("2^63", &c(reg(&p.c, "9223372036854775808", 100)), &w, &[(R::On, X::Tem("temBAD_AMOUNT")), (R::Off, X::Tem("temBAD_AMOUNT"))]);
@@ -440,7 +443,7 @@ fn convert() {
     t.row("key with a coefficient >= q", &c(set(reg(&p.c, "50", 100), "HolderEncryptionKey", json!(h(&unreduced(KEY))))), &w, &on(X::Tem("temMALFORMED")));
     t.row("key 8,799 bytes", &c(set(reg(&p.c, "50", 100), "HolderEncryptionKey", json!(h(&fill(KEY - 1))))), &w, &on(X::Tem("temMALFORMED")));
     t.row("proof 49,153 bytes", &c(set(reg(&p.c, "50", 100), "ZKProof", json!(h(&proof(49_153))))), &w, &on(X::Tem("temMALFORMED")));
-    t.row("proof 49,152 bytes", &c(set(reg(&p.c, "50", 100), "ZKProof", json!(h(&proof(49_152))))), &w, &on(X::Valid(PROOF)));
+    t.row("proof 49,152 bytes", &c(set(reg(&p.c, "50", 100), "ZKProof", json!(h(&proof(49_152))))), &w, &on(X::Valid(BAD)));
     // E3: base 10 + 9 × 10.
     t.row("fee 99", &c(reg(&p.c, "50", 99)), &w, &[(R::On, X::Held("telINSUF_FEE_P")), (R::Unknown, X::Held("telINSUF_FEE_P"))]);
     // The EC form (lattice off).
@@ -517,7 +520,7 @@ fn merge_inbox() {
     // `T/ConfidentialMPTMergeInbox.cpp:66-108`.
     t.row("plain merge", &plain(&p.a, 100), &w, &[(R::On, X::Valid(P::Code("tesSUCCESS"))), (R::Off, X::Valid(OFF))]);
     t.row("plain merge, fee 99", &plain(&p.a, 99), &w, &[(R::On, X::Held("telINSUF_FEE_P")), (R::Off, X::Held("telINSUF_FEE_P"))]);
-    t.row("refresh", &refresh(fill(CT), fill(PART), 350, None), &w, &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED"))]);
+    t.row("refresh", &refresh(fill(CT), fill(PART), 350, None), &w, &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED"))]);
     t.row("refresh, fee 349", &refresh(fill(CT), fill(PART), 349, None), &w, &on(X::Held("telINSUF_FEE_P")));
     t.row("refresh without ZKProof", &refresh(fill(CT), fill(PART), 350, Some("ZKProof")), &w, &on(X::Tem("temMALFORMED")));
     t.row("refresh without IssuerEncryptedAmount", &refresh(fill(CT), fill(PART), 350, Some("IssuerEncryptedAmount")), &w, &on(X::Tem("temMALFORMED")));
@@ -548,7 +551,7 @@ fn convert_back() {
         sign(tx("ConfidentialMPTConvertBack", who, fee, json!({"MPTokenIssuanceID": id, "MPTAmount": amount, "ZKProof": h(&proof(n))})), who)
     };
     // `T/ConfidentialMPTConvertBack.cpp:29-92`.
-    t.row("A 15", &back(&p.a, "15", 350, 2000), &w, &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED"))]);
+    t.row("A 15", &back(&p.a, "15", 350, 2000), &w, &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED"))]);
     t.row("fee 349", &back(&p.a, "15", 349, 2000), &w, &on(X::Held("telINSUF_FEE_P")));
     t.row("0", &back(&p.a, "0", 350, 2000), &w, &[(R::On, X::Tem("temBAD_AMOUNT")), (R::Off, X::Tem("temBAD_AMOUNT"))]);
     t.row("2^32", &back(&p.a, "4294967296", 350, 2000), &w, &on(X::Tem("temBAD_AMOUNT")));
@@ -588,7 +591,7 @@ fn send() {
     };
     let ab = |extra: Value| send_x(&p.a, &p.b, 350, extra);
     // `T/ConfidentialMPTSend.cpp:34-129`.
-    t.row("A to B", &ab(json!({})), &w, &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED"))]);
+    t.row("A to B", &ab(json!({})), &w, &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED"))]);
     t.row("fee 349", &send_x(&p.a, &p.b, 349, json!({})), &w, &on(X::Held("telINSUF_FEE_P")));
     t.row("fee 100, rules unknown (the lower floor)", &send_x(&p.a, &p.b, 100, json!({})), &w, &[(R::Unknown, X::Valid(P::Unknown("the rules")))]);
     t.row("destination part 351", &ab(json!({"DestinationEncryptedAmount": h(&fill(PART - 1)), "SenderEncryptedAmount": h(&fill(CT + 1))})), &w, &on(X::Tem("temBAD_CIPHERTEXT")));
@@ -611,7 +614,7 @@ fn send() {
     let w_no_d = World { roots: w.roots.iter().filter(|(k, _)| *k != "D").map(|(k, v)| (k.clone(), *v)).collect(), ..w.clone() };
     t.row("to D (no account)", &send_x(&p.a, &p.d, 350, json!({})), &w_no_d, &code("tecNO_TARGET"));
     t.row("B requires a tag", &ab(json!({})), &w.clone().root_flags("B", DEPOSIT_AUTH | 0x0002_0000), &code("tecDST_TAG_NEEDED"));
-    t.row("B requires a tag, tag given", &ab(json!({"DestinationTag": 7})), &w.clone().root_flags("B", DEPOSIT_AUTH | 0x0002_0000), &on(X::Valid(PROOF)));
+    t.row("B requires a tag, tag given", &ab(json!({"DestinationTag": 7})), &w.clone().root_flags("B", DEPOSIT_AUTH | 0x0002_0000), &on(X::Valid(BAD)));
     t.row("not CanTransfer", &ab(json!({})), &w.clone().iss(|i| i["Flags"] = json!(0xC2)), &code("tecNO_AUTH"));
     t.row("a transfer fee", &ab(json!({})), &w.clone().iss(|i| i["TransferFee"] = json!(10)), &code("tecNO_PERMISSION"));
     t.row("no issuer key", &ab(json!({})), &w.clone().iss(|i| drop_in(i, "IssuerEncryptionKey")), &code("tecNO_PERMISSION"));
@@ -641,7 +644,7 @@ fn clawback() {
             "MPTAmount": amount, "ZKProof": h(&field)})), from)
     };
     // `T/ConfidentialMPTClawback.cpp:44-98`.
-    t.row("I claws 10 from B", &claw(&p.i, &p.b, "10", claw_field(1000, 10), 350), &w, &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED"))]);
+    t.row("I claws 10 from B", &claw(&p.i, &p.b, "10", claw_field(1000, 10), 350), &w, &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED"))]);
     t.row("fee 349", &claw(&p.i, &p.b, "10", claw_field(1000, 10), 349), &w, &on(X::Held("telINSUF_FEE_P")));
     t.row("message value 11, amount 10", &claw(&p.i, &p.b, "10", claw_field(1000, 11), 350), &w, &on(X::Tem("temBAD_AMOUNT")));
     let mut byte47 = claw_field(1000, 10);
@@ -683,7 +686,7 @@ fn issuance_set() {
     let s = |x: Value| sign(x, &p.i);
     // `T/MPTokenIssuanceSet.cpp:47-191`.
     t.row("register the issuer key", &s(set_key(100, json!({}))), &fresh,
-        &[(R::On, X::Valid(PROOF)), (R::Off, X::Tem("temMALFORMED")), (R::CtOff, X::Tem("temDISABLED"))]);
+        &[(R::On, X::Valid(BAD)), (R::Off, X::Tem("temMALFORMED")), (R::CtOff, X::Tem("temDISABLED"))]);
     t.row("fee 99", &s(set_key(99, json!({}))), &fresh, &on(X::Held("telINSUF_FEE_P")));
     t.row("key without proof", &s(drop_field(set_key(100, json!({})), "ZKProof")), &fresh, &[(R::On, X::Tem("temMALFORMED")), (R::Off, X::Tem("temMALFORMED"))]);
     t.row("proof without key", &s(drop_field(set_key(100, json!({})), "IssuerEncryptionKey")), &fresh, &[(R::On, X::Tem("temMALFORMED")), (R::Off, X::Tem("temMALFORMED"))]);
