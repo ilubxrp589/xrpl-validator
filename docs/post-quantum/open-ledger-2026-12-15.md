@@ -351,3 +351,74 @@ L1a's 435 ms includes building the Send relation's tables, the first in the proc
   - the three Lether rows need the confidential `doApply` port.
 - These seven are an upper bound, measured by xrpld's own open ledger. An engine-side open view gets them only where
   its apply matches xrpld's and it has seen the same transactions in the same order.
+
+## 8. L10b: option B for who may sign, as built, and the drill's expected verdicts (written before its first submission)
+
+`crates/xrpl-node/src/mempool/in_flight.rs` and `authority.rs`; the switch is `set_in_flight_overlay(true)` with the
+record on, or `pq_mempool_check --in-flight overlay`. Feature `pq` only; the default build has none of it.
+
+**What the record keeps now.** Besides the entries each in-flight transaction writes (§5), what it changes in who may
+sign, read from its own fields:
+
+| In flight | The overlay says |
+|---|---|
+| SetRegularKey | the account's RegularKey is its `RegularKey`, or none when the field is absent |
+| AccountSet `SetFlag` 4 / `ClearFlag` 4 | the master key is disabled / enabled |
+| SignerListSet | the SignerList is its quorum and entries; none at `SignerQuorum` 0 |
+| PasskeyListSet | the PasskeyList is its keys (`SetPasskeyList.cpp:81-115` replaces the list in place) |
+
+Later arrivals win. The transaction being judged is never in flight for its own check.
+
+**The check.** The signing-authority check (`checkSingleSign`, `checkMultiSign`, `T:1196-1884`) reads those four
+things through the overlay, for the account and for each multi-signer, and its result becomes the verdict:
+- **a pass** is `Valid`: what xrpld's open ledger would say;
+- **a refusal that depends on an in-flight change** (the check read one, and the validated state alone does not
+  refuse) is `Held`, its reason followed by "(not final: in flight: <type> <hash>… from <account> …)": that transaction
+  may still fail;
+- **a refusal that does not** (it read no in-flight change, or the validated state alone refuses too) stays final.
+
+This replaces §5's rule for who may sign while the overlay is on. The notes and the `Unknown` predictions are as in §5.
+The `current` check (`set_in_flight_considered(false)`) and the record-off check never see the overlay.
+
+**The unit table** (`tests/mempool_in_flight.rs`, `who_may_sign_through_the_overlay`, 13 rows; with the record off
+every row is what L8 says):
+- `Valid`, with the note:
+  - O1, SetRegularKey, then signed by the new key;
+  - O2, master enabled, then master-signed;
+  - O3, SignerListSet, then multi-signed (no list yet);
+  - O4, quorum lowered to 1, then one signer;
+  - O5, PasskeyListSet, then signed by the passkey.
+- `Held`, naming the in-flight transaction:
+  - O6 `tefMASTER_DISABLED`, master disabled, then master-signed (L9 said `Valid`);
+  - O7 `tefBAD_AUTH`, RegularKey removed, then signed by it;
+  - O8 `tefBAD_SIGNATURE`, SignerListSet drops a signer, then signed by it.
+- Final, as both views agree:
+  - O9 `tefBAD_AUTH`, a random key while a SetRegularKey is in flight (L9 held it);
+  - O10, a Payment in flight;
+  - O11, another account's SetRegularKey;
+  - O12 `tefPAST_SEQ`;
+  - O13, the in-flight transaction judged again (`Valid`, no note).
+
+**The drill** (`three.sh ol-b`; records `privnet/drill-{transactions,ledgers}-2026-12-15-open-ledger-b.json`). It runs
+§6's 39 rows again, unchanged: the same accounts, setup and pairs. The checker is built from the L10b code and run
+with `--signing-authority on --in-flight overlay`. The second checker (`--in-flight off`) is the same build.
+
+Expected changes from §6 (`three_drill.py ol-table-b`):
+
+| Row | xrpld | engine (validated + overlay) | note / reason names |
+|---|---|---|---|
+| K1b SetRegularKey, then the new key | `tesSUCCESS` → `tecNO_PERMISSION` | `Valid` | SetRegularKey (K1a) |
+| K2b master disabled, then master-signed | `tefMASTER_DISABLED` | `Held tefMASTER_DISABLED` | AccountSet (K2a) |
+| K3b master enabled, then master-signed | `tesSUCCESS` → `tecNO_PERMISSION` | `Valid` | AccountSet (K3a) |
+| M1b SignerListSet, then multi-signed | `tesSUCCESS` → `tecNO_PERMISSION` | `Valid` | SignerListSet (M1a) |
+
+xrpld's finals for K1b, K3b and M1b are `tecNO_PERMISSION`, as §7 found: SB's DepositAuth. Every other row is as §6
+says.
+
+Expected tally:
+- 39 of 39 as expected.
+- 38 agree, 1 documented: K2b, held while xrpld refuses; it is not final, and it names K2a. No mismatch.
+- Against L9: the three holds (K1b, K3b, M1b) become `Valid`, and K2b's `Valid` becomes `Held`. The engine then answers
+  as xrpld's open ledger on all four who-may-sign rows. K2b is not counted as an answer, since `Held` is not final.
+- The validated column still trails the open ledger on K2b (held, not refused) and on L1b, L2b and L3b (`Unknown`;
+  option B here covers who may sign only).
