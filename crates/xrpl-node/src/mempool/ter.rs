@@ -45,6 +45,8 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temARRAY_EMPTY", -253, "Malformed: Array is empty."),
     ("temARRAY_TOO_LARGE", -252, "Malformed: Array is too large."),
     ("temINVALID_INNER_BATCH", -250, "Malformed: Invalid inner batch transaction."),
+    // xrpld 5f17c29 (`TER.h:135`, `TER.cpp:248`): the confidential transactions' ciphertexts (feature `pq`'s rules).
+    ("temBAD_CIPHERTEXT", -248, "Malformed: Invalid ciphertext."),
     ("tefPAST_SEQ", -190, "This sequence number has already passed."),
     ("tefBAD_SIGNATURE", -186, "A signature is provided for a non-signer."),
     ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),

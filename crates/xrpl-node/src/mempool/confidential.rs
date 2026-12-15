@@ -1,21 +1,1056 @@
-//! Feature `pq`, AlphaNet's profile: the confidential MPT transactions (XLS-96) with `ConfidentialTransferLattice`
-//! ("Lether"). Red-phase stub (`docs/post-quantum/lether-l2-2026-12-14.md`): the API only, no rule yet.
+//! Feature `pq`, AlphaNet's profile: the confidential MPT transactions (XLS-96, types 56, 85-89, 92, 93) as xrpld 5f17c29
+//! judges them, with `ConfidentialTransferLattice` ("Lether") on and off: their template (E1), their gates and
+//! preflight with the lattice encodings (E2, E4), their fee multipliers (E3), and their `preclaim` state checks up to
+//! the proof (E5), which give the result the engine predicts (E6's plumbing). **No proof is verified here.**
+//!
+//! Every rule, its `file:line` at xrpld 5f17c29 and the known differences: `docs/post-quantum/lether-l2-2026-12-14.md`
+//! (sections 1-5 are this file's specification, written before it).
 
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use serde_json::Value;
+
+use super::context::amendment_enabled;
+use super::preflight::Refusal;
 use super::sign::State;
-use super::stobject::Field;
+use super::stobject::{account20, be_u16, be_u32, fields, get, Field};
+use super::ter;
+
+/// Whether these rules apply: AlphaNet's profile (the only code with the confidential lattice transactions).
+pub(crate) fn applies() -> bool {
+    crate::pq::profile() == crate::pq::Profile::AlphaNet
+}
+
+pub(crate) const TT_ISSUANCE_SET: u16 = 56;
+pub(crate) const TT_CONVERT: u16 = 85;
+pub(crate) const TT_MERGE_INBOX: u16 = 86;
+pub(crate) const TT_CONVERT_BACK: u16 = 87;
+pub(crate) const TT_SEND: u16 = 88;
+pub(crate) const TT_CLAWBACK: u16 = 89;
+pub(crate) const TT_MIRROR_UPDATE: u16 = 92;
+pub(crate) const TT_HOLDER_KEY_UPDATE: u16 = 93;
+
+/// A confidential type (whose template E1 checks).
+pub(crate) fn is_confidential(tt: u16) -> bool {
+    matches!(tt, TT_ISSUANCE_SET | TT_CONVERT..=TT_CLAWBACK | TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE)
+}
+
+// ---- fields (type, nth) in AlphaNet's numbering (42FEACC3) ----------------------------------------------------------
+
+type F = (u8, u8);
+const ACCOUNT: F = (8, 1);
+const FLAGS: F = (2, 2);
+const ISSUANCE_ID: F = (21, 1);
+const HOLDER: F = (8, 11);
+const MPT_AMOUNT: F = (3, 26);
+const ZK_PROOF: F = (7, 37);
+const HOLDER_KEY: F = (7, 36);
+const ISSUER_KEY: F = (7, 35);
+const AUDITOR_KEY: F = (7, 44);
+const HOLDER_AMOUNT: F = (7, 38);
+const ISSUER_AMOUNT: F = (7, 39);
+const AUDITOR_AMOUNT: F = (7, 43);
+const BLINDING_FACTOR: F = (5, 40);
+const BALANCE_COMMITMENT: F = (7, 46);
+const AMOUNT_COMMITMENT: F = (7, 45);
+const SENDER_AMOUNT: F = (7, 40);
+const DESTINATION_AMOUNT: F = (7, 41);
+const DESTINATION: F = (8, 3);
+const DESTINATION_TAG: F = (2, 14);
+const CREDENTIAL_IDS: F = (19, 5);
+const CONFIDENTIAL_ADDS: F = (16, 245);
+const IMMUTABLE_FLAGS: F = (2, 53);
+const DOMAIN_ID: F = (5, 34);
+const METADATA: F = (7, 30);
+const SCHEMA: F = (7, 251);
+const TRANSFER_FEE: F = (1, 4);
+const INBOX: F = (7, 32);
+const SPENDING: F = (7, 33);
+const MIRROR: F = (7, 34);
+const AUDITOR_BALANCE: F = (7, 42);
+const COA: F = (3, 32);
+const OUTSTANDING: F = (3, 25);
+const ISSUER: F = (8, 4);
+const ISSUER_KEY_EPOCH: F = (2, 77);
+const AUDITOR_KEY_EPOCH: F = (2, 78);
+const ISSUER_MIRROR_EPOCH: F = (2, 79);
+const AUDITOR_MIRROR_EPOCH: F = (2, 80);
+const REFERENCE_HOLDING: F = (5, 39);
+const VOTE_LOCKED: F = (3, 253);
+const VAULT_ID: F = (5, 35);
+/// The pseudo-account fields (`kSmdPseudoAccount`, `sfields.macro:197-731`): AMMID, VaultID, LoanBrokerID, LoanID,
+/// ContractID, OptionPairID, VaultManagerID, PerpExchangeID.
+const PSEUDO: [F; 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 44), (5, 240), (5, 243), (5, 244)];
+
+// Ledger flags (`LedgerFormats.h:156-215`) and transaction flags (`TxFlags.h:156-164`).
+const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
+const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
+const LSF_MPT_LOCKED: u32 = 0x01;
+const LSF_MPT_CAN_LOCK: u32 = 0x02;
+const LSF_MPT_REQUIRE_AUTH: u32 = 0x04;
+const LSF_MPT_CAN_TRANSFER: u32 = 0x20;
+const LSF_MPT_CAN_CLAWBACK: u32 = 0x40;
+const LSF_MPT_CAN_HOLD_CONFIDENTIAL: u32 = 0x80;
+const LSF_MPT_AUTHORIZED: u32 = 0x02;
+const TF_MPT_SET_CAN_HOLD_CONFIDENTIAL: u32 = 0x100;
+const TIF_MPT_CAN_HOLD_CONFIDENTIAL: u32 = 0x80;
+const TF_FULLY_CANONICAL_SIG: u32 = 0x8000_0000;
+
+// Ledger entry types (42FEACC3 `LEDGER_ENTRY_TYPES`).
+const LT_ACCOUNT_ROOT: u16 = 0x61;
+const LT_DEPOSIT_PREAUTH: u16 = 0x70;
+const LT_MPTOKEN_ISSUANCE: u16 = 0x7E;
+const LT_MPTOKEN: u16 = 0x7F;
+
+// ---- E4: the lattice encodings (`LatticeConfidential.h:37-102`, `LC:60-81`, `:216-279`) -------------------------------
+
+/// q, the lattice modulus.
+pub(crate) const Q: u64 = 8_796_093_022_933;
+const POLY_BYTES: usize = 352;
+const KEY_RANK: usize = 28;
+/// A public key: 25 polynomials.
+pub(crate) const KEY_BYTES: usize = 25 * POLY_BYTES;
+/// A ciphertext: 29 polynomials.
+pub(crate) const CIPHERTEXT_BYTES: usize = (KEY_RANK + 1) * POLY_BYTES;
+const MESSAGE_BYTES: usize = 64;
+/// `kLatticeMaxAdds` (`Protocol.h:664`).
+const MAX_ADDS: u8 = 23;
+/// `kLatticeMaxProofLength` (`Protocol.h:687`).
+pub(crate) const MAX_PROOF: usize = 49_152;
+/// `kLatticeMaxAmount` (`Protocol.h:670`).
+const MAX_LATTICE_AMOUNT: u64 = u32::MAX as u64;
+/// `kMaxMpTokenAmount` (`Protocol.h:317`).
+const MAX_MPT_AMOUNT: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+// EC lengths (mpt-crypto 1.0.2, `mpt_protocol.h:19-35`, `secp256k1_mpt.h:313-425`).
+const EC_CIPHERTEXT: usize = 66;
+const EC_SCHNORR_PROOF: usize = 64;
+const EC_CONVERT_BACK_PROOF: usize = 128 + 688;
+const EC_SEND_PROOF: usize = 192 + 754;
+const EC_CLAWBACK_PROOF: usize = 64;
+
+/// One polynomial: 64 coefficients of 44 bits, little-endian, coefficient 0 at bit 0, each below q (`unpack`,
+/// `LC:60-81`).
+fn reduced(poly: &[u8]) -> bool {
+    let (mut acc, mut bits, mut next) = (0u64, 0usize, 0usize);
+    for _ in 0..64 {
+        while bits < 44 {
+            acc |= u64::from(poly[next]) << bits;
+            next += 1;
+            bits += 8;
+        }
+        let c = acc & ((1u64 << 44) - 1);
+        acc >>= 44;
+        bits -= 44;
+        if c >= Q {
+            return false;
+        }
+    }
+    true
+}
+
+fn all_reduced(b: &[u8]) -> bool {
+    b.len() % POLY_BYTES == 0 && b.chunks(POLY_BYTES).all(reduced)
+}
+
+/// `decodePublicKey` (`LC:216-225`).
+pub(crate) fn is_key(b: &[u8]) -> bool {
+    b.len() == KEY_BYTES && all_reduced(b)
+}
+
+/// `decodeCiphertext` (`LC:227-240`).
+pub(crate) fn is_ciphertext(b: &[u8]) -> bool {
+    b.len() == CIPHERTEXT_BYTES && all_reduced(b)
+}
+
+/// `decodeEncryption` of `parts` parts (`LC:242-252`): the shared 28 polynomials and one per part.
+pub(crate) fn is_encryption(b: &[u8], parts: usize) -> bool {
+    parts > 0 && b.len() == (KEY_RANK + parts) * POLY_BYTES && all_reduced(b)
+}
+
+/// `decodeMessage` (`LC:254-267`): 64 bytes, each at most 2 × 23.
+fn message(b: &[u8]) -> Option<&[u8]> {
+    (b.len() == MESSAGE_BYTES && b.iter().all(|x| *x <= 2 * MAX_ADDS)).then_some(b)
+}
+
+/// `messageValue` (`LC:269-279`): Σ 2^j (m_j − 23) over j < 32.
+fn message_value(m: &[u8]) -> i64 {
+    (0..32).map(|j| (1i64 << j) * (i64::from(m[j]) - i64::from(MAX_ADDS))).sum()
+}
+
+/// `isLatticeProofLength` (`CT:496-500`).
+fn proof_length_ok(n: usize) -> bool {
+    (1..=MAX_PROOF).contains(&n)
+}
+
+/// A compressed secp256k1 point (`isValidCompressedECPoint`, `CT:216-228`): 33 bytes, 02 or 03, on the curve. The
+/// curve check is k256's, through the SDK: `secp256k1::verify` parses the key before anything else and errs on a point
+/// off the curve (a valid point gives `Ok(false)` for this dummy signature, r = s = 1).
+fn ec_point(b: &[u8]) -> bool {
+    const DUMMY_DER: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+    b.len() == 33 && matches!(b[0], 2 | 3) && xrpl_core::crypto::secp256k1::verify(b, &[0u8; 32], &DUMMY_DER).is_ok()
+}
+
+/// An ElGamal ciphertext (`isValidCiphertext`, `makeEcPair`, `CT:164-214`): two points.
+fn ec_ciphertext(b: &[u8]) -> bool {
+    b.len() == EC_CIPHERTEXT && ec_point(&b[..33]) && ec_point(&b[33..])
+}
+
+// ---- reading fields -------------------------------------------------------------------------------------------------
+
+fn val<'a>(o: &[Field<'a>], f: F) -> Option<&'a [u8]> {
+    get(o, f.0, f.1).map(|x| x.value)
+}
+
+fn has(o: &[Field<'_>], f: F) -> bool {
+    get(o, f.0, f.1).is_some()
+}
+
+fn len(o: &[Field<'_>], f: F) -> usize {
+    val(o, f).map_or(0, <[u8]>::len)
+}
+
+fn u64_of(o: &[Field<'_>], f: F) -> Option<u64> {
+    val(o, f).and_then(|v| <[u8; 8]>::try_from(v).ok()).map(u64::from_be_bytes)
+}
+
+fn u32_of(o: &[Field<'_>], f: F) -> Option<u32> {
+    val(o, f).and_then(be_u32)
+}
+
+fn flags_of(o: &[Field<'_>]) -> u32 {
+    u32_of(o, FLAGS).unwrap_or(0)
+}
+
+fn acct(o: &[Field<'_>], f: F) -> Option<[u8; 20]> {
+    val(o, f).and_then(account20)
+}
+
+/// The issuance ID's issuer: its last 20 bytes (`MPTIssue::getIssuer`; the ID is the issuer's sequence ‖ the issuer).
+fn id_issuer(top: &[Field<'_>]) -> Option<[u8; 20]> {
+    val(top, ISSUANCE_ID).filter(|v| v.len() == 24).and_then(|v| <[u8; 20]>::try_from(&v[4..]).ok())
+}
+
+fn issuance_id(top: &[Field<'_>]) -> Option<[u8; 24]> {
+    val(top, ISSUANCE_ID).and_then(|v| <[u8; 24]>::try_from(v).ok())
+}
+
+// ---- E1: the template ------------------------------------------------------------------------------------------------
+
+/// A transaction format of the vendored 42FEACC3 answer: the fields it requires and the ones it allows (with the common
+/// fields), by code; names for the messages.
+struct Template {
+    required: Vec<(F, String)>,
+    allowed: HashSet<F>,
+}
+
+static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
+    let mut out = HashMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(crate::numbering::ALPHANET_5F17C29_JSON) else { return out };
+    let r = v.get("result").unwrap_or(&v);
+    let defs = crate::numbering::alphanet();
+    let code = |name: &str| defs.field(name).and_then(|d| Some((u8::try_from(d.type_code).ok()?, u8::try_from(d.field_code).ok()?)));
+    let list = |name: &str| -> Vec<(String, u64)> {
+        r.pointer(&format!("/TRANSACTION_FORMATS/{name}"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| Some((e.get("name")?.as_str()?.to_string(), e.get("optionality")?.as_u64()?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let common = list("common");
+    let Some(types) = r.get("TRANSACTION_TYPES").and_then(Value::as_object) else { return out };
+    for (name, number) in types {
+        let Some(tt) = number.as_u64().and_then(|n| u16::try_from(n).ok()) else { continue };
+        if !is_confidential(tt) {
+            continue;
+        }
+        let mut t = Template { required: Vec::new(), allowed: HashSet::new() };
+        for (field, optionality) in common.iter().chain(list(name).iter()) {
+            let Some(c) = code(field) else { continue };
+            t.allowed.insert(c);
+            // `optionality`: 0 soeREQUIRED, 1 soeOPTIONAL, 2 soeDEFAULT.
+            if *optionality == 0 {
+                t.required.push((c, field.clone()));
+            }
+        }
+        out.insert(tt, t);
+    }
+    out
+});
+
+/// E1 (`STObject::applyTemplate`, `STObject.cpp:160-205`, from `STTx.cpp:77`, `:94`): `ConfidentialAdds` belongs to no
+/// transaction; a confidential type's required fields, and no field outside its format. xrpld throws while it builds
+/// the transaction, so `submit` answers `invalidTransaction`.
+pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
+    if !applies() {
+        return Ok(());
+    }
+    if has(top, CONFIDENTIAL_ADDS) && !is_confidential(tt) {
+        return Err("invalidTransaction: Field 'ConfidentialAdds' found in disallowed location.".into());
+    }
+    let Some(t) = TEMPLATES.get(&tt) else { return Ok(()) };
+    if let Some((_, name)) = t.required.iter().find(|(c, _)| !has(top, *c)) {
+        return Err(format!("invalidTransaction: Field '{name}' is required but missing."));
+    }
+    if let Some(x) = top.iter().find(|x| !t.allowed.contains(&(x.t, x.f))) {
+        let name = crate::numbering::alphanet()
+            .field_by_id(u16::from(x.t), u16::from(x.f))
+            .map_or_else(|| format!("({}, {})", x.t, x.f), |d| d.name.clone());
+        return Err(format!("invalidTransaction: Field '{name}' found in disallowed location."));
+    }
+    Ok(())
+}
+
+// ---- E2 and E4: the gates and each type's preflight ------------------------------------------------------------------
+
+fn tem(code: &str) -> Refusal {
+    Refusal::Invalid(ter::reason(code))
+}
+
+fn tem_because(code: &str, why: &str) -> Refusal {
+    Refusal::Invalid(ter::reason_with(code, why))
+}
+
+fn lattice() -> Option<bool> {
+    amendment_enabled("ConfidentialTransferLattice")
+}
+
+/// `checkExtraFeatures` (after the type's amendment, before `preflight1`; `Transactor.h:736-740`): a Send's
+/// `CredentialIDs` need `Credentials` (`T/ConfidentialMPTSend.cpp:28-32`); MirrorUpdate needs `ConfidentialTransfer`
+/// (`T/ConfidentialMPTMirrorUpdate.cpp:22-27`).
+pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
+    if !applies() {
+        return Ok(());
+    }
+    let off = |name: &str| amendment_enabled(name) == Some(false);
+    match tt {
+        TT_SEND if has(top, CREDENTIAL_IDS) && off("Credentials") => Err(tem("temDISABLED")),
+        TT_MIRROR_UPDATE if off("ConfidentialTransfer") => Err(tem("temDISABLED")),
+        _ => Ok(()),
+    }
+}
+
+/// The type's own `preflight` (after `preflight1`), for the confidential types. Unknown rules (no ledger read) refuse
+/// nothing that depends on them.
+pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
+    if !applies() {
+        return Ok(());
+    }
+    let lattice = lattice();
+    match tt {
+        TT_CONVERT => convert(top, lattice),
+        TT_MERGE_INBOX => merge_inbox(top, lattice),
+        TT_CONVERT_BACK => convert_back(top, lattice),
+        TT_SEND => send(top, lattice),
+        TT_CLAWBACK => clawback(top, lattice),
+        TT_ISSUANCE_SET => issuance_set(top, lattice),
+        // No lattice form (`T/ConfidentialMPTMirrorUpdate.cpp:32-34`, `T/ConfidentialMPTHolderKeyUpdate.cpp:41-43`).
+        TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE if lattice == Some(true) => Err(tem("temDISABLED")),
+        _ => Ok(()),
+    }
+}
+
+/// `refuseFields` (`CT:451-460`).
+fn refuse(top: &[Field<'_>], list: &[F]) -> Result<(), Refusal> {
+    if list.iter().any(|f| has(top, *f)) {
+        return Err(tem("temMALFORMED"));
+    }
+    Ok(())
+}
+
+/// `requireFields` (`CT:440-449`).
+fn require(top: &[Field<'_>], list: &[F]) -> Result<(), Refusal> {
+    if list.iter().any(|f| !has(top, *f)) {
+        return Err(tem("temMALFORMED"));
+    }
+    Ok(())
+}
+
+fn submitter_is_issuer(top: &[Field<'_>]) -> bool {
+    id_issuer(top).is_some() && id_issuer(top) == acct(top, ACCOUNT)
+}
+
+fn proof_ok(top: &[Field<'_>]) -> bool {
+    proof_length_ok(len(top, ZK_PROOF))
+}
+
+/// `checkEncryptedAmountFormat` (`CT:402-438`).
+fn encrypted_amount_format(top: &[Field<'_>]) -> Result<(), Refusal> {
+    let (h, i, a) = (val(top, HOLDER_AMOUNT).unwrap_or_default(), val(top, ISSUER_AMOUNT).unwrap_or_default(), val(top, AUDITOR_AMOUNT));
+    if h.len() != EC_CIPHERTEXT || i.len() != EC_CIPHERTEXT || a.is_some_and(|a| a.len() != EC_CIPHERTEXT) {
+        return Err(tem("temBAD_CIPHERTEXT"));
+    }
+    if !ec_ciphertext(h) || !ec_ciphertext(i) || a.is_some_and(|a| !ec_ciphertext(a)) {
+        return Err(tem("temBAD_CIPHERTEXT"));
+    }
+    Ok(())
+}
+
+/// ConfidentialMPTConvert (`T/ConfidentialMPTConvert.cpp:118-187`).
+fn convert(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    if submitter_is_issuer(top) {
+        return Err(tem_because("temMALFORMED", "the issuer cannot convert"));
+    }
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    if amount > MAX_MPT_AMOUNT {
+        return Err(tem("temBAD_AMOUNT"));
+    }
+    match lattice {
+        Some(true) => {
+            if amount > MAX_LATTICE_AMOUNT {
+                return Err(tem_because("temBAD_AMOUNT", "a lattice amount is at most 2^32 - 1"));
+            }
+            refuse(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT, AUDITOR_AMOUNT, BLINDING_FACTOR])?;
+            if has(top, HOLDER_KEY) != has(top, ZK_PROOF) {
+                return Err(tem_because("temMALFORMED", "a holder key comes with its register proof"));
+            }
+            if let Some(k) = val(top, HOLDER_KEY) {
+                if !is_key(k) || !proof_ok(top) {
+                    return Err(tem_because("temMALFORMED", "the holder key or the proof"));
+                }
+            }
+        }
+        Some(false) => {
+            require(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT, BLINDING_FACTOR])?;
+            match val(top, HOLDER_KEY) {
+                Some(k) => {
+                    if !ec_point(k) || len(top, ZK_PROOF) != EC_SCHNORR_PROOF {
+                        return Err(tem("temMALFORMED"));
+                    }
+                }
+                None if has(top, ZK_PROOF) => return Err(tem("temMALFORMED")),
+                None => {}
+            }
+            encrypted_amount_format(top)?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// ConfidentialMPTMergeInbox (`T/ConfidentialMPTMergeInbox.cpp:66-97`).
+fn merge_inbox(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    if submitter_is_issuer(top) {
+        return Err(tem_because("temMALFORMED", "the issuer cannot merge"));
+    }
+    match lattice {
+        Some(false) => refuse(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT, ZK_PROOF]),
+        Some(true) => {
+            let refresh = has(top, HOLDER_AMOUNT);
+            if has(top, ISSUER_AMOUNT) != refresh || has(top, ZK_PROOF) != refresh {
+                return Err(tem_because("temMALFORMED", "a refresh has HolderEncryptedAmount, IssuerEncryptedAmount and ZKProof"));
+            }
+            if !refresh {
+                return Ok(());
+            }
+            let joined = [val(top, HOLDER_AMOUNT).unwrap_or_default(), val(top, ISSUER_AMOUNT).unwrap_or_default()].concat();
+            if len(top, ISSUER_AMOUNT) != POLY_BYTES || !is_encryption(&joined, 2) {
+                return Err(tem("temBAD_CIPHERTEXT"));
+            }
+            if !proof_ok(top) {
+                return Err(tem_because("temMALFORMED", "the proof's length"));
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// ConfidentialMPTConvertBack (`T/ConfidentialMPTConvertBack.cpp:29-82`).
+fn convert_back(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    if submitter_is_issuer(top) {
+        return Err(tem_because("temMALFORMED", "the issuer cannot convert back"));
+    }
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    if amount == 0 || amount > MAX_MPT_AMOUNT {
+        return Err(tem("temBAD_AMOUNT"));
+    }
+    match lattice {
+        Some(true) => {
+            if amount > MAX_LATTICE_AMOUNT {
+                return Err(tem_because("temBAD_AMOUNT", "a lattice amount is at most 2^32 - 1"));
+            }
+            refuse(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT, AUDITOR_AMOUNT, BLINDING_FACTOR, BALANCE_COMMITMENT])?;
+            if !proof_ok(top) {
+                return Err(tem_because("temMALFORMED", "the proof's length"));
+            }
+        }
+        Some(false) => {
+            require(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT, BLINDING_FACTOR, BALANCE_COMMITMENT])?;
+            if !ec_point(val(top, BALANCE_COMMITMENT).unwrap_or_default()) {
+                return Err(tem("temMALFORMED"));
+            }
+            encrypted_amount_format(top)?;
+            if len(top, ZK_PROOF) != EC_CONVERT_BACK_PROOF {
+                return Err(tem("temMALFORMED"));
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// `credentials::checkFields` (`CH:131-164`).
+fn credential_fields(top: &[Field<'_>]) -> Result<(), Refusal> {
+    let Some(ids) = val(top, CREDENTIAL_IDS) else { return Ok(()) };
+    let n = ids.len() / 32;
+    if n == 0 || n > 8 {
+        return Err(tem_because("temMALFORMED", "the CredentialIDs array's size"));
+    }
+    let list: Vec<&[u8]> = ids.chunks(32).collect();
+    if amendment_enabled("fixCleanup3_4_0") == Some(true) && list.iter().any(|c| c.iter().all(|b| *b == 0)) {
+        return Err(tem_because("temMALFORMED", "a zero credential ID"));
+    }
+    if list.iter().collect::<HashSet<_>>().len() != list.len() {
+        return Err(tem_because("temMALFORMED", "duplicate credential IDs"));
+    }
+    Ok(())
+}
+
+/// ConfidentialMPTSend (`T/ConfidentialMPTSend.cpp:34-119`).
+fn send(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    let (a, d, i) = (acct(top, ACCOUNT), acct(top, DESTINATION), id_issuer(top));
+    if a.is_some() && (a == i || a == d) || d.is_some() && d == i {
+        return Err(tem_because("temMALFORMED", "the issuer, the sender and the destination must differ"));
+    }
+    match lattice {
+        Some(true) => {
+            refuse(top, &[AUDITOR_AMOUNT, AMOUNT_COMMITMENT, BALANCE_COMMITMENT])?;
+            let joined = [SENDER_AMOUNT, DESTINATION_AMOUNT, ISSUER_AMOUNT].map(|f| val(top, f).unwrap_or_default()).concat();
+            if len(top, DESTINATION_AMOUNT) != POLY_BYTES || len(top, ISSUER_AMOUNT) != POLY_BYTES || !is_encryption(&joined, 3) {
+                return Err(tem("temBAD_CIPHERTEXT"));
+            }
+            if !proof_ok(top) {
+                return Err(tem_because("temMALFORMED", "the proof's length"));
+            }
+            credential_fields(top)
+        }
+        Some(false) => {
+            require(top, &[AMOUNT_COMMITMENT, BALANCE_COMMITMENT])?;
+            let amounts = [SENDER_AMOUNT, DESTINATION_AMOUNT, ISSUER_AMOUNT].map(|f| val(top, f).unwrap_or_default());
+            let auditor = val(top, AUDITOR_AMOUNT);
+            if amounts.iter().any(|x| x.len() != EC_CIPHERTEXT) || auditor.is_some_and(|x| x.len() != EC_CIPHERTEXT) {
+                return Err(tem("temBAD_CIPHERTEXT"));
+            }
+            if len(top, ZK_PROOF) != EC_SEND_PROOF {
+                return Err(tem("temMALFORMED"));
+            }
+            if !ec_point(val(top, BALANCE_COMMITMENT).unwrap_or_default()) || !ec_point(val(top, AMOUNT_COMMITMENT).unwrap_or_default()) {
+                return Err(tem("temMALFORMED"));
+            }
+            if amounts.iter().any(|x| !ec_ciphertext(x)) || auditor.is_some_and(|x| !ec_ciphertext(x)) {
+                return Err(tem("temBAD_CIPHERTEXT"));
+            }
+            credential_fields(top)
+        }
+        None => Ok(()),
+    }
+}
+
+/// ConfidentialMPTClawback (`T/ConfidentialMPTClawback.cpp:44-88`).
+fn clawback(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    let a = acct(top, ACCOUNT);
+    if a.is_some() && a != id_issuer(top) {
+        return Err(tem_because("temMALFORMED", "only the issuer claws back"));
+    }
+    if a.is_some() && a == acct(top, HOLDER) {
+        return Err(tem_because("temMALFORMED", "the issuer cannot claw back from itself"));
+    }
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    if amount == 0 || amount > MAX_MPT_AMOUNT {
+        return Err(tem("temBAD_AMOUNT"));
+    }
+    match lattice {
+        Some(true) => {
+            if amount > MAX_LATTICE_AMOUNT {
+                return Err(tem_because("temBAD_AMOUNT", "a lattice amount is at most 2^32 - 1"));
+            }
+            let f = val(top, ZK_PROOF).unwrap_or_default();
+            if f.len() <= MESSAGE_BYTES || !proof_length_ok(f.len() - MESSAGE_BYTES) {
+                return Err(tem_because("temMALFORMED", "the proof and message's length"));
+            }
+            let Some(m) = message(&f[f.len() - MESSAGE_BYTES..]) else {
+                return Err(tem_because("temMALFORMED", "a message byte above 46"));
+            };
+            if i128::from(message_value(m)) != i128::from(amount) {
+                return Err(tem_because("temBAD_AMOUNT", "the message's value is not MPTAmount"));
+            }
+            Ok(())
+        }
+        Some(false) if len(top, ZK_PROOF) != EC_CLAWBACK_PROOF => Err(tem("temMALFORMED")),
+        _ => Ok(()),
+    }
+}
+
+/// MPTokenIssuanceSet's confidential lines (`T/MPTokenIssuanceSet.cpp:70-73`, `:142-180`); its other rules are not
+/// ported (the doc's §0.5).
+fn issuance_set(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal> {
+    let enable_privacy = flags_of(top) & TF_MPT_SET_CAN_HOLD_CONFIDENTIAL != 0;
+    let immutable_privacy = u32_of(top, IMMUTABLE_FLAGS).is_some_and(|f| f & TIF_MPT_CAN_HOLD_CONFIDENTIAL != 0);
+    let (issuer_key, auditor_key) = (has(top, ISSUER_KEY), has(top, AUDITOR_KEY));
+    if (issuer_key || auditor_key || enable_privacy || immutable_privacy) && amendment_enabled("ConfidentialTransfer") == Some(false) {
+        return Err(tem("temDISABLED"));
+    }
+    if has(top, HOLDER) && (issuer_key || auditor_key) {
+        return Err(tem("temMALFORMED"));
+    }
+    if auditor_key && !issuer_key && amendment_enabled("ConfidentialMPTKeyRotation") == Some(false) {
+        return Err(tem("temMALFORMED"));
+    }
+    match lattice {
+        Some(true) => {
+            if auditor_key || issuer_key != has(top, ZK_PROOF) {
+                return Err(tem_because("temMALFORMED", "a lattice issuer key comes with its register proof; no auditor"));
+            }
+            if issuer_key && (!is_key(val(top, ISSUER_KEY).unwrap_or_default()) || !proof_ok(top)) {
+                return Err(tem_because("temMALFORMED", "the issuer key or the proof"));
+            }
+            Ok(())
+        }
+        Some(false) => {
+            if has(top, ZK_PROOF) {
+                return Err(tem("temMALFORMED"));
+            }
+            for k in [ISSUER_KEY, AUDITOR_KEY] {
+                if val(top, k).is_some_and(|k| !ec_point(k)) {
+                    return Err(tem("temMALFORMED"));
+                }
+            }
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+// ---- E3: the fee ---------------------------------------------------------------------------------------------------
+
+/// The extra base fees the type adds (`calculateBaseFee(view, tx, m)`, `Transactor.cpp:586-593`): `kConfidentialFee
+/// Multiplier` 9, `kLatticeFeeMultiplier` 34 (`Protocol.h:658`, `:694`). Unknown rules: the off table, the lower floor.
+/// None for another type.
+pub(crate) fn fee_multiplier(top: &[Field<'_>], tt: u16) -> Option<u64> {
+    if !applies() || !is_confidential(tt) {
+        return None;
+    }
+    let lattice = lattice() == Some(true);
+    Some(match tt {
+        TT_CONVERT | TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE => 9,
+        TT_MERGE_INBOX if lattice && has(top, ZK_PROOF) => 34,
+        TT_MERGE_INBOX => 9,
+        TT_CONVERT_BACK | TT_SEND | TT_CLAWBACK if lattice => 34,
+        TT_CONVERT_BACK | TT_SEND | TT_CLAWBACK => 9,
+        TT_ISSUANCE_SET if lattice && has(top, ZK_PROOF) => 9,
+        _ => 0,
+    })
+}
+
+// ---- E5 and E6: the state checks and the prediction ------------------------------------------------------------------
 
 /// What the engine predicts xrpld's result will be for a transaction it calls `Valid` (E6's plumbing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prediction {
     /// Not a confidential transaction (or the profile is not AlphaNet's): nothing predicted.
     None,
-    /// The code xrpld will apply, with why.
+    /// The code xrpld will apply, with why: `"tecNO_PERMISSION: …"`, or `"tesSUCCESS"`.
     Code(String),
-    /// The engine stops before the result.
+    /// The engine stops before the result: a proof it does not verify, a rule it does not port, or rules it cannot see.
     Unknown(String),
 }
 
-/// Red-phase stub: predicts nothing.
-pub(crate) fn predict(_top: &[Field<'_>], _tt: u16, _state: State<'_>) -> Prediction {
-    Prediction::None
+type Step = Result<Prediction, Prediction>;
+
+fn tec(code: &str, why: &str) -> Prediction {
+    Prediction::Code(format!("{code}: {why}"))
+}
+
+fn unknown(why: &str) -> Prediction {
+    Prediction::Unknown(why.to_string())
+}
+
+const PROOF: &str = "proof not verified (the engine has no lattice verifier before phase L4)";
+
+/// An entry of `ty` at `key`, or None (another type at the key is no entry: xrpld's typed read).
+fn read(state: State<'_>, key: &[u8; 32], ty: u16) -> Option<Vec<u8>> {
+    let b = state(key)?;
+    let f = fields(&b)?;
+    (get(&f, 1, 1).and_then(|x| be_u16(x.value)) == Some(ty)).then_some(b)
+}
+
+fn root(state: State<'_>, id: &[u8; 20]) -> Option<Vec<u8>> {
+    read(state, &xrpl_ledger::ledger::keylet::account_root_key(id).0, LT_ACCOUNT_ROOT)
+}
+
+fn amendment_on(name: &str) -> bool {
+    amendment_enabled(name) == Some(true)
+}
+
+/// What the checks share: the issuance (read), its key, the issuer.
+struct Ctx<'s> {
+    state: State<'s>,
+    iss_raw: Vec<u8>,
+    iss_key: xrpl_core::types::Hash256,
+    issuer: [u8; 20],
+}
+
+impl Ctx<'_> {
+    fn iss(&self) -> Vec<Field<'_>> {
+        fields(&self.iss_raw).unwrap_or_default()
+    }
+    fn mptoken(&self, holder: &[u8; 20]) -> Option<Vec<u8>> {
+        read(self.state, &xrpl_ledger::ledger::keylet::mptoken_key(&self.iss_key, holder).0, LT_MPTOKEN)
+    }
+    fn can_hold(&self) -> bool {
+        flags_of(&self.iss()) & LSF_MPT_CAN_HOLD_CONFIDENTIAL != 0
+    }
+    fn is_vault_share(&self) -> bool {
+        amendment_enabled("SingleAssetVault") != Some(false)
+            && (has(&self.iss(), REFERENCE_HOLDING)
+                || root(self.state, &self.issuer).is_some_and(|r| fields(&r).is_some_and(|f| has(&f, VAULT_ID))))
+    }
+
+    /// `checkFrozen` (`TH:100-103`, `MH:77-86`): the issuance locked, the account's MPToken locked; a vault share's
+    /// freeze (`View.cpp:73-176`) is not ported.
+    fn check_frozen(&self, account: &[u8; 20]) -> Result<(), Prediction> {
+        if flags_of(&self.iss()) & LSF_MPT_LOCKED != 0 {
+            return Err(tec("tecLOCKED", "the issuance is locked"));
+        }
+        if let Some(m) = self.mptoken(account) {
+            if flags_of(&fields(&m).unwrap_or_default()) & LSF_MPT_LOCKED != 0 {
+                return Err(tec("tecLOCKED", "the MPToken is locked"));
+            }
+        }
+        if self.is_vault_share() {
+            return Err(unknown("a vault share's freeze is not ported"));
+        }
+        Ok(())
+    }
+
+    /// `requireAuth`, Legacy (`MH:390-500`).
+    fn require_auth(&self, account: &[u8; 20]) -> Result<(), Prediction> {
+        if *account == self.issuer {
+            return Ok(());
+        }
+        let pseudo = root(self.state, account).is_some_and(|r| fields(&r).is_some_and(|f| PSEUDO.iter().any(|p| has(&f, *p))));
+        if pseudo || self.is_vault_share() {
+            return Err(unknown("a pseudo-account's or a vault share's authorization is not ported"));
+        }
+        let Some(m) = self.mptoken(account) else { return Err(tec("tecNO_AUTH", "no MPToken")) };
+        let iss = self.iss();
+        if has(&iss, DOMAIN_ID) {
+            return Err(unknown("a domain's credentials (credentials::validDomain) are not ported"));
+        }
+        if flags_of(&iss) & LSF_MPT_REQUIRE_AUTH != 0 && flags_of(&fields(&m).unwrap_or_default()) & LSF_MPT_AUTHORIZED == 0 {
+            return Err(tec("tecNO_AUTH", "the MPToken is not authorized"));
+        }
+        Ok(())
+    }
+
+    /// `areMirrorsCurrent` (`CT:502-535`), checked under ConfidentialMPTKeyRotation.
+    fn mirrors_current(&self, m: &[Field<'_>]) -> bool {
+        let iss = self.iss();
+        let issuer_current = has(m, MIRROR) && u32_of(m, ISSUER_MIRROR_EPOCH).unwrap_or(0) == u32_of(&iss, ISSUER_KEY_EPOCH).unwrap_or(0);
+        let auditor_current = !has(&iss, AUDITOR_KEY)
+            || has(m, AUDITOR_BALANCE) && u32_of(m, AUDITOR_MIRROR_EPOCH).unwrap_or(0) == u32_of(&iss, AUDITOR_KEY_EPOCH).unwrap_or(0);
+        issuer_current && auditor_current
+    }
+}
+
+fn adds(m: &[Field<'_>]) -> u8 {
+    val(m, CONFIDENTIAL_ADDS).and_then(|v| v.first().copied()).unwrap_or(0)
+}
+
+fn key_ok(o: &[Field<'_>], f: F) -> bool {
+    val(o, f).is_some_and(is_key)
+}
+
+fn ct_ok(o: &[Field<'_>], f: F) -> bool {
+    val(o, f).is_some_and(is_ciphertext)
+}
+
+/// The prediction for a transaction the checks before it call `Valid` (E5): each type's `preclaim` in xrpld's order,
+/// up to its proof. Only under the lattice rules; with them off or unknown, or without a ledger, nothing is predicted.
+pub(crate) fn predict(top: &[Field<'_>], tt: u16, state: State<'_>) -> Prediction {
+    if !applies() || !is_confidential(tt) {
+        return Prediction::None;
+    }
+    match lattice() {
+        Some(true) => {}
+        Some(false) => return unknown("the lattice rules are off: EC proofs and EC preclaim are not checked"),
+        None => return unknown("the rules are unknown (no ledger read)"),
+    }
+    if super::preclaim::read_fees(state).is_none() {
+        return unknown("no ledger state");
+    }
+    let (Some(account), Some(id)) = (acct(top, ACCOUNT), issuance_id(top)) else {
+        return unknown("no Account or MPTokenIssuanceID");
+    };
+    // Send and Clawback read an account before the issuance.
+    if tt == TT_SEND {
+        let Some(dest) = acct(top, DESTINATION) else { return unknown("no Destination") };
+        let Some(d) = root(state, &dest) else { return tec("tecNO_TARGET", "the destination does not exist") };
+        if flags_of(&fields(&d).unwrap_or_default()) & LSF_REQUIRE_DEST_TAG != 0 && !has(top, DESTINATION_TAG) {
+            return tec("tecDST_TAG_NEEDED", "the destination requires a tag");
+        }
+    }
+    if tt == TT_CLAWBACK {
+        let Some(holder) = acct(top, HOLDER) else { return unknown("no Holder") };
+        if root(state, &holder).is_none() {
+            return tec("tecNO_TARGET", "the holder does not exist");
+        }
+    }
+    let iss_key = xrpl_ledger::ledger::keylet::mpt_issuance_key(&id);
+    let Some(iss_raw) = read(state, &iss_key.0, LT_MPTOKEN_ISSUANCE) else {
+        return tec("tecOBJECT_NOT_FOUND", "no MPTokenIssuance");
+    };
+    let issuer = fields(&iss_raw).and_then(|f| acct(&f, ISSUER)).unwrap_or_default();
+    let c = Ctx { state, iss_raw, iss_key, issuer };
+    let step = match tt {
+        TT_CONVERT => convert_claim(top, &c, &account),
+        TT_MERGE_INBOX => merge_claim(top, &c, &account),
+        TT_CONVERT_BACK => convert_back_claim(top, &c, &account),
+        TT_SEND => send_claim(top, &c, &account),
+        TT_CLAWBACK => clawback_claim(top, &c, &account),
+        TT_ISSUANCE_SET => issuance_set_claim(top, &c, &account),
+        _ => Ok(unknown("no lattice form")),
+    };
+    step.unwrap_or_else(|p| p)
+}
+
+fn need(ok: bool, code: &str, why: &str) -> Result<(), Prediction> {
+    if ok {
+        Ok(())
+    } else {
+        Err(tec(code, why))
+    }
+}
+
+/// The auditor rule of Convert, ConvertBack and Send: the issuance has an auditor key exactly when the transaction has
+/// an auditor amount (lattice: never, since an auditor amount is refused in preflight and no lattice issuance has an
+/// auditor key).
+fn auditor_matches(top: &[Field<'_>], c: &Ctx<'_>) -> Result<(), Prediction> {
+    need(has(&c.iss(), AUDITOR_KEY) == has(top, AUDITOR_AMOUNT), "tecNO_PERMISSION", "the auditor key and amount")
+}
+
+/// ConfidentialMPTConvert (`T/ConfidentialMPTConvert.cpp:196-289`, `:37-73`).
+fn convert_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    let iss = c.iss();
+    need(c.can_hold() && has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no confidential balances or no issuer key")?;
+    auditor_matches(top, c)?;
+    let Some(m_raw) = c.mptoken(account) else { return Err(tec("tecOBJECT_NOT_FOUND", "no MPToken")) };
+    let m = fields(&m_raw).unwrap_or_default();
+    if amendment_on("ConfidentialMPTKeyRotation") && has(&m, MIRROR) && !c.mirrors_current(&m) {
+        return Err(tec("tecNO_PERMISSION", "the mirrors are not current"));
+    }
+    c.check_frozen(account)?;
+    c.require_auth(account)?;
+    if has(&m, VOTE_LOCKED) {
+        return Err(unknown("a vote lock (accountHolds under ConfidentialVoting) is not ported"));
+    }
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    need(u64_of(&m, MPT_AMOUNT).unwrap_or(0) >= amount, "tecINSUFFICIENT_FUNDS", "MPTAmount below the amount")?;
+    let (on_ledger, in_tx) = (has(&m, HOLDER_KEY), has(top, HOLDER_KEY));
+    need(on_ledger || in_tx, "tecNO_PERMISSION", "no holder key")?;
+    need(!(on_ledger && in_tx), "tecDUPLICATE", "a holder key is registered already")?;
+    let coa = u64_of(&iss, COA).unwrap_or(0);
+    need(coa.saturating_add(amount) <= MAX_LATTICE_AMOUNT, "tecLIMIT_EXCEEDED", "the confidential outstanding amount")?;
+    need(key_ok(&iss, ISSUER_KEY), "tecNO_PERMISSION", "the issuer key does not decode")?;
+    if has(&m, INBOX) {
+        need(ct_ok(&m, INBOX) && ct_ok(&m, MIRROR), "tecNO_PERMISSION", "the inbox or the mirror does not decode")?;
+        need(adds(&m) < MAX_ADDS, "tecLIMIT_EXCEEDED", "ConfidentialAdds is 23")?;
+    }
+    if !in_tx {
+        return Ok(Prediction::Code("tesSUCCESS".into()));
+    }
+    Ok(unknown(PROOF))
+}
+
+/// ConfidentialMPTMergeInbox (`T/ConfidentialMPTMergeInbox.cpp:110-165`, `:32-62`).
+fn merge_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
+    let Some(m_raw) = c.mptoken(account) else { return Err(tec("tecOBJECT_NOT_FOUND", "no MPToken")) };
+    let m = fields(&m_raw).unwrap_or_default();
+    need(has(&m, INBOX) && has(&m, SPENDING) && has(&m, HOLDER_KEY), "tecNO_PERMISSION", "no inbox, spending or holder key")?;
+    c.check_frozen(account)?;
+    c.require_auth(account)?;
+    if has(top, ZK_PROOF) {
+        let ok = key_ok(&m, HOLDER_KEY) && key_ok(&c.iss(), ISSUER_KEY) && ct_ok(&m, SPENDING) && ct_ok(&m, INBOX);
+        need(ok, "tecNO_PERMISSION", "a key or balance does not decode")?;
+        return Ok(unknown(PROOF));
+    }
+    need(ct_ok(&m, SPENDING) && ct_ok(&m, INBOX), "tecNO_PERMISSION", "the spending or inbox balance does not decode")?;
+    Ok(Prediction::Code("tesSUCCESS".into()))
+}
+
+/// ConfidentialMPTConvertBack (`T/ConfidentialMPTConvertBack.cpp:219-313`, `:98-123`).
+fn convert_back_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    let iss = c.iss();
+    need(c.can_hold() && has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no confidential balances or no issuer key")?;
+    auditor_matches(top, c)?;
+    let Some(m_raw) = c.mptoken(account) else { return Err(tec("tecOBJECT_NOT_FOUND", "no MPToken")) };
+    let m = fields(&m_raw).unwrap_or_default();
+    need(has(&m, HOLDER_KEY) && has(&m, SPENDING) && has(&m, MIRROR), "tecNO_PERMISSION", "no holder key, spending or mirror")?;
+    if amendment_on("ConfidentialMPTKeyRotation") && !c.mirrors_current(&m) {
+        return Err(tec("tecNO_PERMISSION", "the mirrors are not current"));
+    }
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    need(u64_of(&iss, COA).unwrap_or(0) >= amount, "tecINSUFFICIENT_FUNDS", "the confidential outstanding amount")?;
+    c.check_frozen(account)?;
+    c.require_auth(account)?;
+    let ok = key_ok(&m, HOLDER_KEY) && ct_ok(&m, SPENDING) && ct_ok(&m, MIRROR);
+    need(ok, "tecNO_PERMISSION", "the holder key, spending or mirror does not decode")?;
+    need(adds(&m) < MAX_ADDS, "tecLIMIT_EXCEEDED", "ConfidentialAdds is 23")?;
+    Ok(unknown(PROOF))
+}
+
+/// ConfidentialMPTSend (`T/ConfidentialMPTSend.cpp:248-394`, `:136-186`); the destination's root and tag were read
+/// before the issuance ([`predict`]).
+fn send_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    let iss = c.iss();
+    let dest = acct(top, DESTINATION).unwrap_or_default();
+    need(flags_of(&iss) & LSF_MPT_CAN_TRANSFER != 0, "tecNO_AUTH", "the issuance cannot be transferred")?;
+    need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
+    need(val(&iss, TRANSFER_FEE).and_then(be_u16).unwrap_or(0) == 0, "tecNO_PERMISSION", "a transfer fee")?;
+    need(has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no issuer key")?;
+    auditor_matches(top, c)?;
+    let Some(s_raw) = c.mptoken(account) else { return Err(tec("tecOBJECT_NOT_FOUND", "no sender MPToken")) };
+    let s = fields(&s_raw).unwrap_or_default();
+    need(has(&s, HOLDER_KEY) && has(&s, SPENDING) && has(&s, MIRROR), "tecNO_PERMISSION", "the sender's key, spending or mirror")?;
+    let Some(d_raw) = c.mptoken(&dest) else { return Err(tec("tecOBJECT_NOT_FOUND", "no destination MPToken")) };
+    let d = fields(&d_raw).unwrap_or_default();
+    need(has(&d, HOLDER_KEY) && has(&d, INBOX) && has(&d, MIRROR), "tecNO_PERMISSION", "the destination's key, inbox or mirror")?;
+    if amendment_on("ConfidentialMPTKeyRotation") && (!c.mirrors_current(&s) || !c.mirrors_current(&d)) {
+        return Err(tec("tecNO_PERMISSION", "the mirrors are not current"));
+    }
+    c.check_frozen(account)?;
+    c.check_frozen(&dest)?;
+    c.require_auth(account)?;
+    c.require_auth(&dest)?;
+    if has(top, CREDENTIAL_IDS) {
+        return Err(unknown("credentials (credentials::valid) are not ported"));
+    }
+    let dest_root = root(c.state, &dest).unwrap_or_default();
+    let dest_flags = flags_of(&fields(&dest_root).unwrap_or_default());
+    if dest_flags & LSF_DEPOSIT_AUTH != 0 && *account != dest {
+        let preauth = read(c.state, &xrpl_ledger::ledger::keylet::deposit_preauth_key(&dest, account).0, LT_DEPOSIT_PREAUTH);
+        need(preauth.is_some(), "tecNO_PERMISSION", "the destination has not preauthorized the sender")?;
+    }
+    need(dest_flags & LSF_DEPOSIT_AUTH != 0, "tecNO_PERMISSION", "a lattice destination needs DepositAuth")?;
+    let ok = key_ok(&s, HOLDER_KEY)
+        && key_ok(&d, HOLDER_KEY)
+        && key_ok(&iss, ISSUER_KEY)
+        && ct_ok(&s, SPENDING)
+        && ct_ok(&s, MIRROR)
+        && ct_ok(&d, INBOX)
+        && ct_ok(&d, MIRROR);
+    need(ok, "tecNO_PERMISSION", "a key or balance does not decode")?;
+    need(adds(&s) < MAX_ADDS && adds(&d) < MAX_ADDS, "tecLIMIT_EXCEEDED", "ConfidentialAdds is 23")?;
+    Ok(unknown(PROOF))
+}
+
+/// ConfidentialMPTClawback (`T/ConfidentialMPTClawback.cpp:100-192`); the holder's root was read before the issuance.
+fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, _account: &[u8; 20]) -> Step {
+    let iss = c.iss();
+    let holder = acct(top, HOLDER).unwrap_or_default();
+    need(has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no issuer key")?;
+    need(flags_of(&iss) & LSF_MPT_CAN_CLAWBACK != 0, "tecNO_PERMISSION", "the issuance cannot claw back")?;
+    need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
+    let Some(m_raw) = c.mptoken(&holder) else { return Err(tec("tecOBJECT_NOT_FOUND", "no holder MPToken")) };
+    let m = fields(&m_raw).unwrap_or_default();
+    need(has(&m, MIRROR), "tecNO_PERMISSION", "no mirror")?;
+    need(has(&m, HOLDER_KEY), "tecNO_PERMISSION", "no holder key")?;
+    let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
+    let enough = amount <= u64_of(&iss, COA).unwrap_or(0) && amount <= u64_of(&iss, OUTSTANDING).unwrap_or(0);
+    need(enough, "tecINSUFFICIENT_FUNDS", "more than the outstanding amounts")?;
+    need(key_ok(&iss, ISSUER_KEY) && ct_ok(&m, MIRROR), "tecNO_PERMISSION", "the issuer key or the mirror does not decode")?;
+    Ok(unknown(PROOF))
+}
+
+/// MPTokenIssuanceSet registering a lattice issuer key and changing nothing else (`T/MPTokenIssuanceSet.cpp:193-404`);
+/// any other IssuanceSet is not predicted.
+fn issuance_set_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    let others = [HOLDER, DOMAIN_ID, METADATA, SCHEMA, TRANSFER_FEE, IMMUTABLE_FLAGS, AUDITOR_KEY];
+    if !has(top, ISSUER_KEY) || !has(top, ZK_PROOF) || others.iter().any(|f| has(top, *f)) || flags_of(top) & !TF_FULLY_CANONICAL_SIG != 0 {
+        return Ok(unknown("MPTokenIssuanceSet's other rules are not ported"));
+    }
+    let iss = c.iss();
+    if flags_of(&iss) & LSF_MPT_CAN_LOCK == 0 {
+        match (amendment_enabled("SingleAssetVault"), amendment_enabled("DynamicMPT")) {
+            (Some(false), Some(false)) => return Err(tec("tecNO_PERMISSION", "the issuance cannot lock")),
+            (Some(true), _) | (_, Some(true)) => {}
+            _ => return Err(unknown("the rules are unknown")),
+        }
+    }
+    need(c.issuer == *account, "tecNO_PERMISSION", "not the issuer")?;
+    if len(&iss, SCHEMA) > 0 && len(&iss, METADATA) > 0 {
+        return Err(unknown("the issuance's schema and metadata (dataMatchesSchema) are not ported"));
+    }
+    need(!has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "a lattice issuer key is never replaced")?;
+    need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
+    need(u64_of(&iss, COA).unwrap_or(0) == 0, "tecNO_PERMISSION", "a confidential outstanding amount")?;
+    Ok(unknown(PROOF))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn poly_with(c0: u64) -> Vec<u8> {
+        let mut p = vec![0u8; POLY_BYTES];
+        for (i, b) in c0.to_le_bytes().iter().take(6).enumerate() {
+            p[i] = *b;
+        }
+        // Bits above 44 belong to coefficient 1: keep them zero.
+        p[5] &= 0x0F;
+        p
+    }
+
+    #[test]
+    fn a_coefficient_must_be_below_q() {
+        assert!(reduced(&poly_with(Q - 1)));
+        assert!(!reduced(&poly_with(Q)));
+        assert!(!reduced(&poly_with((1 << 44) - 1)));
+        // The last coefficient (63) sits in the last 44 bits: bytes 346..352.
+        let mut p = vec![0u8; POLY_BYTES];
+        p[346..].copy_from_slice(&[0xF0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(!reduced(&p));
+        p[351] = 0x7F;
+        assert!(reduced(&p), "2^43 - 1 is below q");
+    }
+
+    #[test]
+    fn the_sizes_are_xrplds() {
+        assert_eq!((KEY_BYTES, CIPHERTEXT_BYTES), (8_800, 10_208));
+        assert!(is_encryption(&vec![0; 10_912], 3) && is_encryption(&vec![0; 10_560], 2));
+        assert!(!is_encryption(&vec![0; 10_912], 2) && !is_encryption(&[], 0));
+        assert!(is_key(&vec![0; 8_800]) && !is_key(&vec![0; 8_799]));
+    }
+
+    #[test]
+    fn the_message_value_is_signed_bits() {
+        let mut m = [23u8; 64];
+        assert_eq!(message_value(&m), 0);
+        m[0] = 24;
+        m[3] = 24;
+        assert_eq!(message_value(&m), 9);
+        m[0] = 22;
+        assert_eq!(message_value(&m), 7);
+        assert!(message(&m).is_some());
+        m[63] = 47;
+        assert!(message(&m).is_none());
+    }
+
+    #[test]
+    fn ec_points_are_checked_on_the_curve() {
+        let (_, pk) = xrpl_core::crypto::secp256k1::derive_keypair(&[7; 16]).unwrap();
+        assert!(ec_point(&pk));
+        let mut off = pk.clone();
+        off[1..].fill(0xFF); // x above p
+        assert!(!ec_point(&off));
+        let mut bad_prefix = pk.clone();
+        bad_prefix[0] = 4;
+        assert!(!ec_point(&bad_prefix));
+        assert!(ec_ciphertext(&[pk.clone(), pk].concat()));
+    }
 }

@@ -129,10 +129,15 @@ fn universal_mask(tt: u16) -> bool {
 /// `RawTransactions` and `BatchSigners` to `Batch` only (`transactions.macro:773-774`, `:869`); a `Batch` has
 /// `RawTransactions`, at most 8 of them, none itself a `Batch` (`buildBatchTxns`, `STTx.cpp:839-877`). xrpld throws:
 /// "invalidTransaction" at submit. With `pq`, on AlphaNet's profile, also where a `PasskeySignature` may stand and
-/// what it holds, and a `PasskeyListSet`'s `Passkeys` ([`super::passkey::structure`]).
+/// what it holds, and a `PasskeyListSet`'s `Passkeys` ([`super::passkey::structure`]), and the confidential types'
+/// templates ([`super::confidential::structure`]).
 pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     #[cfg(feature = "pq")]
     super::passkey::structure(top, tt)?;
+    // With `pq`, on AlphaNet's profile: `ConfidentialAdds` belongs to no transaction, and the confidential types'
+    // templates (xrpld 5f17c29, `confidential::structure`).
+    #[cfg(feature = "pq")]
+    super::confidential::structure(top, tt)?;
     if get(top, 14, 37).is_some() && tt != TT_LOAN_SET {
         return Err("invalidTransaction: CounterpartySignature is not a field of this transaction type".into());
     }
@@ -236,6 +241,9 @@ pub(crate) fn preflight(
     if tt == TT_PAYCHAN_CLAIM && get(top, 19, 5).is_some() && amendment_enabled("Credentials") == Some(false) {
         return Err(invalid("temDISABLED"));
     }
+    // With `pq`, on AlphaNet's profile: the confidential types' own (xrpld 5f17c29; `confidential::extra_features`).
+    #[cfg(feature = "pq")]
+    super::confidential::extra_features(top, tt)?;
     preflight1(top, tt, inner)?;
     match tt {
         TT_PAYCHAN_CLAIM => paychan_claim(top)?,
@@ -255,7 +263,13 @@ pub(crate) fn preflight(
                 return Err(invalid("temBAD_REGKEY"));
             }
         }
-        _ => type_preflight(top, tt)?,
+        _ => {
+            // With `pq`, on AlphaNet's profile: the confidential types' preflight, with and without the lattice rules
+            // (xrpld 5f17c29; `confidential::preflight`, `docs/post-quantum/lether-l2-2026-12-14.md` §3).
+            #[cfg(feature = "pq")]
+            super::confidential::preflight(top, tt)?;
+            type_preflight(top, tt)?
+        }
     }
     key_fields(top, tt)?;
     // preflight2: the signature (checked already at ingress; never for an inner transaction). Then

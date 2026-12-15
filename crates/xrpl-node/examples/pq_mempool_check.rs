@@ -44,14 +44,19 @@ use std::io::{BufRead, Write};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
-use xrpl_node::mempool::{validate_transaction, ValidationResult};
+use xrpl_node::mempool::{Prediction, ValidationResult};
 use xrpl_node::{amendment_guard, pq};
 
 /// The `Amendments` object's ledger key (`keylet::amendments`, SHA-512Half of `00 66`).
 const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
 
 /// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 18] = [
+    "ConfidentialTransfer",
+    "ConfidentialTransferLattice",
+    "ConfidentialMPTKeyRotation",
+    "MPTokensV1",
+    "Credentials",
     "Passkey",
     "Quantum",
     "QuantumUOV",
@@ -157,7 +162,10 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
 
     *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = ledger.clone();
     READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let (result, hash, fields) = validate_transaction(blob);
+    // With the predicted result (Lether L2): what the engine says xrpld will apply to a confidential transaction it
+    // calls Valid ("code"), or why it cannot say ("unknown"); null for any other.
+    let (result, hash, fields, predicted) =
+        xrpl_node::mempool::validate_transaction_predicted(blob, &xrpl_node::mempool::context::read_state);
     let reads = std::mem::take(&mut *READS.lock().unwrap_or_else(|e| e.into_inner()));
     let (name, reason) = verdict(&result);
     Ok(json!({
@@ -179,6 +187,11 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         "fields": fields.map(|f| json!({"account": f.account, "fee": f.fee, "sequence": f.sequence,
                                          "last_ledger_seq": f.last_ledger_seq})),
         "state_reads": reads,
+        "predicted": match predicted {
+            Prediction::None => Value::Null,
+            Prediction::Code(c) => json!({"code": c}),
+            Prediction::Unknown(w) => json!({"unknown": w}),
+        },
     }))
 }
 

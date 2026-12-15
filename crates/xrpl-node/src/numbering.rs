@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | rippled 3.5.0 (mainnet, testnet; the build without `pq`) | rippled 3.5.0's `server_definitions` | [`rippled`]: the SDK's develop definitions less the items of `xrplf/quantum` it adds to them ([`QUANTUM_ITEMS`]) |
 //! | XRPLF `xrplf/quantum` @683bd971f0 (`pq`, profile `Quantum`) | rippled 3.5.0's and `PQKeySet` 96, `SetManifest` 97, … | the SDK's `Definitions::develop()` |
-//! | AlphaNet's code (`pq`, profile `AlphaNet`) | AlphaNet's: `PQKeySet` 242, `SetManifest` 253, … | AlphaNet's own `server_definitions`, as the SDK bundles it (hash `3E5A4A09…8E2B`), not bound to network 24100 ([`alphanet`]) |
+//! | AlphaNet's code (`pq`, profile `AlphaNet`) | AlphaNet's: `PQKeySet` 242, `SetManifest` 253, … | AlphaNet's own `server_definitions` at xrpld 5f17c29 (hash `42FEACC3…AEA7`, vendored; since 2026-12-14, Lether L2), not bound to network 24100 ([`alphanet`]); without `pq`, the SDK's bundled copy (hash `3E5A4A09…8E2B`) |
 //!
 //! AlphaNet runs a composed build (`3.5.0-alphanet.3+3d9b1ab`: develop and 25 feature branches, one of them
 //! `xrplf/alphanet-uov-falcon` @8b755aec22, "AUF"). A private network of AUF alone numbers every item it has as AlphaNet
@@ -24,7 +24,9 @@
 use std::sync::{LazyLock, OnceLock, RwLock};
 
 use serde_json::Value;
-use xrpl_core::codec::definitions::{Definitions, ALPHANET_DEFINITIONS_JSON, DEFINITIONS_JSON};
+#[cfg(not(feature = "pq"))]
+use xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_JSON;
+use xrpl_core::codec::definitions::{Definitions, DEFINITIONS_JSON};
 use xrpl_core::CoreError;
 
 /// The items the SDK's develop definitions add to rippled 3.5.0's (`xrplf/quantum` @683bd971f0; the SDK's
@@ -87,22 +89,38 @@ pub fn rippled() -> &'static Definitions {
     &RIPPLED
 }
 
-/// The hash of AlphaNet's `server_definitions` at xrpld 5f17c29 (Lether L2; red-phase stub: not read yet).
+/// Feature `pq`: AlphaNet's `server_definitions` answer at xrpld 5f17c29 (AlphaNet's build, read 2026-12-13 and pinned
+/// in `docs/post-quantum/lether-2026-12-14.md` §1), vendored. It is the SDK's bundled AlphaNet set plus one field,
+/// `ConfidentialAdds` (UInt8 245, an `MPToken` field, in no transaction format), and the formats' `optionality`
+/// (`docs/post-quantum/lether-l2-2026-12-14.md` §1). The SDK revision the engine builds with stays a5cd7d7.
+#[cfg(feature = "pq")]
+pub const ALPHANET_5F17C29_JSON: &str = include_str!("../tests/vectors/server_definitions_alphanet_5f17c29_2026-12-14.json");
+
+/// The hash [`ALPHANET_5F17C29_JSON`] carries (`server_definitions`' `hash`, as xrpld computes it).
 #[cfg(feature = "pq")]
 pub const ALPHANET_5F17C29_HASH: &str = "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7";
 
 static ALPHANET: LazyLock<Definitions> = LazyLock::new(|| {
-    serde_json::from_str::<Value>(ALPHANET_DEFINITIONS_JSON)
+    #[cfg(feature = "pq")]
+    let (json, want) = (ALPHANET_5F17C29_JSON, Some(ALPHANET_5F17C29_HASH));
+    #[cfg(not(feature = "pq"))]
+    let (json, want): (&str, Option<&str>) = (ALPHANET_DEFINITIONS_JSON, None);
+    serde_json::from_str::<Value>(json)
         .map_err(|e| CoreError::CodecError(e.to_string()))
         .and_then(|v| Definitions::from_server_definitions(&v))
+        .and_then(|d| match want {
+            Some(h) if d.hash() != Some(h) => Err(CoreError::CodecError(format!("hash {:?}, not {h}", d.hash()))),
+            _ => Ok(d),
+        })
         .unwrap_or_else(|e| {
             tracing::error!("[numbering] AlphaNet's definitions did not parse ({e}); using the SDK's bound copy");
             Definitions::alphanet().clone()
         })
 });
 
-/// AlphaNet's numbering for any network that runs AlphaNet's code: AlphaNet's `server_definitions` as the SDK bundles
-/// it, read with `Definitions::from_server_definitions` (hash-checked), so not bound to AlphaNet's network ID 24100 as
+/// AlphaNet's numbering for any network that runs AlphaNet's code: AlphaNet's `server_definitions` (with `pq`, xrpld
+/// 5f17c29's, [`ALPHANET_5F17C29_JSON`]; without it, as the SDK bundles it), read with
+/// `Definitions::from_server_definitions` (hash-checked), so not bound to AlphaNet's network ID 24100 as
 /// `Definitions::alphanet()` is (a private network of AlphaNet's code uses its own ID, 24199 in our drills).
 pub fn alphanet() -> &'static Definitions {
     &ALPHANET
@@ -242,7 +260,12 @@ mod tests {
     #[test]
     fn alphanet_is_alphanets_server_definitions_for_any_network() {
         let a = super::alphanet();
+        #[cfg(feature = "pq")]
+        assert_eq!(a.hash(), Some(super::ALPHANET_5F17C29_HASH));
+        #[cfg(not(feature = "pq"))]
         assert_eq!(a.hash(), Some(xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_HASH));
+        // With `pq`, xrpld 5f17c29's one more field: ConfidentialAdds (UInt8 245); without it the SDK's set lacks it.
+        assert_eq!(a.field_by_id(16, 245).is_some(), cfg!(feature = "pq"));
         assert_eq!(a.network_id(), None);
         assert_eq!(a.transaction_type_code("PQKeySet").unwrap(), 242);
         assert_eq!(a.field_by_id(7, 246).map(|f| f.name.as_str()), Some("PQPublicKey"));

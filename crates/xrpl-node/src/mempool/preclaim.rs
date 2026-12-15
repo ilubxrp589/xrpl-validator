@@ -115,6 +115,12 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
             crate::pq::Profile::Quantum => default.saturating_add(base.saturating_mul(bytes) / 10),
         };
     }
+    // With `pq`, on AlphaNet's profile: the confidential types' multipliers, 9 or 34 base fees more (xrpld 5f17c29,
+    // `confidential::fee_multiplier`; `docs/post-quantum/lether-l2-2026-12-14.md` §4).
+    #[cfg(feature = "pq")]
+    if let Some(m) = super::confidential::fee_multiplier(top, tt) {
+        return default.saturating_add(base.saturating_mul(m));
+    }
     match tt {
         // AccountDelete, AMMCreate, LedgerStateFix: one owner reserve, in place of the base fee
         // (`calculateOwnerReserveFee`, `Transactor.cpp:492-510`).

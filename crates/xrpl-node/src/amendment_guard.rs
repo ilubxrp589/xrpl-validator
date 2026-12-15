@@ -72,8 +72,20 @@ pub fn amendment_id(name: &str) -> String {
 ///
 /// Since 2026-12-14 also xrpld 5f17c29's `QuantumMLDSA65`, `QuantumSphincs` and `QuantumShrincs` (`features.macro:172-174`):
 /// their signatures are checked, no ledger rule of theirs is built, so each still alarms, named.
+///
+/// And (Lether L2, 2026-12-14) `ConfidentialTransferLattice` and `ConfidentialMPTKeyRotation` (`features.macro:18`,
+/// `:25`): the mempool checks their transactions (`mempool::confidential`), no ledger rule is built. Named here, not
+/// in [`OTHER_NAMES`], so the build without `pq` names exactly what it named before.
 #[cfg(feature = "pq")]
-const PQ_NAMES: &[&str] = &["QuantumFalcon", "QuantumUOV", "QuantumMLDSA65", "QuantumSphincs", "QuantumShrincs"];
+const PQ_NAMES: &[&str] = &[
+    "QuantumFalcon",
+    "QuantumUOV",
+    "QuantumMLDSA65",
+    "QuantumSphincs",
+    "QuantumShrincs",
+    "ConfidentialTransferLattice",
+    "ConfidentialMPTKeyRotation",
+];
 #[cfg(not(feature = "pq"))]
 const PQ_NAMES: &[&str] = &[];
 
