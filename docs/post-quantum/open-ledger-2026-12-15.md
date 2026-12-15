@@ -278,3 +278,76 @@ open ledger holds what decides the answer:
 
 These are recorded, not part of the pass mark. A pair whose first transaction was already validated when the second
 was checked does not exercise the gap: the record says so per pair (`first_in_flight_at_second_check`).
+
+## 7. The back-to-back drill: results (2026-12-15, 18:27-18:30 UTC)
+
+xrpld `0.0.0-dev+5f17c29`, three validators, the four amendments as §6 says. The checker is `pq_mempool_check` from the
+L9 code (sha256 `cec0585a…`); the prover is the L6-L8 referee (`96ee7908…`). The expected verdicts (§6) were written
+at 18:25 UTC, before the first submission.
+
+**Tally.**
+- 39 rows: 8 fundings, 17 setup rows, 7 pairs. **36 of 39 as expected.**
+- The 3 others (K1b, K3b, M1b) are the table's error, not the engine's: the engine's answers on them are as expected.
+  The table said xrpld would apply them with `tesSUCCESS`; it applied them with `tecNO_PERMISSION`. Their destination,
+  SB, has DepositAuth (S7) and preauthorizes only SA (S9), so a payment from SK or SM is not permitted. A `tec` is
+  applied (fee and sequence taken) only after `checkSign` passed, so the rows still show what they were for: xrpld
+  accepted the signature against its open ledger. The same slip as L8's D2 (a destination's DepositAuth). Not re-run.
+- xrpld against the engine with the record: 35 agree, 4 documented (K1b, K3b and M1b held while xrpld applies; K2b
+  `Valid` while xrpld refuses). No mismatch.
+
+**Every pair exercised the gap.** When the second was checked, all 7 firsts were still out of the validated ledger.
+The validated ledger was one ledger behind the first's for every pair but L1, which was two behind. Four pairs landed in the same ledger;
+L2, L3 and K2 did not. The time between the two submissions:
+- 0.045-0.052 s for the signing pairs;
+- 0.56-0.76 s for the lattice pairs, where the second's proof is made from the open ledger.
+
+**The second rows.**
+
+| Row | xrpld | with the record (option A) | without it (L8) | xrpld's open ledger (option B at best) |
+|---|---|---|---|---|
+| K1b SetRegularKey, then the new key | applied (`tecNO_PERMISSION`) | `Held tefBAD_AUTH`, the note names K1a | `Invalid tefBAD_AUTH` | `Valid` |
+| K2b master disabled, then master-signed | `tefMASTER_DISABLED`, never in a ledger | `Valid`, the note names K2a | `Valid` | `Invalid tefMASTER_DISABLED` |
+| K3b master enabled, then master-signed | applied (`tecNO_PERMISSION`) | `Held tefMASTER_DISABLED`, names K3a | `Invalid tefMASTER_DISABLED` | `Valid` |
+| M1b SignerListSet, then multi-signed | applied (`tecNO_PERMISSION`) | `Held tefNOT_MULTI_SIGNING`, names M1a | `Invalid tefNOT_MULTI_SIGNING` | `Valid` |
+| L1b two Sends in a row | `tesSUCCESS` | `Valid`, `Unknown`, names L1a | `Valid`, predicts `tecBAD_PROOF` | `Valid`, predicts `tesSUCCESS` |
+| L2b MergeInbox, then a Send | `tesSUCCESS` | `Valid`, `Unknown`, names L2a | `Valid`, predicts `tecBAD_PROOF` | `Valid`, predicts `tesSUCCESS` |
+| L3b CredentialAccept, then a Send with it | `tesSUCCESS` | `Valid`, `Unknown`, names L3a | `Valid`, predicts `tecBAD_CREDENTIALS` | `Valid`, predicts `tesSUCCESS` |
+
+Every first row, and every setup row, got the same answer in all three columns, and it was xrpld's.
+
+**The counts.**
+- **Option B would have predicted better on 7 rows of 39: all 7 second rows, as §6 expected.** Option A was better on
+  none.
+- **Without the record, all 7 second rows were wrong:**
+  - three final refusals of transactions xrpld applied (K1b, K3b, M1b);
+  - one relayed transaction xrpld refuses (K2b);
+  - three wrong predictions (L1b, L2b, L3b).
+- **With the record:** the three refusals are held, not final, and the three predictions are `Unknown`, each naming
+  the in-flight transaction. One wrong answer is left, K2b: option A adds no refusal by design, so a transaction
+  signed by a master key that an in-flight AccountSet disables is still `Valid`, with the note.
+- Over all 39 rows the validated and open-ledger verdicts differ on 4 (K1b, K2b, K3b, M1b), and the predictions on 3
+  (L1b, L2b, L3b).
+
+**Notes on other rows.** 15 rows carry a note:
+- the 7 second rows, each naming the expected transaction;
+- 7 of the 8 fundings, which go back to back from the genesis account, each naming the funding before it (`Valid`, no
+  prediction, so no cost);
+- K3a, which names K2b. The engine judged K2b `Valid`; xrpld refused it. It stays in the record until a validated
+  ledger shows its sequence used (K3a used it).
+
+The coarse rule (an in-flight transaction from the same account, or to the destination, makes any prediction that
+reads that root `Unknown`) cost nothing here: no prediction became `Unknown` except the three expected.
+
+**Timing.** The second Sends' proofs verified in 69 ms against the validated ledger, and failed there, as expected.
+L1a's 435 ms includes building the Send relation's tables, the first in the process.
+
+**What the measurement says.**
+- The gap is real for any client that sends dependent transactions without waiting. All seven pairs met it, and L8
+  alone gets every second row wrong, three of them as final refusals. Option A removes the final refusals and the
+  wrong predictions; it does not add the refusal K2b needs.
+- B's gain, at best, is the seven answers. Two kinds:
+  - the four who-may-sign rows need only the classic effects the native transactors already have (regular key,
+    master flag, signer list);
+  - the three Lether rows need the confidential `doApply` port.
+- These seven are an upper bound, measured by xrpld's own open ledger. An engine-side open view gets them only where
+  its apply matches xrpld's and it has seen the same transactions in the same order.
