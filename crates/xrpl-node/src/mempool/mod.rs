@@ -44,6 +44,7 @@ pub use authority::{authority_note, set_signing_authority};
 #[cfg(feature = "pq")]
 pub use in_flight::{
     in_flight_count, in_flight_note, note_in_flight, prune_in_flight, set_in_flight, set_in_flight_considered,
+    set_in_flight_overlay,
 };
 #[cfg(feature = "pq")]
 pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};

@@ -89,6 +89,10 @@ pub fn set_in_flight(on: bool) {
     FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// L10b: the signing-authority check also runs on the overlay of in-flight changes to who may sign (the switch only:
+/// nothing is overlaid yet).
+pub fn set_in_flight_overlay(_on: bool) {}
+
 /// Whether the checks consult the record (true unless set): `pq_mempool_check` judges against xrpld's open ledger too,
 /// where the in-flight transactions already are, and turns it off there.
 pub fn set_in_flight_considered(on: bool) {

@@ -5,7 +5,9 @@
 //!   master flag) or PasskeyListSet changes it; every other refusal stays what it was;
 //! - a predicted result that reads an entry an in-flight transaction writes (the confidential MPToken, a credential, a
 //!   DepositPreauth, an account root) is `Unknown`, naming the in-flight transaction;
-//! - with the record off, every row is what it was before L9.
+//! - with the record off, every row is what it was before L9;
+//! - L10b, the overlay on (option B for who may sign): a pass on the validated state plus the in-flight changes to who
+//!   may sign is `Valid`; a refusal those changes decide is `Held`, naming them; a refusal both views make is final.
 //!
 //! The lattice proofs are junk (as in `mempool_lattice.rs`), so a Send that passes everything else predicts
 //! `tecBAD_PROOF`. The table of disagreements is the failure message.
@@ -22,7 +24,7 @@ use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
 use xrpl_ledger::ledger::keylet;
 use xrpl_node::mempool::{
     context, in_flight_count, in_flight_note, note_in_flight, prune_in_flight, set_in_flight, set_in_flight_considered,
-    set_signing_authority, validate_transaction_predicted, Prediction, ValidationResult,
+    set_in_flight_overlay, set_signing_authority, validate_transaction_predicted, Prediction, ValidationResult,
 };
 use xrpl_node::pq::{self, Profile};
 
@@ -44,6 +46,7 @@ fn serial() -> MutexGuard<'static, ()> {
 
 fn done() {
     set_in_flight(false);
+    set_in_flight_overlay(false);
     set_in_flight_considered(true);
     set_signing_authority(false);
     pq::force_profile(None);
@@ -127,7 +130,7 @@ fn multi(mut t: Value, signers: &[&Key]) -> Vec<u8> {
             (k.id(), json!({"Signer": {"Account": k.addr(), "SigningPubKey": h(&k.pk), "TxnSignature": h(&sig)}}))
         })
         .collect();
-    e.sort_by(|x, y| x.0.cmp(&y.0));
+    e.sort_by_key(|x| x.0);
     t["Signers"] = json!(e.into_iter().map(|(_, v)| v).collect::<Vec<_>>());
     DEFS.encode(&t).expect("encodes")
 }
@@ -140,7 +143,6 @@ fn signer_entries(list: &[(&Key, u16)]) -> Value {
 
 const DISABLE_MASTER: u32 = 0x0010_0000;
 const DEPOSIT_AUTH: u32 = 0x0100_0000;
-const ACCEPTED: u32 = 0x0001_0000;
 const KEY: usize = 8_800;
 const CT: usize = 10_208;
 const PART: usize = 352;
@@ -264,6 +266,8 @@ type Want<'a> = (&'a str, &'a str, Option<&'a str>);
 struct Table {
     rows: usize,
     bad: Vec<String>,
+    /// L10b: the signing-authority check on the in-flight overlay too.
+    overlay: bool,
 }
 
 impl Table {
@@ -271,6 +275,7 @@ impl Table {
     fn row(&mut self, name: &str, flight: &[&[u8]], blob: &[u8], w: &World, on: Want<'_>, off: (&str, &str)) {
         self.rows += 1;
         set_in_flight(true);
+        set_in_flight_overlay(self.overlay);
         for f in flight {
             assert!(note_in_flight(f), "{name}: an in-flight transaction is noted");
         }
@@ -357,6 +362,65 @@ fn who_may_sign_in_flight() {
     t.row("F10 a used sequence, SetRegularKey in flight", &[&set_rk], &past, &w,
           ("Invalid tefPAST_SEQ", "None", Some("SetRegularKey")), ("Invalid tefPAST_SEQ", "None"));
     t.row("F11 the in-flight transaction judged again", &[&set_rk], &set_rk, &w, ("Valid", "None", None), ("Valid", "None"));
+    t.finish();
+}
+
+#[test]
+fn who_may_sign_through_the_overlay() {
+    let _g = serial();
+    let (a, r, x, s1, s2, s3, pk) = (key(41), key(42), key(43), key(44), key(45), key(46), key(47));
+    let mut t = Table { overlay: true, ..Table::default() };
+    let base = World::new()
+        .root(&s1, 0, json!({}))
+        .root(&s2, 0, json!({}))
+        .root(&s3, 0, json!({}));
+    let w = base.clone().root(&a, 0, json!({}));
+    let set_rk = single(tx("SetRegularKey", &a, 5, 100, json!({"RegularKey": r.addr()})), &a);
+    let by_r = single(payment(&a, 6), &r);
+    let by_a = single(payment(&a, 6), &a);
+    let by_x = single(payment(&a, 6), &x);
+
+    // What the open ledger would accept passes.
+    t.row("O1 SetRegularKey, then signed by the new key", &[&set_rk], &by_r, &w,
+          ("Valid", "None", Some("SetRegularKey")), ("Invalid tefBAD_AUTH", "None"));
+    let wd = base.clone().root(&a, DISABLE_MASTER, json!({"RegularKey": r.addr()}));
+    let enable = single(tx("AccountSet", &a, 5, 100, json!({"ClearFlag": 4})), &r);
+    t.row("O2 master enabled, then master-signed", &[&enable], &by_a, &wd,
+          ("Valid", "None", Some("AccountSet")), ("Invalid tefMASTER_DISABLED", "None"));
+    let list = |q: u32, l: &[(&Key, u16)]| {
+        single(tx("SignerListSet", &a, 5, 100, json!({"SignerQuorum": q, "SignerEntries": signer_entries(l)})), &a)
+    };
+    t.row("O3 SignerListSet, then multi-signed (no list yet)", &[&list(2, &[(&s1, 1), (&s2, 1)])],
+          &multi(payment(&a, 6), &[&s1, &s2]), &w, ("Valid", "None", Some("SignerListSet")),
+          ("Invalid tefNOT_MULTI_SIGNING", "None"));
+    let wl = base.clone().root(&a, 0, json!({})).signer_list(&a, 2, &[(&s1, 1), (&s2, 1)]);
+    t.row("O4 SignerListSet (quorum 1), then one signer", &[&list(1, &[(&s1, 1), (&s2, 1)])],
+          &multi(payment(&a, 6), &[&s1]), &wl, ("Valid", "None", Some("SignerListSet")), ("Invalid tefBAD_QUORUM", "None"));
+    let passkeys = json!({"Passkeys": [{"Passkey": {"PublicKey": h(&pk.pk)}}]});
+    t.row("O5 PasskeyListSet, then signed by the passkey", &[&single(tx("PasskeyListSet", &a, 5, 100, passkeys), &a)],
+          &single(payment(&a, 6), &pk), &w, ("Valid", "None", Some("PasskeyListSet")), ("Invalid tefBAD_AUTH", "None"));
+    // What the in-flight change decides is held: the open ledger refuses, the validated state does not.
+    let wr = base.clone().root(&a, 0, json!({"RegularKey": r.addr()}));
+    let disable = single(tx("AccountSet", &a, 5, 100, json!({"SetFlag": 4})), &a);
+    t.row("O6 master disabled, then master-signed", &[&disable], &by_a, &wr,
+          ("Held tefMASTER_DISABLED", "None", Some("AccountSet")), ("Valid", "None"));
+    let remove_rk = single(tx("SetRegularKey", &a, 5, 100, json!({})), &a);
+    t.row("O7 the RegularKey removed, then signed by it", &[&remove_rk], &by_r, &wr,
+          ("Held tefBAD_AUTH", "None", Some("SetRegularKey")), ("Valid", "None"));
+    t.row("O8 SignerListSet drops a signer, then signed by it", &[&list(2, &[(&s1, 1), (&s3, 1)])],
+          &multi(payment(&a, 6), &[&s1, &s2]), &wl, ("Held tefBAD_SIGNATURE", "None", Some("SignerListSet")),
+          ("Valid", "None"));
+    // What both views refuse stays final.
+    t.row("O9 SetRegularKey, then signed by a random key", &[&set_rk], &by_x, &w,
+          ("Invalid tefBAD_AUTH", "None", Some("SetRegularKey")), ("Invalid tefBAD_AUTH", "None"));
+    t.row("O10 a Payment in flight, then a random key", &[&single(payment(&a, 5), &a)], &by_x, &w,
+          ("Invalid tefBAD_AUTH", "None", Some("Payment")), ("Invalid tefBAD_AUTH", "None"));
+    let other_rk = single(tx("SetRegularKey", &s1, 5, 100, json!({"RegularKey": x.addr()})), &s1);
+    t.row("O11 another account's SetRegularKey in flight", &[&other_rk], &by_x, &w,
+          ("Invalid tefBAD_AUTH", "None", None), ("Invalid tefBAD_AUTH", "None"));
+    t.row("O12 a used sequence, SetRegularKey in flight", &[&set_rk], &single(payment(&a, 4), &r), &w,
+          ("Invalid tefPAST_SEQ", "None", Some("SetRegularKey")), ("Invalid tefPAST_SEQ", "None"));
+    t.row("O13 the in-flight transaction judged again", &[&set_rk], &set_rk, &w, ("Valid", "None", None), ("Valid", "None"));
     t.finish();
 }
 
