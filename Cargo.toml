@@ -28,6 +28,13 @@ xrpl-uov = { package = "halcyon-xrpl-uov", git = "https://github.com/ilubxrp589/
 #   (e8df739), the only crate taken from that commit: xrpl-core, xrpl-falcon and xrpl-uov stay at a5cd7d7, so nothing
 #   else changes (docs/post-quantum/three-algorithms-2026-12-14.md, section 2).
 xrpl-shrincs = { package = "halcyon-xrpl-shrincs", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "e8df7396ac97acee313db12b8cd481da60ce9f94" }
+# - `halcyon-xrpl-lattice` (feature `pq` only, 2026-12-15): the verifier of the five lattice proofs of xrpld 5f17c29's
+#   `ConfidentialTransferLattice` (LaZer's lnp-tbox verifier and Lether's statements, XRPLF/lether e873392), safe Rust,
+#   no C; its own dependencies (sha2, sha3, zeroize, aes, ctr) pinned exactly. From the SDK's test branch `pq/lattice`
+#   (d42d07b), the only crate taken from that commit: xrpl-core, xrpl-falcon and xrpl-uov stay at a5cd7d7 and
+#   xrpl-shrincs at e8df739, so nothing else changes. Feature `std`: one process-wide verifier whose tables are built
+#   once (docs/post-quantum/lether-l4-2026-12-15.md, section 0).
+xrpl-lattice = { package = "halcyon-xrpl-lattice", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "d42d07bc72cc28d4d974252d58b91c9e08f5375f", features = ["std"] }
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
@@ -92,4 +99,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.halcyon-xrpl-shrincs]
+opt-level = 3
+
+# Feature `pq` (2026-12-15): a lattice proof's verification is millions of multiplications modulo q; built optimised in
+# the debug and test profiles too. `pq` only, so the default build is untouched; it changes no result, only the time.
+[profile.dev.package.halcyon-xrpl-lattice]
 opt-level = 3

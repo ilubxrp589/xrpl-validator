@@ -23,7 +23,9 @@ ffi = ["dep:xrpl-ffi"]
 # validations, manifests, validator lists, peer identities and transactions; since 2026-12-14 also ML-DSA-65
 # (QuantumMLDSA65), SLH-DSA-SHA2-128s (QuantumSphincs) and SHRINCS (QuantumShrincs). Off by default: without it the
 # engine is unchanged. See src/pq.rs.
-pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs"]
+# Since 2026-12-15 (the test branch pq/lattice) it also verifies the lattice proofs of ConfidentialTransferLattice in
+# the confidential MPT prediction (src/mempool/confidential.rs), which the live listener does not call.
+pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice"]
 
 [dependencies]
 # The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
@@ -41,6 +43,9 @@ xrpl-uov = { workspace = true, optional = true }
 slh-dsa = { version = "=0.2.0", default-features = false, optional = true }
 # SHRINCS (feature `pq`): see the workspace Cargo.toml. The engine only calls `verify`; the tests also sign.
 xrpl-shrincs = { workspace = true, optional = true }
+# The lattice proofs of ConfidentialTransferLattice (feature `pq`): see the workspace Cargo.toml. The engine only verifies
+# (and reads the byte forms); no key, randomness or proving is used.
+xrpl-lattice = { workspace = true, optional = true }
 xrpl-core = { workspace = true }
 xrpl-ledger = { path = "../xrpl-ledger" }
 xrpl-ffi = { path = "../xrpl-ffi", optional = true }
