@@ -38,6 +38,8 @@ static ON: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// Why this thread's last check could not decide (it is read right after, on the same thread).
     static NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Whether this thread's last check refused (L9: such a refusal is held while who may sign is in flight).
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Turn the signing-authority check on or off (off by default: it refuses transactions, so it runs where it is asked
@@ -58,6 +60,12 @@ fn set_note(why: Option<String>) {
 /// Forget the last note, before a transaction whose checks may stop before this one runs.
 pub(crate) fn forget_note() {
     set_note(None);
+    REFUSED.with(|r| r.set(false));
+}
+
+/// Whether this thread's last check refused the transaction (the refusal came from here, not from another check).
+pub(crate) fn refused() -> bool {
+    REFUSED.with(|r| r.get())
 }
 
 const LT_ACCOUNT_ROOT: u16 = 0x0061;
@@ -227,12 +235,16 @@ fn check_one(state: State<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_unc
 /// The check, where `preclaim` runs `checkSign` (`T:1295-1310`). `tt` is the transaction type.
 pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), Refusal> {
     set_note(None);
+    REFUSED.with(|r| r.set(false));
     if !ON.load(Ordering::Relaxed) {
         return Ok(());
     }
     match judge(top, tt, state) {
         Ok(()) => Ok(()),
-        Err(Stop::Refuse(code)) => Err(Refusal::Invalid(ter::reason(code))),
+        Err(Stop::Refuse(code)) => {
+            REFUSED.with(|r| r.set(true));
+            Err(Refusal::Invalid(ter::reason(code)))
+        }
         Err(Stop::Unknown(why)) => {
             set_note(Some(why));
             Ok(())

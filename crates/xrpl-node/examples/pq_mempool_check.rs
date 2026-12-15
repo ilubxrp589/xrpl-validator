@@ -37,6 +37,10 @@
 //! what an open ledger would change; a number names that ledger). Output: one JSON object per line on stdout, with the
 //! verdict per ledger and every state read the mempool made. `--blob <hex>` checks one blob and exits.
 //!
+//! `--in-flight on` (L9, `docs/post-quantum/open-ledger-2026-12-15.md`): a transaction judged Valid or Held against the
+//! validated ledger is kept as in flight until a validated ledger settles it, and later checks against a validated
+//! ledger say when one of them changes what they read ("in_flight_note").
+//!
 //!   cargo build -p xrpl-node --features pq --example pq_mempool_check
 //!   pq_mempool_check --rpc http://127.0.0.1:15921 --network-id 24199 --profile alphanet < requests.jsonl
 
@@ -170,6 +174,14 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         .and_then(|t| u32::try_from(t).ok());
     xrpl_node::mempool::set_parent_close_time(close_time);
     *LEDGER.lock().unwrap_or_else(|e| e.into_inner()) = ledger.clone();
+    // L9 (`--in-flight on`): what this tool judged and kept that no validated ledger holds yet. A closed ledger settles
+    // what it applied, and a check against it consults the rest; xrpld's open ledger already holds them, so a check
+    // against it does not.
+    xrpl_node::mempool::set_in_flight_considered(closed);
+    if closed {
+        xrpl_node::mempool::prune_in_flight(ledger_seq, &xrpl_node::mempool::context::read_state);
+    }
+    let in_flight = xrpl_node::mempool::in_flight_count();
     READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // With the predicted result (Lether L2): what the engine says xrpld will apply to a confidential transaction it
     // calls Valid ("code"), or why it cannot say ("unknown"); null for any other.
@@ -210,6 +222,9 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         "parent_close_time": close_time,
         // L8: why the signing-authority check (`--signing-authority on`) could not decide, when it could not.
         "authority_note": xrpl_node::mempool::authority_note(),
+        // L9: how many transactions were in flight, and the one this check's verdict or prediction names.
+        "in_flight": in_flight,
+        "in_flight_note": xrpl_node::mempool::in_flight_note(),
     }))
 }
 
@@ -231,6 +246,12 @@ fn main() {
                 "on" => xrpl_node::mempool::set_signing_authority(true),
                 "off" => xrpl_node::mempool::set_signing_authority(false),
                 v => die(&format!("--signing-authority is on or off, got {v}")),
+            },
+            // L9: note what was judged and kept until a validated ledger settles it; off unless asked for.
+            "--in-flight" => match value().as_str() {
+                "on" => xrpl_node::mempool::set_in_flight(true),
+                "off" => xrpl_node::mempool::set_in_flight(false),
+                v => die(&format!("--in-flight is on or off, got {v}")),
             },
             "--max-fee-drops" => {
                 let v = value();
@@ -326,7 +347,13 @@ fn main() {
             .iter()
             .map(|l| check(&rpc, &blob, l).unwrap_or_else(|e| json!({"ledger": l, "error": e})))
             .collect();
-        json!({"id": id, "profile": format!("{:?}", pq::profile()), "network_id": pq::network_id(), "checks": checks})
+        // L9: a transaction judged Valid or Held against the validated ledger is in flight from now on.
+        let kept = checks
+            .iter()
+            .any(|c| c["ledger"] == "validated" && matches!(c["verdict"].as_str(), Some("Valid" | "Held")));
+        let noted = kept && xrpl_node::mempool::note_in_flight(&blob);
+        json!({"id": id, "profile": format!("{:?}", pq::profile()), "network_id": pq::network_id(), "checks": checks,
+               "in_flight_noted": noted})
     };
     if let Some(b) = one {
         println!("{}", run(Value::Null, &b, vec!["validated".into()]));

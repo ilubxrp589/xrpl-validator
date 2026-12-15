@@ -183,7 +183,7 @@ fn references_enabled() -> bool {
 /// The key id and key a publishing `PQKeySet` carries in `PQPublicKey`: under `xrplf/quantum` an ML-DSA-44 key form
 /// (id of the raw key, `PQPublicKey.cpp:66-75`), under AlphaNet's rules a UOV key form (id of the form,
 /// `STTx::publishedPQKeyID`, AUF `STTx.cpp:465-473`).
-fn published_key<'a>(top: &[Field<'a>]) -> Option<([u8; 20], &'a [u8])> {
+pub(crate) fn published_key<'a>(top: &[Field<'a>]) -> Option<([u8; 20], &'a [u8])> {
     let n = pq::numbers();
     let form = get(top, n.pq_public_key.0, n.pq_public_key.1)?.value;
     match pq::profile() {

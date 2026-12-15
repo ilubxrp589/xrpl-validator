@@ -58,23 +58,48 @@ pub fn validate_transaction_with_state(
 /// predicts xrpld will apply (E6's plumbing, `docs/post-quantum/lether-l2-2026-12-14.md` §6): on AlphaNet's profile,
 /// a confidential MPT transaction's `preclaim` state checks up to its proof ([`super::confidential::predict`]). A
 /// refused transaction, or any other, predicts nothing ([`super::Prediction::None`]); the verdict is the same as
-/// [`validate_transaction_with_state`]'s.
+/// [`validate_transaction_with_state`]'s, except (L9, with the in-flight record on: `in_flight.rs`) a refusal of who
+/// may sign while a transaction in flight changes it, which is held.
 #[cfg(feature = "pq")]
 pub fn validate_transaction_predicted(
     tx_blob: &[u8],
     state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
 ) -> (ValidationResult, Hash256, Option<TxFields>, super::Prediction) {
     super::authority::forget_note();
-    let (result, hash, fields) = validate(tx_blob, state);
+    super::in_flight::forget_note();
+    // Every entry the checks read, for the in-flight record (L9's option A, `in_flight.rs`).
+    let reads = std::cell::RefCell::new(Vec::<[u8; 32]>::new());
+    let watched = |k: &[u8; 32]| {
+        reads.borrow_mut().push(*k);
+        state(k)
+    };
+    let (mut result, hash, fields) = validate(tx_blob, &watched);
     let mut predicted = super::Prediction::None;
     if result == ValidationResult::Valid {
         if let Some(top) = super::stobject::fields(tx_blob) {
             let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
-            predicted = super::confidential::predict(&top, tt, state);
+            predicted = super::confidential::predict(&top, tt, &watched);
             // Who may sign was not decided (`authority.rs`): xrpld may refuse before the type's own checks.
             if let (super::Prediction::Code(_), Some(why)) = (&predicted, super::authority_note()) {
                 predicted = super::Prediction::Unknown(format!("who may sign: {why}"));
             }
+        }
+    }
+    // A transaction the engine judged and no validated ledger holds yet writes an entry these checks read: a refusal
+    // of who may sign is not final while who may sign is in flight; a prediction is not made. No refusal is added.
+    let hit = super::in_flight::hit(&hash.0, &reads.borrow());
+    if let Some(hit) = hit {
+        let held = match (&result, &hit.authority) {
+            (ValidationResult::Invalid(r), Some(why)) if super::authority::refused() => {
+                Some(format!("{r} (not final: in flight: {why})"))
+            }
+            _ => None,
+        };
+        if let Some(why) = held {
+            result = ValidationResult::Held(why);
+        }
+        if let super::Prediction::Code(_) = predicted {
+            predicted = super::Prediction::Unknown(format!("in flight: {}", hit.note));
         }
     }
     (result, hash, fields, predicted)
