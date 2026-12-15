@@ -39,7 +39,8 @@
 //!
 //! `--in-flight on` (L9, `docs/post-quantum/open-ledger-2026-12-15.md`): a transaction judged Valid or Held against the
 //! validated ledger is kept as in flight until a validated ledger settles it, and later checks against a validated
-//! ledger say when one of them changes what they read ("in_flight_note").
+//! ledger say when one of them changes what they read ("in_flight_note"). `--in-flight overlay` (L10b): also the
+//! signing-authority check on the validated state plus the in-flight changes to who may sign.
 //!
 //!   cargo build -p xrpl-node --features pq --example pq_mempool_check
 //!   pq_mempool_check --rpc http://127.0.0.1:15921 --network-id 24199 --profile alphanet < requests.jsonl
@@ -248,10 +249,15 @@ fn main() {
                 v => die(&format!("--signing-authority is on or off, got {v}")),
             },
             // L9: note what was judged and kept until a validated ledger settles it; off unless asked for.
+            // L10b: `overlay`: the record, and the signing-authority check on its in-flight changes to who may sign.
             "--in-flight" => match value().as_str() {
                 "on" => xrpl_node::mempool::set_in_flight(true),
                 "off" => xrpl_node::mempool::set_in_flight(false),
-                v => die(&format!("--in-flight is on or off, got {v}")),
+                "overlay" => {
+                    xrpl_node::mempool::set_in_flight(true);
+                    xrpl_node::mempool::set_in_flight_overlay(true);
+                }
+                v => die(&format!("--in-flight is on, off or overlay, got {v}")),
             },
             "--max-fee-drops" => {
                 let v = value();

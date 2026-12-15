@@ -12,11 +12,19 @@
 //! - a predicted result becomes `Unknown`, naming the in-flight transaction;
 //! - a `Valid` verdict stays `Valid`, with the note.
 //!
-//! It never adds a refusal. What it cannot see: transactions the engine never judged, and the order xrpld applies them
+//! L10b, option B for who may sign only ([`set_in_flight_overlay`], on top of the record): the signing-authority check
+//! runs on the validated state plus the in-flight effects of SetRegularKey (the RegularKey), AccountSet setting or
+//! clearing asfDisableMaster (the master flag), SignerListSet (the list, or none at quorum 0) and PasskeyListSet (the
+//! list, replaced), in the order they arrived. A pass through that view is `Valid`, as xrpld's open ledger would say;
+//! a refusal that the in-flight changes decide (it read one, and the validated state alone does not refuse) is
+//! `Held`, naming them, since they may still fail; a refusal both views make is final.
+//!
+//! Without the overlay it never adds a refusal. What it cannot see: transactions the engine never judged, and the order xrpld applies them
 //! in. A PQKeySet publishes or deletes a key that references name (`PQKeySet.cpp:160-204`), not who may sign: a
 //! reference to a key not yet published is already held (`terNO_PQ_KEY`), and one to a key being deleted is noted.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -26,11 +34,14 @@ use super::sign::State;
 use super::stobject::{account20, be_u32, fields, get, inner, Field};
 
 static ON: AtomicBool = AtomicBool::new(false);
+static OVERLAY: AtomicBool = AtomicBool::new(false);
 static CONSIDERED: AtomicBool = AtomicBool::new(true);
 static FLIGHT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 thread_local! {
     static NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The transaction this thread is judging (it is not in flight for its own check).
+    static JUDGING: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
 }
 
 /// What an in-flight transaction changes in an entry it writes.
@@ -72,6 +83,19 @@ impl Kind {
     }
 }
 
+/// What an in-flight transaction changes in who may sign (L10b's overlay).
+#[derive(Clone, Debug)]
+enum Effect {
+    /// The RegularKey set, or removed (None).
+    RegularKey(Option<[u8; 20]>),
+    /// The master key disabled (true) or enabled again.
+    Master(bool),
+    /// The SignerList: its quorum and entries (account, weight), or none (SignerQuorum 0 deletes it).
+    SignerList(Option<(u32, Vec<([u8; 20], u32)>)>),
+    /// The PasskeyList replaced: the accounts its keys sign for.
+    Passkeys(Vec<[u8; 20]>),
+}
+
 #[derive(Clone, Debug)]
 struct Entry {
     hash: [u8; 32],
@@ -80,6 +104,7 @@ struct Entry {
     last_ledger: Option<u32>,
     tt: u16,
     writes: Vec<([u8; 32], Kind)>,
+    effect: Option<Effect>,
 }
 
 /// Turn the in-flight record on (off by default; `pq_mempool_check --in-flight on`). Off, nothing is recorded or
@@ -89,9 +114,16 @@ pub fn set_in_flight(on: bool) {
     FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-/// L10b: the signing-authority check also runs on the overlay of in-flight changes to who may sign (the switch only:
-/// nothing is overlaid yet).
-pub fn set_in_flight_overlay(_on: bool) {}
+/// L10b: the signing-authority check also runs on the overlay of in-flight changes to who may sign (off by default; it
+/// works only with the record on).
+pub fn set_in_flight_overlay(on: bool) {
+    OVERLAY.store(on, Ordering::Relaxed);
+}
+
+/// The transaction about to be judged on this thread (None after).
+pub(crate) fn set_judging(hash: Option<[u8; 32]>) {
+    JUDGING.with(|j| j.set(hash));
+}
 
 /// Whether the checks consult the record (true unless set): `pq_mempool_check` judges against xrpld's open ledger too,
 /// where the in-flight transactions already are, and turns it off there.
@@ -261,8 +293,127 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     // A ticketed transaction (Sequence 0) is settled only by its LastLedgerSequence here.
     let sequence = u32_of(&top, 2, 4).filter(|s| *s != 0);
     let writes = writes_of(&top, tt, &account);
-    f.push(Entry { hash, account, sequence, last_ledger: u32_of(&top, 2, 27), tt, writes });
+    let effect = effect_of(&top, tt);
+    f.push(Entry { hash, account, sequence, last_ledger: u32_of(&top, 2, 27), tt, writes, effect });
     true
+}
+
+/// What `top` changes in who may sign (SetRegularKey.cpp, SetAccount.cpp's asfDisableMaster, SignerListSet.cpp,
+/// SetPasskeyList.cpp:81-115).
+fn effect_of(top: &[Field<'_>], tt: u16) -> Option<Effect> {
+    match tt {
+        TT_SET_REGULAR_KEY => Some(Effect::RegularKey(acct(top, 8, 8))),
+        TT_ACCOUNT_SET if u32_of(top, 2, 33) == Some(ASF_DISABLE_MASTER) => Some(Effect::Master(true)),
+        TT_ACCOUNT_SET if u32_of(top, 2, 34) == Some(ASF_DISABLE_MASTER) => Some(Effect::Master(false)),
+        TT_SIGNER_LIST_SET => {
+            let quorum = u32_of(top, 2, 35).unwrap_or(0);
+            if quorum == 0 {
+                return Some(Effect::SignerList(None));
+            }
+            let mut entries = Vec::new();
+            for e in get(top, 15, 4).and_then(inner).unwrap_or_default() {
+                let o = inner(&e)?;
+                let w = get(&o, 1, 3).and_then(|x| super::stobject::be_u16(x.value))?;
+                entries.push((acct(&o, 8, 1)?, u32::from(w)));
+            }
+            entries.sort();
+            Some(Effect::SignerList(Some((quorum, entries))))
+        }
+        t if t == super::passkey::TT_PASSKEY_LIST_SET => {
+            let mut ids = Vec::new();
+            for p in get(top, 15, 254).and_then(inner).unwrap_or_default() {
+                let o = inner(&p)?;
+                ids.push(xrpl_core::crypto::signing::public_key_to_account_id(get(&o, 7, 1)?.value));
+            }
+            Some(Effect::Passkeys(ids))
+        }
+        _ => None,
+    }
+}
+
+/// L10b: the in-flight changes to who may sign, by account, the last arrival winning; and which of them a check read.
+pub(crate) struct Overlay {
+    regular_key: HashMap<[u8; 20], (Option<[u8; 20]>, String)>,
+    master: HashMap<[u8; 20], (bool, String)>,
+    signer_list: HashMap<[u8; 20], (Option<(u32, Vec<([u8; 20], u32)>)>, String)>,
+    passkeys: HashMap<[u8; 20], (Vec<[u8; 20]>, String)>,
+    used: RefCell<Vec<String>>,
+}
+
+impl Overlay {
+    fn mark(&self, by: &str) {
+        let mut u = self.used.borrow_mut();
+        if !u.iter().any(|x| x == by) {
+            u.push(by.to_string());
+        }
+    }
+    /// The RegularKey after what is in flight: `Some(None)` removed, None not changed.
+    pub(crate) fn regular_key(&self, a: &[u8; 20]) -> Option<Option<[u8; 20]>> {
+        self.regular_key.get(a).map(|(v, by)| {
+            self.mark(by);
+            *v
+        })
+    }
+    pub(crate) fn master_disabled(&self, a: &[u8; 20]) -> Option<bool> {
+        self.master.get(a).map(|(v, by)| {
+            self.mark(by);
+            *v
+        })
+    }
+    pub(crate) fn signer_list(&self, a: &[u8; 20]) -> Option<Option<(u32, Vec<([u8; 20], u32)>)>> {
+        self.signer_list.get(a).map(|(v, by)| {
+            self.mark(by);
+            v.clone()
+        })
+    }
+    pub(crate) fn passkeys(&self, a: &[u8; 20]) -> Option<Vec<[u8; 20]>> {
+        self.passkeys.get(a).map(|(v, by)| {
+            self.mark(by);
+            v.clone()
+        })
+    }
+    /// The in-flight transactions the check read, described.
+    pub(crate) fn used(&self) -> Vec<String> {
+        self.used.borrow().clone()
+    }
+}
+
+/// The overlay for a check against a validated ledger (None: the overlay is off, or nothing in flight changes who may
+/// sign).
+pub(crate) fn overlay() -> Option<Overlay> {
+    if !ON.load(Ordering::Relaxed) || !OVERLAY.load(Ordering::Relaxed) || !CONSIDERED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let judging = JUDGING.with(|j| j.get());
+    let f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut o = Overlay {
+        regular_key: HashMap::new(),
+        master: HashMap::new(),
+        signer_list: HashMap::new(),
+        passkeys: HashMap::new(),
+        used: RefCell::new(Vec::new()),
+    };
+    let mut any = false;
+    for e in f.iter().filter(|e| Some(e.hash) != judging) {
+        let Some(effect) = &e.effect else { continue };
+        let by = describe(e, Kind::Authority);
+        any = true;
+        match effect {
+            Effect::RegularKey(k) => {
+                o.regular_key.insert(e.account, (*k, by));
+            }
+            Effect::Master(d) => {
+                o.master.insert(e.account, (*d, by));
+            }
+            Effect::SignerList(l) => {
+                o.signer_list.insert(e.account, (l.clone(), by));
+            }
+            Effect::Passkeys(p) => {
+                o.passkeys.insert(e.account, (p.clone(), by));
+            }
+        }
+    }
+    any.then_some(o)
 }
 
 /// Forget what a validated ledger settled: a transaction whose account's sequence has passed it (applied, or its

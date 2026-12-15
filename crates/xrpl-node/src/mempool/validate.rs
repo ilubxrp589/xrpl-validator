@@ -67,6 +67,7 @@ pub fn validate_transaction_predicted(
 ) -> (ValidationResult, Hash256, Option<TxFields>, super::Prediction) {
     super::authority::forget_note();
     super::in_flight::forget_note();
+    super::in_flight::set_judging(Some(transaction_hash(tx_blob).0));
     // Every entry the checks read, for the in-flight record (L9's option A, `in_flight.rs`).
     let reads = std::cell::RefCell::new(Vec::<[u8; 32]>::new());
     let watched = |k: &[u8; 32]| {
@@ -102,6 +103,7 @@ pub fn validate_transaction_predicted(
             predicted = super::Prediction::Unknown(format!("in flight: {}", hit.note));
         }
     }
+    super::in_flight::set_judging(None);
     (result, hash, fields, predicted)
 }
 

@@ -127,30 +127,79 @@ fn pseudo(r: &[Field<'_>]) -> Step {
     Ok(())
 }
 
+/// The state the check reads: the validated state, and (L10b) the in-flight changes to who may sign on top of it.
+struct View<'a> {
+    state: State<'a>,
+    ov: Option<&'a super::in_flight::Overlay>,
+}
+
+impl View<'_> {
+    /// The account's RegularKey (`rf`: its root's fields in the state).
+    fn regular_key(&self, id: &[u8; 20], rf: &[Field<'_>]) -> Option<[u8; 20]> {
+        match self.ov.and_then(|o| o.regular_key(id)) {
+            Some(k) => k,
+            None => acct(rf, 8, 8),
+        }
+    }
+    fn master_disabled(&self, id: &[u8; 20], rf: &[Field<'_>]) -> bool {
+        self.ov.and_then(|o| o.master_disabled(id)).unwrap_or(flags(rf) & LSF_DISABLE_MASTER != 0)
+    }
+    /// The SignerList: its quorum and entries sorted by account (None: no list).
+    fn signer_list(&self, account: &[u8; 20]) -> Result<Option<(u32, Vec<([u8; 20], u32)>)>, Stop> {
+        if let Some(l) = self.ov.and_then(|o| o.signer_list(account)) {
+            return Ok(l);
+        }
+        let key = xrpl_ledger::ledger::keylet::signers_key(account).0;
+        let Some(list) = read(self.state, &key, LT_SIGNER_LIST) else { return Ok(None) };
+        let l = fields(&list).unwrap_or_default();
+        let mut entries: Vec<([u8; 20], u32)> = Vec::new();
+        for e in get(&l, 15, 4).and_then(inner).unwrap_or_default() {
+            let o = inner(&e).unwrap_or_default();
+            let (Some(a), Some(w)) = (acct(&o, 8, 1), get(&o, 1, 3).and_then(|x| be_u16(x.value))) else {
+                return Err(Stop::Unknown("a SignerEntry without its Account or SignerWeight".into()));
+            };
+            entries.push((a, u32::from(w)));
+        }
+        if entries.is_empty() {
+            return Err(Stop::Unknown("a SignerList without SignerEntries".into()));
+        }
+        entries.sort();
+        Ok(Some((get(&l, 2, 35).and_then(|x| be_u32(x.value)).unwrap_or(0), entries)))
+    }
+    /// The accounts the PasskeyList's keys sign for.
+    fn passkeys(&self, account: &[u8; 20]) -> Vec<[u8; 20]> {
+        if let Some(p) = self.ov.and_then(|o| o.passkeys(account)) {
+            return p;
+        }
+        let key = sha512_half(&[&[0x00, 0x47][..], &account[..], &0u32.to_be_bytes()].concat());
+        let Some(list) = read(self.state, &key, LT_PASSKEY_LIST) else { return Vec::new() };
+        let f = fields(&list).unwrap_or_default();
+        get(&f, 15, 254)
+            .and_then(inner)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let o = inner(p)?;
+                Some(xrpl_core::crypto::signing::public_key_to_account_id(get(&o, 7, 1)?.value))
+            })
+            .collect()
+    }
+}
+
 /// `checkSingleSign` (`T:1655-1722`).
-fn single(state: State<'_>, signer: &[u8; 20], account: &[u8; 20], r: &[Field<'_>]) -> Step {
-    let disabled = flags(r) & LSF_DISABLE_MASTER != 0;
-    if acct(r, 8, 8).as_ref() == Some(signer) {
+fn single(v: &View<'_>, signer: &[u8; 20], account: &[u8; 20], r: &[Field<'_>]) -> Step {
+    if v.regular_key(account, r).as_ref() == Some(signer) {
         return Ok(());
     }
     if signer == account {
-        return if disabled { Err(refuse("tefMASTER_DISABLED")) } else { Ok(()) };
+        return if v.master_disabled(account, r) { Err(refuse("tefMASTER_DISABLED")) } else { Ok(()) };
     }
     // Beneficiary is `Supported::No` at 5f17c29: a server whose ledger enabled it is amendment-blocked.
     if amendment_enabled("Beneficiary") == Some(true) {
         return Err(Stop::Unknown("Beneficiary is on, and its rule (checkSingleSign) is not ported".into()));
     }
-    let key = sha512_half(&[&[0x00, 0x47][..], &account[..], &0u32.to_be_bytes()].concat());
-    if let Some(list) = read(state, &key, LT_PASSKEY_LIST) {
-        let f = fields(&list).unwrap_or_default();
-        for p in get(&f, 15, 254).and_then(inner).unwrap_or_default() {
-            let o = inner(&p).unwrap_or_default();
-            if let Some(pk) = get(&o, 7, 1) {
-                if xrpl_core::crypto::signing::public_key_to_account_id(pk.value) == *signer {
-                    return Ok(());
-                }
-            }
-        }
+    if v.passkeys(account).contains(signer) {
+        return Ok(());
     }
     Err(refuse("tefBAD_AUTH"))
 }
@@ -160,24 +209,13 @@ fn sha512_half(b: &[u8]) -> [u8; 32] {
 }
 
 /// `checkMultiSign` (`T:1724-1884`).
-fn multi(state: State<'_>, account: &[u8; 20], signers: &[Field<'_>]) -> Step {
-    let Some(list) = read(state, &xrpl_ledger::ledger::keylet::signers_key(account).0, LT_SIGNER_LIST) else {
+fn multi(v: &View<'_>, account: &[u8; 20], signers: &[Field<'_>]) -> Step {
+    let Some((quorum, entries)) = v.signer_list(account)? else {
         return Err(refuse("tefNOT_MULTI_SIGNING"));
     };
-    let l = fields(&list).unwrap_or_default();
-    let mut entries: Vec<([u8; 20], u32)> = Vec::new();
-    for e in get(&l, 15, 4).and_then(inner).unwrap_or_default() {
-        let o = inner(&e).unwrap_or_default();
-        let (Some(a), Some(w)) = (acct(&o, 8, 1), get(&o, 1, 3).and_then(|x| be_u16(x.value))) else {
-            return Err(Stop::Unknown("a SignerEntry without its Account or SignerWeight".into()));
-        };
-        entries.push((a, u32::from(w)));
-    }
     if entries.is_empty() {
         return Err(Stop::Unknown("a SignerList without SignerEntries".into()));
     }
-    entries.sort();
-    let quorum = get(&l, 2, 35).and_then(|x| be_u32(x.value)).unwrap_or(0);
     let mut sum: u32 = 0;
     let mut at = 0usize;
     for s in signers {
@@ -195,13 +233,13 @@ fn multi(state: State<'_>, account: &[u8; 20], signers: &[Field<'_>]) -> Step {
         let spk = get(&o, 7, 3).map(|x| x.value).unwrap_or_default();
         let from = if spk.is_empty() { Some(id) } else { signer_of(spk) };
         let Some(from) = from else { return Err(refuse("tefBAD_SIGNATURE")) };
-        let r = root(state, &id);
+        let r = root(v.state, &id);
         let rf = r.as_deref().and_then(fields).unwrap_or_default();
         if from == id {
-            if r.is_some() && flags(&rf) & LSF_DISABLE_MASTER != 0 {
+            if r.is_some() && v.master_disabled(&id, &rf) {
                 return Err(refuse("tefMASTER_DISABLED"));
             }
-        } else if r.is_none() || acct(&rf, 8, 8) != Some(from) {
+        } else if r.is_none() || v.regular_key(&id, &rf) != Some(from) {
             return Err(refuse("tefBAD_SIGNATURE"));
         }
         sum = sum.saturating_add(entries[at].1);
@@ -213,12 +251,12 @@ fn multi(state: State<'_>, account: &[u8; 20], signers: &[Field<'_>]) -> Step {
 }
 
 /// `Transactor::checkSign(view, …, idAccount, sigObject, …, permitUncreatedAccount)` (`T:1196-1293`).
-fn check_one(state: State<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_uncreated: bool) -> Step {
-    let r = root(state, account);
+fn check_one(v: &View<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_uncreated: bool) -> Step {
+    let r = root(v.state, account);
     let rf = r.as_deref().and_then(fields).unwrap_or_default();
     pseudo(&rf)?;
     if let Some(signers) = get(obj, 15, 3).and_then(inner) {
-        return multi(state, account, &signers);
+        return multi(v, account, &signers);
     }
     let spk = get(obj, 7, 3).map(|x| x.value).unwrap_or_default();
     let Some(signer) = signer_of(spk) else { return Err(refuse("tefBAD_AUTH")) };
@@ -229,30 +267,48 @@ fn check_one(state: State<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_unc
         }
         return if signer == *account { Ok(()) } else { Err(refuse("tefBAD_AUTH")) };
     }
-    single(state, &signer, account, &rf)
+    single(v, &signer, account, &rf)
 }
 
 /// The check, where `preclaim` runs `checkSign` (`T:1295-1310`). `tt` is the transaction type.
+///
+/// L10b (the in-flight overlay on, `in_flight.rs`): judged on the overlay. A pass is a pass. A refusal is final when
+/// it read no in-flight change, or when the validated state alone refuses too; otherwise it is `Held`, naming the
+/// in-flight transactions it read.
 pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), Refusal> {
     set_note(None);
     REFUSED.with(|r| r.set(false));
     if !ON.load(Ordering::Relaxed) {
         return Ok(());
     }
-    match judge(top, tt, state) {
+    let unknown = |why: String| -> Result<(), Refusal> {
+        set_note(Some(why));
+        Ok(())
+    };
+    let Some(ov) = super::in_flight::overlay() else {
+        return match judge(top, tt, &View { state, ov: None }) {
+            Ok(()) => Ok(()),
+            Err(Stop::Refuse(code)) => {
+                REFUSED.with(|r| r.set(true));
+                Err(Refusal::Invalid(ter::reason(code)))
+            }
+            Err(Stop::Unknown(why)) => unknown(why),
+        };
+    };
+    match judge(top, tt, &View { state, ov: Some(&ov) }) {
         Ok(()) => Ok(()),
+        Err(Stop::Unknown(why)) => unknown(why),
         Err(Stop::Refuse(code)) => {
-            REFUSED.with(|r| r.set(true));
-            Err(Refusal::Invalid(ter::reason(code)))
-        }
-        Err(Stop::Unknown(why)) => {
-            set_note(Some(why));
-            Ok(())
+            let used = ov.used();
+            if used.is_empty() || matches!(judge(top, tt, &View { state, ov: None }), Err(Stop::Refuse(_))) {
+                return Err(Refusal::Invalid(ter::reason(code)));
+            }
+            Err(Refusal::Held(format!("{} (not final: in flight: {})", ter::reason(code), used.join("; "))))
         }
     }
 }
 
-fn judge(top: &[Field<'_>], tt: u16, state: State<'_>) -> Step {
+fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
     // A SetManifest under OnChainManifests passes; its signatures are the manifest's (`T:1298-1300`).
     if tt == crate::pq::numbers().set_manifest {
         return if crate::pq::on_chain_manifests_enabled() {
@@ -268,13 +324,13 @@ fn judge(top: &[Field<'_>], tt: u16, state: State<'_>) -> Step {
         return Err(Stop::Unknown("a Sponsor: checkSponsor and the sponsor's signature check are not ported".into()));
     }
     let Some(account) = acct(top, 8, 1) else { return Ok(()) };
-    check_one(state, &account, top, false)?;
+    check_one(v, &account, top, false)?;
     // Batch::checkBatchSign (`Batch.cpp:568-590`).
     if tt == TT_BATCH {
         for b in get(top, 15, 31).and_then(inner).unwrap_or_default() {
             let o = inner(&b).unwrap_or_default();
             let Some(a) = acct(&o, 8, 1) else { return Err(refuse("tefBAD_AUTH")) };
-            check_one(state, &a, &o, true)?;
+            check_one(v, &a, &o, true)?;
         }
     }
     Ok(())
