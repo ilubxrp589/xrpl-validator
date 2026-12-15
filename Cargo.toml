@@ -32,8 +32,11 @@ xrpl-shrincs = { package = "halcyon-xrpl-shrincs", git = "https://github.com/ilu
 #   `ConfidentialTransferLattice` (LaZer's lnp-tbox verifier and Lether's statements, XRPLF/lether e873392), safe Rust,
 #   no C; its own dependencies (sha2, sha3, zeroize, aes, ctr) pinned exactly. From the SDK's test branch `pq/lattice`
 #   (d42d07b), the only crate taken from that commit: xrpl-core, xrpl-falcon and xrpl-uov stay at a5cd7d7 and
-#   xrpl-shrincs at e8df739, so nothing else changes. Feature `std`: one process-wide verifier whose tables are built
-#   once (docs/post-quantum/lether-l4-2026-12-15.md, section 0).
+#   xrpl-shrincs at e8df739. Feature `std`: one process-wide verifier whose tables are built once
+#   (docs/post-quantum/lether-l4-2026-12-15.md, section 0). One effect on every build: its `zeroize = "=1.9.2"` moves
+#   the lock's zeroize from 1.8.2 to 1.9.2 (and zeroize_derive from 1.4.3 to 1.5.0), because one lock serves all
+#   features; the default build compiles those two newer versions and nothing else new (`cargo update -p zeroize
+#   --precise 1.9.2` on a lock that holds 1.8.2). sha3 0.10.9 and keccak 0.1.6 are new and `pq` only.
 xrpl-lattice = { package = "halcyon-xrpl-lattice", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "d42d07bc72cc28d4d974252d58b91c9e08f5375f", features = ["std"] }
 
 # Serialization
