@@ -1,13 +1,18 @@
 //! Feature `pq`, AlphaNet's profile: the confidential MPT transactions (XLS-96, types 56, 85-89, 92, 93) as xrpld 5f17c29
 //! judges them, with `ConfidentialTransferLattice` ("Lether") on and off: their template (E1), their gates and
 //! preflight with the lattice encodings (E2, E4), their fee multipliers (E3), and their `preclaim` state checks up to
-//! the proof (E5), which give the result the engine predicts (E6's plumbing). **No proof is verified here.**
+//! the proof (E5), which give the result the engine predicts (E6). Since phase L4 the prediction verifies the lattice
+//! proofs with the SDK's verifier (`xrpl_lattice`): `tesSUCCESS` or `tecBAD_PROOF` where L2 stopped. Only the prediction
+//! verifies, and the live listener does not call it.
 //!
 //! Every rule, its `file:line` at xrpld 5f17c29 and the known differences: `docs/post-quantum/lether-l2-2026-12-14.md`
-//! (sections 1-5 are this file's specification, written before it).
+//! (sections 1-5 are this file's specification, written before it) and, for the proofs,
+//! `docs/post-quantum/lether-l4-2026-12-15.md` (sections 0-2).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
+use std::time::Instant;
 
 use serde_json::Value;
 
@@ -79,6 +84,10 @@ const AUDITOR_MIRROR_EPOCH: F = (2, 80);
 const REFERENCE_HOLDING: F = (5, 39);
 const VOTE_LOCKED: F = (3, 253);
 const VAULT_ID: F = (5, 35);
+const SEQUENCE: F = (2, 4);
+const TICKET_SEQUENCE: F = (2, 41);
+/// `ConfidentialBalanceVersion` (UInt32 69).
+const VERSION: F = (2, 69);
 /// The pseudo-account fields (`kSmdPseudoAccount`, `sfields.macro:197-731`): AMMID, VaultID, LoanBrokerID, LoanID,
 /// ContractID, OptionPairID, VaultManagerID, PerpExchangeID.
 const PSEUDO: [F; 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 44), (5, 240), (5, 243), (5, 244)];
@@ -669,7 +678,6 @@ fn unknown(why: &str) -> Prediction {
     Prediction::Unknown(why.to_string())
 }
 
-const PROOF: &str = "proof not verified (the engine has no lattice verifier before phase L4)";
 
 /// The lattice verifications this process has made (L4): how many, and their time measured inside the check.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -684,9 +692,74 @@ pub struct VerifyTiming {
     pub total_ns: u64,
 }
 
+static VERIFY_COUNT: AtomicU64 = AtomicU64::new(0);
+static VERIFY_LAST_NS: AtomicU64 = AtomicU64::new(0);
+static VERIFY_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static VERIFY_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+
 /// The lattice verifications so far ([`VerifyTiming`]).
 pub fn verify_timing() -> VerifyTiming {
-    VerifyTiming::default()
+    VerifyTiming {
+        count: VERIFY_COUNT.load(Ordering::Relaxed),
+        last_ns: VERIFY_LAST_NS.load(Ordering::Relaxed),
+        max_ns: VERIFY_MAX_NS.load(Ordering::Relaxed),
+        total_ns: VERIFY_TOTAL_NS.load(Ordering::Relaxed),
+    }
+}
+
+/// One verification, timed inside the check (L4 §0.5). It blocks for tens of milliseconds (a Send): a live listener
+/// that ever predicts must call it off its networking threads (§0.2).
+fn timed(verify: impl FnOnce() -> bool) -> bool {
+    let start = Instant::now();
+    let ok = verify();
+    let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    VERIFY_COUNT.fetch_add(1, Ordering::Relaxed);
+    VERIFY_LAST_NS.store(ns, Ordering::Relaxed);
+    VERIFY_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+    VERIFY_TOTAL_NS.fetch_add(ns, Ordering::Relaxed);
+    ok
+}
+
+/// A proof's verdict (L4 §1): `tesSUCCESS` when it verifies (the last preclaim step), else `tecBAD_PROOF`.
+fn proof_verdict(relation: &str, ok: bool) -> Prediction {
+    if ok {
+        Prediction::Code("tesSUCCESS".into())
+    } else {
+        tec("tecBAD_PROOF", &format!("the {relation} proof does not verify"))
+    }
+}
+
+/// The number a context holds: `STTx::getSeqProxy().value()` (`STTx.cpp:209-223`): `Sequence` if not 0, else
+/// `TicketSequence` if present, else 0.
+fn seq_proxy(top: &[Field<'_>]) -> u32 {
+    match u32_of(top, SEQUENCE).unwrap_or(0) {
+        0 => u32_of(top, TICKET_SEQUENCE).unwrap_or(0),
+        seq => seq,
+    }
+}
+
+/// The proving MPToken's `ConfidentialBalanceVersion`, 0 when absent.
+fn version(m: &[Field<'_>]) -> u32 {
+    u32_of(m, VERSION).unwrap_or(0)
+}
+
+fn lt_key(o: &[Field<'_>], f: F) -> Option<xrpl_lattice::wire::PublicKey> {
+    val(o, f).and_then(xrpl_lattice::wire::decode_public_key)
+}
+
+fn lt_ct(o: &[Field<'_>], f: F) -> Option<xrpl_lattice::wire::Ciphertext> {
+    val(o, f).and_then(xrpl_lattice::wire::decode_ciphertext)
+}
+
+/// `readLatticeEncryption` (`CT:478-487`): the parts' fields joined, decoded with that many parts.
+fn lt_encryption(top: &[Field<'_>], parts: &[F]) -> Option<xrpl_lattice::wire::Encryption> {
+    let joined: Vec<u8> = parts.iter().flat_map(|f| val(top, *f).unwrap_or_default().iter().copied()).collect();
+    xrpl_lattice::wire::decode_encryption(&joined, parts.len())
+}
+
+/// The engine's checks accepted bytes the SDK's decoder refuses: never a code (L4 §0.6).
+fn decoders_disagree(what: &str) -> Prediction {
+    unknown(&format!("the SDK's decoder refuses {what}, which the engine's checks accepted"))
 }
 
 /// An entry of `ty` at `key`, or None (another type at the key is no entry: xrpld's typed read).
@@ -707,6 +780,8 @@ fn amendment_on(name: &str) -> bool {
 /// What the checks share: the issuance (read), its key, the issuer.
 struct Ctx<'s> {
     state: State<'s>,
+    /// The `MPTokenIssuanceID` (24 bytes).
+    id: [u8; 24],
     iss_raw: Vec<u8>,
     iss_key: xrpl_core::types::Hash256,
     issuer: [u8; 20],
@@ -823,7 +898,7 @@ pub(crate) fn predict(top: &[Field<'_>], tt: u16, state: State<'_>) -> Predictio
         return tec("tecOBJECT_NOT_FOUND", "no MPTokenIssuance");
     };
     let issuer = fields(&iss_raw).and_then(|f| acct(&f, ISSUER)).unwrap_or_default();
-    let c = Ctx { state, iss_raw, iss_key, issuer };
+    let c = Ctx { state, id, iss_raw, iss_key, issuer };
     let step = match tt {
         TT_CONVERT => convert_claim(top, &c, &account),
         TT_MERGE_INBOX => merge_claim(top, &c, &account),
@@ -881,7 +956,11 @@ fn convert_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     if !in_tx {
         return Ok(Prediction::Code("tesSUCCESS".into()));
     }
-    Ok(unknown(PROOF))
+    // L4 §1.1: the register proof (`:60-72`); a key that does not decode is `tecBAD_PROOF` too.
+    let context = xrpl_lattice::context::convert(account, &c.id, seq_proxy(top));
+    let proof = val(top, ZK_PROOF).unwrap_or_default();
+    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
+    Ok(proof_verdict("register", ok))
 }
 
 /// ConfidentialMPTMergeInbox (`T/ConfidentialMPTMergeInbox.cpp:110-165`, `:32-62`).
@@ -895,7 +974,20 @@ fn merge_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     if has(top, ZK_PROOF) {
         let ok = key_ok(&m, HOLDER_KEY) && key_ok(&c.iss(), ISSUER_KEY) && ct_ok(&m, SPENDING) && ct_ok(&m, INBOX);
         need(ok, "tecNO_PERMISSION", "a key or balance does not decode")?;
-        return Ok(unknown(PROOF));
+        // L4 §1.3: the refresh proof (`:32-62`): the holder's spending plus inbox encrypted again.
+        let (Some(holder), Some(issuer), Some(spending), Some(inbox)) =
+            (lt_key(&m, HOLDER_KEY), lt_key(&c.iss(), ISSUER_KEY), lt_ct(&m, SPENDING), lt_ct(&m, INBOX))
+        else {
+            return Err(decoders_disagree("a key or balance"));
+        };
+        let Some(refresh) = lt_encryption(top, &[HOLDER_AMOUNT, ISSUER_AMOUNT]) else {
+            return Err(unknown("the refresh does not decode (xrpld: tecINTERNAL, unreachable after preflight)"));
+        };
+        let context = xrpl_lattice::context::merge_inbox(account, &c.id, seq_proxy(top), version(&m));
+        let balance = xrpl_lattice::wire::add(&spending, &inbox);
+        let proof = val(top, ZK_PROOF).unwrap_or_default();
+        let ok = timed(|| xrpl_lattice::verify::refresh(proof, &context, &holder, &issuer, &balance, &refresh));
+        return Ok(proof_verdict("refresh", ok));
     }
     need(ct_ok(&m, SPENDING) && ct_ok(&m, INBOX), "tecNO_PERMISSION", "the spending or inbox balance does not decode")?;
     Ok(Prediction::Code("tesSUCCESS".into()))
@@ -919,7 +1011,16 @@ fn convert_back_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Ste
     let ok = key_ok(&m, HOLDER_KEY) && ct_ok(&m, SPENDING) && ct_ok(&m, MIRROR);
     need(ok, "tecNO_PERMISSION", "the holder key, spending or mirror does not decode")?;
     need(adds(&m) < MAX_ADDS, "tecLIMIT_EXCEEDED", "ConfidentialAdds is 23")?;
-    Ok(unknown(PROOF))
+    // L4 §1.4: the convert-back proof (`:109-120`): the stored spending less the amount (xrpld's `static_cast` to 32
+    // bits; preflight kept it within them).
+    let (Some(holder), Some(spending)) = (lt_key(&m, HOLDER_KEY), lt_ct(&m, SPENDING)) else {
+        return Err(decoders_disagree("the holder key or the spending"));
+    };
+    let amount32 = u32::try_from(amount & u64::from(u32::MAX)).unwrap_or_default();
+    let context = xrpl_lattice::context::convert_back(account, &c.id, seq_proxy(top), version(&m));
+    let proof = val(top, ZK_PROOF).unwrap_or_default();
+    let ok = timed(|| xrpl_lattice::verify::convert_back(proof, &context, &holder, &spending, amount32));
+    Ok(proof_verdict("convert-back", ok))
 }
 
 /// ConfidentialMPTSend (`T/ConfidentialMPTSend.cpp:248-394`, `:136-186`); the destination's root and tag were read
@@ -964,11 +1065,24 @@ fn send_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
         && ct_ok(&d, MIRROR);
     need(ok, "tecNO_PERMISSION", "a key or balance does not decode")?;
     need(adds(&s) < MAX_ADDS && adds(&d) < MAX_ADDS, "tecLIMIT_EXCEEDED", "ConfidentialAdds is 23")?;
-    Ok(unknown(PROOF))
+    // L4 §1.5: the send proof (`:163-183`): three keys, the sender's stored spending, the three parts; the context holds
+    // the destination and the sender's version.
+    let (Some(sender_key), Some(dest_key), Some(issuer_key), Some(spending)) =
+        (lt_key(&s, HOLDER_KEY), lt_key(&d, HOLDER_KEY), lt_key(&iss, ISSUER_KEY), lt_ct(&s, SPENDING))
+    else {
+        return Err(decoders_disagree("a key or the spending"));
+    };
+    let Some(send) = lt_encryption(top, &[SENDER_AMOUNT, DESTINATION_AMOUNT, ISSUER_AMOUNT]) else {
+        return Err(unknown("the send's parts do not decode (xrpld: tecINTERNAL, unreachable after preflight)"));
+    };
+    let context = xrpl_lattice::context::send(account, &c.id, seq_proxy(top), &dest, version(&s));
+    let proof = val(top, ZK_PROOF).unwrap_or_default();
+    let ok = timed(|| xrpl_lattice::verify::send(proof, &context, &sender_key, &dest_key, &issuer_key, &spending, &send));
+    Ok(proof_verdict("send", ok))
 }
 
 /// ConfidentialMPTClawback (`T/ConfidentialMPTClawback.cpp:100-192`); the holder's root was read before the issuance.
-fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, _account: &[u8; 20]) -> Step {
+fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     let iss = c.iss();
     let holder = acct(top, HOLDER).unwrap_or_default();
     need(has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no issuer key")?;
@@ -982,7 +1096,22 @@ fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, _account: &[u8; 20]) -> Step {
     let enough = amount <= u64_of(&iss, COA).unwrap_or(0) && amount <= u64_of(&iss, OUTSTANDING).unwrap_or(0);
     need(enough, "tecINSUFFICIENT_FUNDS", "more than the outstanding amounts")?;
     need(key_ok(&iss, ISSUER_KEY) && ct_ok(&m, MIRROR), "tecNO_PERMISSION", "the issuer key or the mirror does not decode")?;
-    Ok(unknown(PROOF))
+    // L4 §1.6: the clawback proof (`:162-182`): ZKProof is the proof then the 64-byte message (`:31-40`); the context
+    // holds the holder and no version.
+    let field = val(top, ZK_PROOF).unwrap_or_default();
+    let Some(cut) = field.len().checked_sub(MESSAGE_BYTES).filter(|n| *n > 0) else {
+        return Err(unknown("ZKProof holds no proof before the message (refused in preflight)"));
+    };
+    let (proof, message) = field.split_at(cut);
+    let Some(message) = xrpl_lattice::wire::decode_message(message) else {
+        return Err(unknown("the message does not decode (xrpld: tecINTERNAL, unreachable after preflight)"));
+    };
+    let (Some(issuer_key), Some(mirror)) = (lt_key(&iss, ISSUER_KEY), lt_ct(&m, MIRROR)) else {
+        return Err(decoders_disagree("the issuer key or the mirror"));
+    };
+    let context = xrpl_lattice::context::clawback(account, &c.id, seq_proxy(top), &holder);
+    let ok = timed(|| xrpl_lattice::verify::clawback(proof, &context, &issuer_key, &mirror, &message));
+    Ok(proof_verdict("clawback", ok))
 }
 
 /// MPTokenIssuanceSet registering a lattice issuer key and changing nothing else (`T/MPTokenIssuanceSet.cpp:193-404`);
@@ -1007,7 +1136,11 @@ fn issuance_set_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Ste
     need(!has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "a lattice issuer key is never replaced")?;
     need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
     need(u64_of(&iss, COA).unwrap_or(0) == 0, "tecNO_PERMISSION", "a confidential outstanding amount")?;
-    Ok(unknown(PROOF))
+    // L4 §1.2: the register proof (`:391-401`), the last step; a key that does not decode is `tecBAD_PROOF` too.
+    let context = xrpl_lattice::context::issuance_set(account, &c.id, seq_proxy(top));
+    let proof = val(top, ZK_PROOF).unwrap_or_default();
+    let ok = lt_key(top, ISSUER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
+    Ok(proof_verdict("register", ok))
 }
 
 #[cfg(test)]

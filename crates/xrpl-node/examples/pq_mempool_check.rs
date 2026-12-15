@@ -164,8 +164,13 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
     READS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // With the predicted result (Lether L2): what the engine says xrpld will apply to a confidential transaction it
     // calls Valid ("code"), or why it cannot say ("unknown"); null for any other.
+    // Since L4 the prediction verifies a lattice proof; "verify_us" is that verification's time, measured inside the
+    // check (null when none was made). The first one in a process also builds the relation's tables.
+    let timing_before = xrpl_node::mempool::lattice_verify_timing();
     let (result, hash, fields, predicted) =
         xrpl_node::mempool::validate_transaction_predicted(blob, &xrpl_node::mempool::context::read_state);
+    let timing = xrpl_node::mempool::lattice_verify_timing();
+    let verify_us = (timing.count > timing_before.count).then(|| timing.last_ns / 1000);
     let reads = std::mem::take(&mut *READS.lock().unwrap_or_else(|e| e.into_inner()));
     let (name, reason) = verdict(&result);
     Ok(json!({
@@ -192,6 +197,7 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
             Prediction::Code(c) => json!({"code": c}),
             Prediction::Unknown(w) => json!({"unknown": w}),
         },
+        "verify_us": verify_us,
     }))
 }
 

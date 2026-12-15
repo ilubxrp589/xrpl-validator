@@ -81,8 +81,11 @@ pub fn validate_transaction_predicted(
 /// (`docs/post-quantum/lether-l4-2026-12-15.md` §0.4).
 #[cfg(feature = "pq")]
 pub fn predict_unchecked(tx_blob: &[u8], state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>) -> super::Prediction {
-    let _ = (tx_blob, state);
-    super::Prediction::None
+    let Some(top) = super::stobject::fields(tx_blob) else {
+        return super::Prediction::Unknown("the transaction's fields do not parse".into());
+    };
+    let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
+    super::confidential::predict(&top, tt, state)
 }
 
 /// The state reader the checks take.
