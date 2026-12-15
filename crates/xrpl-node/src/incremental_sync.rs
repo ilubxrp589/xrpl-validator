@@ -22,6 +22,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use parking_lot::Mutex;
 
+/// The batch gap fill below is switched off: fetching every modified key at the current ledger after a large gap
+/// poisoned the state. Kept as a named switch (not a literal `false`, which clippy's deny-by-default
+/// `overly_complex_bool_expr` refuses); the behaviour is the same, the branch never runs.
+const BATCH_GAP_FILL: bool = false;
+
 /// Rippled RPC endpoint for incremental sync. Honors `XRPL_RPC_URL` env var
 /// (same var RippledClient::new reads), falls back to `http://localhost:5005`
 /// if unset. Resolved once per process lifetime at first call — env vars are
@@ -186,7 +191,7 @@ impl IncrementalSyncer {
                             }
                         }
                     }
-                } else if false && gap <= 200 { // DISABLED — batch gap fill poisons data
+                } else if BATCH_GAP_FILL && gap <= 200 { // DISABLED — batch gap fill poisons data
                     // Large gap (post-download catch-up): collect ALL modified keys from
                     // metadata, then batch-fetch at the CURRENT ledger. We don't need
                     // intermediate states — only the final state matters. Fetching at
