@@ -1,4 +1,4 @@
-# The open ledger: a design for L9 (2026-12-15, design only, nothing implemented)
+# The open ledger: L9 (2026-12-15): the design, option A, and a back-to-back drill
 
 The documented limit reads: "the state is the last validated ledger the engine read, not xrpld's open ledger". This
 note covers four things:
@@ -7,7 +7,9 @@ note covers four things:
 - the ways to close it, with their size and risk;
 - which one I recommend.
 
-It is a design for a decision. No code here changes.
+§1-§4 are the design, written for a decision before any code. The decision was option A, then a measurement, not B
+yet. §5 is option A as built, §6 the back-to-back drill's expected verdicts (written before its first submission) and
+§7 its results.
 
 ## 1. What xrpld's open ledger holds that the engine lacks
 
@@ -127,3 +129,152 @@ open ledger, and the engine's feed is validated ledgers. It is not worth it alon
 4. **Keep C** as the drills' oracle.
 
 The decision is the coordinator's and James's. Nothing here is built until the go.
+
+## 5. Option A, as built (feature `pq`, off unless switched on)
+
+`crates/xrpl-node/src/mempool/in_flight.rs`; the switch is `set_in_flight(true)`, or `pq_mempool_check --in-flight on`.
+The default build has none of it.
+
+**The record.** The engine keeps the transactions it judged `Valid` or `Held` that no validated ledger holds yet (in
+`pq_mempool_check`: each request judged against the validated ledger). A held one is kept too: xrpld may still apply
+it, and keeping it only makes later answers more careful. For each, the entries it writes, named from its own fields,
+the most telling first:
+
+| Written by | Entry | The note says it changes |
+|---|---|---|
+| SetRegularKey; AccountSet setting or clearing `asfDisableMaster` (4) | the account root | who may sign |
+| SignerListSet | the SignerList | who may sign |
+| PasskeyListSet | the PasskeyList (`0x0047` ‖ account ‖ 0) | who may sign |
+| PQKeySet | the key entry it publishes, or the one its PQKeyID deletes (`PQKeySet.cpp:160-204`) | a PQ key that signatures reference |
+| any MPT transaction | the MPToken of the account, the Destination and the Holder; the issuance | an MPToken (its confidential counter, version, balances or key); the issuance |
+| CredentialCreate, CredentialAccept, CredentialDelete; any CredentialIDs | the credential | a credential |
+| DepositPreauth | by account (Authorize, Unauthorize) or by credentials (sorted, as `keylet::depositPreauth`) | a DepositPreauth |
+| another AccountSet | the account root | the account's flags |
+| a Destination | its account root | the destination's account |
+| every transaction | its own account root | the account's sequence and balance |
+
+A PQKeySet does not change who may sign: `checkSingleSign` compares the account the key signs for. A reference to a key
+not yet published is already held (`terNO_PQ_KEY`); one to a key being deleted gets the note.
+
+**What a check does with it.** `validate_transaction_predicted` records every entry the checks read. Then, when an
+in-flight transaction (not the one judged) writes one of them:
+- a refusal **from the signing-authority check** (`tefBAD_AUTH`, `tefMASTER_DISABLED`, `tefBAD_QUORUM`,
+  `tefNOT_MULTI_SIGNING`, `tefBAD_SIGNATURE`) becomes `Held`, its reason followed by "(not final: in flight: …)", if
+  the entry's writer changes who may sign. Any other refusal (`tefPAST_SEQ`, a signature that does not verify, a
+  malformed field) stays final;
+- a predicted code becomes `Unknown("in flight: <type> <hash>… from <account> (not yet in a validated ledger) changes
+  …")`;
+- a `Valid` verdict stays `Valid`, with the note (`in_flight_note()`; the checker's `"in_flight_note"`).
+
+It never adds a refusal. It works by entry, not by field: an in-flight transaction from the same account changes its
+sequence and balance, so every later prediction that reads that account's root names it. That is coarse, and the drill
+counts what it costs.
+
+**The sequence.** The engine already accepts any sequence at or above the validated one and refuses one below
+(`tefPAST_SEQ`), so N + 1, N + 2 pass. A second transaction with the sequence of one in flight passes too, with the
+note; xrpld refuses it (`tefPAST_SEQ`). Option A does not add that refusal.
+
+**Clean-up** (`prune_in_flight`, at each check against a validated ledger): a transaction leaves the record once its
+account's sequence in that ledger has passed its own (applied, or the sequence used by another), or once the ledger is
+past its LastLedgerSequence. A ticketed one (Sequence 0) leaves only by its LastLedgerSequence.
+
+**`pq_mempool_check`.** With `--in-flight on`, a request judged `Valid` or `Held` against the validated ledger is noted
+(`"in_flight_noted"`). Checks against a closed ledger consult the record. Checks against xrpld's open ledger
+("current") do not: that ledger already holds what is in flight. Each check reports `"in_flight"` (how many) and
+`"in_flight_note"`.
+
+**Tests** (`tests/mempool_in_flight.rs`: two tables of 11 and 7 rows, each row judged with the record on and off, off
+being exactly what it was before L9; and a third test):
+- who may sign (11 rows): SetRegularKey then the new key (`Held tefBAD_AUTH`); the master key disabled then
+  master-signed (`Valid`, the note); enabled again then master-signed (`Held tefMASTER_DISABLED`); SignerListSet then
+  multi-signed with no list yet, below the old quorum, or by a signer the new list adds (`Held tefNOT_MULTI_SIGNING`,
+  `tefBAD_QUORUM`, `tefBAD_SIGNATURE`); PasskeyListSet then the passkey (`Held tefBAD_AUTH`). What stays final: a
+  payment in flight then a random key (`Invalid tefBAD_AUTH`, the note), another account's SetRegularKey (no note), a
+  used sequence (`Invalid tefPAST_SEQ`), and the in-flight transaction judged again (`Valid`, no note);
+- predictions (7 rows, junk proofs, so a Send that passes everything else predicts `tecBAD_PROOF`): two Sends in a
+  row; MergeInbox then a Send; CredentialAccept then a Send with it (`tecBAD_CREDENTIALS` without the record);
+  DepositPreauth then a Send and AccountSet `asfDepositAuth` then a Send (`tecNO_PERMISSION` without it): each
+  `Unknown`, naming the in-flight transaction. An unrelated Payment changes nothing; a Payment to the destination
+  makes the Send's prediction `Unknown` (coarse: the root, not its flags);
+- the open ledger and the clean-up: a check against the open ledger does not consult the record; a validated ledger
+  whose account has used the sequence, or that is past the LastLedgerSequence, settles a transaction.
+
+## 6. The back-to-back drill: expected verdicts (written before its first submission)
+
+One private network of xrpld 5f17c29 (three classic validators, MPTokensV1, Credentials, ConfidentialTransfer and
+ConfidentialTransferLattice at genesis), the lab's `three.sh ol-on`. Every proof is our SDK's prover's (as in L6-L8).
+
+**The pairs.** In each pair the first transaction is submitted without waiting. The second is then made and submitted
+at once, before the first is in a validated ledger, so xrpld judges it against its open ledger, which holds the first.
+A lattice second's proof is made from xrpld's open-ledger entries (`ledger_entry` "current"), as a wallet sending
+twice in a row would make it. Each pair is followed to both final results before the next.
+
+**Three engine answers per row**, all from the L9 checker with `--signing-authority on`:
+- *with the record*: against the validated ledger, `--in-flight on` (option A). This is the row's expected verdict;
+- *without it*: a second instance with `--in-flight off`, the same validated ledger (what L8 said);
+- *the open ledger*: the first instance against xrpld's open ledger ("current"), the record not consulted. This is
+  what option B could at best say, if its own apply matched xrpld's exactly.
+
+An answer is **xrpld's** when:
+- for an applied row: it says `Valid` and predicts nothing, or predicts xrpld's code;
+- for a refused row: it says `Invalid`;
+- for a held row: it says `Held`.
+
+A `Held` verdict or an `Unknown` prediction is no answer. **Option B would have predicted better** on a row where the
+open-ledger answer is xrpld's and the answer with the record is not.
+
+**Expected** (the drill's `ol-table`). The engine column is the verdict with the record. "Note names" is a word the
+in-flight note must hold; a row without one may have a note or not.
+
+| Row | What | xrpld | engine (validated + in flight) | predicted | note names |
+|---|---|---|---|---|---|
+| S1 | SI creates the issuance: CanLock, CanTransfer, CanClawback, CanHoldConfidentialBalance | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S2 | SA authorizes it | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S3 | SB authorizes it | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S4 | SD authorizes it | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S5 | SI pays SA 1,000 | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S6 | SA sets asfDepositAuth | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S7 | SB sets asfDepositAuth | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S8 | SD sets asfDepositAuth | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S9 | SB preauthorizes SA (DepositPreauth Authorize) | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S10 | SA preauthorizes SB | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S11 | SI issues SA a LETHER credential (CredentialCreate); not accepted yet | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S12 | SD preauthorizes the credential (SI, LETHER) (DepositPreauth AuthorizeCredentials) | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| S13 | IssuanceSet SI: SI's key and its register proof (our prover) | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| S14 | Convert SA 500 with SA's key and register proof | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| S15 | Convert SB 0 with SB's key | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| S16 | Convert SD 0 with SD's key | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| S17 | MergeInbox SA, plain (SA's spending 500) | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| K1a | SetRegularKey: SK sets RK (a secp256k1 key with no account) | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| K1b | Payment SK → SB 1 XRP signed by RK, made and submitted at once (K1a not yet validated) | tesSUCCESS → tesSUCCESS | `Held:tefBAD_AUTH` | — | SetRegularKey |
+| K2a | AccountSet SK asfDisableMaster, signed by SK's master key | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| K2b | Payment SK → SB 1 XRP signed by SK's master key, at once: the open ledger's master key is disabled | tefMASTER_DISABLED | `Valid` | — | AccountSet |
+| K3a | AccountSet SK clears asfDisableMaster, signed by RK | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| K3b | Payment SK → SB 1 XRP signed by SK's master key, at once (K3a not yet validated) | tesSUCCESS → tesSUCCESS | `Held:tefMASTER_DISABLED` | — | AccountSet |
+| M1a | SignerListSet on SM: SC and SE, weight 1 each, quorum 2 | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| M1b | Payment SM → SB 1 XRP multi-signed by SC and SE, at once (M1a not yet validated) | tesSUCCESS → tesSUCCESS | `Held:tefNOT_MULTI_SIGNING` | — | SignerListSet |
+| L1a | Send SA → SB 10 (our prover's proof) | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| L1b | Send SA → SB 10, its proof made from the open ledger's entries (after L1a), at once | tesSUCCESS → tesSUCCESS | `Valid` | unknown:in flight | ConfidentialMPTSend |
+| L2a | MergeInbox SB (its inbox 20), plain | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | — |
+| L2b | Send SB → SA 5, its proof made from the open ledger's entries (SB's spending is 20 only after L2a), at once | tesSUCCESS → tesSUCCESS | `Valid` | unknown:in flight | ConfidentialMPTMergeInbox |
+| L3a | CredentialAccept: SA accepts SI's LETHER credential | tesSUCCESS → tesSUCCESS | `Valid` | — | — |
+| L3b | Send SA → SD 10, CredentialIDs [SA's LETHER] (SD preauthorizes (SI, LETHER)), at once (L3a not yet validated) | tesSUCCESS → tesSUCCESS | `Valid` | unknown:in flight | CredentialAccept |
+
+The setup rows run one at a time, each waited for; so do the fundings, which go back to back from the genesis account
+(their notes name the fundings before them).
+
+**Expected count: option B better on 7 rows** (K1b, K2b, K3b, M1b, L1b, L2b, L3b), the 7 second rows. On each, the
+open ledger holds what decides the answer:
+- K1b, K3b and M1b: with the record, `Held`; xrpld applies them;
+- K2b: with the record, `Valid` with the note; xrpld refuses it (`tefMASTER_DISABLED`). Option A adds no refusal;
+- L1b, L2b and L3b: with the record, `Unknown`; xrpld applies them.
+
+**Without the record**, the expectation is:
+- K1b, K3b and M1b: `Invalid` (L8 refuses for good what xrpld applies);
+- K2b: `Valid`;
+- L1b and L2b: a proof made on the open ledger fails against the validated one, so the prediction is `tecBAD_PROOF`
+  (for L2b, SB's validated spending is 0);
+- L3b: `tecBAD_CREDENTIALS` (the credential is not accepted in the validated ledger).
+
+These are recorded, not part of the pass mark. A pair whose first transaction was already validated when the second
+was checked does not exercise the gap: the record says so per pair (`first_in_flight_at_second_check`).
