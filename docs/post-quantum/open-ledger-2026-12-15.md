@@ -422,3 +422,51 @@ Expected tally:
   as xrpld's open ledger on all four who-may-sign rows. K2b is not counted as an answer, since `Held` is not final.
 - The validated column still trails the open ledger on K2b (held, not refused) and on L1b, L2b and L3b (`Unknown`;
   option B here covers who may sign only).
+
+## 9. L10b: the drill's results (2026-12-15, 22:01-22:04 UTC)
+
+xrpld `0.0.0-dev+5f17c29`, three validators, the four amendments as before. The checker is `pq_mempool_check` from the
+L10b code (sha256 `a1556cb6…`), run with `--in-flight overlay`. The prover is L9's (`96ee7908…`). The expected
+verdicts (§8) were committed at 22:01 UTC, before the first submission.
+
+**Tally.**
+- 39 rows, the same as L9's: 8 fundings, 17 setup rows, 7 pairs. xrpld's answer on every row was the same as in L9.
+- **36 of 39 as the table expects.** The 3 others (K1b, K3b, M1b) are the table's error again. §8 gave xrpld's
+  submit result as `tesSUCCESS`; it is `tecNO_PERMISSION`, because the open ledger applies the transaction with that
+  code at submission, as the final result shows. On those three, the engine's verdict, prediction and note are each as
+  expected. Not re-run.
+- xrpld against the engine: **38 agree, 1 documented** (K2b: held, not final, the reason naming K2a). No mismatch.
+- Every pair met the gap again: all 7 firsts were out of the validated ledger when their second was checked. Four
+  pairs landed in the same ledger. The signing pairs were submitted 0.044-0.052 s apart.
+
+**Against L9, row by row.** The validated verdict changed on four rows, the four who-may-sign seconds, and on no
+other:
+
+| Row | xrpld | L9 (option A) | L10b (overlay) | without the record | xrpld's open ledger |
+|---|---|---|---|---|---|
+| K1b SetRegularKey, then the new key | applied (`tecNO_PERMISSION`) | `Held tefBAD_AUTH` | **`Valid`**, the note names K1a | `Invalid tefBAD_AUTH` | `Valid` |
+| K2b master disabled, then master-signed | `tefMASTER_DISABLED` | `Valid` | **`Held tefMASTER_DISABLED`**, "(not final: in flight: AccountSet …)" (K2a) | `Valid` | `Invalid tefMASTER_DISABLED` |
+| K3b master enabled, then master-signed | applied (`tecNO_PERMISSION`) | `Held tefMASTER_DISABLED` | **`Valid`**, names K3a | `Invalid tefMASTER_DISABLED` | `Valid` |
+| M1b SignerListSet, then multi-signed | applied (`tecNO_PERMISSION`) | `Held tefNOT_MULTI_SIGNING` | **`Valid`**, names M1a | `Invalid tefNOT_MULTI_SIGNING` | `Valid` |
+
+- The three Lether seconds (L1b, L2b, L3b) are as in L9: `Valid`, prediction `Unknown`, each naming its first. The
+  overlay covers who may sign only.
+- The 35 other rows are unchanged. The same 15 rows carry a note: the 7 seconds, A2-A8, and K3a, which names K2b.
+  K2b was held, so it stays in the record until K3a uses its sequence.
+- The validated and open-ledger verdicts now differ on one row, K2b, against four in L9. The open ledger
+  answers better on K2b, L1b, L2b and L3b; the overlay on none.
+- Not final or not xrpld's answer: L9 had 7 rows; the overlay has 4 (K2b held; L1b, L2b and L3b `Unknown`).
+  Without the record, all 7 seconds are still wrong.
+
+**What it says.** For who may sign, the classic effects (RegularKey, master flag, SignerList, PasskeyList) are enough
+to answer as xrpld's open ledger:
+- the three transactions it applied pass;
+- the one it refuses is held, naming the cause, rather than passed.
+
+K2b stays `Held` and not `Invalid` by design: AccountSet asfDisableMaster can still fail (for example
+`tecNO_ALTERNATIVE_KEY`), and then the master key is not disabled. The rest of B, the three Lether rows, still needs
+the confidential `doApply` port.
+
+**Records** (lab, not committed): `privnet/drill-transactions-2026-12-15-open-ledger-b.json` and
+`privnet/drill-ledgers-2026-12-15-open-ledger-b.json`. Seeds stayed in the drill's memory. The records hold no seed or
+secret: the checks found none, and every 64-hex field in them is a hash, a ledger key or a public id.
