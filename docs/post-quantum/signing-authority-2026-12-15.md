@@ -230,3 +230,50 @@ Before L8, the engine said `Valid` for all seven refused rows: R4, Q4, Q5, M3, M
 xrpld's code for each. No row is expected to carry an authority note.
 
 The records go in the lab: `privnet/drill-{transactions,ledgers}-2026-12-15-signing-authority.json`.
+
+## 5. Results (2026-12-15, after §4 was committed)
+
+**The run.**
+- The network formed with xrpld 0.0.0-dev+5f17c29. The amendments were as §4 sets them: BatchV1_1, QuantumSphincs and
+  Passkey were off.
+- The checker was `pq_mempool_check` from commit f1fd2147 (sha256 `bebe84e8…`), run with `--signing-authority on`.
+- Our prover came from the L6 lattice referee (`96ee7908…`), and ML-DSA-65 signing from the three-algorithm referee
+  (`05b76edc…`).
+
+**The tally.** There were 31 rows: the 7 fundings and the 24 of §4.
+- **30 of 31 came out as the table expected.**
+- **The engine agreed with xrpld on all 31**, with the same class and, for every refusal, the same code.
+
+| | Rows | xrpld | The engine |
+|---|---|---|---|
+| refused for who signed | R4, Q5, D1 | `tefBAD_AUTH` | `Invalid` `tefBAD_AUTH` |
+| | Q4 | `tefMASTER_DISABLED` | `Invalid` `tefMASTER_DISABLED` |
+| | M3 | `tefBAD_QUORUM` | `Invalid` `tefBAD_QUORUM` |
+| | M4 | `tefBAD_SIGNATURE` | `Invalid` `tefBAD_SIGNATURE` |
+| | M5 | `tefNOT_MULTI_SIGNING` | `Invalid` `tefNOT_MULTI_SIGNING` |
+| applied | the fundings; R1-R3, Q1-Q3, M1, M2, L1-L8 | `tesSUCCESS` | `Valid` |
+| applied | D2 | `tecNO_PERMISSION` | `Valid`, predicted `tecNO_PERMISSION` |
+
+- **The seven refused rows.** Before L8 the engine would have called all seven `Valid`. Each one is now xrpld's code.
+- **The regular keys.**
+  - Q3 is the migration path: an ML-DSA-65 key as the RegularKey of an account whose master is disabled. xrpld and
+    the engine both accept it.
+  - Q5 uses the same ML-DSA-65 key for another account. Both refuse it.
+- **Predictions.** There were five (L5-L8 and D2), and all five equal xrpld's result. None was `Unknown`, and no row
+  carried an authority note.
+- **The open ledger.** The engine's check against xrpld's open ledger (the "current" column) gave the same answer as
+  the validated ledger on every row.
+
+**The one row not as expected: D2, and the error was in my table, not in the engine.**
+- A lattice `ConfidentialMPTSend` needs a destination under DepositAuth (L2 §5). xrpld applied D2 with
+  `tecNO_PERMISSION`, and the engine predicted exactly that: "a lattice destination needs DepositAuth".
+- L7's drill set `asfDepositAuth` on its destinations; this drill's setup left it out, and §4 wrongly expected
+  `tesSUCCESS`.
+- Who signed was still judged. D2 was signed by RK, SA's regular key, and passed `checkSign` in both xrpld and the
+  engine; otherwise it would have been refused with a `tef` before preclaim reached the DepositAuth rule.
+- The other confidential transactions signed by RK applied with `tesSUCCESS` as predicted: L6 (a Convert with a
+  register proof) and L8 (a MergeInbox).
+- Following the one-drill rule, D2 was not run again with DepositAuth set.
+
+**The records.** The lab holds `privnet/drill-{transactions,ledgers}-2026-12-15-signing-authority.json`. They contain
+no seed and no secret; the checks found only public keys and ledger keys.
