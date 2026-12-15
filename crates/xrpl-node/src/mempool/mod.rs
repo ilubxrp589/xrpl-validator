@@ -31,12 +31,20 @@ pub(crate) mod confidential;
 /// `docs/post-quantum/signing-authority-2026-12-15.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod authority;
+/// Feature `pq`, behind a switch: what the engine judged that no validated ledger holds yet (L9's option A;
+/// `docs/post-quantum/open-ledger-2026-12-15.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod in_flight;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
 #[cfg(feature = "pq")]
 pub use authority::{authority_note, set_signing_authority};
+#[cfg(feature = "pq")]
+pub use in_flight::{
+    in_flight_count, in_flight_note, note_in_flight, prune_in_flight, set_in_flight, set_in_flight_considered,
+};
 #[cfg(feature = "pq")]
 pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]
