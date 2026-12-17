@@ -40,6 +40,8 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temREDUNDANT", -275, "The transaction is redundant."),
     ("temDISABLED", -273, "The transaction requires logic that is currently disabled."),
     ("temBAD_SIGNER", -272, "Malformed: No signer may duplicate account or other signers."),
+    // xrpld 5f17c29 (`TER.h:110`, `TER.cpp:235`): BallotCreate's OptionCount (feature `pq`'s rules).
+    ("temINVALID_COUNT", -266, "Malformed: Count field outside valid range."),
     ("temUNKNOWN", -264, "The transaction requires logic that is not implemented yet."),
     ("temSEQ_AND_TICKET", -263, "Transaction contains a TicketSequence and a non-zero Sequence."),
     ("temARRAY_EMPTY", -253, "Malformed: Array is empty."),

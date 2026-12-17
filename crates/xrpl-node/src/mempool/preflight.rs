@@ -11,8 +11,9 @@
 //! **What is not run** (each refusal it would add is left to xrpld, so the mempool may call such a transaction `Valid`
 //! where xrpld refuses it; it never refuses one xrpld accepts): the full SOTemplate of each type (required and allowed
 //! fields; only the role-signature fields' placement is checked here); the per-type `preflight` of every type but
-//! `PaymentChannelClaim`, `Batch`, `SetRegularKey` (and, with `pq`, `PQKeySet` and `SetManifest`); the flag masks of
-//! the types that define their own (all but `Batch` and `PaymentChannelClaim`; every other type gets the universal
+//! `PaymentChannelClaim`, `Batch`, `SetRegularKey` (and, with `pq`, `PQKeySet`, `SetManifest`, and on AlphaNet's
+//! profile the confidential and ballot types); the flag masks of the types that define their own (all but `Batch` and
+//! `PaymentChannelClaim`, and with `pq` on AlphaNet's profile `BallotCreate`; every other type gets the universal
 //! mask); `preflightUniversal` (`fixCleanup3_2_0`'s amount check); a `Delegate`'s permission table; the MPT-amount
 //! local check; the `Sponsor` fields (the engine's codec cannot decode them, so such a transaction never gets here).
 
@@ -85,6 +86,11 @@ fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
         // xrpld 5f17c29 `transactions.macro:1391-1395`: PasskeyListSet, 201, under Passkey (AlphaNet's profile).
         if tt == super::passkey::TT_PASSKEY_LIST_SET && super::passkey::applies() {
             return Ok(Some("Passkey"));
+        }
+        // xrpld 5f17c29 `transactions.macro:1555-1604`: the ballot types, 214-217, under ConfidentialVoting (AlphaNet's
+        // profile; `docs/post-quantum/ballots-2026-12-17.md`).
+        if super::confidential::is_ballot(tt) && super::confidential::applies() {
+            return Ok(Some("ConfidentialVoting"));
         }
     }
     let post_quantum_branch = cfg!(feature = "pq");
@@ -310,6 +316,10 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
     let mask = match tt {
         TT_BATCH => Some(TF_BATCH_MASK),
         TT_PAYCHAN_CLAIM => Some(TF_PAYCHAN_CLAIM_MASK),
+        // With `pq`, on AlphaNet's profile: BallotCreate's own (`V/BallotCreate.cpp:51-54`); the other ballot types take
+        // the universal mask.
+        #[cfg(feature = "pq")]
+        super::confidential::TT_BALLOT_CREATE if super::confidential::applies() => Some(super::confidential::TF_BALLOT_CREATE_MASK),
         _ if universal_mask(tt) => Some(TF_UNIVERSAL_MASK),
         _ => None,
     };

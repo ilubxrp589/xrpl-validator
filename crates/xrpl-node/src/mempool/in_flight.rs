@@ -65,6 +65,11 @@ enum Kind {
     Preauth,
     /// A PQ key a signature's reference names.
     PqKey,
+    /// A vote's account root: the voter's sequence and balance, and the vote lock on its MPToken (whose holder is the
+    /// vote's own account; `docs/post-quantum/ballots-2026-12-17.md` §2).
+    VoteLock,
+    /// A Ballot or a BallotVote.
+    Ballot,
 }
 
 impl Kind {
@@ -79,6 +84,8 @@ impl Kind {
             Kind::Credential => "a credential",
             Kind::Preauth => "a DepositPreauth",
             Kind::PqKey => "a PQ key that signatures reference",
+            Kind::VoteLock => "the voter's sequence and balance, and its vote lock (VoteLockedAmount on its MPToken)",
+            Kind::Ballot => "a ballot or a ballot vote",
         }
     }
 }
@@ -174,6 +181,10 @@ fn type_name(tt: u16) -> String {
         89 => "ConfidentialMPTClawback",
         t if t == super::passkey::TT_PASSKEY_LIST_SET => "PasskeyListSet",
         t if t == crate::pq::numbers().pq_key_set => "PQKeySet",
+        super::confidential::TT_BALLOT_CREATE => "BallotCreate",
+        super::confidential::TT_BALLOT_CAST_VOTE => "BallotCastVote",
+        super::confidential::TT_BALLOT_FINALIZE => "BallotFinalize",
+        super::confidential::TT_BALLOT_DELETE => "BallotDelete",
         t => return format!("transaction type {t}"),
     };
     name.to_string()
@@ -193,6 +204,33 @@ fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<([u8; 32], K
     let root = |id: &[u8; 20]| keylet::account_root_key(id).0;
     let n = crate::pq::numbers();
     let mut w = Vec::new();
+    // The ballot types (AlphaNet's profile; `docs/post-quantum/ballots-2026-12-17.md` §2): a vote locks the voter's
+    // balance, which every later check of the voter's own transactions reads through its root; and each type's Ballot
+    // and BallotVote (`keylet::ballot`, `keylet::ballotVote`).
+    if super::confidential::applies() && super::confidential::is_ballot(tt) {
+        let ballot = get(top, 5, 251).and_then(|x| <[u8; 32]>::try_from(x.value).ok());
+        let seq = match u32_of(top, 2, 4).unwrap_or(0) {
+            0 => u32_of(top, 2, 41).unwrap_or(0),
+            s => s,
+        };
+        match tt {
+            super::confidential::TT_BALLOT_CAST_VOTE => {
+                w.push((root(account), Kind::VoteLock));
+                if let Some(b) = ballot {
+                    w.push((b, Kind::Ballot));
+                    w.push((super::confidential::ballot_vote_key(&b, account), Kind::Ballot));
+                }
+            }
+            super::confidential::TT_BALLOT_CREATE => w.push((super::confidential::ballot_key(account, seq), Kind::Ballot)),
+            super::confidential::TT_BALLOT_DELETE => {
+                if let Some(b) = ballot {
+                    w.push((super::confidential::ballot_vote_key(&b, account), Kind::Ballot));
+                    w.push((b, Kind::Ballot));
+                }
+            }
+            _ => w.extend(ballot.map(|b| (b, Kind::Ballot))),
+        }
+    }
     // Who may sign (`checkSingleSign`, `checkMultiSign`: the RegularKey and the master flag, the SignerList, the
     // PasskeyList).
     match tt {

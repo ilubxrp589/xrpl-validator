@@ -24,7 +24,8 @@ pub mod pq_tx;
 #[cfg(feature = "pq")]
 pub(crate) mod passkey;
 /// Feature `pq`, AlphaNet's profile: the confidential MPT transactions with and without `ConfidentialTransferLattice`
-/// (template, gates, preflight, fees, the state checks behind the predicted result, and since L4 the lattice proofs).
+/// (template, gates, preflight, fees, the state checks behind the predicted result, and since L4 the lattice proofs);
+/// ConfidentialVoting's ballot types up to their first proof (`docs/post-quantum/ballots-2026-12-17.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod confidential;
 /// Feature `pq`, behind a switch: who may sign (xrpld 5f17c29's `checkSingleSign` and `checkMultiSign`;

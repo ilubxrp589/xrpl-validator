@@ -8,6 +8,9 @@
 //! Every rule, its `file:line` at xrpld 5f17c29 and the known differences: `docs/post-quantum/lether-l2-2026-12-14.md`
 //! (sections 1-5 are this file's specification, written before it) and, for the proofs,
 //! `docs/post-quantum/lether-l4-2026-12-15.md` (sections 0-2).
+//!
+//! ConfidentialVoting's ballot types (214-217) up to their first proof are in [`ballot`]
+//! (`docs/post-quantum/ballots-2026-12-17.md`); this file routes them.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +24,10 @@ use super::preflight::Refusal;
 use super::sign::State;
 use super::stobject::{account20, be_u16, be_u32, fields, get, Field};
 use super::ter;
+
+mod ballot;
+pub(crate) use ballot::{ballot_key, ballot_vote_key, is_ballot, TF_BALLOT_CREATE_MASK, TT_BALLOT_CAST_VOTE, TT_BALLOT_CREATE,
+                        TT_BALLOT_DELETE, TT_BALLOT_FINALIZE};
 
 /// Whether these rules apply: AlphaNet's profile (the only code with the confidential lattice transactions).
 pub(crate) fn applies() -> bool {
@@ -284,7 +291,7 @@ static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
     let Some(types) = r.get("TRANSACTION_TYPES").and_then(Value::as_object) else { return out };
     for (name, number) in types {
         let Some(tt) = number.as_u64().and_then(|n| u16::try_from(n).ok()) else { continue };
-        if !is_confidential(tt) {
+        if !is_confidential(tt) && !is_ballot(tt) {
             continue;
         }
         let mut t = Template { required: Vec::new(), allowed: HashSet::new() };
@@ -303,7 +310,8 @@ static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
 
 /// E1 (`STObject::applyTemplate`, `STObject.cpp:160-205`, from `STTx.cpp:77`, `:94`): `ConfidentialAdds` belongs to no
 /// transaction; a confidential type's required fields, and no field outside its format. xrpld throws while it builds
-/// the transaction, so `submit` answers `invalidTransaction`.
+/// the transaction, so `submit` answers `invalidTransaction`. The ballot types too, their arrays' members first (they are
+/// checked as xrpld reads them, before the type's format).
 pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     if !applies() {
         return Ok(());
@@ -311,6 +319,7 @@ pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     if has(top, CONFIDENTIAL_ADDS) && !is_confidential(tt) {
         return Err("invalidTransaction: Field 'ConfidentialAdds' found in disallowed location.".into());
     }
+    ballot::inner_formats(top, tt)?;
     let Some(t) = TEMPLATES.get(&tt) else { return Ok(()) };
     if let Some((_, name)) = t.required.iter().find(|(c, _)| !has(top, *c)) {
         return Err(format!("invalidTransaction: Field '{name}' is required but missing."));
@@ -340,10 +349,13 @@ fn lattice() -> Option<bool> {
 
 /// `checkExtraFeatures` (after the type's amendment, before `preflight1`; `Transactor.h:736-740`): a Send's
 /// `CredentialIDs` need `Credentials` (`T/ConfidentialMPTSend.cpp:28-32`); MirrorUpdate needs `ConfidentialTransfer`
-/// (`T/ConfidentialMPTMirrorUpdate.cpp:22-27`).
+/// (`T/ConfidentialMPTMirrorUpdate.cpp:22-27`); the ballot types' ([`ballot::extra_features`]).
 pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     if !applies() {
         return Ok(());
+    }
+    if is_ballot(tt) {
+        return ballot::extra_features(top, tt);
     }
     let off = |name: &str| amendment_enabled(name) == Some(false);
     match tt {
@@ -358,6 +370,9 @@ pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
 pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     if !applies() {
         return Ok(());
+    }
+    if is_ballot(tt) {
+        return ballot::preflight(top, tt);
     }
     let lattice = lattice();
     match tt {
@@ -649,8 +664,11 @@ fn issuance_set(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal>
 
 /// The extra base fees the type adds (`calculateBaseFee(view, tx, m)`, `Transactor.cpp:586-593`): `kConfidentialFee
 /// Multiplier` 9, `kLatticeFeeMultiplier` 34 (`Protocol.h:658`, `:694`). Unknown rules: the off table, the lower floor.
-/// None for another type.
+/// None for another type. The ballot types: [`ballot::fee_multiplier`].
 pub(crate) fn fee_multiplier(top: &[Field<'_>], tt: u16) -> Option<u64> {
+    if applies() && is_ballot(tt) {
+        return Some(ballot::fee_multiplier(tt));
+    }
     if !applies() || !is_confidential(tt) {
         return None;
     }
@@ -957,7 +975,11 @@ fn ct_ok(o: &[Field<'_>], f: F) -> bool {
 
 /// The prediction for a transaction the checks before it call `Valid` (E5): each type's `preclaim` in xrpld's order,
 /// up to its proof. Only under the lattice rules; with them off or unknown, or without a ledger, nothing is predicted.
+/// The ballot types, with or without the lattice rules: [`ballot::predict`].
 pub(crate) fn predict(top: &[Field<'_>], tt: u16, state: State<'_>) -> Prediction {
+    if applies() && is_ballot(tt) {
+        return ballot::predict(top, tt, state);
+    }
     if !applies() || !is_confidential(tt) {
         return Prediction::None;
     }
