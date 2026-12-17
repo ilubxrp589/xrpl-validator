@@ -158,3 +158,64 @@ The 26 fundings come first, back to back from the genesis account: `tesSUCCESS`,
   - Their Lether record (Falcon-512): the same.
   - Ten of our cells have nothing of theirs to compare with: the ML-DSA-44 Lether run ("no record" there), and the
     eight cells of the ML-DSA-65 and SLH-DSA columns (not in their table).
+
+## 4. Results (2026-12-17, 03:14-03:20 UTC)
+
+xrpld `0.0.0-dev+5f17c29`, three classic validators. The drill checked that 78 amendments were on.
+- Referee: `pq_referee` from the SDK's `pq/lattice` (2bb4ebe) with every key type and the lattice prover, sha256
+  `e83ca984…`.
+- Checker: L10's `pq_mempool_check`, run with `--signing-authority on --in-flight overlay`.
+- The expected verdicts (§3) and their amendment correction were committed before the first submission.
+- The first start (03:12 UTC) stopped at its amendment check, before any transaction: 66 of the 68 it asked for were
+  on (§2). It is not counted as a run.
+
+**Tally.**
+- 104 rows: 26 fundings and 78 others. **102 of 104 as the table expects.**
+- xrpld against the engine: **104 agree**. None documented, no mismatch.
+- The two others (XF5, XD5) are the table's error, not the engine's. Both are confidential Sends between the two Lether
+  accounts. xrpld applied them with `tecNO_PERMISSION`: in 5f17c29 a confidential Send's destination needs
+  DepositAuth. L9's setup set it (S6-S8); this table forgot. The engine predicted exactly that code, "a lattice
+  destination needs DepositAuth". A `tec` is applied only after `checkSign` passes, so each Falcon-512 and ML-DSA-44
+  signature on those Sends was accepted. Not re-run.
+- No row but the fundings carries an in-flight note (the 25 fundings after the first, back to back from genesis, as in
+  L9).
+
+**The matrix against XRPLF's.**
+
+| Row | secp256k1 | Ed25519 | ML-DSA-44 | Falcon-512 | SHRINCS | UOV | ML-DSA-65 | SLH-DSA-SHA2-128s |
+|---|---|---|---|---|---|---|---|---|
+| 1 master key | pass (= XRPLF) | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | pass (new) | pass (new) |
+| 2 regular key | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | pass (new) | pass (new) |
+| 3 multi-signed | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | pass (new) | pass (new) |
+| 4 channel claim | pass (=) | pass (=) | pass (=) | pass (=) | pass (=) | refused by rule (=) | pass (new) | pass (new) |
+| Lether | — | — | **differs** (XRPLF: no record) | **differs** from XRPLF's "ran" | — | — | — | — |
+
+- **Rows 1-4: all 24 of XRPLF's published cells give the same answer.** Each pass is every row of the cell applied
+  with `tesSUCCESS` and judged `Valid` by the engine.
+  - Row 4 includes the claim paid and the channel gone from the validated ledger after `tfClose`.
+  - UOV's channel is refused by rule as XRPLF found: `temMALFORMED` at submit, never in a ledger. The engine says
+    `Invalid temMALFORMED`.
+  - The eight cells of the ML-DSA-65 and SLH-DSA columns, not in XRPLF's table, pass.
+- **Lether, plainly:** our cell differs from XRPLF's Falcon-512 record, and the cause is our setup, not the key type.
+  - XRPLF's 13 transactions (convert, send, convert back) were each `tesSUCCESS`.
+  - Ours, from the Falcon-512 account and from the ML-DSA-44 account: MPTokenAuthorize, Convert (with the register
+    proof), MergeInbox and ConvertBack were each `tesSUCCESS`, and the engine predicted `tesSUCCESS` for each lattice
+    one.
+  - The Send was `tecNO_PERMISSION`: the destination had no DepositAuth (above). So no confidential amount moved
+    between the two accounts.
+
+**Sizes (bytes).** A Payment signed with each master key:
+- secp256k1 193, Ed25519 187, ML-DSA-44 3,824, Falcon-512 1,655, SHRINCS 5,917 (stateless), UOV 246 (21-byte
+  reference);
+- ML-DSA-65 5,353, SLH-DSA 7,980.
+
+XRPLF's are 5 bytes smaller in each of their six (189 … 241); ours carry a `LastLedgerSequence`.
+- Multi-signed: 7,616 for ML-DSA-44, 11,802 for SHRINCS and 15,928 for SLH-DSA.
+- Lether:
+  - Sends: 52,740 from Falcon-512 and 54,903 from ML-DSA-44.
+  - Our prover: register proofs 25.4 KB (62-69 ms), Send proofs 40.1 KB (105-110 ms), convert-back proofs 30.9 KB
+    (67-167 ms).
+
+**Records** (lab, not committed): `privnet/drill-{transactions,ledgers}-2026-12-16-account-matrix.json`. Seeds stayed in
+the drill's memory, and the lattice keys went to the referee on standard input. The records hold no seed or secret:
+the checks found none, and every 64-hex field in them is a hash, a ledger or entry key, or a public id.
