@@ -150,3 +150,92 @@ What each count means:
 - **n4** trusts the three validators, each named by 7 lists against a threshold of 4 (7 / 2 + 1), and keeps
   validating ledgers.
 - **n5 and n6** never validate; they only read lists.
+
+## 4. Results (run 2026-12-17 03:57 UTC, on the build machine)
+
+**43 of 43 documents went as §3 expected, and on all 43 the engine agreed with xrpld.**
+
+A correction to §3: it says "49 documents", but the parts it lists (28 + 7 + 7 + 1) add up to 43. That was an
+arithmetic slip. All 43 were served, and no verdict in §3 changed.
+
+| Document | Node | secp256k1 | Ed25519 | ML-DSA-44 | Falcon-512 | SHRINCS | UOV | SLH-DSA |
+|---|---|---|---|---|---|---|---|---|
+| G | n4 | accepted | accepted | accepted | accepted | accepted | accepted | accepted |
+| F (flipped byte) | n4 | invalid | invalid | invalid | invalid | invalid | invalid | invalid |
+| W (wrong publisher) | n4 | untrusted | untrusted | untrusted | untrusted | untrusted | untrusted | untrusted |
+| S (stale sequence) | n4 | stale | stale | stale | stale | stale | stale | stale |
+| E (expired) | n5 | expired | expired | expired | expired | expired | expired | expired |
+| G, no key-type amendment | n6 | accepted | accepted | invalid | invalid | invalid | kept / invalid | invalid |
+
+Each cell is xrpld's word, and the engine gave the same word. The one exception is n6's UOV cell: xrpld kept the
+list for QuantumUOV and the engine called it invalid. §3 counts that pair as agreeing, because neither applies the
+list.
+
+**What each server did.**
+- **n4**:
+  - read all 28 sites;
+  - trusted the 3 validators, with validation quorum 3;
+  - reached state `full` and validated ledger 19;
+  - showed `validator_list` with 7 lists, status `active`.
+  
+  Its log names each refusal, 7 times each:
+  - "Invalid signature in manifest from publisher" (F);
+  - "UNL manifest is signed by an unrecognized publisher key" (W);
+  - "Ignored 1 stale validator list(s)" (S).
+- **n5**: applied the 7 expired lists ("Applied 1 expired validator list(s)"). It trusted no validator, so its
+  quorum was off (4294967295). Every publisher showed `available: false`.
+- **n6**:
+  - applied the secp256k1 and Ed25519 lists.
+  - Logged "UNL manifest exceeds maximum size" 4 times and ignored the ML-DSA-44, Falcon-512, SHRINCS and SLH-DSA
+    lists as invalid. This is the size bound of §1: 358 bytes without Quantum, checked before the key.
+  - For the UOV list, logged "Kept a list from uov publisher … until QuantumUOV is enabled".
+  
+  The engine refused those five lists for a different reason, "publisher manifest: master signature invalid". The
+  key type is not enabled under n6's amendments, so the engine never reached the size question. The verdicts are
+  the same; the reasons are not.
+- **n7**: did not start. Exit 255, with:
+  - `ValidatorList:ERR Invalid validator list publisher key: …`
+  - `Application:FTL Invalid entry in validator configuration.`
+  
+  This is the config-load refusal of §1: `enabledPublicKeyType` has no arm for ML-DSA-65. The engine also called
+  the ML-DSA-65 list invalid.
+- **Our SDK** refused the ML-DSA-65 list without `--unchecked`: "an ML-DSA-65 key is an account key: no manifest
+  holds one (Manifest.cpp:83-85)".
+
+**Sizes** (bytes, from the G lists; seq 10; one signing each):
+
+| Publisher type | Master key | Publisher manifest | List signature | Document | Signing time |
+|---|---|---|---|---|---|
+| secp256k1 | 33 | 222 | 70 | 1,022 | 2 ms |
+| Ed25519 | 33 | 208 | 64 | 994 | 2 ms |
+| ML-DSA-44 | 1,312 | 7,482 | 2,420 | 17,960 | 6 ms |
+| Falcon-512 | 897 | 3,144 | 666 | 7,838 | 41 ms |
+| SHRINCS (stateless) | 49 | 11,668 | 5,777 | 27,732 | 579 ms |
+| UOV (F2 reference; the manifest holds both forms) | 33 | 93,474 | 135 | 125,488 | 28 ms |
+| SLH-DSA-SHA2-128s | 33 | 15,794 | 7,856 | 37,358 | 464 ms |
+| ML-DSA-65 (n7 only, `--unchecked`) | 1,952 | 10,540 | 3,309 | 25,098 | 6 ms |
+
+The UOV publisher manifest (93,474 bytes) is under xrpld's 96,000-byte bound, `kMaxManifestBase64`. It is far over
+every bound without QuantumUOV, which is why xrpld keeps the list rather than applying it.
+
+**Not drilled:** the three engine differences of §1 (the optional pin, the `public_key` field, the equal sequence).
+Every document here had an S sequence below G's, so the equal-sequence case did not arise.
+
+**Builds.**
+- xrpld `0.0.0-dev+5f17c29`, sha256 `e68e3674bf9c3797…`.
+- SDK `pq_referee` with `vl-sign`, sha256 `438715e5d97865d9…`.
+- Engine `pq_vl_check`, sha256 `2a1cd5f163e85a7e…`.
+
+**Suites after the code changes:**
+- Engine `pq_vl_check` tests: red 0/4, green 4/0.
+- Engine pq suite: 2589 passed, 0 failed, 7 ignored. Default suite: 2429 passed, 0 failed, 6 ignored. Both are
+  unchanged, and the default build is unchanged.
+- SDK `vl-sign` tests: red, with 2 of 7 (pq) and 4 of 16 (all features, release) failing. Green: 7/0 and 16/0.
+  - SDK workspace default: 1710 passed, 0 failed, 2 ignored, unchanged.
+  - fmt and clippy (`-D warnings`) are clean.
+
+**Records** are in the lab:
+- `privnet/drill-lists-2026-12-17-publisher-keys.json`;
+- the 36 documents and the plan in `privnet/publisher-lists-2026-12-17/`.
+
+No seed or secret is in any of them.
