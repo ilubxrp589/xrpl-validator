@@ -86,15 +86,70 @@ fn on_off(flag: &str, v: &str) -> Result<bool, String> {
     }
 }
 
-fn parse(_args: &[String]) -> Result<Options, String> {
-    // Red (GAP A): the command line is not read yet.
-    Err("not yet".into())
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut profile = pq::Profile::AlphaNet;
+    let mut all = true;
+    let mut one: Vec<(String, bool)> = Vec::new();
+    let (mut pin, mut now, mut last_good, mut files) = (None, None, Vec::new(), Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| format!("{a} needs a value"));
+        match a.as_str() {
+            "--profile" => {
+                profile = match value()?.as_str() {
+                    "alphanet" => pq::Profile::AlphaNet,
+                    "quantum" => pq::Profile::Quantum,
+                    other => return Err(format!("--profile is alphanet or quantum, not {other}")),
+                }
+            }
+            "--key-types" => all = on_off(a, &value()?)?,
+            "--quantum" | "--quantum-falcon" | "--quantum-uov" | "--quantum-shrincs" | "--quantum-sphincs"
+            | "--quantum-mldsa65" => {
+                let v = on_off(a, &value()?)?;
+                one.push((a.clone(), v));
+            }
+            "--pin" => pin = Some(value()?),
+            "--now" => now = Some(value()?.parse::<u64>().map_err(|e| format!("--now: {e}"))?),
+            "--last-good" => {
+                let v = value()?;
+                let (key, seq) = v.split_once('=').ok_or("--last-good is HEX=SEQUENCE")?;
+                let seq = seq.parse::<u64>().map_err(|e| format!("--last-good: {e}"))?;
+                last_good.push((key.to_uppercase(), seq));
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
+            file => files.push(file.to_string()),
+        }
+    }
+    let mut switches = Switches::all(all);
+    for (flag, v) in one {
+        match flag.as_str() {
+            "--quantum" => switches.quantum = v,
+            "--quantum-falcon" => switches.falcon = v,
+            "--quantum-uov" => switches.uov = v,
+            "--quantum-shrincs" => switches.shrincs = v,
+            "--quantum-sphincs" => switches.sphincs = v,
+            _ => switches.mldsa65 = v,
+        }
+    }
+    if files.is_empty() {
+        return Err("no list document given".into());
+    }
+    Ok(Options { profile, switches, pin, now, last_good, files })
 }
 
 /// A key's type, by its length and first byte as xrpld's `publicKeyType` reads it.
-fn algo_name(_key: &[u8]) -> &'static str {
-    // Red (GAP A): no key type is told yet.
-    "unknown"
+fn algo_name(key: &[u8]) -> &'static str {
+    match (key.len(), key.first().copied()) {
+        (33, Some(0x02 | 0x03)) => "secp256k1",
+        (33, Some(0xED)) => "ed25519",
+        (33, Some(0xF5)) => "slh-dsa-sha2-128s",
+        (33, Some(0xF2)) => "uov (F2 reference)",
+        (1312, _) => "ml-dsa-44",
+        (897, Some(0x09)) => "falcon-512",
+        (49, Some(0xF7)) => "shrincs",
+        (1952, _) => "ml-dsa-65",
+        _ => "unknown",
+    }
 }
 
 /// xrpld's word for an error of `verify_vl_at`.
@@ -150,9 +205,14 @@ fn verdict(body: &Value, pin: Option<&str>, now: u64, last_good: &mut HashMap<St
 }
 
 /// The verdicts on `docs` (name, body), in order.
-fn check_lists(_docs: &[(String, Value)], _pin: Option<&str>, _now: u64, _last_good: &mut HashMap<String, u64>) -> Vec<Value> {
-    // Red (GAP A): no document is judged yet.
-    Vec::new()
+fn check_lists(docs: &[(String, Value)], pin: Option<&str>, now: u64, last_good: &mut HashMap<String, u64>) -> Vec<Value> {
+    docs.iter()
+        .map(|(name, body)| {
+            let mut v = verdict(body, pin, now, last_good);
+            v["file"] = json!(name);
+            v
+        })
+        .collect()
 }
 
 fn main() {
