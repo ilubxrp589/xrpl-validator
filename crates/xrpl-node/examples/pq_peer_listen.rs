@@ -264,6 +264,60 @@ fn judged_shrincs(on: bool, was: bool, check: impl FnOnce() -> SigOutcome) -> Si
     o
 }
 
+/// The two hash-based families a validator signs with on AlphaNet's rules, each behind its own amendment: SHRINCS
+/// (`--algo shrincs`) and SLH-DSA-SHA2-128s (`--algo sphincs`, xrpld's name for it; GAP B,
+/// `validators-mldsa65-slhdsa-2026-12-17.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HashFamily {
+    form: Form,
+    /// The name the record and the checks use.
+    name: &'static str,
+    amendment: &'static str,
+    /// The prefix of the family's forgery keys in the record.
+    prefix: &'static str,
+}
+
+/// An `--algo` value. ML-DSA-65 is refused: xrpld 5f17c29 makes no validator of it (the GAP B doc, §1).
+fn algo_arg(a: &str) -> Result<String, String> {
+    // red: the four of before
+    if ["ml-dsa", "falcon", "uov", "shrincs"].contains(&a) {
+        return Ok(a.to_string());
+    }
+    Err(format!("--algo is ml-dsa, falcon, uov or shrincs, not {a}"))
+}
+
+/// The hash-based family an `--algo` names, if any.
+fn hash_family(algo: &str) -> Option<HashFamily> {
+    // red: SHRINCS only
+    (algo == "shrincs").then_some(HashFamily { form: Form::Shrincs, name: "SHRINCS", amendment: "QuantumShrincs", prefix: "shrincs" })
+}
+
+/// Judge `check` again with the family's amendment forced to `on`, then put it back to `was`.
+fn judged_family(f: HashFamily, on: bool, was: bool, check: impl FnOnce() -> SigOutcome) -> SigOutcome {
+    // red: SHRINCS only
+    if f.form == Form::Shrincs {
+        return judged_shrincs(on, was, check);
+    }
+    check()
+}
+
+/// The protobuf size of each message kind by key algorithm (the 6-byte frame header not counted): how many, the
+/// smallest, the largest, the total, and how many were over 1,024 bytes. XRPLF's performance page checks "the
+/// 1,024-byte limit of a proposal message"; xrpld 5f17c29 has no such limit in code (the GAP B doc, §1).
+#[derive(Default)]
+struct Sizes(BTreeMap<(String, String), (u64, usize, usize, u64, u64)>);
+
+impl Sizes {
+    fn add(&mut self, _kind: &str, _algo: &str, _bytes: usize) {
+        // red
+    }
+
+    fn to_json(&self) -> Value {
+        // red
+        json!([])
+    }
+}
+
 /// Judge `check` again with QuantumFalcon forced to `falcon` and Quantum to `quantum`, then put both back.
 fn judged_with(falcon: bool, quantum: bool, falcon_was: bool, quantum_was: bool, check: impl FnOnce() -> SigOutcome) -> SigOutcome {
     pq::force_quantum_falcon(Some(falcon));
@@ -1842,6 +1896,53 @@ mod tests {
         pq::force_quantum_uov(None);
         pq::force_profile(None);
         manifests::reset();
+    }
+
+    #[test]
+    fn sphincs_is_slh_dsa_and_ml_dsa_65_is_refused() {
+        assert_eq!(algo_arg("sphincs"), Ok("sphincs".to_string()));
+        assert_eq!(algo_arg("shrincs"), Ok("shrincs".to_string()));
+        let e = algo_arg("ml-dsa-65").expect_err("no ML-DSA-65 validator");
+        assert!(e.contains("ML-DSA-65") && e.contains("account key"), "{e}");
+        assert!(algo_arg("slh-dsa").is_err());
+        let s = hash_family("sphincs").expect("a family");
+        assert_eq!((s.form, s.name, s.amendment, s.prefix), (Form::SlhDsa, "SLH-DSA", "QuantumSphincs", "slhdsa"));
+        let h = hash_family("shrincs").expect("a family");
+        assert_eq!((h.form, h.name, h.amendment, h.prefix), (Form::Shrincs, "SHRINCS", "QuantumShrincs", "shrincs"));
+        assert_eq!(hash_family("falcon"), None);
+    }
+
+    #[test]
+    fn judged_family_turns_its_own_amendment_the_other_way_and_back() {
+        let s = hash_family("sphincs").expect("a family");
+        pq::force_quantum_sphincs(Some(true));
+        pq::force_quantum_shrincs(Some(true));
+        let seen = || if pq::quantum_sphincs_enabled() { SigOutcome::Valid } else { SigOutcome::Unsupported };
+        assert_eq!(judged_family(s, false, true, seen), SigOutcome::Unsupported);
+        assert!(pq::quantum_sphincs_enabled(), "put back");
+        assert!(pq::quantum_shrincs_enabled(), "the other family untouched");
+        pq::force_quantum_sphincs(None);
+        pq::force_quantum_shrincs(None);
+    }
+
+    #[test]
+    fn sizes_count_each_kind_and_those_over_1024_bytes() {
+        let mut s = Sizes::default();
+        s.add("proposal", "SLH-DSA-SHA2-128s", 7950);
+        s.add("proposal", "SLH-DSA-SHA2-128s", 7952);
+        s.add("proposal", "SLH-DSA-SHA2-128s", 1000);
+        s.add("validation", "SLH-DSA-SHA2-128s", 8100);
+        s.add("proposal", "secp256k1", 1024);
+        let j = s.to_json();
+        let rows = j.as_array().expect("rows");
+        assert_eq!(rows.len(), 3);
+        let p = rows.iter().find(|r| r["kind"] == "proposal" && r["algo"] == "SLH-DSA-SHA2-128s").expect("proposals");
+        assert_eq!((p["n"].as_u64(), p["min"].as_u64(), p["max"].as_u64()), (Some(3), Some(1000), Some(7952)));
+        assert_eq!((p["mean"].as_u64(), p["over_1024"].as_u64()), (Some(5634), Some(2)));
+        let c = rows.iter().find(|r| r["algo"] == "secp256k1").expect("classic");
+        assert_eq!(c["over_1024"].as_u64(), Some(0), "1,024 itself is not over");
+        let v = rows.iter().find(|r| r["kind"] == "validation").expect("validations");
+        assert_eq!((v["n"].as_u64(), v["over_1024"].as_u64()), (Some(1), Some(1)));
     }
 
     #[test]
