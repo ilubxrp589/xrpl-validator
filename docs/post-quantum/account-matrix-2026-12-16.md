@@ -44,12 +44,14 @@ XRPLF's results:
 - **Checker.** The engine's `pq_mempool_check` from L10 (unchanged), run with `--signing-authority on --in-flight
   overlay`.
 - **xrpld.** XRPLF's 5f17c29 (AlphaNet's build, built here), three classic validators on localhost.
-- **Amendments.** AlphaNet's enabled amendments, read from its public RPC on 16 December: 80.
-  - 68 are on at genesis.
-  - The other 12 are `Supported::No` in 5f17c29 as built here, and a node whose ledger enables one is
-    amendment-blocked: Beneficiary, ConfidentialMPTKeyRotation, Cosign, Firewall, LendingProtocolV1_2, MPTokensV2,
-    ManagedVault, Repo, StructuredCredit, Subscription, TokenIssuance, fixTokenEscrowV1_1.
-  - OnChainManifests is `Supported::No` too, but this build forces it supported, as in every run here.
+- **Amendments.** AlphaNet's enabled amendments, read from its public RPC on 16 December: 80. 78 are on at genesis.
+  - The other two, XChainBridge and fixXChainRewardRounding, are `VoteBehavior::Obsolete` in 5f17c29. The server
+    vetoes an obsolete amendment, so no genesis vote enables it. Neither touches a row here.
+  - The 13 that 5f17c29's `features.macro` marks `Supported::No` report "supported" in this build, as AlphaNet's
+    must. They are on.
+  - Correction, before the first submission: this note first said 68. That count left out those 12 as unsupported,
+    and the drill's first start stopped at its amendment check, before any transaction, because the two obsolete ones
+    were not on.
 - **Accounts, per column:**
   - A, the column's account, whose master key is of that type;
   - K, a key of the type with no account (the regular key, and the second multi-signer);
