@@ -145,6 +145,9 @@ fn recorded(t: &Value) -> ValidationResult {
 ///   outside `LoanSet` (b9da35c1's structure check), instead of for an unknown field.
 /// - **Passkey (2026-12-14)**: a `PasskeyListSet` (type 201, xrpld 5f17c29), refused live for its unknown fields and
 ///   since b9da35c1 for its type, is read and judged: `Valid`, as AlphaNet applied it.
+/// - **Ballots (2026-12-17)**: ConfidentialVoting's `BallotCreate`, `BallotCastVote`, `BallotFinalize` and
+///   `BallotDelete` (214-217, xrpld 5f17c29; `docs/post-quantum/ballots-2026-12-17.md`), refused live for their unknown
+///   fields and since b9da35c1 for their type, are read and judged: `Valid`, as AlphaNet applied each.
 fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str> {
     let live = recorded(t);
     if *now == live {
@@ -152,6 +155,9 @@ fn changed_since_live(t: &Value, now: &ValidationResult) -> Option<&'static str>
     }
     if t["type_code"] == 201 && *now == ValidationResult::Valid && applied(t) {
         return Some("passkey (2026-12-14): PasskeyListSet, a type the engine now has, Valid");
+    }
+    if is_ballot(t) && *now == ValidationResult::Valid && applied(t) {
+        return Some("ballots (2026-12-17): a ConfidentialVoting type the engine now has, Valid");
     }
     let type_refusal = |r: &ValidationResult| match r {
         ValidationResult::Invalid(why) => {
@@ -196,11 +202,17 @@ fn auf() -> &'static xrpl_core::codec::definitions::Definitions {
 
 /// A transaction the engine judges: one of AUF's types (every field of AlphaNet's is read with AlphaNet's numbering since
 /// the codec switch), and since 2026-12-14 Passkey's `PasskeyListSet` (201, xrpld 5f17c29; the engine doc
-/// `docs/post-quantum/passkey-2026-12-14.md`). AlphaNet's other branches' types are refused as a type the branch does not
-/// have.
+/// `docs/post-quantum/passkey-2026-12-14.md`), and since 2026-12-17 ConfidentialVoting's four ballot types (214-217,
+/// `docs/post-quantum/ballots-2026-12-17.md`). AlphaNet's other branches' types are refused as a type the branch does
+/// not have.
 fn judged(t: &Value) -> bool {
     let code = t["type_code"].as_u64().and_then(|c| u16::try_from(c).ok()).expect("a type code");
-    auf().transaction_type_name(code).is_some() || code == 201
+    auf().transaction_type_name(code).is_some() || code == 201 || is_ballot(t)
+}
+
+/// One of ConfidentialVoting's ballot types (214-217).
+fn is_ballot(t: &Value) -> bool {
+    t["type_code"].as_u64().is_some_and(|c| (214..=217).contains(&c))
 }
 
 fn applied(t: &Value) -> bool {
@@ -256,12 +268,13 @@ fn every_vector_is_judged_as_it_was_live() {
     assert_eq!(changed.get("finding 1 fixed: Valid"), Some(&10));
     assert_eq!(changed.get("finding 4 fixed: Valid"), Some(&1));
     assert_eq!(changed.get("the codec switch: read with AlphaNet's numbering, Valid"), Some(&32));
-    assert_eq!(changed.get("the codec switch: read, then a type the branch does not have"), Some(&37));
+    assert_eq!(changed.get("the codec switch: read, then a type the branch does not have"), Some(&33));
     let passkey = "passkey (2026-12-14): PasskeyListSet, a type the engine now has, Valid";
     assert_eq!(changed.get(passkey), Some(&1));
+    assert_eq!(changed.get("ballots (2026-12-17): a ConfidentialVoting type the engine now has, Valid"), Some(&4));
     assert_eq!(changed.values().sum::<usize>(), 93);
     let judged_n: usize = by_set.values().map(|x| x.1).sum();
-    assert_eq!((txs.len(), judged_n), (194, 145), "every vector; AUF's types and PasskeyListSet");
+    assert_eq!((txs.len(), judged_n), (194, 149), "every vector; AUF's types, PasskeyListSet and the ballot types");
 }
 
 #[test]
@@ -580,7 +593,7 @@ fn types_the_branch_does_not_have_are_recorded_not_judged() {
     let _g = serial();
     let v = vectors();
     let others: Vec<&Value> = v["transactions"].as_array().unwrap().iter().filter(|t| !judged(t)).collect();
-    assert_eq!(others.len(), 49);
+    assert_eq!(others.len(), 45, "49 until the ballot types (2026-12-17)");
     for t in others {
         let blob = hx(&t["tx_blob"]);
         let d = an().decode(&blob).expect("AlphaNet's numbering reads it");

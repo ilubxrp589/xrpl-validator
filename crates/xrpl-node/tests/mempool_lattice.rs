@@ -34,6 +34,7 @@ fn serial() -> MutexGuard<'static, ()> {
     }
     context::force_amendments(None);
     xrpl_node::mempool::set_parent_close_time(None);
+    xrpl_node::mempool::set_in_flight(false);
     context::set_network_id(0);
     context::set_max_fee_drops(None);
     g
@@ -347,11 +348,16 @@ fn agrees(x: X, r: &ValidationResult, p: &Prediction) -> bool {
 
 /// The rule sets. `On`: the lattice rules (AlphaNet's); `Off`: ConfidentialTransfer without the lattice; `CtOff`:
 /// neither; `NoCreds`: `On` without Credentials; `RotOnly`: ConfidentialMPTKeyRotation without ConfidentialTransfer;
-/// `Unknown`: no ledger read; `Vote`: `On` with ConfidentialVoting (GAP E).
+/// `Unknown`: no ledger read; `Vote`: `On` with ConfidentialVoting (GAP E). The ballots
+/// (`docs/post-quantum/ballots-2026-12-17.md` §4): `VoteDom`, `Vote` with PermissionedDomains; `VoteNoCreds`, `VoteDom`
+/// without Credentials; `VoteEc`, `Vote` without ConfidentialTransferLattice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum R {
     On,
     Vote,
+    VoteDom,
+    VoteNoCreds,
+    VoteEc,
     Off,
     CtOff,
     NoCreds,
@@ -366,6 +372,11 @@ fn set_rules(r: R) {
         R::On => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice", "Credentials"],
         R::Vote => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice", "Credentials",
                      "ConfidentialVoting"],
+        R::VoteDom => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice", "Credentials",
+                        "ConfidentialVoting", "PermissionedDomains"],
+        R::VoteNoCreds => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice",
+                            "ConfidentialVoting", "PermissionedDomains"],
+        R::VoteEc => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "Credentials", "ConfidentialVoting"],
         R::Off => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "Credentials"],
         R::CtOff => &["Credentials"],
         R::NoCreds => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice"],
@@ -628,6 +639,395 @@ fn vote_lock() {
     t.row("close time unknown: the ballot deleted", &plain(&p.a, "50"), &locked(&world(&p), "A", "5"), &vote(code("tesSUCCESS")));
     t.row("close time unknown: ConfidentialVoting off", &plain(&p.a, "50"), &locked(&open, "A", "5"), &on(code("tesSUCCESS")));
     t.finish("vote lock");
+    done();
+}
+
+// ---- ConfidentialVoting's ballot types, up to their first proof (`docs/post-quantum/ballots-2026-12-17.md` §4) ------
+
+/// The ballot most rows name (its key is its `BallotID`).
+const BALLOT: [u8; 32] = [0xB1; 32];
+/// Where the engine stops: each type's first proof (§1), and the rules unknown.
+const SCHNORR: P = P::Unknown("the tally key's Schnorr proof");
+const RANGE: P = P::Unknown("the cast's range proof");
+const DECRYPT: P = P::Unknown("the decryption proofs");
+const RULES: P = P::Unknown("the rules are unknown");
+
+/// `keylet::ballotVote` (`Indexes.cpp:800-804`): SHA-512Half of the space `'Y'` (u16), the ballot, the voter.
+fn ballot_vote_key(ballot: &[u8; 32], voter: &Secp) -> [u8; 32] {
+    sha512_half(&[&[0x00, b'Y'][..], &ballot[..], &voter.id()[..]].concat())
+}
+
+/// A `BallotVote` (ltBALLOT_VOTE 0x0207) of `voter` on `ballot`, with its key.
+fn ballot_vote(ballot: &[u8; 32], voter: &Secp) -> ([u8; 32], Value) {
+    (ballot_vote_key(ballot, voter),
+     json!({"LedgerEntryType": "BallotVote", "Flags": 0, "Account": voter.addr(), "BallotID": h(ballot), "BallotWeight": "9",
+            "EncryptedVotes": [{"BallotOption": {"EncryptedVote": h(&ct66())}}, {"BallotOption": {"EncryptedVote": h(&ct66())}}],
+            "OwnerNode": "0", "PreviousTxnID": h(&[0; 32]), "PreviousTxnLgrSeq": 1}))
+}
+
+/// An ElGamal ciphertext: two points on the curve, 66 bytes.
+fn ct66() -> Vec<u8> {
+    [point(1), point(2)].concat()
+}
+
+/// A `BallotOption`: its ciphertext, its commitment and its linkage proof (of `link` bytes), when given.
+fn option(ct: Vec<u8>, commitment: Option<Vec<u8>>, link: Option<usize>) -> Value {
+    let mut o = json!({"EncryptedVote": h(&ct)});
+    if let Some(c) = commitment {
+        o["AmountCommitment"] = json!(h(&c));
+    }
+    if let Some(n) = link {
+        o["ZKProof"] = json!(h(&proof(n)));
+    }
+    json!({"BallotOption": o})
+}
+
+/// A member of the cast vector (a ciphertext, a commitment, a 192-byte linkage proof), and of a mirror (ciphertext only).
+fn member() -> Value {
+    option(ct66(), Some(point(3)), Some(192))
+}
+
+fn mirror() -> Value {
+    option(ct66(), None, None)
+}
+
+fn with(mut t: Value, extra: Value) -> Value {
+    for (k, v) in extra.as_object().unwrap() {
+        t[k] = v.clone();
+    }
+    t
+}
+
+fn results(weights: &[u64]) -> Value {
+    json!(weights.iter().map(|w| json!({"BallotResult": {"BallotWeight": w.to_string()}})).collect::<Vec<_>>())
+}
+
+/// A world with `entries` besides `world`'s.
+fn with_entries(p: &People, entries: Vec<([u8; 32], Value)>) -> World {
+    World { entries, ..world(p) }
+}
+
+fn ballot_where(owner: &Secp, issuance: &str, close: u32, f: impl FnOnce(&mut Value)) -> Value {
+    let mut b = ballot(owner, issuance, close);
+    f(&mut b);
+    b
+}
+
+/// BallotCreate (`V/BallotCreate.cpp:38-150`): the gates, the flag mask, preflight; then the Schnorr proof, where the
+/// engine stops.
+#[test]
+fn ballot_create() {
+    let _g = serial();
+    let p = people();
+    let w = world(&p);
+    let id = h(&mptid(&p.i.id()));
+    let mut t = Table::new();
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+    let create = |who: &Secp, fee: u64, extra: Value| {
+        with(tx("BallotCreate", who, fee, json!({"MPTokenIssuanceID": id, "Digest": h(&[0xAA; 32]), "OptionCount": 2,
+            "TallyPublicKey": h(&point(7)), "OpenTime": 1_000, "CloseTime": 1_300, "ZKProof": h(&proof(64))})), extra)
+    };
+    let mine = |extra: Value| sign(create(&p.i, 100, extra), &p.i);
+    let domain = |d: [u8; 32]| {
+        sign(with(drop_field(create(&p.i, 100, json!({})), "MPTokenIssuanceID"), json!({"DomainID": h(&d)})), &p.i)
+    };
+    let tem = |c: &'static str| [(R::Vote, X::Tem(c))];
+    let unknown = [(R::Vote, X::Valid(SCHNORR))];
+
+    t.row("token mode", &mine(json!({})), &w,
+        &[(R::Vote, X::Valid(SCHNORR)), (R::On, X::Tem("temDISABLED")), (R::Unknown, X::Valid(RULES)), (R::VoteEc, X::Valid(SCHNORR))]);
+    t.row("by a holder, not the issuer (xrpld's tecNO_PERMISSION is past the proof)", &sign(create(&p.a, 100, json!({})), &p.a),
+        &w, &unknown);
+    t.row("fee 99", &sign(create(&p.i, 99, json!({})), &p.i), &w, &[(R::Vote, X::Held("telINSUF_FEE_P"))]);
+    t.row("tfVoterRecoverable", &mine(json!({"Flags": 2})), &w, &unknown);
+    t.row("flag 0x4", &mine(json!({"Flags": 4})), &w, &tem("temINVALID_FLAG"));
+    t.row("tfFullyCanonicalSig", &mine(json!({"Flags": 0x8000_0000u32})), &w, &unknown);
+    t.row("neither issuance nor domain", &sign(drop_field(create(&p.i, 100, json!({})), "MPTokenIssuanceID"), &p.i), &w,
+        &tem("temMALFORMED"));
+    t.row("both issuance and domain", &mine(json!({"DomainID": h(&[0xD0; 32])})), &w, &[(R::VoteDom, X::Tem("temMALFORMED"))]);
+    t.row("credential mode", &domain([0xD0; 32]), &w,
+        &[(R::Vote, X::Tem("temDISABLED")), (R::VoteDom, X::Valid(SCHNORR)), (R::VoteNoCreds, X::Tem("temDISABLED"))]);
+    t.row("credential mode, a zero DomainID", &domain([0; 32]), &w, &[(R::VoteDom, X::Tem("temMALFORMED"))]);
+    for (n, x) in [(0, X::Tem("temINVALID_COUNT")), (1, X::Tem("temINVALID_COUNT")), (8, X::Valid(SCHNORR)),
+                   (9, X::Tem("temINVALID_COUNT"))] {
+        t.row(&format!("OptionCount {n}"), &mine(json!({"OptionCount": n})), &w, &[(R::Vote, x)]);
+    }
+    t.row("OpenTime = CloseTime", &mine(json!({"OpenTime": 1_300})), &w, &tem("temMALFORMED"));
+    t.row("OpenTime after CloseTime", &mine(json!({"OpenTime": 1_301})), &w, &tem("temMALFORMED"));
+    t.row("TallyPublicKey off the curve", &mine(json!({"TallyPublicKey": h(&off_curve())})), &w, &tem("temMALFORMED"));
+    t.row("TallyPublicKey of 32 bytes", &mine(json!({"TallyPublicKey": h(&point(7)[1..])})), &w, &tem("temMALFORMED"));
+    t.row("ZKProof 63 bytes", &mine(json!({"ZKProof": h(&proof(63))})), &w, &tem("temMALFORMED"));
+    t.row("ZKProof 65 bytes", &mine(json!({"ZKProof": h(&proof(65))})), &w, &tem("temMALFORMED"));
+    t.row("an AuditorEncryptionKey", &mine(json!({"AuditorEncryptionKey": h(&point(8))})), &w, &unknown);
+    t.row("an AuditorEncryptionKey off the curve", &mine(json!({"AuditorEncryptionKey": h(&off_curve())})), &w,
+        &tem("temMALFORMED"));
+    t.row("URI 256 bytes", &mine(json!({"URI": h(&[0x41; 256])})), &w, &unknown);
+    t.row("URI 257 bytes", &mine(json!({"URI": h(&[0x41; 257])})), &w, &tem("temMALFORMED"));
+    t.row("URI empty", &mine(json!({"URI": ""})), &w, &tem("temMALFORMED"));
+    t.row("without OptionCount", &sign(drop_field(create(&p.i, 100, json!({})), "OptionCount"), &p.i), &w,
+        &[(R::Vote, X::Ingress("'OptionCount' is required but missing"))]);
+    t.row("with a BallotID", &mine(json!({"BallotID": h(&BALLOT)})), &w,
+        &[(R::Vote, X::Ingress("'BallotID' found in disallowed location"))]);
+    t.finish("ballot create");
+    done();
+}
+
+/// BallotCastVote (`V/BallotCastVote.cpp:42-68`, `:140-262`): preflight, then preclaim in xrpld's order up to the
+/// range proof. The ballot opens at 100 and closes at 2,000; C holds 50 of the MPT.
+#[test]
+fn ballot_cast_vote() {
+    let _g = serial();
+    let p = people();
+    let id = h(&mptid(&p.i.id()));
+    let open = with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 2_000))]);
+    let mut t = Table::new();
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+    let cast = |who: &Secp, fee: u64, votes: Vec<Value>, extra: Value| {
+        with(tx("BallotCastVote", who, fee, json!({"BallotID": h(&BALLOT), "EncryptedVotes": votes,
+            "ZKProof": h(&proof(754)), "BlindingFactor": h(&[0x22; 32])})), extra)
+    };
+    let c = |extra: Value| sign(cast(&p.c, 100, vec![member(), member()], extra), &p.c);
+    let cv = |votes: Vec<Value>| sign(cast(&p.c, 100, votes, json!({})), &p.c);
+    let x = |x: X| [(R::Vote, x)];
+    let tem = |code: &'static str| x(X::Tem(code));
+    let code = |code: &'static str| x(X::Valid(P::Code(code)));
+    let ballot_with = |f: &dyn Fn(&mut Value)| {
+        with_entries(&p, vec![(BALLOT, ballot_where(&p.i, &id, 2_000, |b| f(b)))])
+    };
+
+    // Preflight.
+    t.row("C votes, 2 options", &c(json!({})), &open,
+        &[(R::Vote, X::Valid(RANGE)), (R::On, X::Tem("temDISABLED")), (R::Unknown, X::Valid(RULES)), (R::VoteEc, X::Valid(RANGE))]);
+    t.row("fee 99", &sign(cast(&p.c, 99, vec![member(), member()], json!({})), &p.c), &open, &x(X::Held("telINSUF_FEE_P")));
+    t.row("a flag (0x10000)", &c(json!({"Flags": 0x1_0000})), &open, &tem("temINVALID_FLAG"));
+    t.row("no members", &cv(vec![]), &open, &tem("temMALFORMED"));
+    t.row("9 members", &cv(vec![member(); 9]), &open, &tem("temMALFORMED"));
+    t.row("an EncryptedVote of 65 bytes", &cv(vec![member(), option(ct66()[..65].to_vec(), Some(point(3)), Some(192))]), &open,
+        &tem("temBAD_CIPHERTEXT"));
+    t.row("an EncryptedVote off the curve", &cv(vec![member(), option([off_curve(), point(2)].concat(), Some(point(3)), Some(192))]),
+        &open, &tem("temBAD_CIPHERTEXT"));
+    t.row("a member without AmountCommitment", &cv(vec![member(), option(ct66(), None, Some(192))]), &open, &tem("temBAD_CIPHERTEXT"));
+    t.row("an AmountCommitment off the curve", &cv(vec![member(), option(ct66(), Some(off_curve()), Some(192))]), &open,
+        &tem("temBAD_CIPHERTEXT"));
+    t.row("a linkage proof of 191 bytes", &cv(vec![member(), option(ct66(), Some(point(3)), Some(191))]), &open,
+        &tem("temBAD_CIPHERTEXT"));
+    t.row("a member without its linkage proof", &cv(vec![member(), option(ct66(), Some(point(3)), None)]), &open,
+        &tem("temBAD_CIPHERTEXT"));
+    t.row("a member without EncryptedVote", &cv(vec![member(), json!({"BallotOption": {"AmountCommitment": h(&point(3)),
+        "ZKProof": h(&proof(192))}})]), &open, &x(X::Ingress("'EncryptedVote' is required but missing")));
+    let mut weighed = member();
+    weighed["BallotOption"]["BallotWeight"] = json!("1");
+    t.row("a member with a BallotWeight", &cv(vec![member(), weighed]), &open,
+        &x(X::Ingress("'BallotWeight' found in disallowed location")));
+    t.row("an auditor vector of 1 member", &c(json!({"AuditorEncryptedVotes": [mirror()]})), &open, &tem("temBAD_CIPHERTEXT"));
+    t.row("an auditor member with a commitment", &c(json!({"AuditorEncryptedVotes": [mirror(), option(ct66(), Some(point(3)), None)]})),
+        &open, &tem("temBAD_CIPHERTEXT"));
+    t.row("VoterPublicKey without VoterEncryptedVotes", &c(json!({"VoterPublicKey": h(&point(9))})), &open, &tem("temMALFORMED"));
+    t.row("VoterEncryptedVotes without VoterPublicKey", &c(json!({"VoterEncryptedVotes": [mirror(), mirror()]})), &open,
+        &tem("temMALFORMED"));
+    t.row("VoterPublicKey off the curve", &c(json!({"VoterPublicKey": h(&off_curve()), "VoterEncryptedVotes": [mirror(), mirror()]})),
+        &open, &tem("temMALFORMED"));
+    t.row("a voter vector of 3 members", &c(json!({"VoterPublicKey": h(&point(9)), "VoterEncryptedVotes": [mirror(), mirror(), mirror()]})),
+        &open, &tem("temBAD_CIPHERTEXT"));
+    t.row("the range proof empty", &c(json!({"ZKProof": ""})), &open, &tem("temMALFORMED"));
+    t.row("CredentialIDs, Credentials off", &c(json!({"CredentialIDs": [h(&[0xC1; 32])]})), &open,
+        &[(R::VoteNoCreds, X::Tem("temDISABLED"))]);
+    t.row("two equal CredentialIDs", &c(json!({"CredentialIDs": [h(&[0xC1; 32]), h(&[0xC1; 32])]})), &open, &tem("temMALFORMED"));
+
+    // Preclaim, in xrpld's order.
+    t.row("no ballot at BallotID", &c(json!({})), &world(&p), &code("tecNO_ENTRY"));
+    t.row("BallotID names FeeSettings (a typed read)", &c(json!({"BallotID": h(&keylet::fee_settings_key().0)})), &open,
+        &code("tecNO_ENTRY"));
+    t.row("the ballot finalized", &c(json!({})), &ballot_with(&|b| b["Flags"] = json!(1)), &code("tecBALLOT_CLOSED"));
+    t.row("OpenTime 1,001 (now + 1)", &c(json!({})), &ballot_with(&|b| b["OpenTime"] = json!(1_001)), &code("tecBALLOT_NOT_OPEN"));
+    t.row("OpenTime 1,000 (now)", &c(json!({})), &ballot_with(&|b| b["OpenTime"] = json!(1_000)), &x(X::Valid(RANGE)));
+    t.row("CloseTime 1,000 (now)", &c(json!({})), &with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 1_000))]),
+        &code("tecBALLOT_CLOSED"));
+    t.row("CloseTime 1,001 (now + 1)", &c(json!({})), &with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 1_001))]), &x(X::Valid(RANGE)));
+    t.row("4 members on a 2-option ballot", &cv(vec![member(); 4]), &open, &code("tecBALLOT_BAD_OPTIONS"));
+    let audited = ballot_with(&|b| b["AuditorEncryptionKey"] = json!(h(&point(8))));
+    t.row("the ballot has an auditor key, the vote no auditor vector", &c(json!({})), &audited, &code("tecNO_PERMISSION"));
+    t.row("the vote has an auditor vector, the ballot no auditor key", &c(json!({"AuditorEncryptedVotes": [mirror(), mirror()]})),
+        &open, &code("tecNO_PERMISSION"));
+    t.row("an auditor key and an auditor vector", &c(json!({"AuditorEncryptedVotes": [mirror(), mirror()]})), &audited,
+        &x(X::Valid(RANGE)));
+    let recoverable = ballot_with(&|b| b["Flags"] = json!(2));
+    let voter = json!({"VoterPublicKey": h(&point(9)), "VoterEncryptedVotes": [mirror(), mirror()]});
+    t.row("a recoverable ballot, no voter vector", &c(json!({})), &recoverable, &code("tecNO_PERMISSION"));
+    t.row("a voter vector, the ballot not recoverable", &c(voter.clone()), &open, &code("tecNO_PERMISSION"));
+    t.row("a recoverable ballot and a voter vector", &c(voter), &recoverable, &x(X::Valid(RANGE)));
+    t.row("C voted already", &c(json!({})), &with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 2_000)), ballot_vote(&BALLOT, &p.c)]),
+        &code("tecBALLOT_VOTED"));
+    t.row("D votes: no MPToken", &sign(cast(&p.d, 100, vec![member(), member()], json!({})), &p.d), &open, &code("tecNO_ENTRY"));
+    t.row("the issuer votes: no MPToken", &sign(cast(&p.i, 100, vec![member(), member()], json!({})), &p.i), &open,
+        &code("tecNO_ENTRY"));
+    t.row("MPTAmount 0", &c(json!({})), &open.clone().mpt("C", |m| m["MPTAmount"] = json!("0")), &code("tecNO_ENTRY"));
+    t.row("C's MPToken locked (ZeroIfFrozen)", &c(json!({})), &open.clone().mpt("C", |m| m["Flags"] = json!(1)), &code("tecNO_ENTRY"));
+    t.row("the issuance locked", &c(json!({})), &open.clone().iss(|i| i["Flags"] = json!(0xE3)), &code("tecNO_ENTRY"));
+    t.row("RequireAuth, C not authorized (ZeroIfUnauthorized)", &c(json!({})), &open.clone().iss(|i| i["Flags"] = json!(0xE6)),
+        &code("tecNO_ENTRY"));
+    t.row("RequireAuth, C authorized", &c(json!({})),
+        &open.clone().iss(|i| i["Flags"] = json!(0xE6)).mpt("C", |m| m["Flags"] = json!(2)), &x(X::Valid(RANGE)));
+    let other = [0xB2; 32];
+    let locked = |n: &str| {
+        with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 2_000)), (other, ballot(&p.i, &id, 2_000))]).mpt("C", |m| {
+            m["VoteLockedAmount"] = json!(n);
+            m["BallotID"] = json!(h(&other));
+        })
+    };
+    t.row("C's whole balance vote-locked by another open ballot", &c(json!({})), &locked("60"), &code("tecNO_ENTRY"));
+    t.row("9 of C's balance vote-locked", &c(json!({})), &locked("9"), &x(X::Valid(RANGE)));
+    let credential = with_entries(&p, vec![(BALLOT, ballot_where(&p.i, &id, 2_000, |b| {
+        b.as_object_mut().unwrap().remove("MPTokenIssuanceID");
+        b["DomainID"] = json!(h(&[0xD0; 32]));
+    }))]);
+    t.row("a credential-mode ballot", &c(json!({})), &credential, &x(X::Valid(P::Unknown("credential mode"))));
+    xrpl_node::mempool::set_parent_close_time(None);
+    t.row("the close time unknown", &c(json!({})), &open, &x(X::Valid(P::Unknown("a ballot's window needs the parent close time"))));
+    t.finish("ballot cast vote");
+    done();
+}
+
+/// BallotFinalize (`V/BallotFinalize.cpp:26-108`): preflight, then preclaim up to the decryption proofs. The ballot
+/// closed at 900.
+#[test]
+fn ballot_finalize() {
+    let _g = serial();
+    let p = people();
+    let id = h(&mptid(&p.i.id()));
+    let closed = with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 900))]);
+    let mut t = Table::new();
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+    let fin = |who: &Secp, fee: u64, weights: &[u64], proof_len: usize| {
+        tx("BallotFinalize", who, fee, json!({"BallotID": h(&BALLOT), "Results": results(weights), "ZKProof": h(&proof(proof_len))}))
+    };
+    let mine = |weights: &[u64], proof_len: usize| sign(fin(&p.i, 100, weights, proof_len), &p.i);
+    let x = |x: X| [(R::Vote, x)];
+    let code = |code: &'static str| x(X::Valid(P::Code(code)));
+
+    t.row("by the owner, after the close", &mine(&[9, 0], 128), &closed,
+        &[(R::Vote, X::Valid(DECRYPT)), (R::On, X::Tem("temDISABLED")), (R::Unknown, X::Valid(RULES))]);
+    t.row("by another account (no owner check)", &sign(fin(&p.a, 100, &[9, 0], 128), &p.a), &closed, &x(X::Valid(DECRYPT)));
+    t.row("fee 99", &sign(fin(&p.i, 99, &[9, 0], 128), &p.i), &closed, &x(X::Held("telINSUF_FEE_P")));
+    t.row("a flag (0x10000)", &sign(with(fin(&p.i, 100, &[9, 0], 128), json!({"Flags": 0x1_0000})), &p.i), &closed,
+        &x(X::Tem("temINVALID_FLAG")));
+    t.row("no results", &mine(&[], 64), &closed, &x(X::Tem("temMALFORMED")));
+    t.row("9 results, 9 proofs", &mine(&[1; 9], 9 * 64), &closed, &x(X::Tem("temMALFORMED")));
+    t.row("a result without BallotWeight", &sign(with(fin(&p.i, 100, &[9, 0], 128),
+        json!({"Results": [{"BallotResult": {"BallotWeight": "9"}}, {"BallotResult": {}}]})), &p.i), &closed,
+        &x(X::Ingress("'BallotWeight' is required but missing")));
+    t.row("the proof empty", &mine(&[9, 0], 0), &closed, &x(X::Tem("temMALFORMED")));
+    t.row("a proof of 127 bytes", &mine(&[9, 0], 127), &closed, &x(X::Tem("temMALFORMED")));
+    t.row("3 proofs for 2 results", &mine(&[9, 0], 192), &closed, &x(X::Tem("temMALFORMED")));
+    t.row("no ballot", &mine(&[9, 0], 128), &world(&p), &code("tecNO_ENTRY"));
+    t.row("finalized already", &mine(&[9, 0], 128),
+        &with_entries(&p, vec![(BALLOT, ballot_where(&p.i, &id, 900, |b| b["Flags"] = json!(1)))]), &code("tecDUPLICATE"));
+    t.row("CloseTime 1,001 (now + 1)", &mine(&[9, 0], 128), &with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 1_001))]),
+        &code("tecTOO_SOON"));
+    t.row("CloseTime 1,000 (now)", &mine(&[9, 0], 128), &with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 1_000))]),
+        &x(X::Valid(DECRYPT)));
+    t.row("3 results on a 2-option ballot", &mine(&[9, 0, 0], 192), &closed, &code("tecBALLOT_BAD_OPTIONS"));
+    let short = with_entries(&p, vec![(BALLOT, ballot_where(&p.i, &id, 900, |b| {
+        b["EncryptedTally"] = json!([{"BallotOption": {"EncryptedVote": h(&ct66())}}]);
+    }))]);
+    t.row("a tally of 1 member on a 2-option ballot (xrpld: tecINTERNAL)", &mine(&[9, 0], 128), &short,
+        &x(X::Valid(P::Unknown("a tally"))));
+    xrpl_node::mempool::set_parent_close_time(None);
+    t.row("the close time unknown", &mine(&[9, 0], 128), &closed,
+        &x(X::Valid(P::Unknown("a ballot's window needs the parent close time"))));
+    t.finish("ballot finalize");
+    done();
+}
+
+/// BallotDelete (`V/BallotDelete.cpp:24-98`): ported whole.
+#[test]
+fn ballot_delete() {
+    let _g = serial();
+    let p = people();
+    let id = h(&mptid(&p.i.id()));
+    let mut t = Table::new();
+    let del = |who: &Secp, fee: u64, ballot: [u8; 32]| sign(tx("BallotDelete", who, fee, json!({"BallotID": h(&ballot)})), who);
+    let x = |x: X| [(R::Vote, x)];
+    let code = |code: &'static str| x(X::Valid(P::Code(code)));
+    let at = |close: u32, finalized: bool| {
+        (BALLOT, ballot_where(&p.i, &id, close, |b| b["Flags"] = json!(u32::from(finalized))))
+    };
+    let only = |close: u32, finalized: bool| with_entries(&p, vec![at(close, finalized)]);
+    let voted = |close: Option<(u32, bool)>| {
+        let mut e = vec![ballot_vote(&BALLOT, &p.c)];
+        if let Some((c, f)) = close {
+            e.push(at(c, f));
+        }
+        with_entries(&p, e)
+    };
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+    t.row("the owner, finalized", &del(&p.i, 10, BALLOT), &only(900, true),
+        &[(R::Vote, X::Valid(P::Code("tesSUCCESS"))), (R::On, X::Tem("temDISABLED")), (R::Unknown, X::Valid(RULES))]);
+    t.row("the owner, fee 9", &del(&p.i, 9, BALLOT), &only(900, true), &x(X::Held("telINSUF_FEE_P")));
+    t.row("a flag (0x10000)", &sign(tx("BallotDelete", &p.i, 10, json!({"BallotID": h(&BALLOT), "Flags": 0x1_0000})), &p.i),
+        &only(900, true), &x(X::Tem("temINVALID_FLAG")));
+    t.row("a zero BallotID", &del(&p.i, 10, [0; 32]), &only(900, true), &x(X::Tem("temMALFORMED")));
+    t.row("the owner, not finalized, closed at 900", &del(&p.i, 10, BALLOT), &only(900, false), &code("tecTOO_SOON"));
+    t.row("not the owner, no vote", &del(&p.a, 10, BALLOT), &only(900, true), &code("tecNO_PERMISSION"));
+    t.row("no ballot, no vote", &del(&p.i, 10, BALLOT), &world(&p), &code("tecNO_ENTRY"));
+    t.row("the voter's vote, the ballot open", &del(&p.c, 10, BALLOT), &voted(Some((2_000, false))), &code("tecTOO_SOON"));
+    t.row("the voter's vote, the ballot open and finalized (only CloseTime counts)", &del(&p.c, 10, BALLOT),
+        &voted(Some((2_000, true))), &code("tecTOO_SOON"));
+    t.row("the voter's vote, the ballot closed", &del(&p.c, 10, BALLOT), &voted(Some((900, false))), &code("tesSUCCESS"));
+    t.row("the voter's vote, the ballot closing now", &del(&p.c, 10, BALLOT), &voted(Some((1_000, false))), &code("tesSUCCESS"));
+    t.row("the voter's vote, the ballot deleted", &del(&p.c, 10, BALLOT), &voted(None), &code("tesSUCCESS"));
+    xrpl_node::mempool::set_parent_close_time(Some(87_300));
+    t.row("the owner, not finalized, at CloseTime + 86,400", &del(&p.i, 10, BALLOT), &only(900, false), &code("tesSUCCESS"));
+    xrpl_node::mempool::set_parent_close_time(Some(87_299));
+    t.row("the owner, not finalized, a second before", &del(&p.i, 10, BALLOT), &only(900, false), &code("tecTOO_SOON"));
+    // CloseTime + 86,400 is 32-bit (`:65`): 4,294,967,000 + 86,400 wraps to 85,704.
+    xrpl_node::mempool::set_parent_close_time(Some(100_000));
+    t.row("the owner, CloseTime 4,294,967,000, now 100,000: the sum wraps", &del(&p.i, 10, BALLOT), &only(4_294_967_000, false),
+        &code("tesSUCCESS"));
+    xrpl_node::mempool::set_parent_close_time(Some(85_703));
+    t.row("the owner, CloseTime 4,294,967,000, now 85,703", &del(&p.i, 10, BALLOT), &only(4_294_967_000, false),
+        &code("tecTOO_SOON"));
+    xrpl_node::mempool::set_parent_close_time(None);
+    t.row("close time unknown: the owner, finalized", &del(&p.i, 10, BALLOT), &only(900, true), &code("tesSUCCESS"));
+    t.row("close time unknown: the owner, not finalized", &del(&p.i, 10, BALLOT), &only(900, false),
+        &x(X::Valid(P::Unknown("a ballot's window needs the parent close time"))));
+    t.row("close time unknown: the voter's vote, the ballot there", &del(&p.c, 10, BALLOT), &voted(Some((900, false))),
+        &x(X::Valid(P::Unknown("a ballot's window needs the parent close time"))));
+    t.row("close time unknown: the voter's vote, the ballot deleted", &del(&p.c, 10, BALLOT), &voted(None), &code("tesSUCCESS"));
+    t.finish("ballot delete");
+    done();
+}
+
+/// §2: a vote in flight (the record on, as the checker runs). A's vote is judged and kept as the checker keeps it
+/// (`Valid` or `Held`); then A's Convert of its whole balance (the vote locks it once applied) is `Unknown`, naming the
+/// vote, where the validated ledger alone says `tesSUCCESS`; B's Convert is not touched; A's BallotDelete, whose
+/// `BallotVote` the vote writes, is `Unknown` too.
+#[test]
+fn ballot_in_flight() {
+    let _g = serial();
+    let p = people();
+    let id = h(&mptid(&p.i.id()));
+    let open = with_entries(&p, vec![(BALLOT, ballot(&p.i, &id, 2_000))]);
+    let mut t = Table::new();
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+    xrpl_node::mempool::set_in_flight(true);
+    let vote = sign(tx("BallotCastVote", &p.a, 100, json!({"BallotID": h(&BALLOT), "EncryptedVotes": [member(), member()],
+        "ZKProof": h(&proof(754)), "BlindingFactor": h(&[0x22; 32])})), &p.a);
+    let x = |x: X| [(R::Vote, x)];
+    t.row("A votes", &vote, &open, &x(X::Valid(RANGE)));
+    set_rules(R::Vote);
+    let s = open.state();
+    let (verdict, _, _, _) = validate_transaction_predicted(&vote, &|k: &[u8; 32]| s.get(k).cloned());
+    if matches!(verdict, ValidationResult::Valid | ValidationResult::Held(_)) {
+        assert!(xrpl_node::mempool::note_in_flight(&vote), "the vote is kept");
+    }
+    let convert = |who: &Secp| sign(tx("ConfidentialMPTConvert", who, 100, json!({"MPTokenIssuanceID": id, "MPTAmount": "50"})), who);
+    t.row("A converts 50 while its vote is in flight", &convert(&p.a), &open, &x(X::Valid(P::Unknown("in flight: BallotCastVote"))));
+    t.row("B converts 50 (no vote)", &convert(&p.b), &open, &x(X::Valid(P::Code("tesSUCCESS"))));
+    t.row("A deletes its vote (BallotDelete) while it is in flight", &sign(tx("BallotDelete", &p.a, 10,
+        json!({"BallotID": h(&BALLOT)})), &p.a), &open, &x(X::Valid(P::Unknown("in flight: BallotCastVote"))));
+    xrpl_node::mempool::set_in_flight(false);
+    t.finish("ballot in flight");
     done();
 }
 
