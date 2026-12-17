@@ -33,6 +33,7 @@ fn serial() -> MutexGuard<'static, ()> {
         f(Some(true));
     }
     context::force_amendments(None);
+    xrpl_node::mempool::set_parent_close_time(None);
     context::set_network_id(0);
     context::set_max_fee_drops(None);
     g
@@ -183,6 +184,9 @@ struct World {
     creds: Vec<([u8; 32], Value)>,
     /// DepositPreauth by credentials (L7): the destination, the (Issuer, CredentialType) pairs.
     cred_preauth: Vec<([u8; 20], Vec<([u8; 20], Vec<u8>)>)>,
+
+    /// Other entries (GAP E: a Ballot), by key.
+    entries: Vec<([u8; 32], Value)>,
 }
 
 impl World {
@@ -211,6 +215,9 @@ impl World {
         }
         for (key, c) in &self.creds {
             s.insert(*key, DEFS.encode(c).expect("Credential encodes"));
+        }
+        for (key, e) in &self.entries {
+            s.insert(*key, DEFS.encode(e).expect("entry encodes"));
         }
         for (dst, pairs) in &self.cred_preauth {
             let mut sorted = pairs.clone();
@@ -279,6 +286,7 @@ fn world(p: &People) -> World {
         issuer: p.i.id(),
         creds: vec![],
         cred_preauth: vec![],
+        entries: vec![],
     }
 }
 
@@ -339,10 +347,11 @@ fn agrees(x: X, r: &ValidationResult, p: &Prediction) -> bool {
 
 /// The rule sets. `On`: the lattice rules (AlphaNet's); `Off`: ConfidentialTransfer without the lattice; `CtOff`:
 /// neither; `NoCreds`: `On` without Credentials; `RotOnly`: ConfidentialMPTKeyRotation without ConfidentialTransfer;
-/// `Unknown`: no ledger read.
+/// `Unknown`: no ledger read; `Vote`: `On` with ConfidentialVoting (GAP E).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum R {
     On,
+    Vote,
     Off,
     CtOff,
     NoCreds,
@@ -355,6 +364,8 @@ fn set_rules(r: R) {
     let more: &[&str] = match r {
         R::Unknown => return context::force_amendments(None),
         R::On => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice", "Credentials"],
+        R::Vote => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice", "Credentials",
+                     "ConfidentialVoting"],
         R::Off => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "Credentials"],
         R::CtOff => &["Credentials"],
         R::NoCreds => &["ConfidentialTransfer", "ConfidentialMPTKeyRotation", "ConfidentialTransferLattice"],
@@ -530,8 +541,93 @@ fn convert() {
         t.row(name, &blob, &world, &on(X::Valid(P::Code(code))));
     }
     t.row("a domain on the issuance", &a(plain(&p.a, "10")), &w.clone().iss(|i| i["DomainID"] = json!(h(&[9; 32]))), &on(X::Valid(P::Unknown("a domain"))));
-    t.row("a vote lock", &a(plain(&p.a, "10")), &w.clone().mpt("A", |m| m["VoteLockedAmount"] = json!("5")), &on(X::Valid(P::Unknown("a vote lock"))));
+    // GAP E: a VoteLockedAmount without a BallotID is no lock (`TH:423-425`); the lock's own rows are in vote_lock().
+    t.row("a VoteLockedAmount, no BallotID", &a(plain(&p.a, "10")), &w.clone().mpt("A", |m| m["VoteLockedAmount"] = json!("5")),
+        &on(X::Valid(P::Code("tesSUCCESS"))));
     t.finish("Convert");
+    done();
+}
+
+// ---- GAP E: ConfidentialVoting's vote lock (`docs/post-quantum/vote-lock-2026-12-17.md` §4) -----------------------------
+
+/// A token-mode Ballot (`ledger_entries.macro`, ltBALLOT 0x0206) of `owner` on `issuance`, closing at `close`.
+fn ballot(owner: &Secp, issuance: &str, close: u32) -> Value {
+    json!({"LedgerEntryType": "Ballot", "Flags": 0, "Owner": owner.addr(), "Sequence": 7, "MPTokenIssuanceID": issuance,
+           "Digest": h(&[0xAA; 32]), "OptionCount": 2, "TallyPublicKey": h(&point(7)),
+           "EncryptedTally": [{"BallotOption": {"EncryptedVote": h(&[point(1), point(2)].concat())}},
+                              {"BallotOption": {"EncryptedVote": h(&[point(3), point(4)].concat())}}],
+           "OpenTime": 100, "CloseTime": close, "VoteCount": 1, "OwnerNode": "0", "PreviousTxnID": h(&[0; 32]),
+           "PreviousTxnLgrSeq": 1})
+}
+
+/// xrpld 5f17c29's `activeVoteLock` (`TH:417-438`) in `accountHolds` (`TH:506-512`), which Convert's balance check
+/// calls (`T/ConfidentialMPTConvert.cpp:264-273`): the MPToken's `VoteLockedAmount` comes off its `MPTAmount` while
+/// ConfidentialVoting is on, the MPToken names a `BallotID`, that Ballot exists and the parent close time is before its
+/// `CloseTime`. The parent close time here is 1,000.
+#[test]
+fn vote_lock() {
+    let _g = serial();
+    let p = people();
+    let id = h(&mptid(&p.i.id()));
+    let key = [0xB1; 32];
+    let open = World { entries: vec![(key, ballot(&p.i, &id, 1_001))], ..world(&p) };
+    let locked = |w: &World, who: &str, n: &str| {
+        w.clone().mpt(who, |m| {
+            m["VoteLockedAmount"] = json!(n);
+            m["BallotID"] = json!(h(&key));
+        })
+    };
+    let closing = |close: u32| World { entries: vec![(key, ballot(&p.i, &id, close))], ..world(&p) };
+    let plain = |who: &Secp, amount: &str| {
+        sign(tx("ConfidentialMPTConvert", who, 100, json!({"MPTokenIssuanceID": id, "MPTAmount": amount})), who)
+    };
+    let reg = |amount: &str| {
+        sign(tx("ConfidentialMPTConvert", &p.c, 100, json!({"MPTokenIssuanceID": id, "MPTAmount": amount,
+            "HolderEncryptionKey": h(&fill(KEY)), "ZKProof": h(&proof(1000))})), &p.c)
+    };
+    let vote = |x: X| [(R::Vote, x)];
+    let code = |c: &'static str| X::Valid(P::Code(c));
+    let mut t = Table::new();
+    xrpl_node::mempool::set_parent_close_time(Some(1_000));
+
+    // A registered holder (A: MPTAmount 50, a key on the ledger) converts.
+    t.row("lock 5, open: converts 46", &plain(&p.a, "46"), &locked(&open, "A", "5"), &vote(code("tecINSUFFICIENT_FUNDS")));
+    t.row("lock 5, open: converts 45", &plain(&p.a, "45"), &locked(&open, "A", "5"), &vote(code("tesSUCCESS")));
+    t.row("lock 50, open: converts 1", &plain(&p.a, "1"), &locked(&open, "A", "50"), &vote(code("tecINSUFFICIENT_FUNDS")));
+    t.row("lock 60 above MPTAmount 50: converts 1", &plain(&p.a, "1"), &locked(&open, "A", "60"),
+        &vote(code("tecINSUFFICIENT_FUNDS")));
+    t.row("lock 5, closes at 1,001 (now + 1): converts 50", &plain(&p.a, "50"), &locked(&closing(1_001), "A", "5"),
+        &vote(code("tecINSUFFICIENT_FUNDS")));
+    t.row("lock 5, closes at 1,000 (now): released", &plain(&p.a, "50"), &locked(&closing(1_000), "A", "5"),
+        &vote(code("tesSUCCESS")));
+    t.row("lock 5, closed at 999: released", &plain(&p.a, "50"), &locked(&closing(999), "A", "5"), &vote(code("tesSUCCESS")));
+    t.row("lock 5, the ballot deleted: released", &plain(&p.a, "50"), &locked(&world(&p), "A", "5"), &vote(code("tesSUCCESS")));
+    let elsewhere = world(&p).mpt("A", |m| {
+        m["VoteLockedAmount"] = json!("5");
+        m["BallotID"] = json!(h(&keylet::fee_settings_key().0));
+    });
+    t.row("lock 5, BallotID names FeeSettings: no Ballot, released", &plain(&p.a, "50"), &elsewhere, &vote(code("tesSUCCESS")));
+    t.row("VoteLockedAmount without BallotID", &plain(&p.a, "50"), &open.clone().mpt("A", |m| m["VoteLockedAmount"] = json!("5")),
+        &vote(code("tesSUCCESS")));
+    t.row("BallotID without VoteLockedAmount", &plain(&p.a, "50"), &open.clone().mpt("A", |m| m["BallotID"] = json!(h(&key))),
+        &vote(code("tesSUCCESS")));
+    t.row("ConfidentialVoting off: lock 5, open, converts 50", &plain(&p.a, "50"), &locked(&open, "A", "5"),
+        &on(code("tesSUCCESS")));
+    t.row("lock 5, MPToken locked: tecLOCKED first", &plain(&p.a, "46"),
+        &locked(&open, "A", "5").mpt("A", |m| m["Flags"] = json!(1)), &vote(code("tecLOCKED")));
+    // An unregistered holder (C: MPTAmount 50) registers its key: the balance check comes before the proof.
+    t.row("C registers 50, lock 5, open", &reg("50"), &locked(&open, "C", "5"), &vote(code("tecINSUFFICIENT_FUNDS")));
+    t.row("C registers 45, lock 5, open: to the (junk) proof", &reg("45"), &locked(&open, "C", "5"), &vote(X::Valid(BAD)));
+    t.row("C registers 50, lock 5, closed at 999: to the (junk) proof", &reg("50"), &locked(&closing(999), "C", "5"),
+        &vote(X::Valid(BAD)));
+
+    // Without the parent close time a lock that may apply cannot be judged; one that cannot apply needs none.
+    xrpl_node::mempool::set_parent_close_time(None);
+    t.row("close time unknown: lock 5, open", &plain(&p.a, "46"), &locked(&open, "A", "5"),
+        &vote(X::Valid(P::Unknown("a vote lock needs the parent close time"))));
+    t.row("close time unknown: the ballot deleted", &plain(&p.a, "50"), &locked(&world(&p), "A", "5"), &vote(code("tesSUCCESS")));
+    t.row("close time unknown: ConfidentialVoting off", &plain(&p.a, "50"), &locked(&open, "A", "5"), &on(code("tesSUCCESS")));
+    t.finish("vote lock");
     done();
 }
 
