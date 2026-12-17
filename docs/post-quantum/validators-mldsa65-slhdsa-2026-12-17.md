@@ -1,0 +1,148 @@
+# Validators on ML-DSA-65 and SLH-DSA: xrpld and the engine (GAP B, 2026-12-17)
+
+XRPLF's migration page runs validators on four post-quantum key types: ML-DSA-44, UOV, Falcon-512 and SHRINCS. It
+lists ML-DSA-65 and SLH-DSA only as account keys. Our lab had written that an SLH-DSA validator was possible "by
+reading only". The reason given: an SLH-DSA manifest fits the size bound for a peer's manifest only with QuantumUOV,
+and AlphaNet has QuantumUOV. This note tries both types on a private network of XRPLF's xrpld 5f17c29 (AlphaNet's
+build) with AlphaNet's amendments. Our engine listens beside it.
+
+This goes beyond XRPLF's table. Where xrpld refuses, the refusal is the result, and this note gives the line that
+makes it.
+
+- §1: what xrpld 5f17c29 lets a validator be, from its code.
+- §2: the drill.
+- §3: the expected results, committed before the first validator starts.
+- §4: the results.
+
+Line numbers are those of XRPLF/rippled @5f17c293ab (`3.5.0-alphanet.3+5f17c29`).
+
+## 1. What xrpld 5f17c29 lets a validator be, from its code
+
+**How a validator gets its key.** A validator has one of two config sections (`ValidatorKeys.cpp:83-223`):
+- `[validation_seed]`: one key, derived from the seed, with no manifest.
+- `[validator_token]`: a manifest plus the secret of its signing key.
+
+Either way, `[validator_key_type]` names the type of the signing key. `configuredValidatorKeyType`
+(`ValidatorKeys.cpp:30-58`) accepts secp256k1, dilithium (ML-DSA-44), falcon, shrincs and sphincs (SLH-DSA). Any other
+type stops the server with "Invalid key type specified in [validator_key_type]: it must be secp256k1 or dilithium".
+That message names two types, but the code accepts five.
+
+**ML-DSA-65: no validator, under any amendments.** Every path is closed:
+- **`[validator_key_type] ml-dsa-65`** is refused by the check above. `keyTypeFromString` does know the name
+  "ml-dsa-65" (`KeyType.h:40`), so this is the type check refusing, not a parse failure.
+- **The node identity reads the same section** (`NodeIdentity.cpp:71-79`) and throws the same error.
+- **`validation_create`** answers `badKeyType` for ml-dsa-65 (`ValidationCreate.cpp:53-63`).
+- **A manifest** cannot name an ML-DSA-65 key: "An ML-DSA-65 key is an account key: no manifest names one"
+  (`Manifest.cpp:83-84`). So a `[validator_token]` cannot carry one either; nor is an ML-DSA-65 secret one of the sizes
+  `loadValidatorToken` reads (`Manifest.cpp:441-447`).
+- **A proposal** signed by an ML-DSA-65 key falls to `default: return false` in `proposalKeyAndSignatureValid`
+  (`PeerImp.cpp:119-143`), so it is "malformed".
+- **A validation** with an ML-DSA-65 key is not one `STValidation` takes (`STValidation.cpp:106-113`).
+
+The engine agrees, by reading. `sig_verify.rs` calls an ML-DSA-65 proposal or validation Invalid, and `manifest.rs`
+refuses the key. Our SDK refuses to sign an ML-DSA-65 manifest unless told `--unchecked` (GAP A).
+
+**SLH-DSA: a validator, under QuantumSphincs.**
+- `[validator_key_type] sphincs` is accepted, with either a seed or a token. A token's secret is 64 bytes
+  (`SecretKey.h:39`; `ValidatorKeys.cpp:160-162`).
+- **Its node identity stays secp256k1** (`NodeIdentity.cpp:71-79`): "a SLH-DSA signature about half a second", too
+  slow to sign each peer handshake.
+- **Its proposals** must carry a signature of exactly 7,856 bytes (`PeerImp.cpp:138-139`). `RCLCxPeerPos` keeps a
+  signature of up to 7,856 bytes (`RCLCxPeerPos.cpp:32-38`).
+- **Validations:** `STValidation` takes the key (`STValidation.cpp:106-113`).
+- **Trust** follows QuantumSphincs in the previous ledger (`NetworkOPs.cpp:2500-2511`).
+- **The size bound on a peer's manifest** (`maxManifestBytes`, `Manifest.cpp:292-298`) is:
+  - with QuantumUOV, 96,000 bytes;
+  - with Quantum alone, the ML-DSA-44 bound;
+  - with neither, the classic one.
+  
+  An SLH-DSA validator's manifest carries two SLH-DSA keys and two 7,856-byte signatures, about 15.8 KB. So peers
+  take it only with QuantumUOV, as the lab wrote. The validator's own token is read with the 96,000-byte default
+  (`Manifest.cpp:986-990`).
+
+**No XRPLF tool makes either key.** The XRPLF validator-keys tool we hold (`alphanet-shrincs-validator-keys`
+@3bcfc371c1) makes these master keys: ed25519, secp256k1, dilithium, uov, falcon and shrincs. AlphaNet's build does
+not carry the tool. No XRPLF branch we have fetched gives it sphincs or ml-dsa-65. So the drill makes each SLH-DSA
+token the way the tool would, from two parts:
+- **the manifest:** our SDK signs it (`pq_referee vl-sign`, master and signing keys both SLH-DSA);
+- **the signing secret:** xrpld's own `validation_create` (`key_type` sphincs) makes it from the same seed.
+
+The SDK and xrpld must then name the same signing key. The drill checks that.
+
+**The 1,024-byte proposal limit.** XRPLF's page says its performance runs "also check the 1,024-byte limit of a
+proposal message". It does not say what is measured. We found no such limit in xrpld 5f17c29's code:
+- no 1,024 near a proposal in the overlay or consensus code;
+- the only size check on a proposal is the signature length above.
+
+We read it as a check in their test harness. This drill records each proposal message's size against 1,024 bytes and
+does not judge it.
+
+## 2. The drill
+
+All on the build machine, localhost only. One run of three.sh, mode `vk`, in three phases:
+
+1. **Keys.** A key server, which is a standalone xrpld with no peers and logging at warning, so no RPC call is logged.
+   It answers:
+   - `validation_create` for ml-dsa-65, once with a seed and once without;
+   - `validation_create` for sphincs, with the seed of each validator's master key and signing key.
+   
+   For each of three validators, our SDK signs the SLH-DSA manifest (sequence 1) from the same two seeds. The driver
+   draws the seeds, keeps them in memory, and checks two things:
+   - that the SDK's keys equal xrpld's;
+   - that no seed or secret reached the key server's logs.
+   
+   Then it writes each token: the manifest, and the signing secret from `validation_create`.
+2. **ML-DSA-65.** Three validators with `[validation_seed]` and `[validator_key_type] ml-dsa-65`, AlphaNet's 78
+   amendments, network 24199, each alone. Each is started and given 60 seconds; the drill records its exit and its
+   fatal lines.
+3. **SLH-DSA.** Three validators with the tokens of phase 1 and `[validator_key_type] sphincs`. They run with
+   AlphaNet's 78 amendments (the set of `account-matrix-2026-12-16.md` §2, QuantumSphincs and QuantumUOV among them) in
+   `[features]` and at genesis.
+   - **Each node's `[validators]`** lists the three master keys.
+   - **The engine's listener** (`pq_peer_listen --algo sphincs`, profile alphanet, QuantumSphincs on) joins n1 for 600
+     seconds. It is given the three manifests (`--manifests`).
+   - **A watcher** samples `server_info` on all three nodes every second, for the same 600 seconds. It records:
+     - the validated ledger;
+     - the state;
+     - the peers;
+     - the last round's converge time and proposers.
+   - **At the end**, the drill records each node's validated ledgers with their transaction types, the trusted keys,
+     and each node's log lines that name a manifest or a malformed proposal.
+
+**The listener's new mode** is `--algo sphincs`, red then green; the code is in the green step. It checks:
+- every SLH-DSA proposal and validation;
+- that they come from at least three keys;
+- a forged copy of each: one flipped signature byte, a proposal signature one byte short, and the same message judged
+  with QuantumSphincs off.
+
+It also records the protobuf size of every proposal, validation and manifests message, and of each manifest, by key
+type. The size counts the message without its 6-byte frame header.
+
+## 3. Expected results (written before the first validator starts)
+
+**ML-DSA-65**
+
+| What | xrpld | Engine |
+|---|---|---|
+| `validation_create`, key_type ml-dsa-65 (with a seed, and without) | error `badKeyType` | n/a |
+| Three validators, `[validator_key_type] ml-dsa-65` | none starts; the exit names `[validator_key_type]` ("Invalid key type specified in [validator_key_type]: it must be secp256k1 or dilithium") | nothing to listen to |
+| A token naming an ML-DSA-65 key | by reading only: refused (§1) | by reading: refused |
+
+**SLH-DSA**
+
+| What | Expected |
+|---|---|
+| Keys | xrpld's `validation_create` gives the same SLH-DSA public key as our SDK, from the same seed, for all 6 keys (3 masters, 3 signing keys) |
+| Logs | no seed and no secret in the key server's logs |
+| Tokens | each validator starts with its token. `pubkey_validator` is its SLH-DSA master key; `pubkey_node` is a secp256k1 identity |
+| The network forms | each node is proposing with 2 peers, trusts 3 keys and has validated ledger 3 or later within 240 seconds |
+| It keeps going | for 600 seconds no stall: validated ledgers keep coming on all three nodes. Each SLH-DSA signature takes about half a second, so a round takes longer than with classic keys. We measure it and predict no figure. |
+| Manifests | each about 15.8 KB, under the 96,000-byte bound with QuantumUOV. Peers take them, and the engine verifies all three |
+| Proposals | each signature is 7,856 bytes, so every proposal message is about 7.9 KB, over 1,024 bytes. xrpld has no 1,024-byte limit in code, so it takes them |
+| Validations | each about 8 KB |
+| The engine | every SLH-DSA proposal and validation Valid, from 3 keys. A flipped signature byte: Invalid. A proposal signature one byte short: Invalid. The same proposal and validation judged with QuantumSphincs off: Unsupported |
+
+What each count means:
+- **"Valid"** means the engine's own check (`verify_proposal`, `verify_validation_blob`) verified the SLH-DSA
+  signature over the signing hash. No result is taken from xrpld.
+- **"No stall"** means no gap of 60 seconds or more between validated ledgers on any node.
