@@ -219,3 +219,51 @@ XRPLF's are 5 bytes smaller in each of their six (189 … 241); ours carry a `La
 **Records** (lab, not committed): `privnet/drill-{transactions,ledgers}-2026-12-16-account-matrix.json`. Seeds stayed in
 the drill's memory, and the lattice keys went to the referee on standard input. The records hold no seed or secret:
 the checks found none, and every 64-hex field in them is a hash, a ledger or entry key, or a public id.
+
+## 5. Lether again, with DepositAuth: expected verdicts (written before its first submission)
+
+The Lether rows run again as a second, separate record. The first record stays as it is, with its table error noted
+in §4. This run uses a fresh private network with the same build, the same 78 amendments, the same checker and the same
+referee. Mode `am-lether`; records `privnet/drill-{transactions,ledgers}-2026-12-16-account-matrix-lether.json`.
+
+The difference from the first run: each Send's destination sets asfDepositAuth and preauthorizes its sender. It does
+this after the issuer's MPT payments, which DepositAuth would otherwise refuse. In 5f17c29 a confidential Send applies
+only to a destination with DepositAuth, and only from a preauthorized sender (or one carrying credentials). Otherwise
+it is `tecNO_PERMISSION`; the engine's reason is "a lattice destination needs DepositAuth".
+
+**The drill now does this by default.** Four tables forgot it: L8 D2, L9 K1b/K3b/M1b, L10, and §3 here. The lab
+driver's Lether rows (`lether_rows` in `three_drill.py`) now work as follows:
+- every Send's destination gets an AccountSet asfDepositAuth row and a DepositPreauth row for its sender;
+- a table that expects a Send to apply without both rows before it fails an assertion when it is built;
+- before each Send, the drill checks the validated ledger (`account_info` flags and `deposit_authorized`). It stops
+  before submitting if the table expects `tesSUCCESS` and the ledger would refuse.
+
+The 3 fundings (AF Falcon-512, AD ML-DSA-44, SI secp256k1) come first, each `tesSUCCESS`, the engine `Valid`. Then:
+
+| Row | Column | What | xrpld | engine | predicted | XRPLF's cell |
+|---|---|---|---|---|---|---|
+| X1 | issuer | MPTokenIssuanceCreate by the issuer (secp256k1): CanLock, CanTransfer, CanClawback, CanHoldConfidentialBalance | tesSUCCESS → tesSUCCESS | `Valid` | — | (setup) |
+| XF1 | Falcon-512 | MPTokenAuthorize by the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | — | ran |
+| XD1 | ML-DSA-44 | MPTokenAuthorize by the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | — | no record |
+| XF2 | Falcon-512 | Payment of 1,000 of the MPT from the issuer to the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | — | (setup) |
+| XD2 | ML-DSA-44 | Payment of 1,000 of the MPT from the issuer to the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | — | (setup) |
+| XFd | Falcon-512 | AccountSet asfDepositAuth by the Falcon-512 account (a confidential Send's destination needs it) | tesSUCCESS → tesSUCCESS | `Valid` | — | ran |
+| XDd | ML-DSA-44 | AccountSet asfDepositAuth by the ML-DSA-44 account (a confidential Send's destination needs it) | tesSUCCESS → tesSUCCESS | `Valid` | — | no record |
+| XDpF | ML-DSA-44 | DepositPreauth by the ML-DSA-44 account: it authorizes the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | — | no record |
+| XFpD | Falcon-512 | DepositPreauth by the Falcon-512 account: it authorizes the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | — | ran |
+| X2 | issuer | MPTokenIssuanceSet: the issuer's lattice key and its register proof (our prover) | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | (setup) |
+| XF3 | Falcon-512 | ConfidentialMPTConvert 500 by the Falcon-512 account, with its lattice key and register proof | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | ran |
+| XD3 | ML-DSA-44 | ConfidentialMPTConvert 500 by the ML-DSA-44 account, with its lattice key and register proof | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | no record |
+| XF4 | Falcon-512 | ConfidentialMPTMergeInbox by the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | ran |
+| XD4 | ML-DSA-44 | ConfidentialMPTMergeInbox by the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | no record |
+| XF5 | Falcon-512 | ConfidentialMPTSend 100 from the Falcon-512 account to the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | ran |
+| XD5 | ML-DSA-44 | ConfidentialMPTSend 50 from the ML-DSA-44 account to the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | no record |
+| XF6 | Falcon-512 | ConfidentialMPTConvertBack 200 by the Falcon-512 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | ran |
+| XD6 | ML-DSA-44 | ConfidentialMPTConvertBack 200 by the ML-DSA-44 account | tesSUCCESS → tesSUCCESS | `Valid` | code:tesSUCCESS | no record |
+
+18 rows, after the fundings.
+
+**Expected tally:**
+- 21 rows (3 fundings and 18 above): 21 of 21 as expected, xrpld and the engine agreeing on every one.
+- The Lether cell passes for both accounts. The Falcon-512 cell then gives the same answer as XRPLF's record: convert,
+  send and convert back, each `tesSUCCESS`. The ML-DSA-44 cell is new (XRPLF: no record).
