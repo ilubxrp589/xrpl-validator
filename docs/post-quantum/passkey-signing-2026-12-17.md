@@ -168,6 +168,68 @@ expected `tesSUCCESS`.
 A tef refusal is the signature's owner having no authority: the signature itself is genuine, so the SDK's `verify`
 (which checks signatures, not authority) says `true` there.
 
-## 5. Results
+## 5. Results (2026-12-17, after §4 was committed)
 
-(after the run)
+**The SDK.** Red (60c7aed) added seven `pq_referee` tests, and all seven failed. Green (0cce091) made them pass. The
+suites ran on the build machine on the green tree:
+
+| Suite | Result |
+|---|---|
+| `pq_referee`, features `pq,passkey` | 14 passed, 0 failed (7 new) |
+| `halcyon-xrpl-core`, feature `passkey` | 1,048 passed, 0 failed |
+| workspace, default features | 1,710 passed, 0 failed, 2 ignored (unchanged) |
+| workspace, all features, release | 2,145 passed, 0 failed, 4 ignored |
+| clippy (all targets, all features, `-D warnings`), rustfmt | clean |
+
+Two things changed on the way to green:
+- With `passkey` on, the error for an unknown key type also names "p256". It is named last, so the existing order
+  stays. One test pinned the old wording, and its feature list now includes `passkey`.
+- clippy refused a three-part tuple as too complex, so a small struct replaced it.
+
+**The run.**
+- The network was the lab's `three.sh ps-on`, which is pk-on's network: xrpld 0.0.0-dev+5f17c29, three classic
+  validators, Passkey and BatchV1_1 on at genesis.
+- The checker was `pq_mempool_check` from the L10b build (sha256 `a1556cb6…`), run with `--signing-authority on`.
+- The referee was built with `pq,passkey` from the green commit (sha256 `91f9842f…`).
+- An offline smoke test of every SDK command the rows use passed first.
+
+**The key check.** For PA, PR and Q, the driver derived the public key from the seed itself (python3 `cryptography`,
+xrpld's construction of §1). All three were equal to the SDK's keys. Each seed stayed in the driver's memory.
+
+**The tally.** There were 29 rows: the 3 fundings, the 24 rows of §4, and B1's two inner transactions.
+- **29 of 29 came out as §4 expected.**
+- **The engine agreed with xrpld on all 27 rows it checked** (the two inner transactions have no signature of their
+  own). Every refusal had the same code.
+- **The SDK's `verify` was as §4 expected on all 24 rows of §4.**
+
+| | Rows | xrpld | The engine | SDK `verify` |
+|---|---|---|---|---|
+| signed by the SDK, applied | P1, P2, M2, B1, C2, R2, R3, L2, L3, D1, D2 | `tesSUCCESS` | `Valid` | true |
+| outside authenticator, S made low by the SDK | P3 | `tesSUCCESS` | `Valid` | true |
+| secp256k1: the setup, and D4 (SB's key as PA's regular key) | the fundings, M1, C1, R1, L1, D4 | `tesSUCCESS` | `Valid` | true (fundings: not run) |
+| forgeries | F1, F2, F3 | `invalidTransaction` | `Invalid` | false |
+| claim with S high | C3 | `temBAD_SIGNATURE` | `Invalid` `temBAD_SIGNATURE` | false (`claim-verify`) |
+| genuine signature, no authority | R4, L4 | `tefBAD_AUTH` | `Invalid` `tefBAD_AUTH` | true |
+| | D3 | `tefMASTER_DISABLED` | `Invalid` `tefMASTER_DISABLED` | true |
+
+**What the run shows.**
+- **Every place xrpld takes a P-256 signature now takes one signed by our SDK.** That covers the plain form, the
+  passkey form, a multi-signer, a BatchSigner, a channel claim, a regular key, a `PasskeyList` key (both forms) and a
+  master key before and after it is disabled.
+- **An outside authenticator's high S.** F3 is the authenticator's assertion exactly as it gave it, and xrpld refuses
+  it. P3 is the same assertion after `passkey-assemble` made S low (`s_was_high` true, the same r), and xrpld applies
+  it. This is the step a wallet needs between `navigator.credentials.get` and `submit`.
+- **The SDK's checks agree with OpenSSL.** Before each submission the driver checked the SDK's signatures with
+  OpenSSL:
+  - each plain signature over `STX\0` and the fields;
+  - each passkey signature's challenge (the base64url of the whole signing data), and its signature over
+    authenticatorData and SHA-256 of clientDataJSON;
+  - PA's `Signer` over `SMT\0`, its `BatchSigner` over `BCH\0`, and its claim over `CLM\0`.
+- **Authority is not a signature question.** R4, L4 and D3 carry genuine signatures, so the SDK's `verify` says
+  `true`. xrpld refuses them for who signed, and the engine (signing authority on) refuses them with xrpld's codes.
+- **The fundings' SDK `verify` was not run.** §4 listed `true` for A1-A3, but the fundings go through the lab's shared
+  funding helper, which does not call `verify`. They are secp256k1 transactions signed by the SDK's `sign-as`, and
+  xrpld and the engine both applied them.
+
+**The records.** The lab holds `privnet/drill-{transactions,ledgers}-2026-12-17-passkey-sdk.json`. They contain no
+seed and no secret. The checks found only public keys, transaction and ledger hashes, and the engine's ledger keys.
