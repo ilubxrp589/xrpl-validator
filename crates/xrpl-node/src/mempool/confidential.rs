@@ -87,6 +87,10 @@ const ISSUER_MIRROR_EPOCH: F = (2, 79);
 const AUDITOR_MIRROR_EPOCH: F = (2, 80);
 const REFERENCE_HOLDING: F = (5, 39);
 const VOTE_LOCKED: F = (3, 253);
+/// `BallotID` (Hash256 251) on an MPToken: the ballot holding its vote lock (ConfidentialVoting).
+const BALLOT_ID: F = (5, 251);
+/// `CloseTime` (UInt32 7) on a Ballot.
+const CLOSE_TIME: F = (2, 7);
 const VAULT_ID: F = (5, 35);
 const SEQUENCE: F = (2, 4);
 const TICKET_SEQUENCE: F = (2, 41);
@@ -116,6 +120,8 @@ const LT_DEPOSIT_PREAUTH: u16 = 0x70;
 const LT_CREDENTIAL: u16 = 0x81;
 const LT_MPTOKEN_ISSUANCE: u16 = 0x7E;
 const LT_MPTOKEN: u16 = 0x7F;
+/// `ltBALLOT` (`ledger_entries.macro:999`, ConfidentialVoting).
+const LT_BALLOT: u16 = 0x0206;
 
 // ---- E4: the lattice encodings (`LatticeConfidential.h:37-102`, `LC:60-81`, `:216-279`) -------------------------------
 
@@ -1025,11 +1031,11 @@ fn convert_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     }
     c.check_frozen(account)?;
     c.require_auth(account)?;
-    if has(&m, VOTE_LOCKED) {
-        return Err(unknown("a vote lock (accountHolds under ConfidentialVoting) is not ported"));
-    }
+    // `accountHolds` (`TH:441-519`): the MPTAmount less an active vote lock, at least 0 (`TH:506-512`).
+    let locked = vote_lock(c.state, &m)?;
     let amount = u64_of(top, MPT_AMOUNT).unwrap_or(0);
-    need(u64_of(&m, MPT_AMOUNT).unwrap_or(0) >= amount, "tecINSUFFICIENT_FUNDS", "MPTAmount below the amount")?;
+    let held = u64_of(&m, MPT_AMOUNT).unwrap_or(0).saturating_sub(locked);
+    need(held >= amount, "tecINSUFFICIENT_FUNDS", "MPTAmount less an active vote lock below the amount")?;
     let (on_ledger, in_tx) = (has(&m, HOLDER_KEY), has(top, HOLDER_KEY));
     need(on_ledger || in_tx, "tecNO_PERMISSION", "no holder key")?;
     need(!(on_ledger && in_tx), "tecDUPLICATE", "a holder key is registered already")?;
@@ -1048,6 +1054,35 @@ fn convert_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     let proof = val(top, ZK_PROOF).unwrap_or_default();
     let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
     Ok(proof_verdict("register", ok))
+}
+
+/// ConfidentialVoting's vote lock on an MPToken `m` (`activeVoteLock`, `TH:417-438`; GAP E,
+/// `docs/post-quantum/vote-lock-2026-12-17.md` §3): its `VoteLockedAmount` while ConfidentialVoting is on, it names a
+/// `BallotID`, a Ballot is at that key (a typed read) and the parent close time is before the Ballot's `CloseTime`;
+/// else 0. Unknown when a lock may apply and the parent close time is not known.
+fn vote_lock(state: State<'_>, m: &[Field<'_>]) -> Result<u64, Prediction> {
+    let (Some(locked), Some(id)) = (u64_of(m, VOTE_LOCKED), val(m, BALLOT_ID)) else { return Ok(0) };
+    match amendment_enabled("ConfidentialVoting") {
+        Some(true) => {}
+        Some(false) => return Ok(0),
+        None => return Err(unknown("ConfidentialVoting is not known (no ledger read)")),
+    }
+    let Ok(key) = <[u8; 32]>::try_from(id) else { return Err(unknown("a BallotID that is not 32 bytes")) };
+    let Some(ballot) = read(state, &key, LT_BALLOT) else { return Ok(0) };
+    let Some(close) = fields(&ballot).and_then(|f| u32_of(&f, CLOSE_TIME)) else {
+        return Err(unknown("a Ballot without its CloseTime (a required field)"));
+    };
+    let Some(now) = parent_close_time() else {
+        return Err(unknown("a vote lock needs the parent close time, which is not known here"));
+    };
+    if now >= close {
+        return Ok(0);
+    }
+    // xrpld subtracts it as a signed 64-bit number (`TH:509-511`); a lock is a weight, at most the largest amount.
+    if locked > MAX_MPT_AMOUNT {
+        return Err(unknown("a VoteLockedAmount above 2^63 - 1"));
+    }
+    Ok(locked)
 }
 
 /// ConfidentialMPTMergeInbox (`T/ConfidentialMPTMergeInbox.cpp:110-165`, `:32-62`).
