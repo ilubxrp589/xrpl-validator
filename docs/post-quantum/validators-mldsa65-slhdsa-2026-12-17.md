@@ -146,3 +146,73 @@ What each count means:
 - **"Valid"** means the engine's own check (`verify_proposal`, `verify_validation_blob`) verified the SLH-DSA
   signature over the signing hash. No result is taken from xrpld.
 - **"No stall"** means no gap of 60 seconds or more between validated ledgers on any node.
+
+## 4. Results (run 2026-12-17 04:23 UTC, on the build machine)
+
+**24 of 25 rows went as §3 expected.** The one that did not is the drill's own mistake, explained below.
+- **ML-DSA-65:** xrpld 5f17c29 cannot run an ML-DSA-65 validator.
+- **SLH-DSA:** three validators formed a network, validated ledgers 4 to 181 in 600 seconds with no stall, and our
+  engine verified every proposal and validation.
+
+**ML-DSA-65**
+- **`validation_create` with key_type ml-dsa-65:** with a seed and without, it answered `badKeyType` (error code 76,
+  "Bad key type.").
+- **The three validators** (`[validator_key_type] ml-dsa-65`) each exited with code 1 within the minute, logging
+  `Application:FTL Invalid key type specified in [validator_key_type]: it must be secp256k1 or dilithium`.
+
+  The limit is `configuredValidatorKeyType` (`ValidatorKeys.cpp:30-58`), which is reached at startup. Behind it are
+  the gates of §1, read but not reachable here:
+  - the manifest (`Manifest.cpp:83-84`);
+  - the token's secret sizes;
+  - the proposal's `default: return false`.
+  
+  So the result is that xrpld does not run one. That is by design: its code calls ML-DSA-65 "an account key".
+
+**SLH-DSA**
+
+| What | Result |
+|---|---|
+| Keys | for all 6 keys (3 masters, 3 signing keys), xrpld's `validation_create` gave the same SLH-DSA public key as our SDK from the same seed |
+| Key server logs | none of the 19 seeds and secrets handled was in its logs; after it stopped, none of the 3 token secrets |
+| Manifests | 15,794 bytes each (two 33-byte `F5` keys, two 7,856-byte signatures). Every node logged "Manifest: AcceptedNew" for all three, and each knew 3 signing keys. The engine verified all three |
+| Identity | each `pubkey_validator` is its 33-byte `F5` master key. Each `pubkey_node` is a 33-byte secp256k1 key (`02`/`03`) |
+| The network formed | n1 was proposing with 2 peers and validated ledger 4 after 40 s; n2 and n3 within a second of it. Each trusted 3 keys, with validation quorum 2 (`--quorum 2`, as in every run of this lab) |
+| It kept going | all three validated ledgers 4 to 181 in 600 s, each ledger seen by all three. Gaps between validated ledgers: p50 3.0 s, p95 4.0 s, max 4.0 s (sampled each second, so ±1 s). Converge time p50 2.385 s, max 2.405 s, with 2 proposers (the other two). No stall. No "malformed", charge, ERR or FTL line in any node's log |
+| The same ledgers | ledgers 4 to 181 have the same hash on all three nodes (178 of 178) |
+| Transactions | none in any ledger. During the run no validator wrote its manifest to the ledger, though OnChainManifests is on |
+| Proposal messages | 7,970 bytes each (protobuf, no frame header); all 535 over 1,024 bytes |
+| Validation messages | 8,022 bytes each (531) |
+| Manifests message | one TMManifests with the three manifests: 47,400 bytes |
+| The engine | 535 distinct proposals and 531 distinct validations from the 3 keys, every one Valid. Forgeries: a flipped signature byte in a proposal and in a validation, Invalid; a proposal signature one byte short, Invalid; the same proposal and validation judged with QuantumSphincs off, Unsupported. The listener's 10 checks all passed (exit 0) |
+
+**The odd row: "the same ledgers on all three", 178 of 180.** The drill asked every node for ledgers 2 to 181, but
+the nodes' validated history begins at ledger 4. So the answers for 2 and 3 had no ledger, and the drill counted them
+against the network. The 178 ledgers the nodes hold agree everywhere. The row stays in the record as it ran.
+
+**The 1,024-byte check.** Every SLH-DSA proposal message was 7,970 bytes, so all were over 1,024. xrpld took them all;
+it has no such limit (§1). An ML-DSA-44 proposal carries a 2,420-byte signature, so it too is over 1,024 bytes as a
+whole message. XRPLF's page does not say what its 1,024-byte check measures, nor how each key type fared on it, so we
+draw no comparison.
+
+**What this run does not show.** It was one 10-minute run, with three validators on one machine and no transaction
+load. It shows three things:
+- SLH-DSA validators work in xrpld 5f17c29 under AlphaNet's amendments;
+- their manifests pass the 96,000-byte bound;
+- our engine verifies their traffic.
+
+It does not show how SLH-DSA validators perform under load, or against classic keys on the same hardware; GAP D
+measures that. It did not time xrpld's SLH-DSA signing directly. The converge time above includes it.
+
+**Builds**
+- xrpld `0.0.0-dev+5f17c29`, sha256 `e68e3674bf9c3797…`.
+- SDK `pq_referee` (`vl-sign`, `uov-keygen`), sha256 `438715e5d97865d9…`.
+- Engine listener `pq_peer_listen` with `--algo sphincs`, sha256 `deef74b17982b457…`.
+
+**Suites after the code change**
+- The listener's own tests: red, 2 passed and 3 failed (the three new tests); green, 5 passed.
+- clippy on the listener gave no new warning.
+- Engine pq suite: 2589 passed, 0 failed, 7 ignored. Default suite: 2429 passed, 0 failed, 6 ignored. Both are
+  unchanged, and the default build is unchanged, because the listener needs the `pq` feature.
+
+**Record** in the lab: `privnet/drill-validators-2026-12-17-mldsa65-slhdsa.json`. It holds no seed or secret. Keys
+appear only as short prefixes.
