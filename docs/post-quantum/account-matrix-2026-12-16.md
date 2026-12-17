@@ -267,3 +267,29 @@ The 3 fundings (AF Falcon-512, AD ML-DSA-44, SI secp256k1) come first, each `tes
 - 21 rows (3 fundings and 18 above): 21 of 21 as expected, xrpld and the engine agreeing on every one.
 - The Lether cell passes for both accounts. The Falcon-512 cell then gives the same answer as XRPLF's record: convert,
   send and convert back, each `tesSUCCESS`. The ML-DSA-44 cell is new (XRPLF: no record).
+
+## 6. Lether again, with DepositAuth: results (2026-12-17, 03:23-03:26 UTC)
+
+Fresh private network, the same build, 78 amendments, checker and referee. §5 was committed before the first
+submission.
+
+- **21 of 21 as expected.** xrpld against the engine: **21 agree**, no mismatch.
+- **Both Sends apply with `tesSUCCESS`.** One goes Falcon-512 → ML-DSA-44 (100), the other ML-DSA-44 → Falcon-512
+  (50). The engine predicted `tesSUCCESS` for each, as it did for each Convert, MergeInbox, ConvertBack and the issuer
+  key.
+- **The Lether cell passes for both accounts.**
+  - Falcon-512: authorize, convert, merge, send and convert back, each `tesSUCCESS`, the same answer as XRPLF's record.
+  - ML-DSA-44: the same, a cell XRPLF has no record for.
+- Our prover's proofs:
+  - register 25.4 KB (58-72 ms);
+  - Send 40.1 KB (114-281 ms);
+  - convert-back 30.8-30.9 KB (123-148 ms).
+- The Sends are 52,723 bytes (Falcon-512) and 54,904 bytes (ML-DSA-44).
+- Only the two fundings after the first carry an in-flight note, back to back from genesis.
+
+**The matrix, both records together.** XRPLF's 24 published cells for rows 1-4 and its Lether record (Falcon-512)
+all give the same answer as ours. Our nine cells with nothing of theirs to compare are new, and all pass: the eight
+ML-DSA-65 and SLH-DSA cells, and the ML-DSA-44 Lether run.
+
+**Records** (lab, not committed): `privnet/drill-{transactions,ledgers}-2026-12-16-account-matrix-lether.json`. The
+checks found no seed or secret.
