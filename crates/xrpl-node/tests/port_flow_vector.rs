@@ -422,3 +422,14 @@ fn offer_permissioned_domain_book_ignores_the_pool_devnet_6940016() {
     port();
     run_bundle(include_str!("vectors/offer_permissioned_domain_book_ignores_the_pool_devnet_6940016.json"));
 }
+
+/// Mainnet #109090059 5345E9627FFB (a live receipt, 2026-12-19): a Payment with a SendMax in PAXG delivers 14 XRP to
+/// an account that does not exist yet, through the PAXG/XRP pool and one offer. Payment::doApply inserts the
+/// destination's root before the flow runs, so the last step (XRPEndpointStep::check) finds it and the delivery
+/// creates the account. The engine created the root on the direct XRP route only: the strand failed with
+/// terNO_ACCOUNT and the payment read tecPATH_DRY where mainnet had tesSUCCESS (one ledger signed with no hash of ours).
+#[test]
+fn payment_with_sendmax_buys_xrp_for_an_account_it_creates_109090059() {
+    port();
+    run_bundle(include_str!("vectors/payment_with_sendmax_buys_xrp_for_an_account_it_creates_109090059.json"));
+}
