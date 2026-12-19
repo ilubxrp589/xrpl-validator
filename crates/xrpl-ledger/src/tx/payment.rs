@@ -2362,6 +2362,27 @@ impl Transactor for PaymentTransactor {
             }
         }
 
+        // Payment::doApply creates a destination that does not exist BEFORE it routes the payment
+        // (Payment.cpp: `sleDst = std::make_shared<SLE>(k); setAccountID(sfAccount); setFieldU32(sfSequence,
+        // view().seq()); view().insert(sleDst)`, ahead of the `ripple` branch), so the flow's last step finds the
+        // account (XRPEndpointStep::check, else terNO_ACCOUNT) and credits it from a zero balance. preclaim has
+        // already settled that such a payment delivers XRP of at least the base reserve (tecNO_DST,
+        // tecNO_DST_INSUF_XRP). The direct XRP route below creates its own; a "ripple" payment (a SendMax or
+        // paths) that buys XRP for a new account found no account: the strand failed, terNO_ACCOUNT, and the
+        // payment read tecPATH_DRY where mainnet delivered and created the account (#109090059 5345E9627FFB:
+        // PAXG → 14 XRP through a pool and an offer). A tec discards the root with the rest of the sandbox.
+        if (cross_currency || !amt_json.is_string() || sendmax.is_some()) && !sandbox.exists(&dest_root_key) {
+            let new_account = serde_json::json!({
+                "LedgerEntryType": "AccountRoot",
+                "Account": hex::encode(dest_id),
+                "Balance": "0",
+                "Sequence": sandbox.base().header.sequence + 1,
+                "OwnerCount": 0,
+                "Flags": 0,
+            });
+            sandbox.write(dest_root_key, serde_json::to_vec(&new_account).expect("serializing valid JSON Value"));
+        }
+
         // Track 2: the structural port of rippled's flow engine takes every
         // "ripple" payment (paths, a SendMax, or a non-XRP Amount —
         // Payment.cpp's `ripple` condition) when XRPL_FLOW_ENGINE=port.
