@@ -312,10 +312,23 @@ fn signer_accounts(outer: &Value) -> Option<Vec<[u8; 20]>> {
     let arr = outer.get("BatchSigners")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for e in arr {
-        let acct = e.get("BatchSigner").and_then(|s| s.get("Account")).and_then(|a| a.as_str())?;
+        let acct = batch_signer_object(e).and_then(|s| s.get("Account")).and_then(|a| a.as_str())?;
         out.push(decode_account(acct)?);
     }
     Some(out)
+}
+
+/// One `BatchSigners` entry's object, whatever field wraps it: rippled reads
+/// the array's entries by their fields (Batch.cpp:536-588, STTx.cpp
+/// `checkBatchSign`, Batch::calculateBaseFeeImpl), never by the wrapper's
+/// name. Only fixCleanup3_5_0's array check (`isArrayElementOkay`,
+/// preflight1) refuses a wrapper other than `BatchSigner`.
+fn batch_signer_object(entry: &Value) -> Option<&Value> {
+    let m = entry.as_object()?;
+    if m.len() != 1 {
+        return None;
+    }
+    m.values().next()
 }
 
 /// Transaction JSON from the feed and from the vector bundles carries
@@ -555,7 +568,7 @@ impl BatchTransactor {
             }
             last = Some(*signer);
             if fix_cleanup_3_5_0 {
-                if let Some(obj) = entries.and_then(|e| e.get(i)).and_then(|e| e.get("BatchSigner")) {
+                if let Some(obj) = entries.and_then(|e| e.get(i)).and_then(batch_signer_object) {
                     let keys = crate::ledger::preflight::check_signing_keys_350(obj, true);
                     if !keys.is_success() {
                         return keys;
@@ -1159,6 +1172,27 @@ mod tests {
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)], Some(vec![1, 3]))), "temBAD_SIGNER");
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)], Some(vec![3, 4]))), "temBAD_SIGNER");
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(3, 2, 1, 1), inner_payment(4, 2, 1, 1)], Some(vec![4, 3]))), "temBAD_SIGNER");
+    }
+
+    /// Track A, N8 with the amendment off: rippled reads every BatchSigners
+    /// entry by its fields, whatever field wraps it (Batch.cpp:536-588 and
+    /// STTx.cpp checkBatchSign iterate `getFieldArray(sfBatchSigners)` and read
+    /// `signer[sfAccount]`), so an entry under `Signer` — whose template fits a
+    /// single-signed batch signer — is an ordinary signer: tesSUCCESS (libxrpl
+    /// 3.5.0, bundle a_n8_batchsigners_wrapped_signer, fix off). Only
+    /// fixCleanup3_5_0's array check refuses it (temMALFORMED, preflight1).
+    #[test]
+    fn a_batch_signer_under_another_wrapper_is_read_by_its_fields() {
+        let inners = vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)];
+        let mut o = outer(TF_INDEPENDENT, inners, None);
+        o["BatchSigners"] = json!([{"Signer": {"Account": hexa(3), "SigningPubKey": "ED".to_string() + &"11".repeat(32),
+                                               "TxnSignature": "00"}}]);
+        assert_eq!(pf(&o), "tesSUCCESS", "fix off: the wrapper does not matter");
+        assert_eq!(batch_base_fee(&o, 10), 10 * (2 + 2 + 1), "the wrapped signer is counted");
+        assert!(!crate::ledger::preflight::array_elements_ok(&o), "fix on: preflight1's array check refuses it");
+        // A wrapped signer still has to be the right one.
+        o["BatchSigners"][0]["Signer"]["Account"] = json!(hexa(4));
+        assert_eq!(pf(&o), "temBAD_SIGNER");
     }
 
     #[test]
