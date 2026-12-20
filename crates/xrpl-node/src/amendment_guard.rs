@@ -43,9 +43,10 @@ pub const ENGINE_KNOWN: &[&str] = &[
     "fixTakerDryOfferRemoval", "fixTokenEscrowV1", "fixTrustLinesToSelf", "fixUniversalNumber",
     // Not yet enabled on mainnet; ported.
     "fixCleanup3_4_0",
-    // fixCleanup3_5_0 is NOT here (cycle 196, 2026-12-04): branch port-3.5.0 ported 12 of rc1's 17 arms, and
-    // rippled 3.5.0 final adds 23 more (~/xrpl-ops/port350/final-vs-rc1.md). Until they are ported, its majority
-    // must raise the guard's warning (two weeks to port) and its activation the alarm; see OTHER_NAMES.
+    // fixCleanup3_5_0: majority 2026-12-17, activation ~2026-12-31 20:28 UTC. Every arm of rippled 3.5.0 final was
+    // ported in cycle 197 (faffe5e) and checked against libxrpl 3.5.0 with the amendment forced on, plus devnet
+    // (3.5.0, enabled) before activation: no arm differs (readiness tracks A and B, 2026-12-19/20).
+    "fixCleanup3_5_0",
     // Not yet enabled on mainnet; ported on branch port/vault (the six Vault transactors, the LoanBroker and
     // Loan families, the Number scale and the existing-transaction gates; xrpl-ledger tx/vault.rs,
     // tx/loan_broker.rs, tx/loan.rs). Known to the guard is not a yes vote: `validation` decides that.
@@ -56,12 +57,10 @@ pub const ENGINE_KNOWN: &[&str] = &[
 pub const KNOWN_GAP: &[&str] = &[];
 
 /// Amendments xrpld 3.4.1 knows that the engine has not built, named only so a page can say which one it is.
-/// fixCleanup3_5_0 (rippled 3.5.0) is here, not in ENGINE_KNOWN, while its final arms are only partly ported.
 /// The last four are new in rippled 3.5.0 as `Supported::No` (features.macro:18-23 at tag 3.5.0): a stock
 /// server never votes for them, so only custom builds could bring them to a majority; named for the page only.
 const OTHER_NAMES: &[&str] = &[
     "ConfidentialTransfer", "CryptoConditionsSuite", "DynamicMPT", "Sponsor", "XChainBridge", "fixXChainRewardRounding",
-    "fixCleanup3_5_0",
     "Cosign", "SmartEscrow", "LendingProtocolV1_2", "ConfidentialMPTKeyRotation",
 ];
 
@@ -257,23 +256,25 @@ mod tests {
         assert!(r.unknown_enabled.is_empty() && r.majority_unknown.is_empty(), "{r:?}");
     }
 
-    /// fixCleanup3_5_0 (rippled 3.5.0) is only partly ported (rc1's arms; 3.5.0 final adds 23 more): with a
-    /// majority it is the warning, enabled it is the alarm, both named; the guard's name is the ID the engine
-    /// gates on. It is not voted for.
+    /// fixCleanup3_5_0 (rippled 3.5.0) is built (cycle 197; checked against libxrpl 3.5.0 before its 2026-12-31
+    /// activation): with a majority it is no warning, enabled it is no alarm; the guard's name is the ID the engine
+    /// gates on. Built is not a vote: it is still not voted for (`validation` decides that).
     #[test]
-    fn fixcleanup350_majority_warns_until_its_final_arms_are_ported() {
+    fn fixcleanup350_is_built_so_its_majority_and_activation_are_quiet() {
         use xrpl_ledger::ledger::amendments::FIX_CLEANUP_3_5_0;
         assert_eq!(amendment_id("fixCleanup3_5_0"), FIX_CLEANUP_3_5_0);
-        assert!(!ENGINE_KNOWN.contains(&"fixCleanup3_5_0"));
+        assert!(ENGINE_KNOWN.contains(&"fixCleanup3_5_0") && !OTHER_NAMES.contains(&"fixCleanup3_5_0"));
+        assert_eq!(name_of(FIX_CLEANUP_3_5_0), Some("fixCleanup3_5_0"));
         let mut sle = live();
         sle["Majorities"].as_array_mut().unwrap().push(json!({"Majority": {"Amendment": FIX_CLEANUP_3_5_0, "CloseTime": 1}}));
         let r = assess(1, &sle);
-        assert_eq!(r.status(), "majority", "{r:?}");
-        assert_eq!(r.majority_unknown, vec![("fixCleanup3_5_0".to_string(), 1)]);
+        assert_eq!(r.status(), "ok", "{r:?}");
+        assert!(r.majority_unknown.is_empty(), "{r:?}");
+        sle["Majorities"] = json!([]);
         sle["Amendments"].as_array_mut().unwrap().push(json!(FIX_CLEANUP_3_5_0));
         let r = assess(1, &sle);
-        assert_eq!((r.enabled, r.status()), (98, "alarm"), "{r:?}");
-        assert_eq!(r.unknown_enabled, vec!["fixCleanup3_5_0".to_string()]);
+        assert_eq!((r.enabled, r.status()), (98, "ok"), "{r:?}");   // the fixture's 97 + this one
+        assert!(r.unknown_enabled.is_empty(), "{r:?}");
         assert!(!crate::validation::SUPPORTED_AMENDMENT_NAMES.contains(&"fixCleanup3_5_0"));
     }
 
