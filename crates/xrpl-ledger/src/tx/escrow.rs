@@ -673,7 +673,8 @@ fn mpt_unlock_plan(
             // Finding 371 (campaign 18 6-12 / 6-14): divideRound's legacy
             // canonicalizeRound, not a ceiling — 73 @1.25% delivers 72, and
             // 1.5e15 @50% delivers 1e15 + 1.
-            crate::tx::mpt::mpt_divide_round_up_legacy(want, locked).unwrap_or(want)
+            // A quotient past 64 bits throws in muldivRound: tefEXCEPTION (fix350/b R11).
+            crate::tx::mpt::mpt_divide_round_up_legacy(want, locked).ok_or(TxResult::TefException)?
         }
     } else {
         want

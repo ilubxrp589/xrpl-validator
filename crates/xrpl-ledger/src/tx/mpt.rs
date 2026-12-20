@@ -970,6 +970,11 @@ pub(crate) fn mpt_divide_round_up_legacy(v: u64, rate: u64) -> Option<u64> {
     }
     let (dv, doff) = rate_as_iou(rate);
     let mut amount = nv.checked_mul(100_000_000_000_000_000)?.div_ceil(dv);
+    // `muldivRound` (STAmount.cpp:1198-1216) works in 128 bits and THROWS when the quotient passes 64: an MPT
+    // mantissa is never scaled down to 16 digits, so a gross from about 1.8e17 up does (fix350/b R11).
+    if amount > u64::MAX as u128 {
+        return None;
+    }
     let mut offset = no - doff - 17;
     if offset < 0 {
         let mut loops = 0;
@@ -1514,6 +1519,23 @@ impl Transactor for MPTokenIssuanceSetTransactor {
         }
         sandbox.write(target_key, serde_json::to_vec(&target).unwrap_or_default());
         TxResult::Success
+    }
+}
+
+#[cfg(test)]
+mod fix350b_tests {
+    use super::*;
+
+    /// fix350/b R11: divRoundImpl's legacy path (fixCleanup3_4_0, fixCleanup3_5_0 and MPTokensV2 all off)
+    /// multiplies the raw MPT mantissa by 1e17 and throws past 64 bits — tefEXCEPTION in EscrowFinish. libxrpl
+    /// 3.5.0: "overflow: ((9000000000000000000 * 100000000000000000) + 1009999999999999) / 1010000000000000".
+    #[test]
+    fn the_legacy_mpt_divide_round_overflows_as_muldiv_round_does() {
+        assert_eq!(mpt_divide_round_up_legacy(9_000_000_000_000_000_000, 1_010_000_000), None);
+        // The largest gross whose quotient still fits: 1.8446744073709551615e19 * 1.01e15 / 1e17.
+        assert!(mpt_divide_round_up_legacy(186_312_115_144_466_470, 1_010_000_000).is_some());
+        assert_eq!(mpt_divide_round_up_legacy(186_312_115_144_466_471 + 1_000, 1_010_000_000), None);
+        assert_eq!(mpt_divide_round_up_legacy(999, 1_003_330_000), Some(996));
     }
 }
 
