@@ -110,3 +110,8 @@ required-features = ["ffi"]
 name = "overflow_differential"
 path = "tests/overflow_differential.rs"
 required-features = ["ffi"]
+
+[[test]]
+name = "fix350b_differential"
+path = "tests/fix350b_differential.rs"
+required-features = ["ffi"]
