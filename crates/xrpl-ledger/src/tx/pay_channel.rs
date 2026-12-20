@@ -68,6 +68,14 @@ fn parse_hint(v: Option<&serde_json::Value>) -> Option<u64> {
 /// parent close time has passed. fixCleanup3_2_0's `after()` compare is STRICT
 /// (`close > t`) — unlike offer `hasExpired`'s inclusive `>=`. A present zero
 /// is expired (rippled tests field presence, not value).
+/// Whether a ledger entry read at a transaction's `Channel` is a PayChannel.
+/// rippled reads the channel through `Keylet(ltPAYCHAN, Channel)`, and a
+/// typed keylet finds nothing at a key that holds another entry type
+/// (`Keylet::check`, Keylet.cpp:10-23).
+fn is_pay_channel(entry: &serde_json::Value) -> bool {
+    entry.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("PayChannel")
+}
+
 fn is_channel_expired(sandbox: &Sandbox, t: Option<u64>) -> bool {
     t.is_some_and(|t| (sandbox.base().header.close_time as u64) > t)
 }
@@ -474,6 +482,11 @@ impl Transactor for PaymentChannelClaimTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        // `peek(Keylet(ltPAYCHAN, Channel))` (PaymentChannelClaim.cpp:134-138)
+        // is typed: another entry at the key is no channel (Keylet.cpp:10-23).
+        if !is_pay_channel(&channel) {
+            return TxResult::NoTarget;
+        }
 
         let dest = match channel.get("Destination").and_then(parse_account_id) {
             Some(d) => d,
@@ -660,6 +673,10 @@ impl Transactor for PaymentChannelFundTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        // Typed, as in Claim (PaymentChannelFund.cpp:46-49).
+        if !is_pay_channel(&channel) {
+            return TxResult::NoEntry;
+        }
 
         // EXPIRY FIRST (PaymentChannelFund.cpp): funding an expired channel
         // closes it instead — from ANY sender, before the owner-only gate.
@@ -1287,6 +1304,56 @@ mod tests {
             let mut st1 = state(true);
             let ch = with_channel(&mut st1, GOOD);
             assert_eq!(apply(&st1, &signed_claim(&ch, GOOD)), (TxResult::Success, true));
+        }
+
+        /// Not gated (found testing B-N4): Claim and Fund read the channel
+        /// through a typed `Keylet(ltPAYCHAN, Channel)` (PaymentChannelClaim.cpp
+        /// :134-138, PaymentChannelFund.cpp:46-49; `Keylet::check` compares the
+        /// entry type, Keylet.cpp:10-23), so a `Channel` naming any other entry
+        /// is no channel: tecNO_TARGET / tecNO_ENTRY. Read untyped, an Escrow
+        /// (Account, Destination, Amount) passed for a channel: its destination
+        /// closed it (deleting the escrow, refunding the owner), its owner
+        /// paid out of it or funded it. Mainnet today, ledger-visible.
+        #[test]
+        fn a_channel_key_naming_another_entry_type_is_no_channel() {
+            const STRANGER: [u8; 20] = [0x03; 20];
+            for fix in [false, true] {
+                for expired in [false, true] {
+                    let mut st = state(fix);
+                    let esc = keylet::escrow_key(&SRC, 3);
+                    let mut e = serde_json::json!({
+                        "LedgerEntryType": "Escrow", "Flags": 0, "Account": hex::encode(SRC),
+                        "Destination": hex::encode(DST), "Amount": "5000000", "FinishAfter": 1_000_000u32,
+                        "OwnerNode": "0", "DestinationNode": "0",
+                    });
+                    if expired {
+                        e["CancelAfter"] = serde_json::json!(1u32);
+                    }
+                    st.state_map.insert(esc, serde_json::to_vec(&e).unwrap()).unwrap();
+                    let stranger = serde_json::json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(STRANGER),
+                        "Balance": "50000000", "Sequence": 1, "OwnerCount": 0});
+                    st.state_map.insert(keylet::account_root_key(&STRANGER), serde_json::to_vec(&stranger).unwrap()).unwrap();
+                    let ch = hex::encode_upper(esc.0);
+                    let at = format!("fix {fix} expired {expired}");
+                    let claims = [
+                        tx(DST, "PaymentChannelClaim", serde_json::json!({"Channel": ch, "Flags": 0x0002_0000u32})),
+                        tx(SRC, "PaymentChannelClaim", serde_json::json!({"Channel": ch, "Balance": "1000000"})),
+                        tx(STRANGER, "PaymentChannelClaim", serde_json::json!({"Channel": ch})),
+                    ];
+                    for c in &claims {
+                        assert_eq!(apply(&st, c), (TxResult::NoTarget, true), "{at}: {}", c.fields);
+                    }
+                    let funds = [
+                        tx(SRC, "PaymentChannelFund", serde_json::json!({"Channel": ch, "Amount": "1000000"})),
+                        tx(STRANGER, "PaymentChannelFund", serde_json::json!({"Channel": ch, "Amount": "1000000"})),
+                        tx(SRC, "PaymentChannelFund", serde_json::json!({
+                            "Channel": hex::encode_upper(keylet::account_root_key(&SRC).0), "Amount": "1000000"})),
+                    ];
+                    for f in &funds {
+                        assert_eq!(apply(&st, f), (TxResult::NoEntry, true), "{at}: {}", f.fields);
+                    }
+                }
+            }
         }
     }
 }
