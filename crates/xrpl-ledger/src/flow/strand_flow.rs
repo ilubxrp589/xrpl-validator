@@ -614,7 +614,10 @@ pub fn flow_strands(
     // fixFillOrKill is live.
     if actual_out != out_req {
         if actual_out.gt(&out_req) {
-            return FlowResult { input: actual_in, out: actual_out, removable_offers: ofrs_to_rm_on_fail, ter: TxResult::FailedProcessing };
+            // StrandFlow.h:927-935 (3.4.1 :835-839): a rounding overshoot is tefEXCEPTION (its assert commented
+            // out), not telFAILED_PROCESSING, which is the max-tries return only. Neither is applied; the code is
+            // what a shadow comparison sees (fix350/b fuzz seeds 270, 287).
+            return FlowResult { input: actual_in, out: actual_out, removable_offers: ofrs_to_rm_on_fail, ter: TxResult::TefException };
         }
         if !partial_payment {
             if offer_crossing == OfferCrossing::No || offer_crossing != OfferCrossing::Sell {
