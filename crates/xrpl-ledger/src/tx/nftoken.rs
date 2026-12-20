@@ -1777,8 +1777,14 @@ impl Transactor for NFTokenCancelOfferTransactor {
                 else {
                     continue;
                 };
-                if o.get("LedgerEntryType").and_then(|v| v.as_str()) != Some("NFTokenOffer") {
-                    return TxResult::NoPermission;
+                // The read is `keylet::child(id)` (NFTokenCancelOffer.cpp:53), and ltCHILD
+                // admits every type but a DirectoryNode (Keylet.cpp:19-20): a directory id
+                // reads as absent and is skipped like a consumed offer (devnet 653983
+                // 0C401DAA4542, tesSUCCESS). Any other non-offer is refused.
+                match o.get("LedgerEntryType").and_then(|v| v.as_str()) {
+                    Some("DirectoryNode") => continue,
+                    Some("NFTokenOffer") => {}
+                    _ => return TxResult::NoPermission,
                 }
                 let expired = o
                     .get("Expiration")
@@ -2341,6 +2347,47 @@ mod tests {
         let oacct: serde_json::Value =
             serde_json::from_slice(&sb.read(&keylet::account_root_key(&owner)).unwrap()).unwrap();
         assert_eq!(oacct["OwnerCount"], 0);
+    }
+
+    /// F1 class (NFTokenCancelOffer.cpp:53): preclaim reads each id through
+    /// `keylet::child`, and ltCHILD admits every type but a DirectoryNode
+    /// (Keylet.cpp:19-20) — a DirectoryNode id reads as absent, "consumed", and
+    /// is skipped; doApply's typed `keylet::nftokenOffer` read skips it again.
+    /// Devnet 653983 0C401DAA4542 (an owner directory alone: tesSUCCESS, fee
+    /// only) and 653985 85676EA1F81E (owner directory + the submitter's own sell
+    /// offer: tesSUCCESS, the offer deleted). We refused both: tecNO_PERMISSION.
+    /// Any other non-offer type is still tecNO_PERMISSION.
+    #[test]
+    fn a_directory_node_among_nftoken_offers_reads_as_consumed() {
+        let owner = [0x51u8; 20];
+        let state = make_state(&[(owner, 1_000_000_000)]);
+        let mut sb = Sandbox::new(&state);
+        let offer_key = keylet::nft_offer_key(&owner, 5);
+        let offer = serde_json::json!({
+            "LedgerEntryType": "NFTokenOffer", "Owner": hex::encode(owner),
+            "NFTokenID": hex::encode_upper([0xABu8; 32]), "Amount": "1", "Flags": 1,
+        });
+        sb.write(offer_key, serde_json::to_vec(&offer).unwrap());
+        increment_owner_count(&owner, &mut sb);
+        let dir_key = keylet::owner_dir_key(&owner);
+        let dir = serde_json::json!({
+            "LedgerEntryType": "DirectoryNode", "Flags": 0, "Owner": hex::encode(owner),
+            "RootIndex": hex::encode_upper(dir_key.0), "Indexes": [hex::encode_upper(offer_key.0)],
+        });
+        sb.write(dir_key, serde_json::to_vec(&dir).unwrap());
+        let cancel = |ids: &[Hash256]| TxFields {
+            account: owner, tx_type: "NFTokenCancelOffer".into(), fee: 12, sequence: 7, ticket_seq: None,
+            last_ledger_seq: None,
+            fields: serde_json::json!({ "NFTokenOffers": ids.iter().map(|k| hex::encode_upper(k.0)).collect::<Vec<_>>() }),
+            inner_batch: false,
+        };
+        let not_an_offer = keylet::account_root_key(&owner);
+        assert_eq!(NFTokenCancelOfferTransactor.preclaim(&cancel(&[not_an_offer]), &sb), TxResult::NoPermission);
+        assert_eq!(NFTokenCancelOfferTransactor.preclaim(&cancel(&[dir_key]), &sb), TxResult::Success);
+        let both = cancel(&[dir_key, offer_key]);
+        assert_eq!(NFTokenCancelOfferTransactor.preclaim(&both, &sb), TxResult::Success);
+        assert_eq!(NFTokenCancelOfferTransactor.do_apply(&both, &mut sb), TxResult::Success);
+        assert!(sb.read(&offer_key).is_none(), "the real offer is cancelled");
     }
 
     #[test]
