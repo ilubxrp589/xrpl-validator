@@ -37,6 +37,12 @@ fn parse_account_id(val: &serde_json::Value) -> Option<[u8; 20]> {
     Some(arr)
 }
 
+/// rippled reads a CheckID through CheckEntryR/W (CheckEntry.h:16), a keylet typed
+/// ltCHECK: any other entry at the key is "Check does not exist", tecNO_ENTRY.
+fn is_check(entry: &serde_json::Value) -> bool {
+    entry.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("Check")
+}
+
 /// Extract an XRP amount in drops from a string or number value.
 fn parse_drops(val: &serde_json::Value) -> Option<u64> {
     match val {
@@ -320,6 +326,9 @@ impl Transactor for CheckCashTransactor {
         let Ok(check) = serde_json::from_slice::<serde_json::Value>(&data) else {
             return TxResult::Success;
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
         let (Some(src), Some(dest)) =
             (check.get("Account").and_then(parse_account_id), check.get("Destination").and_then(parse_account_id))
         else {
@@ -368,6 +377,9 @@ impl Transactor for CheckCashTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
 
         // Verify the casher is the destination of the check
         let dest = match check.get("Destination").and_then(|d| parse_account_id(d)) {
@@ -695,6 +707,36 @@ impl Transactor for CheckCancelTransactor {
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
         }
+        // CheckCancel::preclaim (CheckCancel.cpp:33-57): the check through CheckEntryR —
+        // missing, or another entry type, is tecNO_ENTRY — then, on a live check, only its
+        // writer or destination: tecNO_PERMISSION. Both are preclaim tecs there (they wait
+        // for the last pass under tapRETRY); do_apply repeats them for callers that run it
+        // alone. A CheckID that won't parse is do_apply's to refuse.
+        let Some(check_key) = tx
+            .fields
+            .get("CheckID")
+            .and_then(|v| v.as_str())
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(xrpl_core::types::Hash256)
+        else {
+            return TxResult::Success;
+        };
+        let Some(check) = sandbox
+            .read(&check_key)
+            .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+            .filter(is_check)
+        else {
+            return TxResult::NoEntry;
+        };
+        let expired = check
+            .get("Expiration")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|e| sandbox.base().header.close_time as u64 >= e);
+        let party = |f: &str| check.get(f).and_then(parse_account_id) == Some(tx.account);
+        if !expired && !party("Account") && !party("Destination") {
+            return TxResult::NoPermission;
+        }
         TxResult::Success
     }
 
@@ -721,6 +763,9 @@ impl Transactor for CheckCancelTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
 
         // Only the creator or destination may cancel a LIVE check; an EXPIRED
         // one, anyone (CancelCheck.cpp:56-66):
@@ -1162,6 +1207,60 @@ mod tests {
             TxResult::DstTagNeeded,
             "a destination that now requires a tag refuses an untagged check before its expiry",
         );
+    }
+
+    /// F1 class (CheckCancel.cpp:35-40, :64-70; CheckCash.cpp:91-96, :304-311): rippled
+    /// reads CheckID through CheckEntryR/W, a keylet typed ltCHECK, so a CheckID naming
+    /// any other entry is "Check does not exist": tecNO_ENTRY. We read the key untyped
+    /// and treated whatever was there as a check: the writer of an Escrow "cancelled"
+    /// it (the escrowed XRP vanished from the ledger), anyone "cancelled" an expired
+    /// PayChannel, and a CheckCash on an Escrow fell to temMALFORMED.
+    #[test]
+    fn a_check_id_naming_another_entry_type_is_no_check() {
+        let writer = [0x01u8; 20];
+        let dest = [0x02u8; 20];
+        let stranger = [0x03u8; 20];
+        let mut state =
+            make_state_with_accounts(&[(&writer, 50_000_000), (&dest, 10_000_000), (&stranger, 10_000_000)]);
+        let escrow = keylet::escrow_key(&writer, 3);
+        let channel = keylet::pay_channel_key(&writer, &dest, 4);
+        for (key, obj) in [
+            (escrow, serde_json::json!({
+                "LedgerEntryType": "Escrow", "Flags": 0, "Account": hex::encode(writer),
+                "Destination": hex::encode(dest), "Amount": "5000000", "FinishAfter": 1000,
+                "OwnerNode": "0", "DestinationNode": "0",
+            })),
+            // Expired (the parent closed at 10): an expired Check may be cancelled by anyone.
+            (channel, serde_json::json!({
+                "LedgerEntryType": "PayChannel", "Flags": 0, "Account": hex::encode(writer),
+                "Destination": hex::encode(dest), "Amount": "10000000", "Balance": "0", "SettleDelay": 100,
+                "Expiration": 5, "OwnerNode": "0", "DestinationNode": "0",
+            })),
+        ] {
+            state.state_map.insert(key, serde_json::to_vec(&obj).unwrap()).unwrap();
+        }
+        let t = |account: [u8; 20], tx_type: &str, id: Hash256| TxFields {
+            account, tx_type: tx_type.into(), fee: 12, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+            fields: serde_json::json!({ "CheckID": hex::encode_upper(id.0), "Amount": "1000000" }),
+            inner_batch: false,
+        };
+        for (who, tx_type, id) in [
+            (writer, "CheckCancel", escrow),
+            (dest, "CheckCancel", escrow),
+            (stranger, "CheckCancel", channel),
+            (dest, "CheckCash", escrow),
+            (dest, "CheckCash", channel),
+        ] {
+            let tx = t(who, tx_type, id);
+            let mut sandbox = Sandbox::new(&state);
+            let (pre, applied) = if tx_type == "CheckCancel" {
+                (CheckCancelTransactor.preclaim(&tx, &sandbox), CheckCancelTransactor.do_apply(&tx, &mut sandbox))
+            } else {
+                (CheckCashTransactor.preclaim(&tx, &sandbox), CheckCashTransactor.do_apply(&tx, &mut sandbox))
+            };
+            assert_eq!((pre, applied), (TxResult::NoEntry, TxResult::NoEntry), "{tx_type} on {}", hex::encode(&id.0[..4]));
+            assert!(sandbox.exists(&escrow) && sandbox.exists(&channel), "{tx_type}: nothing deleted");
+        }
     }
 
     #[test]
