@@ -55,3 +55,6 @@ scripts/__pycache__/
 # Next.js build cache (only dashboard/ should run next; root .next is a leak)
 /.next/
 /copilot/
+
+# XRPLF zk test vectors: scripts/fetch-zk-vectors.sh fetches them.
+crates/xrpl-node/tests/vectors/zk/

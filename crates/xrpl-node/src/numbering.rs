@@ -261,11 +261,13 @@ mod tests {
     fn alphanet_is_alphanets_server_definitions_for_any_network() {
         let a = super::alphanet();
         #[cfg(feature = "pq")]
-        assert_eq!(a.hash(), Some(super::ALPHANET_5F17C29_HASH));
+        assert_eq!(a.hash(), Some("2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065"));
         #[cfg(not(feature = "pq"))]
         assert_eq!(a.hash(), Some(xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_HASH));
         // With `pq`, xrpld 5f17c29's one more field: ConfidentialAdds (UInt8 245); without it the SDK's set lacks it.
+        // And c755b98's: PreviousKeyExpiration (UInt32 186), PreviousPublicKey (Blob 244).
         assert_eq!(a.field_by_id(16, 245).is_some(), cfg!(feature = "pq"));
+        assert_eq!(a.field_by_id(2, 186).is_some() && a.field_by_id(7, 244).is_some(), cfg!(feature = "pq"));
         assert_eq!(a.network_id(), None);
         assert_eq!(a.transaction_type_code("PQKeySet").unwrap(), 242);
         assert_eq!(a.field_by_id(7, 246).map(|f| f.name.as_str()), Some("PQPublicKey"));
