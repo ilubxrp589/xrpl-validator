@@ -55,7 +55,11 @@ pub fn tx_id(tx_blob: &[u8]) -> Hash256 {
 
 /// Build one transaction-tree leaf: returns `(key = txid, leaf_hash)`.
 fn make_leaf(tx_blob: &[u8], meta_blob: &[u8]) -> ([u8; 32], [u8; 32]) {
-    let txid = tx_id(tx_blob).0;
+    leaf_with_key(tx_id(tx_blob).0, tx_blob, meta_blob)
+}
+
+/// [`make_leaf`] with the leaf's key given.
+fn leaf_with_key(txid: [u8; 32], tx_blob: &[u8], meta_blob: &[u8]) -> ([u8; 32], [u8; 32]) {
     // item->slice() = VL(tx) || VL(meta); leaf hash appends item->key() (the txid).
     let mut data = Vec::with_capacity(tx_blob.len() + meta_blob.len() + 40);
     data.extend_from_slice(&vl_prefix(tx_blob.len()));
@@ -103,6 +107,19 @@ pub fn compute_tx_tree_root(txs: &[(Vec<u8>, Vec<u8>)]) -> Hash256 {
     }
     let items: Vec<([u8; 32], [u8; 32])> =
         txs.iter().map(|(tx, meta)| make_leaf(tx, meta)).collect();
+    Hash256(node_hash(&items, 0))
+}
+
+/// The transaction-tree root from `(transaction ID, stored transaction, metadata)`, for a ledger whose leaves do not
+/// hash to their own keys: under XRPLF's `WitnessSeparation` (`xrplf/quantum`, `Ledger.cpp` `rawTxInsert`) a leaf holds
+/// the transaction without its signing fields and keeps the full transaction's ID as its key. For any other ledger it is
+/// [`compute_tx_tree_root`]. The caller learns only that the header commits to these keys and bytes, not that a key is
+/// the ID of the bytes beside it.
+pub fn compute_stored_tx_tree_root(leaves: &[([u8; 32], Vec<u8>, Vec<u8>)]) -> Hash256 {
+    if leaves.is_empty() {
+        return ZERO_HASH;
+    }
+    let items: Vec<_> = leaves.iter().map(|(id, tx, meta)| leaf_with_key(*id, tx, meta)).collect();
     Hash256(node_hash(&items, 0))
 }
 

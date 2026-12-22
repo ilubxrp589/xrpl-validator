@@ -11,7 +11,7 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BufMut, BytesMut};
-use ml_kem::{Decapsulate, KeyExport, MlKem768, TryKeyInit};
+use ml_kem::{Decapsulate, KeyExport, MlKem768};
 use openssl::{md::Md, pkey::Id, pkey_ctx::PkeyCtx, symm};
 use prost::Message as _;
 use tokio_util::codec::{Decoder, Encoder};

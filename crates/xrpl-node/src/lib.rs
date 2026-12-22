@@ -27,6 +27,8 @@ pub mod own_validated;
 #[cfg(feature = "pq")]
 pub mod pq;
 #[cfg(feature = "pq")]
+pub mod witness_separation;
+#[cfg(feature = "pq")]
 pub mod manifests;
 pub mod ledger_source;
 pub mod peer_fetch;
