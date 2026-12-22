@@ -147,7 +147,9 @@ the most telling first:
 | SignerListSet | the SignerList | who may sign |
 | PasskeyListSet | the PasskeyList (`0x0047` ‖ account ‖ 0) | who may sign |
 | PQKeySet | the key entry it publishes, or the one its PQKeyID deletes (`PQKeySet.cpp:160-204`) | a PQ key that signatures reference |
-| any MPT transaction | the MPToken of the account, the Destination and the Holder; the issuance | an MPToken (its confidential counter, version, balances or key); the issuance |
+| any MPT transaction: `MPTokenIssuanceID`, and since 2026-12-22 a token named in any amount or issue (Amount, SendMax, DeliverMin, TakerPays, TakerGets, …) | the MPToken of the account, the Destination and the Holder; the issuance | an MPToken (its confidential counter, version, balances or key); the issuance |
+| MPTokenIssuanceCreate (since 2026-12-22) | the issuance its sequence or ticket makes | the issuance |
+| a Batch (since 2026-12-22) | what each inner transaction may write among the entries a confidential prediction reads | as for that transaction |
 | CredentialCreate, CredentialAccept, CredentialDelete; any CredentialIDs | the credential | a credential |
 | DepositPreauth | by account (Authorize, Unauthorize) or by credentials (sorted, as `keylet::depositPreauth`) | a DepositPreauth |
 | another AccountSet | the account root | the account's flags |
@@ -166,6 +168,18 @@ in-flight transaction (not the one judged) writes one of them:
 - a predicted code becomes `Unknown("in flight: <type> <hash>… from <account> (not yet in a validated ledger) changes
   …")`;
 - a `Valid` verdict stays `Valid`, with the note (`in_flight_note()`; the checker's `"in_flight_note"`).
+
+**A correction (2026-12-22).** From the first version (L9, 2026-12-15) until 2026-12-22 the record named a token by
+`MPTokenIssuanceID` alone. A pending Payment, offer, check or Clawback names it inside an amount, and an escrow finished, a
+channel claimed or a vault's transaction may not name it at all. While one of those was pending, a prediction that read
+the token's entries stayed a confident code, although this section said it would be `Unknown`. The verdicts were not
+affected, and neither were the drills of §7 and §9: they had no such transaction in flight when another was judged. Now:
+- a token named in an amount or an issue is recorded. A plain Payment of it between two holders leaves the issuance
+  out: the outstanding amount does not change;
+- while a transaction whose fields do not name every entry it writes is in the record, every confidential or ballot
+  prediction is `Unknown`, naming it.
+
+Both come from one function, `ledger_overlay::touched`, which the overlay of §10 uses too.
 
 It never adds a refusal. It works by entry, not by field: an in-flight transaction from the same account changes its
 sequence and balance, so every later prediction that reads that account's root names it. That is coarse, and the drill
@@ -608,12 +622,12 @@ Unauthorize and UnauthorizeCredentials. No record holds one with these rules, an
 a transaction. Their writes are read from the C++ and tested against that reading. The records are from 5f17c29; that
 the later code writes the same for the other types is read from the source, not measured.
 
-### Found on the way: a gap in option A
+### Behaviors of the ported code to know
 
-The record names a token by `MPTokenIssuanceID`. A Payment names it inside `Amount`, so with the record alone a pending
-Payment of the token does not make a prediction about the sender's or the issuance's entry `Unknown` (rows U2, U14 and
-U15 show such answers). It is left as it is: this work does not change what the switch-off paths say. The overlay reads
-the amounts.
+- After an issuer's key moves to a lattice key, a holder that has not migrated cannot be clawed back:
+  `ConfidentialMPTClawback.cpp:168-170` gives `tecNO_PERMISSION` for a mirror that is not a lattice ciphertext. This is
+  read from the code and was not run.
+- A gap in option A that this work found is corrected in §5.
 
 ## 11. The drill this still needs (planned, not run)
 

@@ -115,6 +115,13 @@ pub fn validate_transaction_predicted(
             predicted = super::Prediction::Unknown(format!("in flight: {}", hit.note));
         }
     }
+    // A confidential or ballot prediction, while a transaction is pending that does not name every entry it writes.
+    if let (super::Prediction::Code(_), None, true) = (&predicted, &through, super::ledger_overlay::reads_tokens(tx_blob)) {
+        if let Some(why) = super::in_flight::names_nothing(&hash.0) {
+            predicted = super::Prediction::Unknown(format!("in flight: {why}"));
+            super::in_flight::set_note(why);
+        }
+    }
     // Made through the overlay: the note names what it relied on.
     if let Some(note) = through.and_then(|t| t.note) {
         super::in_flight::set_note(note);

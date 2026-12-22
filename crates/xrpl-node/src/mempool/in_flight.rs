@@ -20,6 +20,10 @@
 //! a refusal that the in-flight changes decide (it read one, and the validated state alone does not refuse) is
 //! `Held`, naming them, since they may still fail; a refusal both views make is final.
 //!
+//! The tokens a transaction names in an amount, and the types whose fields do not name what they write (a confidential
+//! or ballot prediction is `Unknown` while one is pending), are in the record since 2026-12-22 ([`Touched`], the
+//! overlay's own list).
+//!
 //! With the overlay on, a confidential prediction is made on the entries the pending transactions leave
 //! (`ledger_overlay.rs`, the Lether half of option B): this file keeps the record both read.
 //!
@@ -34,6 +38,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use xrpl_ledger::ledger::keylet;
 
+use super::ledger_overlay::{touched, Touched};
 use super::sign::State;
 use super::stobject::{account20, be_u32, fields, get, inner, Field};
 
@@ -133,6 +138,8 @@ pub(crate) struct Pending {
     pub(crate) tt: u16,
     writes: Vec<([u8; 32], Kind)>,
     effect: Option<Effect>,
+    /// What it may write among the entries a confidential prediction reads.
+    pub(crate) touched: Touched,
     /// With the overlay on: what it needs of the transaction (`ledger_overlay.rs`).
     pub(crate) kept: Option<super::ledger_overlay::Kept>,
 }
@@ -420,20 +427,24 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     }
     // A ticketed transaction (Sequence 0) is settled only by its LastLedgerSequence here.
     let sequence = u32_of(&top, 2, 4).filter(|s| *s != 0);
-    let writes = writes_of(&top, tt, &account);
+    let mut writes = writes_of(&top, tt, &account);
+    let touched = touched(&top, tt, &account, &writes);
+    // The entries `writes_of` does not name (a token in an amount, an inner transaction's), before the account's root.
+    let more: Vec<_> = touched.keys.iter().filter(|(k, _)| !writes.iter().any(|(w, _)| w == k)).copied().collect();
+    writes.splice(0..0, more);
     let effect = effect_of(&top, tt);
     let last_ledger = u32_of(&top, 2, 27);
     let kept = OVERLAY.load(Ordering::Relaxed).then(|| {
         let held = || f.iter().filter_map(|e| e.kept.as_ref()?.blob.as_ref()).map(|b| b.len());
         let room = held().count() < super::ledger_overlay::MAX_KEPT
             && held().sum::<usize>() + tx_blob.len() <= super::ledger_overlay::MAX_KEPT_BYTES;
-        super::ledger_overlay::Kept::of(tx_blob, &top, tt, &account, &writes, room)
+        super::ledger_overlay::Kept::of(tx_blob, &top, tt, room)
     });
     if kept.is_some() && f.len() >= MAX_RECORDED {
         NOT_TAKEN.fetch_max(last_ledger.unwrap_or(u32::MAX).max(1), Ordering::Relaxed);
         return false;
     }
-    f.push(Arc::new(Pending { hash, account, sequence, last_ledger, tt, writes, effect, kept }));
+    f.push(Arc::new(Pending { hash, account, sequence, last_ledger, tt, writes, effect, touched, kept }));
     true
 }
 
@@ -606,6 +617,14 @@ pub(crate) fn name(e: &Pending) -> String {
 
 fn describe(e: &Pending, kind: Kind) -> String {
     format!("{} changes {}", name(e), kind.words())
+}
+
+/// A pending transaction (not `hash` itself) that does not name every entry it writes: what it is, and why.
+pub(crate) fn names_nothing(hash: &[u8; 32]) -> Option<String> {
+    if !ON.load(Ordering::Relaxed) || !CONSIDERED.load(Ordering::Relaxed) {
+        return None;
+    }
+    flight().iter().filter(|e| e.hash != *hash).find_map(|e| Some(format!("{}: {}", name(e), e.touched.wide?)))
 }
 
 pub(crate) fn hit(hash: &[u8; 32], reads: &[[u8; 32]]) -> Option<Hit> {

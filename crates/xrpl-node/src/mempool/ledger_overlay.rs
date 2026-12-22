@@ -107,14 +107,16 @@ fn root_key(id: &[u8; 20]) -> [u8; 32] {
 
 // ---- what a transaction may write -------------------------------------------------------------------------------------
 
-/// What a transaction may write among the entries a confidential prediction reads, told from its own fields.
+/// What a transaction may write among the entries a confidential prediction reads, told from its own fields. The record
+/// (option A, `in_flight.rs`) and the overlay both read this.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Touched {
-    keys: Vec<[u8; 32]>,
+    /// The entries, the most telling first, and what of each it changes.
+    pub(crate) keys: Vec<([u8; 32], Kind)>,
     /// An account whose root this may create.
     creates: Vec<[u8; 20]>,
     /// The entries cannot be told from its fields: why.
-    wide: Option<&'static str>,
+    pub(crate) wide: Option<&'static str>,
     /// It may take XRP from an account that did not send it (an offer crossed, a check cashed).
     debits: bool,
 }
@@ -133,7 +135,6 @@ enum Class {
 /// What the record keeps of a pending transaction for the overlay.
 #[derive(Clone, Debug)]
 pub(crate) struct Kept {
-    touched: Touched,
     class: Class,
     fee: u64,
     /// Its bytes, for a transaction whose effects or sequence count.
@@ -154,6 +155,12 @@ pub(crate) fn covers(tt: u16) -> bool {
         && matches!(tt, confidential::TT_ISSUANCE_SET | confidential::TT_CONVERT..=confidential::TT_CLAWBACK | confidential::TT_MIGRATE)
 }
 
+/// Whether a transaction's prediction reads a token's entries: the types [`covers`] has, and the ballot types.
+pub(crate) fn reads_tokens(tx_blob: &[u8]) -> bool {
+    let tt = fields(tx_blob).and_then(|top| super::preflight::tx_type(&top));
+    tt.is_some_and(|tt| covers(tt) || (confidential::applies() && confidential::is_ballot(tt)))
+}
+
 /// Every MPTokenIssuanceID an amount or an issue names, at any depth (`STAmount`: a 33-byte MPT amount ends with it;
 /// `STIssue`: issuer, `noAccount()`, sequence).
 fn tokens_named(f: &[Field<'_>], out: &mut Vec<[u8; 24]>) {
@@ -168,7 +175,12 @@ fn tokens_named(f: &[Field<'_>], out: &mut Vec<[u8; 24]>) {
     }
 }
 
-fn touched(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], Kind)], depth: u8) -> Touched {
+/// See [`Touched`]; `writes` are the entries the record names for the same transaction (`in_flight::writes_of`).
+pub(crate) fn touched(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], Kind)]) -> Touched {
+    touched_at(top, tt, account, writes, 0)
+}
+
+fn touched_at(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], Kind)], depth: u8) -> Touched {
     let mut t = Touched::default();
     if !names_its_entries(tt) {
         t.wide = Some("its fields do not name every entry it writes");
@@ -183,8 +195,8 @@ fn touched(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], 
                 t.wide = Some("an inner transaction is not read");
                 return t;
             };
-            let i = touched(&one, itt, &who, &in_flight::writes_of(&one, itt, &who), depth + 1);
-            t.keys.push(root_key(&who));
+            let i = touched_at(&one, itt, &who, &in_flight::writes_of(&one, itt, &who), depth + 1);
+            t.keys.push((root_key(&who), Kind::Account));
             t.keys.extend(i.keys);
             t.creates.extend(i.creates);
             t.wide = t.wide.or(i.wide);
@@ -195,8 +207,8 @@ fn touched(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], 
     let id = val(top, ISSUANCE_ID).and_then(|v| <[u8; 24]>::try_from(v).ok());
     let holder = acct(top, HOLDER);
     let dest = acct(top, DESTINATION);
-    let token = |id: &[u8; 24], who: &[u8; 20]| keylet::mptoken_key(&keylet::mpt_issuance_key(id), who).0;
-    let issuance = |id: &[u8; 24]| keylet::mpt_issuance_key(id).0;
+    let token = |id: &[u8; 24], who: &[u8; 20]| (keylet::mptoken_key(&keylet::mpt_issuance_key(id), who).0, Kind::Holding);
+    let issuance = |id: &[u8; 24]| (keylet::mpt_issuance_key(id).0, Kind::Issuance);
     match (tt, id) {
         // `MPTokenIssuanceSet.cpp:445-452`: the Holder's MPToken, or the issuance.
         (56, Some(id)) => t.keys.push(holder.map_or_else(|| issuance(&id), |h| token(&id, &h))),
@@ -238,19 +250,19 @@ fn touched(top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], 
         }
     }
     // The credentials, the DepositPreauths and the ballots, as the record names them.
-    t.keys.extend(writes.iter().filter(|(_, k)| matches!(k, Kind::Credential | Kind::Preauth | Kind::Ballot)).map(|(k, _)| *k));
+    t.keys.extend(writes.iter().filter(|(_, k)| matches!(k, Kind::Credential | Kind::Preauth | Kind::Ballot)));
     // The roots whose flags a prediction reads: an AccountSet's; a vote's (its lock is on the voter's MPToken, which
     // no field names, and every prediction about that MPToken reads the voter's root); a QuantumRecover's Owner.
     if matches!(tt, 3 | 214..=217) {
-        t.keys.push(root_key(account));
+        t.keys.push((root_key(account), if tt == 3 { Kind::Flags } else { Kind::VoteLock }));
     }
     if tt == super::key_moves::TT_QUANTUM_RECOVER {
-        t.keys.extend(acct(top, (8, 2)).map(|o| root_key(&o)));
+        t.keys.extend(acct(top, (8, 2)).map(|o| (root_key(&o), Kind::Authority)));
     }
     t.creates.extend(dest);
     t.debits = matches!(tt, 7 | 17) || (tt == 0 && get(top, 6, 9).is_some());
-    t.keys.sort_unstable();
-    t.keys.dedup();
+    let mut seen = std::collections::HashSet::new();
+    t.keys.retain(|(k, _)| seen.insert(*k));
     t
 }
 
@@ -293,14 +305,13 @@ fn class(top: &[Field<'_>], tt: u16) -> Class {
 }
 
 impl Kept {
-    pub(crate) fn of(tx_blob: &[u8], top: &[Field<'_>], tt: u16, account: &[u8; 20], writes: &[([u8; 32], Kind)], room: bool) -> Self {
+    pub(crate) fn of(tx_blob: &[u8], top: &[Field<'_>], tt: u16, room: bool) -> Self {
         let mut class = class(top, tt);
         if !room && !matches!(class, Class::Unported(_)) {
             class = Class::Unported("more are pending than the overlay applies");
         }
         let blob = (!matches!(class, Class::Unported(_))).then(|| Arc::from(tx_blob));
         Kept {
-            touched: touched(top, tt, account, writes, 0),
             class,
             fee: val(top, FEE).and_then(xrp_drops).unwrap_or(0),
             blob,
@@ -569,7 +580,7 @@ impl View {
                 sender.by.push(name.clone());
                 self.senders.insert(e.account, sender);
                 if let Class::Xrp(_) = kept.class {
-                    self.created(kept, &format!("{name}: it may create this account").into(), state);
+                    self.created(e, &format!("{name}: it may create this account").into(), state);
                 }
                 return;
             }
@@ -582,21 +593,21 @@ impl View {
         };
         let why: Name = format!("{name}: {why}").into();
         self.broken.entry(e.account).or_insert_with(|| why.clone());
-        for k in &kept.touched.keys {
+        for (k, _) in &e.touched.keys {
             self.unclear.entry(*k).or_insert_with(|| why.clone());
         }
-        self.created(kept, &why, state);
-        if kept.touched.wide.is_some() {
+        self.created(e, &why, state);
+        if e.touched.wide.is_some() {
             self.everything.get_or_insert_with(|| why.clone());
         }
-        if kept.touched.debits {
+        if e.touched.debits {
             self.debits.get_or_insert_with(|| why.clone());
         }
     }
 
     /// A destination that has no root yet: whether it has one now is not known.
-    fn created(&mut self, kept: &Kept, why: &Name, state: State<'_>) {
-        for a in &kept.touched.creates {
+    fn created(&mut self, e: &Pending, why: &Name, state: State<'_>) {
+        for a in &e.touched.creates {
             let k = root_key(a);
             if !self.unclear.contains_key(&k) && state(&k).is_none() {
                 self.unclear.insert(k, why.clone());
@@ -617,7 +628,7 @@ impl View {
         }
         let (Some(blob), Some(sequence)) = (&kept.blob, e.sequence) else {
             return Err(match kept.class {
-                Class::Unported(why) => kept.touched.wide.unwrap_or(why).into(),
+                Class::Unported(why) => e.touched.wide.unwrap_or(why).into(),
                 _ => "its bytes were not kept".into(),
             });
         };
