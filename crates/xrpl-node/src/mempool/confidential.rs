@@ -26,6 +26,7 @@ use super::stobject::{account20, be_u16, be_u32, fields, get, Field};
 use super::ter;
 
 mod ballot;
+pub(crate) mod effects;
 pub(crate) use ballot::{ballot_key, ballot_vote_key, is_ballot, TF_BALLOT_CREATE_MASK, TT_BALLOT_CAST_VOTE, TT_BALLOT_CREATE,
                         TT_BALLOT_DELETE, TT_BALLOT_FINALIZE};
 
@@ -108,7 +109,7 @@ const TICKET_SEQUENCE: F = (2, 41);
 const VERSION: F = (2, 69);
 /// The pseudo-account fields (`kSmdPseudoAccount`, `sfields.macro:197-731`): AMMID, VaultID, LoanBrokerID, LoanID,
 /// ContractID, OptionPairID, VaultManagerID, PerpExchangeID.
-const PSEUDO: [F; 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 44), (5, 240), (5, 243), (5, 244)];
+pub(crate) const PSEUDO: [F; 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 44), (5, 240), (5, 243), (5, 244)];
 
 // Ledger flags (`LedgerFormats.h:156-215`) and transaction flags (`TxFlags.h:156-164`).
 const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
@@ -862,6 +863,17 @@ fn timed(verify: impl FnOnce() -> bool) -> bool {
     ok
 }
 
+/// A proof checked: [`timed`], or with the in-flight overlay on the verdict kept for the same statement
+/// (`ledger_overlay::proof`; `parts` are every public input of the relation).
+fn checked(relation: &str, parts: &[&[u8]], verify: impl FnOnce() -> bool) -> bool {
+    super::ledger_overlay::proof(relation, parts, || timed(verify))
+}
+
+/// A field's bytes, or none.
+fn bytes<'a>(o: &[Field<'a>], f: F) -> &'a [u8] {
+    val(o, f).unwrap_or_default()
+}
+
 /// A proof's verdict (L4 §1): `tesSUCCESS` when it verifies (the last preclaim step), else `tecBAD_PROOF`.
 fn proof_verdict(relation: &str, ok: bool) -> Prediction {
     if ok {
@@ -1106,7 +1118,9 @@ fn convert_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     // L4 §1.1: the register proof (`:60-72`); a key that does not decode is `tecBAD_PROOF` too.
     let context = xrpl_lattice::context::convert(account, &c.id, seq_proxy(top));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
-    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
+    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| {
+        checked("register", &[proof, &context, bytes(top, HOLDER_KEY)], || xrpl_lattice::verify::register(proof, &context, &key))
+    });
     Ok(proof_verdict("register", ok))
 }
 
@@ -1162,7 +1176,10 @@ fn merge_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
         let context = xrpl_lattice::context::merge_inbox(account, &c.id, seq_proxy(top), version(&m));
         let balance = xrpl_lattice::wire::add(&spending, &inbox);
         let proof = val(top, ZK_PROOF).unwrap_or_default();
-        let ok = timed(|| xrpl_lattice::verify::refresh(proof, &context, &holder, &issuer, &balance, &refresh));
+        let iss = c.iss();
+        let parts = [proof, &context, bytes(&m, HOLDER_KEY), bytes(&iss, ISSUER_KEY), bytes(&m, SPENDING), bytes(&m, INBOX),
+                     bytes(top, HOLDER_AMOUNT), bytes(top, ISSUER_AMOUNT)];
+        let ok = checked("refresh", &parts, || xrpl_lattice::verify::refresh(proof, &context, &holder, &issuer, &balance, &refresh));
         return Ok(proof_verdict("refresh", ok));
     }
     need(ct_ok(&m, SPENDING) && ct_ok(&m, INBOX), "tecNO_PERMISSION", "the spending or inbox balance does not decode")?;
@@ -1195,7 +1212,8 @@ fn convert_back_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Ste
     let amount32 = u32::try_from(amount & u64::from(u32::MAX)).unwrap_or_default();
     let context = xrpl_lattice::context::convert_back(account, &c.id, seq_proxy(top), version(&m));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
-    let ok = timed(|| xrpl_lattice::verify::convert_back(proof, &context, &holder, &spending, amount32));
+    let parts = [proof, &context, bytes(&m, HOLDER_KEY), bytes(&m, SPENDING), &amount32.to_be_bytes()];
+    let ok = checked("convert-back", &parts, || xrpl_lattice::verify::convert_back(proof, &context, &holder, &spending, amount32));
     Ok(proof_verdict("convert-back", ok))
 }
 
@@ -1251,7 +1269,9 @@ fn send_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     };
     let context = xrpl_lattice::context::send(account, &c.id, seq_proxy(top), &dest, version(&s));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
-    let ok = timed(|| xrpl_lattice::verify::send(proof, &context, &sender_key, &dest_key, &issuer_key, &spending, &send));
+    let parts = [proof, &context, bytes(&s, HOLDER_KEY), bytes(&d, HOLDER_KEY), bytes(&iss, ISSUER_KEY), bytes(&s, SPENDING),
+                 bytes(top, SENDER_AMOUNT), bytes(top, DESTINATION_AMOUNT), bytes(top, ISSUER_AMOUNT)];
+    let ok = checked("send", &parts, || xrpl_lattice::verify::send(proof, &context, &sender_key, &dest_key, &issuer_key, &spending, &send));
     if ok && expired_credentials(creds.as_deref())? {
         return Ok(tec("tecEXPIRED", "a credential has expired (xrpld deletes it and keeps the deletion)"));
     }
@@ -1287,7 +1307,9 @@ fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
         return Err(decoders_disagree("the issuer key or the mirror"));
     };
     let context = xrpl_lattice::context::clawback(account, &c.id, seq_proxy(top), &holder);
-    let ok = timed(|| xrpl_lattice::verify::clawback(proof, &context, &issuer_key, &mirror, &message));
+    // `field` is the proof and the message.
+    let parts = [field, &context, bytes(&iss, ISSUER_KEY), bytes(&m, MIRROR)];
+    let ok = checked("clawback", &parts, || xrpl_lattice::verify::clawback(proof, &context, &issuer_key, &mirror, &message));
     Ok(proof_verdict("clawback", ok))
 }
 
@@ -1322,7 +1344,9 @@ fn issuance_set_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Ste
     // L4 §1.2: the register proof (`:391-401`), the last step; a key that does not decode is `tecBAD_PROOF` too.
     let context = xrpl_lattice::context::issuance_set(account, &c.id, seq_proxy(top));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
-    let ok = lt_key(top, ISSUER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
+    let ok = lt_key(top, ISSUER_KEY).is_some_and(|key| {
+        checked("register", &[proof, &context, bytes(top, ISSUER_KEY)], || xrpl_lattice::verify::register(proof, &context, &key))
+    });
     Ok(proof_verdict("register", ok))
 }
 
@@ -1348,7 +1372,10 @@ fn migrate_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
         return Err(unknown("ZKProof does not split (preflight refuses it)"));
     };
     let reg_context = xrpl_zk::transaction::migrate::register_context(account, &c.id, seq_proxy(top));
-    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(register, &reg_context, &key)));
+    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| {
+        let parts = [register, &reg_context, bytes(top, HOLDER_KEY)];
+        checked("register", &parts, || xrpl_lattice::verify::register(register, &reg_context, &key))
+    });
     if !ok {
         return Err(tec("tecBAD_PROOF", "the register proof of the new key does not verify"));
     }
@@ -1365,7 +1392,9 @@ fn migrate_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     let Ok(binding) = xrpl_zk::transaction::migrate::binding(&context, &parts) else {
         return Err(unknown("a field of the binding is not of its length"));
     };
-    if !super::key_moves::zk::migrate_verify(receipt, &binding) {
+    let image = super::key_moves::image_ids().1;
+    let ok = super::ledger_overlay::proof("migrate", &[receipt, &binding, &image], || super::key_moves::zk::migrate_verify(receipt, &binding));
+    if !ok {
         return Err(tec("tecBAD_PROOF", "the receipt does not hold for this transaction's binding"));
     }
     Ok(Prediction::Code("tesSUCCESS".into()))

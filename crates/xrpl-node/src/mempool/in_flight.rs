@@ -20,14 +20,17 @@
 //! a refusal that the in-flight changes decide (it read one, and the validated state alone does not refuse) is
 //! `Held`, naming them, since they may still fail; a refusal both views make is final.
 //!
+//! With the overlay on, a confidential prediction is made on the entries the pending transactions leave
+//! (`ledger_overlay.rs`, the Lether half of option B): this file keeps the record both read.
+//!
 //! Without the overlay it never adds a refusal. What it cannot see: transactions the engine never judged, and the order xrpld applies them
 //! in. A PQKeySet publishes or deletes a key that references name (`PQKeySet.cpp:160-204`), not who may sign: a
 //! reference to a key not yet published is already held (`terNO_PQ_KEY`), and one to a key being deleted is noted.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use xrpl_ledger::ledger::keylet;
 
@@ -37,17 +40,28 @@ use super::stobject::{account20, be_u32, fields, get, inner, Field};
 static ON: AtomicBool = AtomicBool::new(false);
 static OVERLAY: AtomicBool = AtomicBool::new(false);
 static CONSIDERED: AtomicBool = AtomicBool::new(true);
-static FLIGHT: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+static FLIGHT: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+/// Raised when a validated ledger arrives or settles one of the record's transactions: the overlay is built again.
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The last validated ledger [`prune_in_flight`] was given.
+static VALIDATED: AtomicU32 = AtomicU32::new(0);
+/// With the overlay on, the most transactions the record keeps: every check walks it.
+const MAX_RECORDED: usize = 4_096;
+/// A transaction the full record did not take: until this ledger is behind (`u32::MAX`: it has no
+/// LastLedgerSequence, so until the record is switched off). 0: none.
+static NOT_TAKEN: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static NOTE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The transaction this thread is judging (it is not in flight for its own check).
     static JUDGING: std::cell::Cell<Option<[u8; 32]>> = const { std::cell::Cell::new(None) };
+    /// Checks on this thread do not see the overlay ([`without_overlay`]).
+    static PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What an in-flight transaction changes in an entry it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     /// The account root: its sequence and balance.
     Account,
     /// Who may sign: the RegularKey or master flag, the SignerList, the PasskeyList.
@@ -96,7 +110,7 @@ impl Kind {
 
 /// What an in-flight transaction changes in who may sign (L10b's overlay).
 #[derive(Clone, Debug)]
-enum Effect {
+pub(crate) enum Effect {
     /// The RegularKey set, or removed (None).
     RegularKey(Option<[u8; 20]>),
     /// The master key disabled (true) or enabled again.
@@ -111,27 +125,73 @@ enum Effect {
 }
 
 #[derive(Clone, Debug)]
-struct Entry {
-    hash: [u8; 32],
-    account: [u8; 20],
-    sequence: Option<u32>,
-    last_ledger: Option<u32>,
-    tt: u16,
+pub(crate) struct Pending {
+    pub(crate) hash: [u8; 32],
+    pub(crate) account: [u8; 20],
+    pub(crate) sequence: Option<u32>,
+    pub(crate) last_ledger: Option<u32>,
+    pub(crate) tt: u16,
     writes: Vec<([u8; 32], Kind)>,
     effect: Option<Effect>,
+    /// With the overlay on: what it needs of the transaction (`ledger_overlay.rs`).
+    pub(crate) kept: Option<super::ledger_overlay::Kept>,
+}
+
+fn flight() -> MutexGuard<'static, Vec<Arc<Pending>>> {
+    FLIGHT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Forget the overlay with the record it was built from.
+fn forget_overlay() {
+    EPOCH.fetch_add(1, Ordering::Relaxed);
+    NOT_TAKEN.store(0, Ordering::Relaxed);
+    VALIDATED.store(0, Ordering::Relaxed);
+    super::ledger_overlay::clear();
+}
+
+/// The record, and the epoch the overlay of it belongs to.
+pub(crate) fn pending() -> (u64, Vec<Arc<Pending>>) {
+    let f = flight();
+    (EPOCH.load(Ordering::Relaxed), f.clone())
+}
+
+/// Whether this check sees the overlay.
+pub(crate) fn overlay_on() -> bool {
+    [&ON, &OVERLAY, &CONSIDERED].iter().all(|x| x.load(Ordering::Relaxed)) && !PLAIN.with(|p| p.get())
+}
+
+/// The last validated ledger the record was told of (0: none).
+pub(crate) fn validated() -> u32 {
+    VALIDATED.load(Ordering::Relaxed)
+}
+
+/// Whether the record is full and left out a transaction that may still apply.
+pub(crate) fn overflowed() -> bool {
+    NOT_TAKEN.load(Ordering::Relaxed) != 0
+}
+
+/// `f` on the validated state alone: who may sign, without what is in flight.
+pub(crate) fn without_overlay<T>(f: impl FnOnce() -> T) -> T {
+    let was = PLAIN.with(|p| p.replace(true));
+    let out = f();
+    PLAIN.with(|p| p.set(was));
+    out
 }
 
 /// Turn the in-flight record on (off by default; `pq_mempool_check --in-flight on`). Off, nothing is recorded or
 /// consulted. Turning it on or off forgets what was recorded.
 pub fn set_in_flight(on: bool) {
     ON.store(on, Ordering::Relaxed);
-    FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    flight().clear();
+    forget_overlay();
 }
 
-/// L10b: the signing-authority check also runs on the overlay of in-flight changes to who may sign (off by default; it
-/// works only with the record on).
+/// L10b: the signing-authority check also runs on the overlay of in-flight changes to who may sign, and a confidential
+/// prediction is made on the entries the pending transactions leave (`ledger_overlay.rs`). Off by default; it works
+/// only with the record on, for transactions noted after it was turned on.
 pub fn set_in_flight_overlay(on: bool) {
     OVERLAY.store(on, Ordering::Relaxed);
+    forget_overlay();
 }
 
 /// The transaction about to be judged on this thread (None after).
@@ -147,7 +207,7 @@ pub fn set_in_flight_considered(on: bool) {
 
 /// The number of transactions in flight.
 pub fn in_flight_count() -> usize {
-    FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).len()
+    flight().len()
 }
 
 /// Why this thread's last check named an in-flight transaction (None: it named none).
@@ -157,6 +217,11 @@ pub fn in_flight_note() -> Option<String> {
 
 pub(crate) fn forget_note() {
     NOTE.with(|n| *n.borrow_mut() = None);
+}
+
+/// The note of a prediction made through the overlay: the pending transactions it relied on, or could not rely on.
+pub(crate) fn set_note(note: String) {
+    NOTE.with(|n| *n.borrow_mut() = Some(note));
 }
 
 const TT_PAYMENT: u16 = 0;
@@ -212,7 +277,7 @@ fn u32_of(f: &[Field<'_>], t: u8, n: u8) -> Option<u32> {
 
 /// The entries `top` writes, named from its fields, the most telling first: a check that reads an entry is told the
 /// first write that names it.
-fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<([u8; 32], Kind)> {
+pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<([u8; 32], Kind)> {
     let root = |id: &[u8; 20]| keylet::account_root_key(id).0;
     let n = crate::pq::numbers();
     let mut w = Vec::new();
@@ -349,7 +414,7 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     let Some(account) = acct(&top, 8, 1) else { return false };
     let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
     let hash = super::validate::transaction_hash(tx_blob).0;
-    let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = flight();
     if f.iter().any(|e| e.hash == hash) {
         return false;
     }
@@ -357,7 +422,18 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     let sequence = u32_of(&top, 2, 4).filter(|s| *s != 0);
     let writes = writes_of(&top, tt, &account);
     let effect = effect_of(&top, tt);
-    f.push(Entry { hash, account, sequence, last_ledger: u32_of(&top, 2, 27), tt, writes, effect });
+    let last_ledger = u32_of(&top, 2, 27);
+    let kept = OVERLAY.load(Ordering::Relaxed).then(|| {
+        let held = || f.iter().filter_map(|e| e.kept.as_ref()?.blob.as_ref()).map(|b| b.len());
+        let room = held().count() < super::ledger_overlay::MAX_KEPT
+            && held().sum::<usize>() + tx_blob.len() <= super::ledger_overlay::MAX_KEPT_BYTES;
+        super::ledger_overlay::Kept::of(tx_blob, &top, tt, &account, &writes, room)
+    });
+    if kept.is_some() && f.len() >= MAX_RECORDED {
+        NOT_TAKEN.fetch_max(last_ledger.unwrap_or(u32::MAX).max(1), Ordering::Relaxed);
+        return false;
+    }
+    f.push(Arc::new(Pending { hash, account, sequence, last_ledger, tt, writes, effect, kept }));
     true
 }
 
@@ -447,11 +523,11 @@ impl Overlay {
 /// The overlay for a check against a validated ledger (None: the overlay is off, or nothing in flight changes who may
 /// sign).
 pub(crate) fn overlay() -> Option<Overlay> {
-    if !ON.load(Ordering::Relaxed) || !OVERLAY.load(Ordering::Relaxed) || !CONSIDERED.load(Ordering::Relaxed) {
+    if !overlay_on() {
         return None;
     }
     let judging = JUDGING.with(|j| j.get());
-    let f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let f = flight();
     let mut o = Overlay {
         regular_key: HashMap::new(),
         master: HashMap::new(),
@@ -491,7 +567,8 @@ pub(crate) fn overlay() -> Option<Overlay> {
 /// Forget what a validated ledger settled: a transaction whose account's sequence has passed it (applied, or its
 /// sequence used by another), or whose LastLedgerSequence is behind `validated`.
 pub fn prune_in_flight(validated: u32, state: State<'_>) {
-    let mut f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = flight();
+    let before = f.len();
     f.retain(|e| {
         if e.last_ledger.is_some_and(|l| validated > l) {
             return false;
@@ -501,6 +578,13 @@ pub fn prune_in_flight(validated: u32, state: State<'_>) {
             _ => true,
         }
     });
+    if VALIDATED.swap(validated, Ordering::Relaxed) != validated || f.len() != before {
+        EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+    let not_taken = NOT_TAKEN.load(Ordering::Relaxed);
+    if not_taken != u32::MAX && validated > not_taken {
+        NOT_TAKEN.store(0, Ordering::Relaxed);
+    }
 }
 
 /// What a check that read `reads` should know: the in-flight transaction (not `hash` itself) that writes one of them.
@@ -510,21 +594,25 @@ pub(crate) struct Hit {
     pub authority: Option<String>,
 }
 
-fn describe(e: &Entry, kind: Kind) -> String {
+/// A pending transaction as the notes name it.
+pub(crate) fn name(e: &Pending) -> String {
     let h: String = e.hash.iter().take(8).map(|b| format!("{b:02X}")).collect();
     format!(
-        "{} {h}… from {} (not yet in a validated ledger) changes {}",
+        "{} {h}… from {} (not yet in a validated ledger)",
         type_name(e.tt),
-        xrpl_core::address::encode_account_id(&e.account),
-        kind.words()
+        xrpl_core::address::encode_account_id(&e.account)
     )
+}
+
+fn describe(e: &Pending, kind: Kind) -> String {
+    format!("{} changes {}", name(e), kind.words())
 }
 
 pub(crate) fn hit(hash: &[u8; 32], reads: &[[u8; 32]]) -> Option<Hit> {
     if !ON.load(Ordering::Relaxed) || !CONSIDERED.load(Ordering::Relaxed) {
         return None;
     }
-    let f = FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    let f = flight();
     let mut first = None;
     let mut authority = None;
     for e in f.iter().filter(|e| e.hash != *hash) {

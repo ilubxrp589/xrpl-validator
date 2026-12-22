@@ -63,6 +63,15 @@ pub(crate) fn forget_note() {
     REFUSED.with(|r| r.set(false));
 }
 
+/// Run `f` (a check of another transaction, a pending one) and put back what this thread's last check said.
+pub(crate) fn undisturbed<T>(f: impl FnOnce() -> T) -> T {
+    let (note, refused) = (authority_note(), refused());
+    let out = f();
+    set_note(note);
+    REFUSED.with(|r| r.set(refused));
+    out
+}
+
 /// Whether this thread's last check refused the transaction (the refusal came from here, not from another check).
 pub(crate) fn refused() -> bool {
     REFUSED.with(|r| r.get())

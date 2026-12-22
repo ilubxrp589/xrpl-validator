@@ -65,6 +65,8 @@ pub fn validate_transaction_predicted(
     tx_blob: &[u8],
     state: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
 ) -> (ValidationResult, Hash256, Option<TxFields>, super::Prediction) {
+    // With the in-flight overlay on, what was noted since the last check joins it first (`ledger_overlay.rs`).
+    super::ledger_overlay::prepare(state);
     super::authority::forget_note();
     super::in_flight::forget_note();
     super::in_flight::set_judging(Some(transaction_hash(tx_blob).0));
@@ -76,10 +78,16 @@ pub fn validate_transaction_predicted(
     };
     let (mut result, hash, fields) = validate(tx_blob, &watched);
     let mut predicted = super::Prediction::None;
+    let mut through = None;
     if result == ValidationResult::Valid {
         if let Some(top) = super::stobject::fields(tx_blob) {
             let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
-            predicted = super::confidential::predict(&top, tt, &watched);
+            // On the validated state and what is pending, with the overlay on and a type it covers.
+            through = super::ledger_overlay::predict(&hash.0, &top, tt, &watched);
+            predicted = match &through {
+                Some(t) => t.prediction.clone(),
+                None => super::confidential::predict(&top, tt, &watched),
+            };
             // AlphaNet `c755b98`'s key moves, and a claim's key against a rotated channel (`key_moves::predict`).
             if predicted == super::Prediction::None {
                 predicted = super::key_moves::predict(&top, tt, &watched);
@@ -103,9 +111,16 @@ pub fn validate_transaction_predicted(
         if let Some(why) = held {
             result = ValidationResult::Held(why);
         }
-        if let super::Prediction::Code(_) = predicted {
+        if let (super::Prediction::Code(_), None) = (&predicted, &through) {
             predicted = super::Prediction::Unknown(format!("in flight: {}", hit.note));
         }
+    }
+    // Made through the overlay: the note names what it relied on.
+    if let Some(note) = through.and_then(|t| t.note) {
+        super::in_flight::set_note(note);
+    }
+    if super::in_flight::overlay_on() {
+        super::ledger_overlay::judged(&hash.0, result == ValidationResult::Valid);
     }
     super::in_flight::set_judging(None);
     (result, hash, fields, predicted)
@@ -139,7 +154,7 @@ fn max_tx_bytes() -> usize {
 /// The state reader the checks take.
 type State<'a> = &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>;
 
-fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Option<TxFields>) {
+pub(crate) fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Option<TxFields>) {
     // Compute transaction hash: SHA512Half(TXN\0 || blob)
     let tx_hash = transaction_hash(tx_blob);
 

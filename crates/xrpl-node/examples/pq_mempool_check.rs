@@ -40,7 +40,10 @@
 //! `--in-flight on` (L9, `docs/post-quantum/open-ledger-2026-12-15.md`): a transaction judged Valid or Held against the
 //! validated ledger is kept as in flight until a validated ledger settles it, and later checks against a validated
 //! ledger say when one of them changes what they read ("in_flight_note"). `--in-flight overlay` (L10b): also the
-//! signing-authority check on the validated state plus the in-flight changes to who may sign.
+//! signing-authority check on the validated state plus the in-flight changes to who may sign, and (§10) the confidential
+//! predictions on the entries the pending transactions leave. `--overlay-entries on` adds those entries to each check
+//! against a validated ledger ("overlay_entries": the bytes, who wrote them, why one is unclear), for a drill to compare
+//! with xrpld's open ledger.
 //!
 //!   cargo build -p xrpl-node --features pq --example pq_mempool_check
 //!   pq_mempool_check --rpc http://127.0.0.1:15921 --network-id 24199 --profile alphanet < requests.jsonl
@@ -54,6 +57,9 @@ use xrpl_node::{amendment_guard, pq};
 
 /// The `Amendments` object's ledger key (`keylet::amendments`, SHA-512Half of `00 66`).
 const AMENDMENTS_KEY: &str = "7DB0788C020F02780A673DC74757F23823FA3014C1866E72CC4CD8B226CD6EF4";
+
+/// `--overlay-entries on`.
+static OVERLAY_ENTRIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The amendments the drill reports by name (their IDs are SHA-512Half of the name).
 const NAMES: [&str; 18] = [
@@ -195,7 +201,18 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
     let verify_us = (timing.count > timing_before.count).then(|| timing.last_ns / 1000);
     let reads = std::mem::take(&mut *READS.lock().unwrap_or_else(|e| e.into_inner()));
     let (name, reason) = verdict(&result);
-    Ok(json!({
+    let note = xrpl_node::mempool::in_flight_note();
+    let mut overlay = Vec::new();
+    if OVERLAY_ENTRIES.load(std::sync::atomic::Ordering::Relaxed) {
+        let keys: std::collections::BTreeSet<&str> = reads.iter().filter_map(|r| r["key"].as_str()).collect();
+        for k in keys {
+            let Some(key) = hex::decode(k).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()) else { continue };
+            if let Some(o) = xrpl_node::mempool::overlay_entry(&key, &xrpl_node::mempool::context::read_state) {
+                overlay.push(json!({"key": k, "bytes": o.bytes.map(hex::encode_upper), "by": o.by, "unclear": o.unclear}));
+            }
+        }
+    }
+    let mut out = json!({
         "ledger": spec,
         "ledger_index": ledger_seq,
         "amendments": named,
@@ -225,14 +242,18 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         "authority_note": xrpl_node::mempool::authority_note(),
         // L9: how many transactions were in flight, and the one this check's verdict or prediction names.
         "in_flight": in_flight,
-        "in_flight_note": xrpl_node::mempool::in_flight_note(),
+        "in_flight_note": note,
         // AlphaNet c755b98: the image IDs the receipt checks used (XRPLF's unless a lab build was given its own).
         "receipt_image_ids": {
             "recover": hex::encode_upper(xrpl_node::mempool::image_ids().0),
             "migrate": hex::encode_upper(xrpl_node::mempool::image_ids().1),
             "xrplf": xrpl_node::mempool::image_ids().2,
         },
-    }))
+    });
+    if OVERLAY_ENTRIES.load(std::sync::atomic::Ordering::Relaxed) {
+        out["overlay_entries"] = json!(overlay);
+    }
+    Ok(out)
 }
 
 fn main() {
@@ -264,6 +285,10 @@ fn main() {
                     xrpl_node::mempool::set_in_flight_overlay(true);
                 }
                 v => die(&format!("--in-flight is on, off or overlay, got {v}")),
+            },
+            "--overlay-entries" => match value().as_str() {
+                v @ ("on" | "off") => OVERLAY_ENTRIES.store(v == "on", std::sync::atomic::Ordering::Relaxed),
+                v => die(&format!("--overlay-entries is on or off, got {v}")),
             },
             "--max-fee-drops" => {
                 let v = value();

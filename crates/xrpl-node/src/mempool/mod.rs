@@ -40,7 +40,8 @@ pub(crate) mod authority;
 /// `docs/post-quantum/open-ledger-2026-12-15.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod in_flight;
-/// Feature `pq`: the entries the confidential predictions read, as the pending transactions leave them.
+/// Feature `pq`, AlphaNet's profile, with the in-flight overlay on: the entries the confidential predictions read, as
+/// the pending transactions leave them (the Lether half of option B; `docs/post-quantum/open-ledger-2026-12-15.md` §10).
 #[cfg(feature = "pq")]
 pub(crate) mod ledger_overlay;
 

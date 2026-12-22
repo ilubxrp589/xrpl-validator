@@ -9,7 +9,8 @@ note covers four things:
 
 §1-§4 are the design, written for a decision before any code. The decision was option A, then a measurement, not B
 yet. §5 is option A as built, §6 the back-to-back drill's expected verdicts (written before its first submission) and
-§7 its results.
+§7 its results. §8 and §9 are option B for who may sign. §10 is its Lether half as built (2026-12-22), and §11 the drill
+it still needs.
 
 ## 1. What xrpld's open ledger holds that the engine lacks
 
@@ -470,3 +471,171 @@ the confidential `doApply` port.
 **Records** (lab, not committed): `privnet/drill-transactions-2026-12-15-open-ledger-b.json` and
 `privnet/drill-ledgers-2026-12-15-open-ledger-b.json`. Seeds stayed in the drill's memory. The records hold no seed or
 secret: the checks found none, and every 64-hex field in them is a hash, a ledger key or a public id.
+
+## 10. The Lether half of option B, as built (2026-12-22)
+
+`crates/xrpl-node/src/mempool/ledger_overlay.rs` (the overlay) and `confidential/effects.rs` (each type's `doApply`).
+Feature `pq`, AlphaNet's profile. The switch is §8's: `set_in_flight_overlay(true)` with the record on, or
+`pq_mempool_check --in-flight overlay`. With it off, the record alone and no record behave as §5 and L8 say.
+
+The source is XRPLF's code for AlphaNet with the three branches of `c755b98` merged; the files cite it.
+
+### What a prediction is made on
+
+The validated entries, and on top of them what each pending transaction writes, in the order they arrived here. This
+covers the seven types with a lattice prediction: MPTokenIssuanceSet, Convert, MergeInbox, ConvertBack, Send, Clawback
+and Migrate. The verdict is made as before, on the validated state (and §8's overlay for who may sign).
+
+- The result is a **prediction**. A refusal that turns on a pending transaction is a predicted `tec`, never `Invalid`.
+- The note says so: "through the overlay of pending transactions: …", then the transactions whose entries it read (the
+  first four by name, then how many more). A note without those words is the record's (§5): the verdict's own checks
+  read an entry a pending transaction changes, and the prediction did not rely on it.
+- A pending transaction judged again is judged on what arrived before it.
+
+### What a pending transaction writes
+
+It counts only when all of this holds:
+- the engine calls it `Valid`, and the validated state alone lets its signer sign;
+- it has a sequence, the next one for its account, and no other pending transaction has the same;
+- its LastLedgerSequence is ahead;
+- its account can pay its fee after what is pending before it;
+- it carries only fields and flags the port knows;
+- **its own prediction, on the same overlay, is `tesSUCCESS`.**
+
+| Pending | What the overlay writes |
+|---|---|
+| MPTokenIssuanceSet of a lattice key | the issuance's key; over an EC key, the auditor's and the rotation's fields removed |
+| Convert | MPTAmount, the holder's key, the inbox, the mirror, the counter; at the first, the spending and the version too; the issuance's confidential amount |
+| MergeInbox | the spending, the inbox emptied, the version; with a refresh, the mirror and the counter too |
+| Send | the sender's spending, mirror, counter and version; the destination's inbox, mirror and counter |
+| ConvertBack | MPTAmount, the spending, the mirror, the counter, the version; the issuance's confidential amount |
+| Clawback | the three balances emptied, the counter at 0, the version; both outstanding amounts |
+| Migrate | the new key, the balance encrypted again, the counter at 1, the version; the EC path's fields removed |
+| CredentialCreate, CredentialAccept, CredentialDelete | the credential created, accepted, deleted |
+| DepositPreauth (all four forms) | the entry created or deleted |
+| AccountSet of asfDepositAuth or asfRequireDest alone, or of nothing | the root's flags |
+| a direct XRP Payment | no entry; its sender's sequence, and the least its balance can be |
+
+For the classic types the port includes their own `preflight` and `preclaim`, and the reserve: the balance must cover it
+whatever the pending transactions before it cost.
+
+**Not written:** `PreviousTxnID`, `PreviousTxnLgrSeq`, the directory page of a new entry (`OwnerNode`, `IssuerNode`,
+`SubjectNode`), and a root's sequence, balance and owner count (the overlay tracks those apart). No confidential
+prediction reads them from the entry.
+
+### What stays `Unknown`, and why
+
+A pending transaction that does not count makes every entry it may write unclear. A prediction that reads one is
+`Unknown`, and names the transaction and the reason.
+
+| Case | Why |
+|---|---|
+| a Payment of the token | not ported: it can fail in ways that depend on limits, freezes and authorization. The parties' MPTokens are unclear, and the issuance when the issuer is a party |
+| its own prediction is a `tec` or `Unknown` | the engine could be wrong about the refusal, and then its writes would be missing |
+| held (a fee below the floor, a key not known, …) | xrpld may still apply it |
+| a ticket | its place among the account's other transactions is not known |
+| a gap in the account's sequence; two with one sequence; a transaction after one that does not count | which of them the ledger takes, or when, is not known |
+| MPTokenAuthorize, a lock, any other MPTokenIssuanceSet, MPTokenIssuanceCreate or Destroy | not ported; the MPToken or the issuance they name is unclear |
+| an issuance with a coupon schedule | a Convert or ConvertBack settles it first; not ported |
+| a ballot type | the vote lock is not ported; everything about the voter's account is unclear |
+| another AccountSet, SetRegularKey, SignerListSet, an offer, … | the account's next transactions are unclear; the entries of others are not |
+| an offer or a check in the token | it may reach another holder: everything about the token is unclear |
+| a type whose fields do not name what it writes (an escrow finished or canceled, vaults, loans, contracts, AMM pools, AccountDelete, a Payment with Paths, …) | **every** confidential prediction is `Unknown` while it is pending |
+| the account may not be able to pay the fee, or the reserve of a new object | the overlay knows only the least the balance can be |
+| a Payment to an account that does not exist yet | it may create it |
+| the transaction judged has a pending one's sequence, or leaves a gap | xrpld refuses the first (`tefPAST_SEQ`) and holds the second (`terPRE_SEQ`) |
+| more is pending than the bounds below | not applied |
+| the ballot types and `c755b98`'s other key moves | their predictions are not made through the overlay: §5's rule |
+
+### What it cannot see
+
+- **Transactions the engine never judged.** As in §5.
+- **The queue and the load.** xrpld may queue a transaction whose fee is below its open ledger's (`terQUEUED`): it is
+  not in the open ledger, and here it counts.
+- **Another order.** It is the order of arrival here. Another server's can differ, and so can the canonical order of
+  the ledger that closes. For two accounts whose transactions depend on each other the final result can differ from any
+  open ledger's.
+- **An expired credential** that a pending transaction of another account deletes without naming it (a permissioned
+  domain's check). xrpld then says `tecBAD_CREDENTIALS`, and the engine `tecEXPIRED`.
+
+### Bounds
+
+- At most 256 pending transactions, and 16 MB of them, are applied. The record keeps at most 4,096 with the overlay on;
+  past that every confidential prediction is `Unknown` until the ones left out can no longer apply.
+- **A proof is verified once for a statement.** The verdict is kept under the hash of every public input (the proof, its
+  context, the keys, the ciphertexts), 4,096 of them. When a transaction is judged and then noted, noting it costs
+  no verification.
+- The overlay is kept between checks. A new transaction is applied on top. It is built again when a validated ledger
+  arrives (`prune_in_flight`), when the parent close time changes, or when an entry it was built on is not what the state
+  holds now. No proof is verified again unless its statement changed.
+- One check verifies at most 4 proofs for pending transactions (8 when the state changes during it) besides its own. One
+  that is left over is unclear until a later check.
+
+Measured in the test build (the lattice crate optimized, the engine not):
+
+| | Time |
+|---|---|
+| a Send's check with 8 to 17 pending, its proof included | about 100 ms, of them the proof 69 ms (the first in a process also builds its tables) |
+| a check without a proof, a few pending | 1.4 ms |
+| a check with 256 pending, applied already | 12 ms |
+| the same just after a validated ledger: all 256 applied again | 56 ms |
+
+An optimized build was not measured.
+
+### How the entries were checked
+
+The lab's records hold the metadata of every transaction their networks applied, so xrpld's own entries are the
+reference, field by field.
+
+- **In the repository** (`tests/mempool_lether_overlay.rs`, the vector `lether_overlay_chains_2026-12-15.json`): two runs
+  of a private network of xrpld 5f17c29, 32 transactions with genuine proofs. Every one is judged with all those before
+  it still pending, on the ledger before the first, and gets the result it had in xrpld, `tesSUCCESS` for each with a
+  prediction. After each, the entries the overlay holds equal those xrpld's metadata gives: **402 fields, 0 differ.**
+  - The first run is §6's: three AccountSet, three DepositPreauth, CredentialCreate, IssuanceSet, three Convert,
+    MergeInbox, L1a, L1b, L2a, L2b, L3a, L3b. L1b, L2b and L3b are answered as xrpld's open ledger answered them.
+  - The second adds MergeInbox with a refresh, ConvertBack and Clawback.
+- **Over all the lab's lattice records** (the ignored test `every_lab_record`; the records are not in the repository):
+  each ported transaction alone on the ledger before it, each refused one's code, and every run of consecutive ones
+  pending together. 234 applied transactions alone (103 Convert,
+  28 MergeInbox, 24 Send, 12 ConvertBack, 4 Clawback, 12 IssuanceSet, 17 credential, 17 DepositPreauth, 17 AccountSet),
+  131 with a `tec`, each predicted with xrpld's code, and 201 in 29 runs: **3,959 fields, 0 differ.** One more, an
+  IssuanceSet of something else than the key, is `Unknown`, as it should be. Two of the records are repeats of a
+  drill.
+- **Tables:** 22 pairs and chains and 25 `Unknown` cases, each with the overlay, with the record alone and with neither.
+
+**Not checked against xrpld:** Migrate, the issuer's key move over an EC key, CredentialDelete, and DepositPreauth's
+Unauthorize and UnauthorizeCredentials. No record holds one with these rules, and no genuine Migrate receipt exists for
+a transaction. Their writes are read from the C++ and tested against that reading. The records are from 5f17c29; that
+the later code writes the same for the other types is read from the source, not measured.
+
+### Found on the way: a gap in option A
+
+The record names a token by `MPTokenIssuanceID`. A Payment names it inside `Amount`, so with the record alone a pending
+Payment of the token does not make a prediction about the sender's or the issuance's entry `Unknown` (rows U2, U14 and
+U15 show such answers). It is left as it is: this work does not change what the switch-off paths say. The overlay reads
+the amounts.
+
+## 11. The drill this still needs (planned, not run)
+
+One private network of xrpld with `c755b98`'s code and the four amendments of §6 plus ConfidentialMPTMigration. The checker is
+built from this code and run with `--signing-authority on --in-flight overlay --overlay-entries on`. In each pair the second
+is made and submitted at once, as in §6.
+
+**For every row** the driver also compares `overlay_entries` with `ledger_entry` "current" for the same key, and, once
+validated, with the metadata. Expected: every field equal but those listed as not written.
+
+| Row | Pending | Then | xrpld's open ledger | The overlay, expected |
+|---|---|---|---|---|
+| R1-R39 | §6's 39 rows, unchanged | | as §9 | as §9, and L1b, L2b, L3b `code:tesSUCCESS`, the note naming L1a, L2a, L3a |
+| N1 | CredentialDelete by the issuer | a Send with it | tecBAD_CREDENTIALS | `code:tecBAD_CREDENTIALS`, names CredentialDelete |
+| N2 | DepositPreauth Unauthorize | a Send | tecNO_PERMISSION | `code:tecNO_PERMISSION`, names DepositPreauth |
+| N3 | DepositPreauth UnauthorizeCredentials | a Send with them | tecNO_PERMISSION | `code:tecNO_PERMISSION`, names DepositPreauth |
+| N4 | the stale proof: a Send | a second Send whose proof is made from the validated ledger | tecBAD_PROOF | `code:tecBAD_PROOF`, names ConfidentialMPTSend |
+| N5 | 22 adds, then a Convert | a Send | tecLIMIT_EXCEEDED | `code:tecLIMIT_EXCEEDED`, names ConfidentialMPTConvert |
+| N6 | IssuanceSet: a lattice key over the EC key | a holder's Migrate (a genuine receipt) | tesSUCCESS | `code:tesSUCCESS`, names MPTokenIssuanceSet |
+| N7 | that Migrate | its holder's Send | tesSUCCESS | `code:tesSUCCESS`, names ConfidentialMPTMigrate |
+| N8 | a Payment of the token | a Convert by its destination | tesSUCCESS | `unknown:in flight: Payment` |
+| N9 | a MergeInbox by a ticket | a Send by its account | tesSUCCESS or tecBAD_PROOF, by the proof | `unknown:in flight: ConfidentialMPTMergeInbox` |
+| N10 | a Send with a junk proof | a good Send by the same account | tesSUCCESS | `unknown:in flight: ConfidentialMPTSend` |
+
+N6 and N7 need a receipt from the migrate guest. Without one they stay unmeasured.
