@@ -27,7 +27,7 @@ ffi = ["dep:xrpl-ffi"]
 # the confidential MPT prediction (src/mempool/confidential.rs), which the live listener does not call.
 # Since 2026-12-21 also AlphaNet c755b98's QuantumSunset, PaymentChannelRotate, QuantumRecover and ConfidentialMPTMigrate
 # (`docs/post-quantum/key-moves-2026-12-21.md`), whose receipts it checks through the SDK's `zk-receipts` (`xrpl-zk`).
-pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice", "dep:xrpl-zk"]
+pq = ["dep:ml-kem", "dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice", "dep:xrpl-zk"]
 # LAB ONLY, never in a normal build: receipt checks against image IDs the lab gives (`mempool::set_lab_image_ids`), for a
 # lab server whose guests we built ourselves (a guest's image ID depends on its build). The same checks as the SDK's,
 # with the ID as a parameter; risc0-zkvm and bincode are the ones `xrpl-zk` already brings (no new crate).
@@ -36,6 +36,8 @@ lab-image-ids = ["pq", "dep:risc0-zkvm", "dep:bincode"]
 [dependencies]
 # The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
 # XRPLF's xrpld; verification only, so no randomness or key handling is pulled in.
+# ML-KEM-768 (feature `pq`), FIPS 203: the key ratchet of a post-quantum peer link (src/peer/ratchet.rs).
+ml-kem = { version = "=0.3.8", default-features = false, features = ["zeroize"], optional = true }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
 # Falcon-512 (feature `pq`): the SDK branch pq/falcon's crate `halcyon-xrpl-falcon`, which compiles the very C files
 # xrpld compiles (see the workspace Cargo.toml for where it lives). The engine only calls `verify`; the tests also
@@ -112,6 +114,10 @@ tempfile = "3"
 
 [[example]]
 name = "pq_peer_listen"
+required-features = ["pq"]
+
+[[example]]
+name = "pq_ratchet_check"
 required-features = ["pq"]
 
 [[example]]

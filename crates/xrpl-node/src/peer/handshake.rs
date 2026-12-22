@@ -40,6 +40,10 @@ pub struct HandshakeResult {
     /// Any bytes read after the HTTP headers that belong to the binary protocol.
     /// Must be prepended to the framed codec's buffer.
     pub remaining_bytes: Vec<u8>,
+    /// The link's record layer and key ratchet, when [`outbound_handshake_sealed`] offered it and the peer accepted:
+    /// everything after the handshake (`remaining_bytes` included) is then read with [`super::ratchet::SealedCodec`].
+    #[cfg(feature = "pq")]
+    pub ratchet: Option<super::ratchet::PqRatchet>,
 }
 
 /// Perform an outbound handshake to an XRPL peer.
@@ -47,6 +51,27 @@ pub async fn outbound_handshake(
     addr: &str,
     identity: &NodeIdentity,
     network_id: u32,
+) -> Result<HandshakeResult, NodeError> {
+    handshake_with(addr, identity, network_id, "").await
+}
+
+/// [`outbound_handshake`], offering XRPLF's post-quantum link encryption (`X-Protocol-Ctl: pqratchet=1;`,
+/// [`super::ratchet`]). A peer that does not know it ignores the offer and the link is an ordinary one.
+#[cfg(feature = "pq")]
+pub async fn outbound_handshake_sealed(
+    addr: &str,
+    identity: &NodeIdentity,
+    network_id: u32,
+) -> Result<HandshakeResult, NodeError> {
+    handshake_with(addr, identity, network_id, "X-Protocol-Ctl: pqratchet=1;\r\n").await
+}
+
+/// The handshake, with `offers` (whole header lines, or nothing) added to the request.
+async fn handshake_with(
+    addr: &str,
+    identity: &NodeIdentity,
+    network_id: u32,
+    offers: &str,
 ) -> Result<HandshakeResult, NodeError> {
     let (host, _port) = parse_addr(addr)?;
 
@@ -114,7 +139,7 @@ pub async fn outbound_handshake(
          Network-ID: {network_id}\r\n\
          Server-Name: xrpl-rust-validator\r\n\
          User-Agent: {user_agent}\r\n\
-         \r\n"
+         {offers}\r\n"
     );
 
     tls.write_all(request.as_bytes())
@@ -178,6 +203,8 @@ pub async fn outbound_handshake(
 
     let mut peer_public_key = Vec::new();
     let mut peer_session_sig = String::new();
+    #[cfg(feature = "pq")]
+    let mut ratchet_accepted = false;
     let peer_ledger_seq = None;
 
     for line in &lines[1..] {
@@ -197,6 +224,10 @@ pub async fn outbound_handshake(
                 }
                 "session-signature" => {
                     peer_session_sig = value.to_string();
+                }
+                #[cfg(feature = "pq")]
+                "x-protocol-ctl" => {
+                    ratchet_accepted = !offers.is_empty() && super::ratchet::accepted(value);
                 }
                 _ => {}
             }
@@ -271,7 +302,16 @@ pub async fn outbound_handshake(
         }
     }
 
+    #[cfg(feature = "pq")]
+    let ratchet = if ratchet_accepted {
+        Some(super::ratchet::PqRatchet::from_exporter(tls.ssl(), super::ratchet::Side::Outbound)?)
+    } else {
+        None
+    };
+
     Ok(HandshakeResult {
+        #[cfg(feature = "pq")]
+        ratchet,
         stream: tls,
         peer_public_key,
         peer_ledger_seq,

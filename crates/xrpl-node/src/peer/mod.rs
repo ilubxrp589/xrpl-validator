@@ -26,5 +26,7 @@ pub mod manager;
 pub mod message;
 #[allow(clippy::all)]
 pub mod protocol;
+#[cfg(feature = "pq")]
+pub mod ratchet;
 pub mod relay;
 pub mod seen;
