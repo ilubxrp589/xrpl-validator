@@ -1092,8 +1092,9 @@ mod tests {
     use crate::mempool::{context, note_in_flight, validate_transaction_predicted, ValidationResult};
 
     thread_local! {
-        /// Junk proofs pass on this thread. No genuine ConfidentialMPTMigrate receipt exists for a transaction (XRPLF's
-        /// vector is of an input that is none), so what follows one can be tested only so.
+        /// Junk proofs pass on this thread. No receipt of XRPLF's guest exists for a transaction (its vector is of an
+        /// input that is none), so what follows one is tested here so, and in the drill with our build's receipt
+        /// (`docs/post-quantum/open-ledger-2026-12-15.md` §12).
         pub(super) static EVERY_PROOF_HOLDS: Cell<bool> = const { Cell::new(false) };
     }
 

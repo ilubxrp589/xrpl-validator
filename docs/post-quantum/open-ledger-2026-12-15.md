@@ -585,7 +585,7 @@ A pending transaction that does not count makes every entry it may write unclear
   not in the open ledger, and here it counts.
 - **Another order.** It is the order of arrival here. Another server's can differ, and so can the canonical order of
   the ledger that closes. For two accounts whose transactions depend on each other the final result can differ from any
-  open ledger's.
+  open ledger's. The drill met this in 3 of 26 pairs (§12).
 - **An expired credential** that a pending transaction of another account deletes without naming it (a permissioned
   domain's check). xrpld then says `tecBAD_CREDENTIALS`, and the engine `tecEXPIRED`.
 
@@ -634,10 +634,10 @@ reference, field by field.
   drill.
 - **Tables:** 22 pairs and chains and 25 `Unknown` cases, each with the overlay, with the record alone and with neither.
 
-**Not checked against xrpld:** Migrate, the issuer's key move over an EC key, CredentialDelete, and DepositPreauth's
-Unauthorize and UnauthorizeCredentials. No record holds one with these rules, and no genuine Migrate receipt exists for
-a transaction. Their writes are read from the C++ and tested against that reading. The records are from 5f17c29; that
-the later code writes the same for the other types is read from the source, not measured.
+Those records are from 5f17c29, and hold no Migrate, no issuer's key move over an EC key, no CredentialDelete and neither
+form of DepositPreauth's withdrawal. **The drill of §12 measured those, and every other ported type, on our merge of `c755b98`'s
+code.** Not measured: a key move whose issuance has an auditor's key or a rotated one, and an AccountSet of
+asfRequireDest.
 
 ### Behaviors of the ported code to know
 
@@ -646,7 +646,7 @@ the later code writes the same for the other types is read from the source, not 
   read from the code and was not run.
 - A gap in option A that this work found is corrected in §5.
 
-## 11. The drill this still needs (planned, not run)
+## 11. The drill (planned here before it was run; its results are §12)
 
 One private network of xrpld with `c755b98`'s code and the four amendments of §6 plus ConfidentialMPTMigration. The checker is
 built from this code and run with `--signing-authority on --in-flight overlay --overlay-entries on`. In each pair the second
@@ -670,3 +670,62 @@ validated, with the metadata. Expected: every field equal but those listed as no
 | N10 | a Send with a junk proof | a good Send by the same account | tesSUCCESS | `unknown:in flight: ConfidentialMPTSend` |
 
 N6 and N7 need a receipt from the migrate guest. Without one they stay unmeasured.
+
+## 12. The drill's results (2026-12-22, 11:03-14:00 UTC)
+
+Private networks of three validators, every socket on 127.0.0.1. The server is our own merge of XRPLF's public branches
+(AlphaNet's published code and the three branches of `c755b98`; `server_definitions` `2E6A6538…`), **not** AlphaNet's
+build. AlphaNet's enabled amendments were on, and ConfidentialMPTMigration: a superset of the ones §11 names. The checker is an optimized build of this
+code. The expected results were in the driver before each network's first transaction, and none was changed after.
+
+| Network | Rows | As expected | xrpld's open ledger against the overlay's entries | xrpld's metadata against them |
+|---|---|---|---|---|
+| R: R1-R39, N1-N5, N8-N10 | 55 | **53** | 321 fields, 0 differ | 144 fields, 0 differ |
+| X: added after R (below) | 16 | **14** | 174 fields, 0 differ | 72 fields, 7 differ, all of one pair (order, below) |
+| M: N6 and N7, with the key move (N6a) and the destination's Convert (N7a) | 4 | **4** | 120 fields, 0 differ | 27 fields, 0 differ |
+
+**R1-R39: 39 of 39.** L1b, L2b and L3b, `Unknown` in §9, are now `tesSUCCESS`, as in xrpld, and each note names the
+transaction before it.
+
+**On every second row the overlay either gave the open ledger's answer or gave none.** The checker also judged each row against
+xrpld's open ledger itself. Of the 23 second rows of R and X, the overlay's answer is the same on 18. On the other 5 it is not final or
+`Unknown`, as the table says: K2b is held, and N8, N9, N10 and X8 are `Unknown`. The validated ledger alone gives
+another answer than the open ledger on 19 of the 23. Every pair met the gap: the first was not yet validated when the
+second was judged.
+
+**The four rows not as expected**, none by the engine's error:
+
+| Row | Expected | xrpld | The engine | Why |
+|---|---|---|---|---|
+| N8a, SI pays SA the token | `tesSUCCESS` | `tecNO_PERMISSION` | `Valid`, no prediction | The table's error: SA has DepositAuth (S6) and did not preauthorize SI. X8 is the same row with a payment that applies |
+| N2, a Send after SB's Unauthorize | `tecNO_PERMISSION` | open ledger `tecNO_PERMISSION`, final `tesSUCCESS` | `tecNO_PERMISSION` | order |
+| XCa, a Clawback, with the holder's Convert after it | `tesSUCCESS` | open ledger `tesSUCCESS`, final `tecBAD_PROOF` | `tesSUCCESS` | order: the Convert was first (transaction 0 of the ledger, the Clawback 1) |
+| XC, that Convert | the entries as the overlay held them | both applied, the entries of the other order | `tesSUCCESS` | order: 7 fields differ from the metadata; right after the submission all 18 were equal to the open ledger's |
+
+**The closed ledger's order is not the open ledger's.** Two accounts' transactions in one ledger are applied in
+canonical order, not in the order they arrived. N2 and X22 (the same pair again: 1 of 4 times) and XCa came out the other way. xrpld's own
+open ledger predicted the same as the engine each time, so this is a limit of what an open ledger can say, not of the
+overlay's copy of it. Two pairs of one account never came out so: its sequence orders them.
+
+It has a consequence worth knowing, seen once here: a Clawback's proof is about the holder's mirror as it stands. A
+Convert by the holder, or a Send to it, that the ledger takes first changes the mirror, and the Clawback fails with
+`tecBAD_PROOF`.
+
+**X** was added after R's run, with its own expected results written before its first transaction: N8 with a payment that
+applies; N2 four more times (either final result expected); and pairs that start with a refresh, a ConvertBack and a
+Clawback, which R has not.
+
+**N6 and N7: the balance move, its four transactions pending together.** An issuer with an EC key and 300 outstanding
+sets a lattice key; the holder's ConfidentialMPTMigrate, the destination's Convert (its lattice key) and the holder's Send
+from the moved balance follow within 1.1 s, none of the first three validated yet. xrpld applied all four in ledgers
+3,340 and 3,341, and the overlay predicted each `tesSUCCESS`. The validated ledger alone says `tecNO_PERMISSION` for the
+last three. The receipt is genuine, but of **our build** of XRPLF's guest: this network's server and checker verify our
+image ID, not XRPLF's. It took 2 h 9 min to make, before the first of the four was submitted: the binding holds the
+issuer's new key, which is known before the ledger holds it.
+
+**Still not checked against xrpld:** AlphaNet's own build; a receipt of XRPLF's own guest; the overlay with other traffic around it; the queue (`terQUEUED`)
+and an escalated fee.
+
+**Records** (lab, not committed here): `privnet/drill-transactions-2026-12-22-overlay-{r,x,m}.json`, driver
+`privnet/overlay_drill.py`. Seeds stayed in memory. The records hold none: checked by decoding every string that could be
+one.
