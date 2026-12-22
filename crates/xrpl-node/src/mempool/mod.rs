@@ -40,6 +40,9 @@ pub(crate) mod authority;
 /// `docs/post-quantum/open-ledger-2026-12-15.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod in_flight;
+/// Feature `pq`: the entries the confidential predictions read, as the pending transactions leave them.
+#[cfg(feature = "pq")]
+pub(crate) mod ledger_overlay;
 
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
@@ -51,6 +54,8 @@ pub use in_flight::{
     in_flight_count, in_flight_note, note_in_flight, prune_in_flight, set_in_flight, set_in_flight_considered,
     set_in_flight_overlay,
 };
+#[cfg(feature = "pq")]
+pub use ledger_overlay::{overlay_entry, OverlayEntry};
 #[cfg(feature = "pq")]
 pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]
