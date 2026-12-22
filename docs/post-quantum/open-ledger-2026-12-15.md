@@ -703,13 +703,14 @@ second was judged.
 | XC, that Convert | the entries as the overlay held them | both applied, the entries of the other order | `tesSUCCESS` | order: 7 fields differ from the metadata; right after the submission all 18 were equal to the open ledger's |
 
 **The closed ledger's order is not the open ledger's.** Two accounts' transactions in one ledger are applied in
-canonical order, not in the order they arrived. N2 and X22 (the same pair again: 1 of 4 times) and XCa came out the other way. xrpld's own
+canonical order, not in the order they arrived. N2 (R's record holds no order inside a ledger; all three nodes'
+databases have the Send at 0 and the withdrawal at 1 of ledger 46) and X22 (the same pair again: 1 of 4 times) and XCa came out the other way. xrpld's own
 open ledger predicted the same as the engine each time, so this is a limit of what an open ledger can say, not of the
 overlay's copy of it. Two pairs of one account never came out so: its sequence orders them.
 
 It has a consequence worth knowing, seen once here: a Clawback's proof is about the holder's mirror as it stands. A
-Convert by the holder, or a Send to it, that the ledger takes first changes the mirror, and the Clawback fails with
-`tecBAD_PROOF`.
+Convert by the holder that the ledger takes first changes the mirror, and the Clawback fails with `tecBAD_PROOF`. By the
+code a Send to the holder would do the same; that was not run.
 
 **X** was added after R's run, with its own expected results written before its first transaction: N8 with a payment that
 applies; N2 four more times (either final result expected); and pairs that start with a refresh, a ConvertBack and a
