@@ -293,10 +293,7 @@ impl Transactor for SignerListSetTransactor {
             // the reserve"); a tec here rolls the removal back with the rest.
             if let Some(a) = crate::tx::offer::json_at(sandbox, &acct_key) {
                 let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp
-                    < crate::tx::offer::XRP_RESERVE_BASE
-                        + crate::tx::offer::XRP_RESERVE_INC * (oc + 1)
-                {
+                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
                     return TxResult::InsufficientReserve;
                 }
             }
@@ -1472,6 +1469,56 @@ mod tests {
         sb.write(akey, serde_json::to_vec(&a).unwrap());
         assert!(is_pseudo_account(&sb, &owner));
     }
+
+    /// F1 class: every rippled read of a DomainID is `keylet::permissionedDomain(id)`,
+    /// typed ltPERMISSIONED_DOMAIN (PermissionedDEXHelpers.cpp:34, CredentialHelpers.cpp
+    /// :212, Payment.cpp:490, OfferCreate.cpp:250, PermissionedDomainSet.cpp:67,
+    /// PermissionedDomainDelete.cpp:31): a key naming any other entry is no domain. We
+    /// read it untyped, and an owner DirectoryNode (whose Owner is its account) passed
+    /// for a domain that account owns: OfferCreate rested a domain offer, a payment to
+    /// self entered the domain books, PermissionedDomainSet rewrote the directory and
+    /// PermissionedDomainDelete deleted it; an Escrow was tecNO_PERMISSION, not tecNO_ENTRY.
+    #[test]
+    fn a_domain_id_naming_another_entry_type_is_no_domain() {
+        let owner = [0x31u8; 20];
+        let mut state = make_state(&[(owner, 1_000_000_000)]);
+        let escrow = keylet::escrow_key(&owner, 3);
+        let dir = keylet::owner_dir_key(&owner);
+        for (key, obj) in [
+            (escrow, serde_json::json!({
+                "LedgerEntryType": "Escrow", "Flags": 0, "Account": hex::encode(owner),
+                "Destination": hex::encode(owner), "Amount": "5000000", "FinishAfter": 1000, "OwnerNode": "0",
+            })),
+            (dir, serde_json::json!({
+                "LedgerEntryType": "DirectoryNode", "Flags": 0, "Owner": hex::encode(owner),
+                "RootIndex": hex::encode_upper(dir.0), "Indexes": [hex::encode_upper(escrow.0)],
+            })),
+        ] {
+            state.state_map.insert(key, serde_json::to_vec(&obj).unwrap()).unwrap();
+        }
+        let mut sb = Sandbox::new(&state);
+        assert!(!account_in_domain(&sb, &owner, &dir));
+        assert_eq!(domain_owner(&sb, &dir), None);
+        assert_eq!(valid_domain(&sb, &dir, &owner), TxResult::ObjectNotFound);
+        assert_eq!(verify_valid_domain(&mut sb, &owner, &dir), TxResult::ObjectNotFound);
+        let t = |tx_type: &str, domain: Hash256| TxFields {
+            account: owner, tx_type: tx_type.into(), fee: 12, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+            fields: serde_json::json!({
+                "DomainID": hex::encode_upper(domain.0),
+                "AcceptedCredentials": [{"Credential": {"Issuer": hex::encode(owner), "CredentialType": "4B5943"}}],
+            }),
+            inner_batch: false,
+        };
+        assert_eq!(PermissionedDomainSetTransactor.do_apply(&t("PermissionedDomainSet", dir), &mut sb), TxResult::NoEntry);
+        for key in [dir, escrow] {
+            assert_eq!(
+                PermissionedDomainDeleteTransactor.do_apply(&t("PermissionedDomainDelete", key), &mut sb),
+                TxResult::NoEntry,
+            );
+        }
+        let after: serde_json::Value = serde_json::from_slice(&sb.read(&dir).unwrap()).unwrap();
+        assert!(after.get("AcceptedCredentials").is_none() && sb.exists(&escrow), "nothing written, nothing deleted");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1684,8 +1731,8 @@ impl Transactor for PermissionedDomainSetTransactor {
                 return TxResult::Malformed;
             };
             let key = xrpl_core::types::Hash256(karr);
-            let Some(mut pd) = crate::tx::offer::json_at(sandbox, &key) else {
-                // preclaim in rippled: missing domain -> tecNO_ENTRY
+            let Some(mut pd) = read_domain(sandbox, &key) else {
+                // preclaim in rippled: missing domain (or another entry type) -> tecNO_ENTRY
                 return TxResult::NoEntry;
             };
             let owner_ok = pd
@@ -1719,13 +1766,22 @@ impl Transactor for PermissionedDomainSetTransactor {
     }
 }
 
+/// `view.read(keylet::permissionedDomain(id))`: the PermissionedDomain at `domain`. The
+/// keylet is typed ltPERMISSIONED_DOMAIN, so a DomainID naming any other entry (an owner
+/// directory, whose Owner is its account, would pass for a domain that account owns)
+/// reads as no domain at all.
+pub(crate) fn read_domain(sandbox: &Sandbox, domain: &xrpl_core::types::Hash256) -> Option<serde_json::Value> {
+    crate::tx::offer::json_at(sandbox, domain)
+        .filter(|pd| pd.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("PermissionedDomain"))
+}
+
 /// Finding 333 — `permissioned_dex::accountInDomain` (PermissionedDEXHelpers.
 /// cpp:28-56): the domain's Owner is in it; anyone else needs, for one of the
 /// domain's AcceptedCredentials, a Credential object keyed (account, Issuer,
 /// CredentialType) that is lsfAccepted and not expired — `checkExpired` is
 /// `parentCloseTime > Expiration`. A missing domain admits nobody.
 pub(crate) fn account_in_domain(sandbox: &Sandbox, account: &[u8; 20], domain: &xrpl_core::types::Hash256) -> bool {
-    let Some(pd) = crate::tx::offer::json_at(sandbox, domain) else { return false };
+    let Some(pd) = read_domain(sandbox, domain) else { return false };
     if pd.get("Owner").and_then(|v| v.as_str()).and_then(crate::tx::offer::decode20) == Some(*account) {
         return true;
     }
@@ -1751,7 +1807,7 @@ pub(crate) fn account_in_domain(sandbox: &Sandbox, account: &[u8; 20], domain: &
 
 /// The domain's Owner, when the PermissionedDomain object is in hand.
 pub(crate) fn domain_owner(sandbox: &Sandbox, domain: &xrpl_core::types::Hash256) -> Option<[u8; 20]> {
-    crate::tx::offer::json_at(sandbox, domain)?
+    read_domain(sandbox, domain)?
         .get("Owner")
         .and_then(|v| v.as_str())
         .and_then(crate::tx::offer::decode20)
@@ -1779,7 +1835,7 @@ fn domain_credential_keys(pd: &serde_json::Value, subject: &[u8; 20]) -> Vec<xrp
 /// seen, tecNO_AUTH otherwise. Callers map tecEXPIRED → pass (so do_apply can
 /// delete) and tecNO_AUTH → tecNO_PERMISSION.
 pub(crate) fn valid_domain(sandbox: &Sandbox, domain: &xrpl_core::types::Hash256, subject: &[u8; 20]) -> TxResult {
-    let Some(pd) = crate::tx::offer::json_at(sandbox, domain) else { return TxResult::ObjectNotFound };
+    let Some(pd) = read_domain(sandbox, domain) else { return TxResult::ObjectNotFound };
     let now = sandbox.base().close_time() as u64;
     let mut found_expired = false;
     for key in domain_credential_keys(&pd, subject) {
@@ -1803,7 +1859,7 @@ pub(crate) fn valid_domain(sandbox: &Sandbox, domain: &xrpl_core::types::Hash256
 /// any accepted survivor is tesSUCCESS, else tecEXPIRED when something was
 /// deleted, else tecNO_PERMISSION.
 pub(crate) fn verify_valid_domain(sandbox: &mut Sandbox, subject: &[u8; 20], domain: &xrpl_core::types::Hash256) -> TxResult {
-    let Some(pd) = crate::tx::offer::json_at(sandbox, domain) else { return TxResult::ObjectNotFound };
+    let Some(pd) = read_domain(sandbox, domain) else { return TxResult::ObjectNotFound };
     let now = sandbox.base().close_time() as u64;
     let keys = domain_credential_keys(&pd, subject);
     let mut found_expired = false;
@@ -2034,7 +2090,7 @@ impl Transactor for PermissionedDomainDeleteTransactor {
         };
         let Ok(karr) = <[u8; 32]>::try_from(kb.as_slice()) else { return TxResult::Malformed };
         let key = xrpl_core::types::Hash256(karr);
-        let Some(pd) = crate::tx::offer::json_at(sandbox, &key) else {
+        let Some(pd) = read_domain(sandbox, &key) else {
             return TxResult::NoEntry;
         };
         let owner_ok = pd

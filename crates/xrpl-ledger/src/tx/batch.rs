@@ -10,7 +10,8 @@
 use crate::ledger::sandbox::{Sandbox, SandboxEntry, AUX_KEY};
 use crate::ledger::threading::InnerTouch;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
-use crate::tx::dispatch::{apply_on_sandbox, is_pseudo};
+use crate::shamap::tx_tree::MAX_VL_LENGTH;
+use crate::tx::dispatch::{apply_on_sandbox_at, is_pseudo};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +94,67 @@ pub struct InnerView {
 /// The views of the last Batch `do_apply` on this thread, drained on read (cleared with the thread state).
 pub fn take_views() -> Option<BatchViews> {
     VIEWS.with(|v| v.borrow_mut().take())
+}
+
+/// The outer's own changes in the last Batch `do_apply` on this thread (the sandbox when the inners started:
+/// fee, sequence or ticket, AccountTxnID), left in place. What rippled's outer `ApplyContext` holds: its inners
+/// apply afterwards, each in its own (apply.cpp `applyTransaction` → `applyBatchTransactions`).
+pub fn outer_changes() -> Option<HashMap<Hash256, SandboxEntry>> {
+    VIEWS.with(|v| v.borrow().as_ref().map(|v| v.outer.clone()))
+}
+
+/// Forget the last Batch's inners on this thread (results, touched sets, views, and their enforced-check log):
+/// the outer was reset to a fee claim after them (the 5,200 cap, or an invariant failure on the outer's own
+/// changes), so in rippled they never ran.
+pub fn discard_inners() {
+    thread_state_reset();
+    let kept: Vec<_> = crate::ledger::invariants::take_enforced().into_iter().filter(|e| e.inner.is_none()).collect();
+    for e in kept {
+        crate::ledger::invariants::note_enforced(e);
+    }
+}
+
+/// One applied inner whose record length the node is asked for: the last of `views.inners`.
+pub struct InnerRecordQuery<'a> {
+    pub base: &'a crate::ledger::state::LedgerState,
+    /// The outer's id (its metadata's ParentBatchID), upper-case hex.
+    pub outer_hash: &'a str,
+    /// The ledger being built.
+    pub ledger_seq: u32,
+    pub views: &'a BatchViews,
+    /// The inner ids and results, index-aligned with `views.inners`.
+    pub ids: &'a [String],
+    pub results: &'a [String],
+}
+
+/// The length of the last queried inner's record as the transaction tree would file it; None when it cannot be
+/// built. Set by the node, which owns the record builder (xrpl-node `native_apply::inner_record_len`).
+pub type InnerRecordLen = fn(&InnerRecordQuery<'_>) -> Option<usize>;
+
+static INNER_RECORD_LEN: std::sync::OnceLock<InnerRecordLen> = std::sync::OnceLock::new();
+
+/// Install the inner record measure (idempotent: the first one stays).
+pub fn set_inner_record_len(f: InnerRecordLen) {
+    let _ = INNER_RECORD_LEN.set(f);
+}
+
+/// An upper bound on the length of the record of the inner that moved the sandbox from `before` to `after`
+/// (`post_apply::record_len_bound`, per inner, as xrpl-node's `native_apply::record_bound` for a lone
+/// transaction): every key the inner wrote, with its length before and after. A key the inner wrote back as it
+/// found it is among them when the snapshots tell it (an entry over the base's bytes), so its threading with
+/// FinalFields is covered too; the snapshots hold no separate unchanged set.
+fn inner_record_bound(base: &crate::ledger::state::LedgerState, before: &HashMap<Hash256, SandboxEntry>, after: &HashMap<Hash256, SandboxEntry>, deleted_final: &HashMap<Hash256, Vec<u8>>) -> usize {
+    let len = |m: &HashMap<Hash256, SandboxEntry>, k: &Hash256| match m.get(k) {
+        Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => b.len(),
+        Some(SandboxEntry::Deleted) => 0,
+        None => base.state_map.lookup(k).map_or(0, <[u8]>::len),
+    };
+    let written = crate::ledger::invariants::written_keys(before, after).into_iter().map(|k| {
+        let b = len(before, &k);
+        let a = if matches!(after.get(&k), Some(SandboxEntry::Deleted) | None) { deleted_final.get(&k).map_or(b, Vec::len) } else { len(after, &k) };
+        (b, a)
+    });
+    crate::ledger::post_apply::record_len_bound(written, std::iter::empty())
 }
 
 /// The per-inner results of the last `do_apply` on this thread, in
@@ -250,10 +312,23 @@ fn signer_accounts(outer: &Value) -> Option<Vec<[u8; 20]>> {
     let arr = outer.get("BatchSigners")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for e in arr {
-        let acct = e.get("BatchSigner").and_then(|s| s.get("Account")).and_then(|a| a.as_str())?;
+        let acct = batch_signer_object(e).and_then(|s| s.get("Account")).and_then(|a| a.as_str())?;
         out.push(decode_account(acct)?);
     }
     Some(out)
+}
+
+/// One `BatchSigners` entry's object, whatever field wraps it: rippled reads
+/// the array's entries by their fields (Batch.cpp:536-588, STTx.cpp
+/// `checkBatchSign`, Batch::calculateBaseFeeImpl), never by the wrapper's
+/// name. Only fixCleanup3_5_0's array check (`isArrayElementOkay`,
+/// preflight1) refuses a wrapper other than `BatchSigner`.
+fn batch_signer_object(entry: &Value) -> Option<&Value> {
+    let m = entry.as_object()?;
+    if m.len() != 1 {
+        return None;
+    }
+    m.values().next()
 }
 
 /// Transaction JSON from the feed and from the vector bundles carries
@@ -356,9 +431,10 @@ impl BatchTransactor {
     }
 
     /// `Batch::preflight` (rippled 3.4.1 Batch.cpp:219-406) with fixBatchV1_2
-    /// as the ledger's rules have it, behind the construction failures that
-    /// stop rippled from building the transaction at all.
-    fn preflight_rules(tx: &TxFields, fix_batch_v1_2: bool) -> TxResult {
+    /// and fixCleanup3_5_0 as the ledger's rules have them, behind the
+    /// construction failures that stop rippled from building the transaction
+    /// at all.
+    fn preflight_rules(tx: &TxFields, fix_batch_v1_2: bool, fix_cleanup_3_5_0: bool) -> TxResult {
         if tx.tx_type != "Batch" {
             return TxResult::Malformed;
         }
@@ -469,15 +545,42 @@ impl BatchTransactor {
                 None => return TxResult::BadSigner,
             },
         };
-        if signers.windows(2).any(|w| w[0] >= w[1]) {
-            return TxResult::BadSigner;
-        }
-        if signers.contains(&tx.account) {
-            return TxResult::BadSigner;
-        }
+        // rippled's signer loop (Batch::preflightSigValidated, Batch.cpp:536-588
+        // at tag 3.5.0), signer by signer: not the outer account, strictly
+        // ascending, then — fixCleanup3_5_0 — the signer's own keys
+        // (`preflightCheckSigningKeys(signer, rules, j, true)`, :569-571: a
+        // weak Ed25519 key, B-N3, ae2c8c62c; an empty SigningPubKey beside
+        // Signers, B-N5, c2b95e777), then the next required signer; after the
+        // loop every required signer matched (:586-591). Without the
+        // amendment the verdict is the one the whole-array tests gave: sorted,
+        // unique, no outer account, exactly the required signers. (rippled
+        // starts `lastBatchSigner` at the zero account, so a zero signer is a
+        // duplicate there; here the first signer has no predecessor. Only an
+        // inner delegated to the zero account could need such a signer.)
         let mut required = inner_accounts.clone();
         required.sort();
-        if signers != required {
+        let entries = tx.fields.get("BatchSigners").and_then(|v| v.as_array());
+        let mut last: Option<[u8; 20]> = None;
+        let mut matched = 0usize;
+        for (i, signer) in signers.iter().enumerate() {
+            if *signer == tx.account || last.is_some_and(|l| l >= *signer) {
+                return TxResult::BadSigner;
+            }
+            last = Some(*signer);
+            if fix_cleanup_3_5_0 {
+                if let Some(obj) = entries.and_then(|e| e.get(i)).and_then(batch_signer_object) {
+                    let keys = crate::ledger::preflight::check_signing_keys_350(obj, true);
+                    if !keys.is_success() {
+                        return keys;
+                    }
+                }
+            }
+            if required.get(matched) != Some(signer) {
+                return TxResult::BadSigner;
+            }
+            matched += 1;
+        }
+        if matched != required.len() {
             return TxResult::BadSigner;
         }
         // Finding 331 (devnet 5419046 1455FD412810 / 5419049 6A4D25E0FD9B,
@@ -495,11 +598,12 @@ impl Transactor for BatchTransactor {
     /// a ledger without an Amendments object (amendments.rs). The apply
     /// pipelines call `preflight_in`.
     fn preflight(&self, tx: &TxFields) -> TxResult {
-        Self::preflight_rules(tx, false)
+        Self::preflight_rules(tx, false, false)
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
-        Self::preflight_rules(tx, crate::ledger::amendments::fix_batch_v1_2(rules))
+        use crate::ledger::amendments as am;
+        Self::preflight_rules(tx, am::fix_batch_v1_2(rules), am::fix_cleanup_3_5_0(rules))
     }
 
     fn preclaim(&self, _tx: &TxFields, _sandbox: &Sandbox) -> TxResult {
@@ -543,7 +647,11 @@ impl Transactor for BatchTransactor {
         // objects with the INNER's transaction id, so the caller needs to
         // know which inner touched what (`take_inner_touched`).
         let mut touched: Vec<Vec<InnerTouch>> = Vec::new();
-        for inner in inner_jsons(&tx.fields) {
+        // The inner ids, index-aligned with `results` and `views.inners`, for the record bound below.
+        let mut ids: Vec<String> = Vec::new();
+        let outer_hash = tx.fields.get("hash").and_then(Value::as_str).map_or_else(|| "0".repeat(64), str::to_uppercase);
+        let ledger_seq = sandbox.base().header.sequence.saturating_add(1);
+        for (position, inner) in inner_jsons(&tx.fields).into_iter().enumerate() {
             // rippled gives every inner its own `perTxBatchView` over the
             // batch view, and the deferred-credits table lives IN that view —
             // so each inner starts with an empty one. Our inners share this
@@ -558,6 +666,7 @@ impl Transactor for BatchTransactor {
                 results.push(TxResult::Malformed.code_str().to_string());
                 touched.push(Vec::new()); // never applied
                 views.inners.push(InnerView::default());
+                ids.push(format!("UNENCODABLE#{position}"));
                 if flags & TF_ALL_OR_NOTHING != 0 {
                     // An AllOrNothing revert files NO inner: rippled discards
                     // the batch view and records no inner metadata at all
@@ -577,29 +686,41 @@ impl Transactor for BatchTransactor {
             // Finding 390 (campaign 23 6-8 / 6-9): an applied inner stamps its
             // OWN id into an armed AccountTxnID (Transactor::apply), which
             // `stamp_account_txn_id` reads from the fields' "hash".
-            if let Some(id) = inner_txn_id(inner) {
-                f.fields["hash"] = Value::String(id);
+            let id = inner_txn_id(inner);
+            if let Some(id) = &id {
+                f.fields["hash"] = Value::String(id.clone());
             }
+            ids.push(id.map_or_else(|| format!("UNENCODABLE#{position}"), |i| i.to_uppercase()));
             let before = sandbox.snapshot();
             sandbox.erased_begin();
             let _ = crate::tx::take_delivered();
-            let (r, _applied) = apply_on_sandbox(&f, sandbox);
+            // Each inner is its own transaction to rippled: the 5,200 cap and the invariant step run on its own
+            // table (dispatch::apply_on_sandbox_at, ledger::post_apply).
+            let (mut r, applied) = apply_on_sandbox_at(&f, sandbox, Some(position));
             let delivered = crate::tx::take_delivered().filter(|_| r.is_success());
-            // Decoded, as every other reader (finding 395): state_replay keeps
-            // its leaves binary behind a `leaf_decoder`.
-            let base = |k: &Hash256| sandbox.base().read_json(k);
-            let after = sandbox.snapshot();
-            let recreated = sandbox.recreated();
-            let t = touched_keys(&before, &after, &base);
-            let deleted_final = t
-                .iter()
-                .filter_map(|x| match x {
-                    InnerTouch::Deleted(k, _) => sandbox.deleted_content(k).map(|b| (*k, b.to_vec())),
-                    _ => None,
-                })
-                .collect();
+            let (t, view) = inner_view(sandbox, before, delivered);
             touched.push(t);
-            views.inners.push(InnerView { before, after, deleted_final, delivered, recreated });
+            views.inners.push(view);
+            // rippled 3.5.0: the inner's record is bounded on its own (apply.cpp:214-232: each inner runs its own
+            // Transactor::operator(), whose ctx_.apply refuses metadata over 918,744 bytes, Transactor.cpp:1802-1828).
+            if applied {
+                results.push(r.code_str().to_string());
+                if let Some(bounded) = bound_inner_record(sandbox, &f, &outer_hash, ledger_seq, &views, &ids, &results, position) {
+                    r = bounded;
+                    let before = views.inners.pop().map(|v| v.before).unwrap_or_default();
+                    touched.pop();
+                    if r.is_claimed() {
+                        let (t, view) = inner_view(sandbox, before, None);
+                        touched.push(t);
+                        views.inners.push(view);
+                    } else {
+                        // Nothing applied: the inner has no view, as one that failed its preclaim.
+                        touched.push(Vec::new());
+                        views.inners.push(InnerView { before: before.clone(), after: before, ..InnerView::default() });
+                    }
+                }
+                results.pop();
+            }
             // An AllOrNothing revert clears `results`, so the inner that sank
             // the batch is otherwise invisible to every caller.
             if std::env::var("DX_BATCH").is_ok() {
@@ -626,6 +747,89 @@ impl Transactor for BatchTransactor {
         VIEWS.with(|v| *v.borrow_mut() = Some(views));
         TxResult::Success
     }
+}
+
+/// One inner's touched keys and view, from the sandbox as it now is over `before` (what it held when the inner
+/// started).
+fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, delivered: Option<Value>) -> (Vec<InnerTouch>, InnerView) {
+    // Decoded, as every other reader (finding 395): state_replay keeps
+    // its leaves binary behind a `leaf_decoder`.
+    let base = |k: &Hash256| sandbox.base().read_json(k);
+    let after = sandbox.snapshot();
+    let recreated = sandbox.recreated();
+    let t = touched_keys(&before, &after, &base);
+    let deleted_final = t
+        .iter()
+        .filter_map(|x| match x {
+            InnerTouch::Deleted(k, _) => sandbox.deleted_content(k).map(|b| (*k, b.to_vec())),
+            _ => None,
+        })
+        .collect();
+    (t, InnerView { before, after, deleted_final, delivered, recreated })
+}
+
+/// rippled 3.5.0's bound on an applied inner's record (Transactor.cpp:1802-1828, inside the inner's own
+/// `operator()`; ungated): when the record `views.inners.last()` gives is longer than [`MAX_VL_LENGTH`], the
+/// inner is reset to a tecOVERSIZE fee claim (`resetToFeeClaim`: sequence or ticket only, its fee being 0, then
+/// the ProtocolOnly checks when enforcing), and when even that claim's record does not fit, nothing applies:
+/// tefTOO_BIG. Returns the new result, or None when the record fits (or no measure is installed, or it cannot be
+/// built: then native_meta refuses to file it). Measured only when [`inner_record_bound`] says it could be long.
+#[allow(clippy::too_many_arguments)]
+fn bound_inner_record(
+    sandbox: &mut Sandbox,
+    f: &TxFields,
+    outer_hash: &str,
+    ledger_seq: u32,
+    views: &BatchViews,
+    ids: &[String],
+    results: &[String],
+    position: usize,
+) -> Option<TxResult> {
+    let measure = *INNER_RECORD_LEN.get()?;
+    let last = views.inners.last()?;
+    let over = |views: &BatchViews, results: &[String], sandbox: &Sandbox| -> bool {
+        let Some(v) = views.inners.last() else { return false };
+        if inner_record_bound(sandbox.base(), &v.before, &v.after, &v.deleted_final) <= MAX_VL_LENGTH {
+            return false;
+        }
+        let q = InnerRecordQuery { base: sandbox.base(), outer_hash, ledger_seq, views, ids, results };
+        measure(&q).is_some_and(|n| n > MAX_VL_LENGTH)
+    };
+    if !over(views, results, sandbox) {
+        return None;
+    }
+    let before = last.before.clone();
+    // resetToFeeClaim(tecOVERSIZE, fee): the inner's fee is 0 (Batch inners carry Fee 0).
+    let mut claim_failures = Vec::new();
+    let r = crate::ledger::post_apply::claim_and_recheck(f, sandbox, &before, TxResult::Oversize, 0, &mut claim_failures);
+    if crate::ledger::invariants::mode() == crate::ledger::invariants::Mode::Enforce {
+        crate::ledger::invariants::note_enforced(crate::ledger::invariants::Enforced {
+            inner: Some(position),
+            result: "tecOVERSIZE".to_string(),
+            failures: Vec::new(),
+            outcome: r.code_str().to_string(),
+            claim_failures,
+        });
+    }
+    if r != TxResult::Oversize {
+        crate::ledger::post_apply::drop_shadow(Some(position));
+        return Some(r);
+    }
+    // Watch mode's log-only check (post_apply::shadow_check) follows the reset: the inner's record is the claim's.
+    crate::ledger::post_apply::replace_shadow(f, sandbox, &before, r, Some(position));
+    // ctx_.apply(result) again: the claim's own record.
+    let mut claim_views = BatchViews { outer: views.outer.clone(), inners: views.inners[..views.inners.len() - 1].to_vec() };
+    claim_views.inners.push(inner_view(sandbox, before.clone(), None).1);
+    let mut claim_results = results.to_vec();
+    if let Some(l) = claim_results.last_mut() {
+        *l = r.code_str().to_string();
+    }
+    if over(&claim_views, &claim_results, sandbox) {
+        sandbox.restore_snapshot(before);
+        crate::ledger::post_apply::drop_shadow(Some(position));
+        return Some(TxResult::TefTooBig);
+    }
+    Some(r)
 }
 
 #[cfg(test)]
@@ -968,6 +1172,27 @@ mod tests {
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)], Some(vec![1, 3]))), "temBAD_SIGNER");
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)], Some(vec![3, 4]))), "temBAD_SIGNER");
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![inner_payment(3, 2, 1, 1), inner_payment(4, 2, 1, 1)], Some(vec![4, 3]))), "temBAD_SIGNER");
+    }
+
+    /// Track A, N8 with the amendment off: rippled reads every BatchSigners
+    /// entry by its fields, whatever field wraps it (Batch.cpp:536-588 and
+    /// STTx.cpp checkBatchSign iterate `getFieldArray(sfBatchSigners)` and read
+    /// `signer[sfAccount]`), so an entry under `Signer` — whose template fits a
+    /// single-signed batch signer — is an ordinary signer: tesSUCCESS (libxrpl
+    /// 3.5.0, bundle a_n8_batchsigners_wrapped_signer, fix off). Only
+    /// fixCleanup3_5_0's array check refuses it (temMALFORMED, preflight1).
+    #[test]
+    fn a_batch_signer_under_another_wrapper_is_read_by_its_fields() {
+        let inners = vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 1)];
+        let mut o = outer(TF_INDEPENDENT, inners, None);
+        o["BatchSigners"] = json!([{"Signer": {"Account": hexa(3), "SigningPubKey": "ED".to_string() + &"11".repeat(32),
+                                               "TxnSignature": "00"}}]);
+        assert_eq!(pf(&o), "tesSUCCESS", "fix off: the wrapper does not matter");
+        assert_eq!(batch_base_fee(&o, 10), 10 * (2 + 2 + 1), "the wrapped signer is counted");
+        assert!(!crate::ledger::preflight::array_elements_ok(&o), "fix on: preflight1's array check refuses it");
+        // A wrapped signer still has to be the right one.
+        o["BatchSigners"][0]["Signer"]["Account"] = json!(hexa(4));
+        assert_eq!(pf(&o), "temBAD_SIGNER");
     }
 
     #[test]
@@ -1397,5 +1622,153 @@ mod tests {
         let (_sb, _r, inners) = run(&o, &state);
         assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"]);
         assert_eq!(take_inner_results(), Vec::<String>::new(), "already drained by run()'s call");
+    }
+
+    // ---- fixCleanup3_5_0 (rippled 3.5.0 final) ----
+
+    fn with_cleanup_3_5_0(mut state: LedgerState) -> LedgerState {
+        let obj = json!({"LedgerEntryType": "Amendments", "Flags": 0,
+                         "Amendments": [crate::ledger::amendments::FIX_CLEANUP_3_5_0]});
+        state.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+        state
+    }
+
+    const GOOD_ED: &str = "ED9434799226374926EDA3B54B1B461B4ABF7237962EAE18528FEA67595397FA32";
+
+    fn weak_key(i: usize) -> String {
+        hex::encode_upper(crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS[i])
+    }
+
+    /// alice (1) batches her payment and one by `other`, with `signers` as BatchSigners.
+    fn cosigned(other: u8, signers: Vec<Value>) -> Value {
+        let mut o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(other, 2, 1, 6)], None);
+        o["BatchSigners"] = Value::Array(signers.into_iter().map(|s| json!({"BatchSigner": s})).collect());
+        o
+    }
+
+    fn nested(key: &str) -> Value {
+        json!([{"Signer": {"Account": hexa(9), "SigningPubKey": key, "TxnSignature": "00"}}])
+    }
+
+    /// B-N3 / B-N5 on BatchSigners (Batch.cpp:569-571, `preflightCheckSigningKeys(signer, rules,
+    /// j, true)`): a weak Ed25519 key on the signer or on one of its nested Signers, and an empty
+    /// SigningPubKey beside Signers (the shape jtx's batch::msig stopped writing in c2b95e777), are
+    /// temBAD_SIGNATURE; without the amendment all three pass.
+    #[test]
+    fn a_batch_signer_with_a_weak_or_empty_inner_key_is_bad_signature_under_fix_cleanup_3_5_0() {
+        let on = with_cleanup_3_5_0(state_with_accounts(&[]));
+        let off = state_with_accounts(&[]);
+        for (why, signer) in [
+            ("a weak key", json!({"Account": hexa(3), "SigningPubKey": weak_key(1), "TxnSignature": "00"})),
+            ("a weak nested signer", json!({"Account": hexa(3), "Signers": nested(&weak_key(6))})),
+            ("an empty key beside Signers", json!({"Account": hexa(3), "SigningPubKey": "", "Signers": nested(GOOD_ED)})),
+        ] {
+            let o = cosigned(3, vec![signer]);
+            assert_eq!(pf_in(&o, &off), "tesSUCCESS", "{why}: before");
+            assert_eq!(pf_in(&o, &on), "temBAD_SIGNATURE", "{why}");
+        }
+        for (why, signer) in [
+            ("single-signed", json!({"Account": hexa(3), "SigningPubKey": GOOD_ED, "TxnSignature": "00"})),
+            ("multi-signed without the key", json!({"Account": hexa(3), "Signers": nested(GOOD_ED)})),
+        ] {
+            assert_eq!(pf_in(&cosigned(3, vec![signer]), &on), "tesSUCCESS", "{why}");
+        }
+    }
+
+    /// The keys sit inside rippled's signer loop: after the outer-account,
+    /// duplicate and order tests (temBAD_SIGNER), before the required-signer match.
+    #[test]
+    fn a_batch_signers_keys_are_judged_in_the_loops_order() {
+        let on = with_cleanup_3_5_0(state_with_accounts(&[]));
+        let weak = |n: u8| json!({"Account": hexa(n), "SigningPubKey": weak_key(0), "TxnSignature": "00"});
+        let sound = |n: u8| json!({"Account": hexa(n), "SigningPubKey": GOOD_ED, "TxnSignature": "00"});
+        // The outer account as signer: temBAD_SIGNER before its key is read.
+        assert_eq!(pf_in(&cosigned(3, vec![weak(1), sound(3)]), &on), "temBAD_SIGNER");
+        // Out of order: the second signer (2 after 3) fails its order before its key.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(2)]), &on), "temBAD_SIGNER");
+        // A duplicate likewise.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(3)]), &on), "temBAD_SIGNER");
+        // A signer nobody needs, with a weak key: the key first.
+        assert_eq!(pf_in(&cosigned(3, vec![weak(4)]), &on), "temBAD_SIGNATURE");
+        assert_eq!(pf_in(&cosigned(3, vec![sound(4)]), &on), "temBAD_SIGNER");
+        // The first signer sound and required, the second weak and extra: the key.
+        assert_eq!(pf_in(&cosigned(3, vec![sound(3), weak(4)]), &on), "temBAD_SIGNATURE");
+        // A missing required signer after a sound one: the count after the loop.
+        let three = {
+            let mut o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1, 6), inner_payment(3, 2, 1, 6), inner_payment(4, 2, 1, 6)], None);
+            o["BatchSigners"] = json!([{"BatchSigner": sound(3)}]);
+            o
+        };
+        assert_eq!(pf_in(&three, &on), "temBAD_SIGNER");
+    }
+
+    /// B-N8 through the pipeline: the common preflight1 check (ledger::preflight) walks
+    /// RawTransactions into each inner — an inner's Memo in a foreign wrapper fails the whole
+    /// batch temMALFORMED — and refuses a RawTransactions entry under any wrapper but
+    /// RawTransaction even where fixBatchV1_2 is off.
+    #[test]
+    fn a_foreign_array_wrapper_anywhere_in_a_batch_is_malformed_under_fix_cleanup_3_5_0() {
+        let accounts = [(1, 50_000_000, 5), (2, 20_000_000, 1)];
+        let mut memo = inner_payment(1, 2, 1_000_000, 6);
+        memo["RawTransaction"]["Memos"] = json!([{"Signer": {"MemoData": "AB"}}]);
+        let inner_memo = outer(TF_ALL_OR_NOTHING, vec![memo, inner_payment(1, 2, 1_000_000, 7)], None);
+        let poisoned = outer(
+            TF_ALL_OR_NOTHING,
+            vec![wrapped(inner_payment(1, 2, 1_000_000, 6), "Memo"), wrapped(inner_payment(1, 2, 1_000_000, 7), "Memo")],
+            None,
+        );
+        for o in [&inner_memo, &poisoned] {
+            let (_, r, _) = apply_outer(o, &state_with_accounts(&accounts));
+            assert_eq!(r, "tesSUCCESS", "before");
+            let on = with_cleanup_3_5_0(state_with_accounts(&accounts));
+            let (sb, r, _) = apply_outer(o, &on);
+            assert_eq!(r, "temMALFORMED");
+            assert_eq!(balance_seq(&sb, 1), (50_000_000, 5), "nothing applied, no fee");
+        }
+    }
+
+    /// Each inner is its own transaction to rippled (apply.cpp:214-232: "each inner tx is individually capped at
+    /// kOversizeMetaDataCap"): an inner whose own table is over the cap is a tecOVERSIZE claim (its sequence,
+    /// its fee being 0); tfIndependent goes on, tfAllOrNothing discards the batch.
+    #[test]
+    fn each_inner_is_capped_on_its_own_table() {
+        let state = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1)]);
+        let o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 2, 2_000_000, 7)], None);
+        // An inner Payment writes two entries (both roots).
+        let (sb, r, inners) = crate::ledger::post_apply::with_cap(1, || run(&o, &state));
+        assert_eq!(r, "tesSUCCESS");
+        assert_eq!(inners, vec!["tecOVERSIZE", "tecOVERSIZE"]);
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000, 8), "the outer's fee, every sequence consumed");
+        assert_eq!(balance_seq(&sb, 2), (20_000_000, 1), "nobody paid");
+        let (_, _, inners) = crate::ledger::post_apply::with_cap(2, || run(&o, &state));
+        assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"], "two entries are not over a cap of two");
+        let all = outer(TF_ALL_OR_NOTHING, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 2, 2_000_000, 7)], None);
+        let (sb, _, inners) = crate::ledger::post_apply::with_cap(1, || run(&all, &state));
+        assert!(inners.is_empty(), "discarded");
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000, 6), "the outer alone");
+    }
+
+    /// Each inner's invariant checks (XRPL_INVARIANTS=enforce) run on its own changes, inside its own
+    /// operator(): a failing inner is a tecINVARIANT_FAILED claim (its sequence only), logged at its position.
+    #[test]
+    fn an_inner_failing_an_invariant_is_reset_on_its_own_when_enforcing() {
+        use crate::ledger::invariants::{take_enforced, with_mode, Mode};
+        const INITIAL_XRP: u64 = 100_000_000_000_000_000;
+        let state = state_with_accounts(&[(1, 50_000_000, 5), (2, INITIAL_XRP - 10, 1), (3, 20_000_000, 1)]);
+        let o = outer(TF_INDEPENDENT, vec![inner_payment(1, 2, 1_000_000, 6), inner_payment(1, 3, 2_000_000, 7)], None);
+        let (sb, _, inners) = with_mode(Mode::Watch, || run(&o, &state));
+        assert_eq!(inners, vec!["tesSUCCESS", "tesSUCCESS"]);
+        assert_eq!(balance_seq(&sb, 2).0, INITIAL_XRP - 10 + 1_000_000, "watch: applied as it is");
+        let (sb, log) = with_mode(Mode::Enforce, || {
+            let (sb, _, inners) = run(&o, &state);
+            assert_eq!(inners, vec!["tecINVARIANT_FAILED", "tesSUCCESS"]);
+            (sb, take_enforced())
+        });
+        assert_eq!(balance_seq(&sb, 1), (50_000_000 - 1000 - 2_000_000, 8));
+        assert_eq!(balance_seq(&sb, 2), (INITIAL_XRP - 10, 1), "the failing inner's payment is undone");
+        assert_eq!(balance_seq(&sb, 3), (22_000_000, 1));
+        let at: Vec<(Option<usize>, &str)> = log.iter().map(|e| (e.inner, e.outcome.as_str())).collect();
+        assert_eq!(at, vec![(Some(0), "tecINVARIANT_FAILED"), (Some(1), "tesSUCCESS")]);
+        assert_eq!(log[0].failures[0].check, "XRPBalanceChecks");
     }
 }

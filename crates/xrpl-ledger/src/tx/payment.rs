@@ -1840,50 +1840,37 @@ impl PaymentTransactor {
         }
     }
 
-    /// Read the reserve base from state, or use default.
+    /// The ledger's base reserve — the parent's FeeSettings when the pipeline froze the rules
+    /// (rippled `fees_(prevLedger.fees_)`, Ledger.cpp:258); see `ledger::fees`.
     fn reserve_base(sandbox: &Sandbox) -> u64 {
-        let fee_key = keylet::fee_settings_key();
-        if let Some(data) = sandbox.read(&fee_key) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(r) = v.get("ReserveBase").and_then(|r| r.as_u64()) {
-                    return r;
-                }
-                // Newer format uses ReserveBaseDrops
-                if let Some(r) = v
-                    .get("ReserveBaseDrops")
-                    .and_then(|r| r.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return r;
-                }
-            }
-        }
-        // Default: 10 XRP (changed from 1 XRP in 2024)
-        // Mainnet base reserve since the 2024 vote — the old 10 XRP default
-        // turned real account-creates into phantom tecNO_DST_INSUF_XRP
-        // (#105284279 7423D8FA).
-        1_000_000
+        crate::ledger::fees::reserve_base(sandbox)
     }
 
-    /// Per-owned-object reserve increment from FeeSettings.
+    /// The ledger's per-object reserve increment (as `reserve_base`).
     fn reserve_inc(sandbox: &Sandbox) -> u64 {
-        let fee_key = keylet::fee_settings_key();
-        if let Some(data) = sandbox.read(&fee_key) {
-            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
-                if let Some(r) = v.get("ReserveIncrement").and_then(|r| r.as_u64()) {
-                    return r;
-                }
-                if let Some(r) = v
-                    .get("ReserveIncrementDrops")
-                    .and_then(|r| r.as_str())
-                    .and_then(|s| s.parse::<u64>().ok())
-                {
-                    return r;
-                }
-            }
-        }
-        200_000
+        crate::ledger::fees::reserve_inc(sandbox)
     }
+}
+
+/// rippled `isCanonical(STPathSet)` (STPathSet.h:682-692, 17d7dd302): no path
+/// element is `TypeNone`. The parser (STPathSet.cpp:108-165) rebuilds each
+/// element's type from its values — the account and issuer bits only for a
+/// non-zero id, the asset bit whenever the wire carried a currency or MPT —
+/// so an element whose type byte names only an account and/or issuer, all
+/// zero, parses as `TypeNone`. In JSON: no `currency` / `mpt_issuance_id`, and
+/// every `account` / `issuer` absent or the zero account (rippled's own JSON
+/// for such an element is `{"type": 0}`).
+fn paths_canonical(paths: &[serde_json::Value]) -> bool {
+    let zero_or_absent = |el: &serde_json::Value, key: &str| {
+        el.get(key).is_none_or(|v| v.as_str().and_then(crate::tx::offer::decode20) == Some([0u8; 20]))
+    };
+    let is_none = |el: &serde_json::Value| {
+        el.get("currency").is_none()
+            && el.get("mpt_issuance_id").is_none()
+            && zero_or_absent(el, "account")
+            && zero_or_absent(el, "issuer")
+    };
+    paths.iter().all(|path| path.as_array().is_none_or(|els| !els.iter().any(&is_none)))
 }
 
 impl Transactor for PaymentTransactor {
@@ -2052,6 +2039,22 @@ impl Transactor for PaymentTransactor {
         TxResult::Success
     }
 
+    /// fixCleanup3_5_0 (B-N7, 17d7dd302, Payment.cpp:285-289 at tag 3.5.0):
+    /// a `Paths` element that is not canonical is temBAD_PATH. rippled runs it
+    /// after the DeliverMin rules, the last of ours, so it follows them.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules)
+            && tx.fields.get("Paths").and_then(|p| p.as_array()).is_some_and(|paths| !paths_canonical(paths))
+        {
+            return TxResult::BadPath;
+        }
+        TxResult::Success
+    }
+
     /// val-061: State validation — read-only checks.
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
@@ -2094,10 +2097,7 @@ impl Transactor for PaymentTransactor {
         // Subject and carry lsfAccepted, else tecBAD_CREDENTIALS. Expiry is
         // judged in doApply (removeExpiredCredentials → tecEXPIRED), not here.
         // `checkFields` (preflight): non-empty, at most 8, no duplicates.
-        let cv = crate::tx::credential::credentials_valid(sandbox, tx, &tx.account);
-        if cv != TxResult::Success {
-            return cv;
-        }
+        // (Placement: after the destination tests below — Payment.cpp:474-476.)
 
         // If destination doesn't exist, amount must meet reserve
         let dest = match Self::destination(tx) {
@@ -2136,6 +2136,15 @@ impl Transactor for PaymentTransactor {
             if requires_tag {
                 return TxResult::DstTagNeeded;
             }
+        }
+        // `credentials::valid` comes AFTER every destination test in rippled's
+        // Payment::preclaim (Payment.cpp:474-476, behind tecNO_DST :400,
+        // tecNO_DST_INSUF_XRP :433 and tecDST_TAG_NEEDED :453): a payment to a
+        // missing or tag-requiring destination that also names a bad
+        // credential is the destination's tec, not tecBAD_CREDENTIALS.
+        let cv = crate::tx::credential::credentials_valid(sandbox, tx, &tx.account);
+        if cv != TxResult::Success {
+            return cv;
         }
 
         // Funding LAST. rippled decides every DESTINATION question in
@@ -2351,6 +2360,27 @@ impl Transactor for PaymentTransactor {
                     return r;
                 }
             }
+        }
+
+        // Payment::doApply creates a destination that does not exist BEFORE it routes the payment
+        // (Payment.cpp: `sleDst = std::make_shared<SLE>(k); setAccountID(sfAccount); setFieldU32(sfSequence,
+        // view().seq()); view().insert(sleDst)`, ahead of the `ripple` branch), so the flow's last step finds the
+        // account (XRPEndpointStep::check, else terNO_ACCOUNT) and credits it from a zero balance. preclaim has
+        // already settled that such a payment delivers XRP of at least the base reserve (tecNO_DST,
+        // tecNO_DST_INSUF_XRP). The direct XRP route below creates its own; a "ripple" payment (a SendMax or
+        // paths) that buys XRP for a new account found no account: the strand failed, terNO_ACCOUNT, and the
+        // payment read tecPATH_DRY where mainnet delivered and created the account (#109090059 5345E9627FFB:
+        // PAXG → 14 XRP through a pool and an offer). A tec discards the root with the rest of the sandbox.
+        if (cross_currency || !amt_json.is_string() || sendmax.is_some()) && !sandbox.exists(&dest_root_key) {
+            let new_account = serde_json::json!({
+                "LedgerEntryType": "AccountRoot",
+                "Account": hex::encode(dest_id),
+                "Balance": "0",
+                "Sequence": sandbox.base().header.sequence + 1,
+                "OwnerCount": 0,
+                "Flags": 0,
+            });
+            sandbox.write(dest_root_key, serde_json::to_vec(&new_account).expect("serializing valid JSON Value"));
         }
 
         // Track 2: the structural port of rippled's flow engine takes every
@@ -5119,4 +5149,74 @@ mod tests {
         assert_eq!(PaymentTransactor.preclaim(&tx, &sandbox), TxResult::NoPermission, "missing domain");
     }
 
+    /// fixCleanup3_5_0 (B-N7, 17d7dd302): a `Paths` element that parses as
+    /// `TypeNone` — its type byte names only an account and/or issuer, all
+    /// zero (STPathSet.cpp:108-165 rebuilds the type from the values) — is
+    /// temBAD_PATH (Payment.cpp:285-289), after the DeliverMin rules. Without
+    /// the amendment preflight passes it, as before.
+    #[test]
+    fn a_non_canonical_path_element_is_bad_path_under_fix_cleanup_3_5_0() {
+        use crate::ledger::preflight::run_preflight;
+        let alice = [0x01u8; 20];
+        let bob = [0x02u8; 20];
+        let gw = hex::encode([0x03u8; 20]);
+        let state = |fix: bool| {
+            let mut st = make_state();
+            let ids: Vec<&str> = if fix { vec![crate::ledger::amendments::FIX_CLEANUP_3_5_0] } else { vec![] };
+            let obj = serde_json::json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": ids});
+            st.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+            st
+        };
+        let usd = serde_json::json!({"currency": "USD", "issuer": gw, "value": "10"});
+        let pay = |paths: serde_json::Value, extra: serde_json::Value| {
+            let mut fields = serde_json::json!({"Destination": hex::encode(bob), "Amount": usd, "SendMax": usd, "Paths": paths});
+            for (k, v) in extra.as_object().unwrap() {
+                fields[k] = v.clone();
+            }
+            TxFields {
+                account: alice,
+                tx_type: "Payment".to_string(),
+                fee: 12,
+                sequence: 1,
+                ticket_seq: None,
+                last_ledger_seq: None,
+                fields,
+                inner_batch: false,
+            }
+        };
+        let none = serde_json::json!({});
+        // The zero account in both dialects the engine meets.
+        let zero_b58 = "rrrrrrrrrrrrrrrrrrrrrhoLvTp";
+        let zero_hex = hex::encode([0u8; 20]);
+        assert_eq!(crate::tx::offer::decode20(zero_b58), Some([0u8; 20]));
+        let non_canonical = [
+            serde_json::json!({"account": zero_b58}),
+            serde_json::json!({"account": zero_hex}),
+            serde_json::json!({"issuer": zero_b58}),
+            serde_json::json!({"account": zero_hex, "issuer": zero_hex}),
+            serde_json::json!({"type": 0, "type_hex": "0000000000000000"}),
+        ];
+        let canonical = [
+            serde_json::json!({"currency": "USD", "issuer": gw}),
+            serde_json::json!({"account": gw}),
+            // A currency on the wire always keeps its bit, even XRP beside a zero account.
+            serde_json::json!({"account": zero_b58, "currency": "XRP"}),
+            serde_json::json!({"account": gw, "issuer": zero_hex}),
+            serde_json::json!({"mpt_issuance_id": "00".repeat(24)}),
+        ];
+        for el in &non_canonical {
+            // Second path, last element: every element of every path is looked at.
+            let paths = serde_json::json!([[{"currency": "USD", "issuer": gw}], [{"account": gw}, el]]);
+            let tx = pay(paths, none.clone());
+            assert_eq!(run_preflight(&PaymentTransactor, &tx, &Sandbox::new(&state(false))), TxResult::Success, "{el}: before");
+            assert_eq!(run_preflight(&PaymentTransactor, &tx, &Sandbox::new(&state(true))), TxResult::BadPath, "{el}");
+            // The DeliverMin rules come first (Payment.cpp:244-283).
+            let tx = pay(serde_json::json!([[el]]), serde_json::json!({"DeliverMin": usd}));
+            assert_eq!(run_preflight(&PaymentTransactor, &tx, &Sandbox::new(&state(true))), TxResult::BadAmount, "{el}");
+        }
+        for el in &canonical {
+            let tx = pay(serde_json::json!([[el]]), none.clone());
+            assert_eq!(run_preflight(&PaymentTransactor, &tx, &Sandbox::new(&state(true))), TxResult::Success, "{el}");
+        }
+    }
 }

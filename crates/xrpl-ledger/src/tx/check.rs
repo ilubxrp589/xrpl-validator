@@ -37,6 +37,12 @@ fn parse_account_id(val: &serde_json::Value) -> Option<[u8; 20]> {
     Some(arr)
 }
 
+/// rippled reads a CheckID through CheckEntryR/W (CheckEntry.h:16), a keylet typed
+/// ltCHECK: any other entry at the key is "Check does not exist", tecNO_ENTRY.
+fn is_check(entry: &serde_json::Value) -> bool {
+    entry.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("Check")
+}
+
 /// Extract an XRP amount in drops from a string or number value.
 fn parse_drops(val: &serde_json::Value) -> Option<u64> {
     match val {
@@ -66,6 +72,39 @@ impl Transactor for CheckCreateTransactor {
         }
         if tx.fields.get("SendMax").is_none() {
             return TxResult::Malformed;
+        }
+        // CheckCreate::preflight (CheckCreate.cpp:40-74), in its order: a check
+        // to oneself is temREDUNDANT; SendMax must be a legal positive amount —
+        // `isLegalNet` caps XRP at 1e17 drops — else temBAD_AMOUNT; the reserved
+        // "XRP" code on an issued amount is temBAD_CURRENCY; Expiration 0 is
+        // temBAD_EXPIRATION.
+        if tx.fields.get("Destination").and_then(parse_account_id) == Some(tx.account) {
+            return TxResult::Redundant;
+        }
+        match &tx.fields["SendMax"] {
+            serde_json::Value::String(s) => {
+                const MAX_NATIVE_DROPS: u128 = 100_000_000_000_000_000;
+                match s.parse::<u128>() {
+                    Ok(d) if d > 0 && d <= MAX_NATIVE_DROPS => {}
+                    _ => return TxResult::BadAmount,
+                }
+            }
+            serde_json::Value::Object(o) => {
+                let value = o.get("value").and_then(|v| v.as_str()).unwrap_or("0");
+                let positive = !value.starts_with('-')
+                    && keylet::amount_mant_exp(&serde_json::json!({ "value": value })).is_some_and(|(m, _)| m > 0);
+                if !positive {
+                    return TxResult::BadAmount;
+                }
+                let cur = o.get("currency").and_then(|c| c.as_str()).unwrap_or("");
+                if cur == "XRP" || cur.eq_ignore_ascii_case("0000000000000000000000005852500000000000") {
+                    return TxResult::BadCurrency;
+                }
+            }
+            _ => {}
+        }
+        if tx.fields.get("Expiration").and_then(|e| e.as_u64()) == Some(0) {
+            return TxResult::BadExpiration;
         }
         TxResult::Success
     }
@@ -287,6 +326,9 @@ impl Transactor for CheckCashTransactor {
         let Ok(check) = serde_json::from_slice::<serde_json::Value>(&data) else {
             return TxResult::Success;
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
         let (Some(src), Some(dest)) =
             (check.get("Account").and_then(parse_account_id), check.get("Destination").and_then(parse_account_id))
         else {
@@ -335,6 +377,9 @@ impl Transactor for CheckCashTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
 
         // Verify the casher is the destination of the check
         let dest = match check.get("Destination").and_then(|d| parse_account_id(d)) {
@@ -402,7 +447,7 @@ impl Transactor for CheckCashTransactor {
         {
             let mut available = ox::available(sandbox, &creator, &leg);
             if leg.xrp && check.get("Sponsor").is_none() {
-                available = (available.0.saturating_add(ox::XRP_RESERVE_INC), available.1);
+                available = (available.0.saturating_add(crate::ledger::fees::reserve_inc(sandbox) as u128), available.1);
             }
             if ox::me_cmp(value, available).is_gt() {
                 return TxResult::PathPartial;
@@ -467,8 +512,21 @@ impl Transactor for CheckCashTransactor {
         // byte off.
         if creator != tx.account {
             if leg.xrp {
-                let mut liquid = ox::available(sandbox, &creator, &leg);
-                liquid = (liquid.0.saturating_add(ox::XRP_RESERVE_INC), liquid.1);
+                // CheckCash.cpp:347: srcLiquid = xrpLiquid(writer, sponsored ? 0 : -1)
+                // — the balance less the reserve at ONE FEWER owned object (the
+                // check about to go), floored at zero. The preclaim gate above
+                // floors at the full reserve and adds the increment back
+                // (accountFunds + increment); the two agree only while the writer
+                // holds at least its full reserve. Below it, the gate passes and
+                // this is what refuses (tecUNFUNDED_PAYMENT) or caps a DeliverMin.
+                let liquid = {
+                    let w = ox::json_at(sandbox, &keylet::account_root_key(&creator)).unwrap_or_default();
+                    let bal: u128 = w["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    let oc = w["OwnerCount"].as_u64().unwrap_or(0);
+                    let adj = if check.get("Sponsor").is_some() { 0 } else { 1 };
+                    let reserve = crate::ledger::fees::account_reserve(sandbox, oc.saturating_sub(adj)) as u128;
+                    (bal.saturating_sub(reserve), 0)
+                };
                 let deliver = if deliver_min.is_some() {
                     let m = if ox::me_cmp(cap, liquid).is_lt() { cap } else { liquid };
                     if ox::me_cmp(value, m).is_gt() { value } else { m }
@@ -543,6 +601,40 @@ impl Transactor for CheckCashTransactor {
                     inner_batch: false,
                 };
                 let mut delivered = None;
+                // rippled cashes an IOU check with `flow()` (CheckCash.cpp:567-586) and returns its result as it
+                // stands, so a strand `flow()` cannot build is the result: toStrands over the default path, writer →
+                // issuer, then issuer → casher (one step when a party IS the issuer), with CheckCash's inputs (owner
+                // pays the transfer fee, SendMax the check's). The direct route below models the flow itself, not
+                // its strand checks, so the strand is built here first, as `flow()` builds it. That keeps rippled's
+                // order: toStrand checks each step as it adds it (DirectStepI::check, DirectStep.cpp:825-924 at
+                // 3.5.0), hop 1 entirely before hop 2, and within a hop the freeze (two-step strands only), NoRipple
+                // and loop checks, then fixCleanup3_5_0's LPToken authorization (P8, DirectStep.cpp:906-922;
+                // 9660c6069: an LPToken check reaches nobody unauthorized for both pool assets,
+                // LPTokenTransfer_test.cpp testRequireAuthPayment: tecNO_AUTH), then the line, auth and capacity
+                // checks. Mainnet today (3.4.1 StepChecks.h checkFreeze): a casher whose own account has GlobalFreeze
+                // is terNO_LINE, not applied (the route answered tecPATH_DRY, fee claimed). Read-only: building a
+                // strand writes nothing. Whatever the code, the transaction's own changes (the line, the lifted
+                // limit) go.
+                {
+                    use crate::flow::{amm, pay_steps, payment_sandbox::PaymentSandbox, steps};
+                    let issue = steps::Asset { currency: leg.cur, issuer: Some(leg.issuer) };
+                    let amm_ctx: amm::SharedAmmContext = std::rc::Rc::new(std::cell::RefCell::new(amm::AmmContext::new(creator, false)));
+                    let inputs = pay_steps::StrandInputs {
+                        src: creator,
+                        dst: casher,
+                        deliver: issue,
+                        limit_quality: None,
+                        send_max_issue: Some(issue),
+                        owner_pays_transfer_fee: true,
+                        offer_crossing: steps::OfferCrossing::No,
+                        amm_ctx: &amm_ctx,
+                        domain: None,
+                    };
+                    let ps = PaymentSandbox::new(&mut *sandbox);
+                    if let Err(ter) = pay_steps::to_strands(&ps, &inputs, &[], true) {
+                        return ter;
+                    }
+                }
                 let r = crate::tx::payment::PaymentTransactor
                     .apply_iou_direct_out(&synth, sandbox, &flow_amt, &casher, partial, &mut delivered);
                 if let Some(old) = saved_limit {
@@ -615,6 +707,36 @@ impl Transactor for CheckCancelTransactor {
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
         }
+        // CheckCancel::preclaim (CheckCancel.cpp:33-57): the check through CheckEntryR —
+        // missing, or another entry type, is tecNO_ENTRY — then, on a live check, only its
+        // writer or destination: tecNO_PERMISSION. Both are preclaim tecs there (they wait
+        // for the last pass under tapRETRY); do_apply repeats them for callers that run it
+        // alone. A CheckID that won't parse is do_apply's to refuse.
+        let Some(check_key) = tx
+            .fields
+            .get("CheckID")
+            .and_then(|v| v.as_str())
+            .and_then(|s| hex::decode(s).ok())
+            .and_then(|b| <[u8; 32]>::try_from(b).ok())
+            .map(xrpl_core::types::Hash256)
+        else {
+            return TxResult::Success;
+        };
+        let Some(check) = sandbox
+            .read(&check_key)
+            .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+            .filter(is_check)
+        else {
+            return TxResult::NoEntry;
+        };
+        let expired = check
+            .get("Expiration")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|e| sandbox.base().header.close_time as u64 >= e);
+        let party = |f: &str| check.get(f).and_then(parse_account_id) == Some(tx.account);
+        if !expired && !party("Account") && !party("Destination") {
+            return TxResult::NoPermission;
+        }
         TxResult::Success
     }
 
@@ -641,6 +763,9 @@ impl Transactor for CheckCancelTransactor {
             Ok(v) => v,
             Err(_) => return TxResult::Malformed,
         };
+        if !is_check(&check) {
+            return TxResult::NoEntry;
+        }
 
         // Only the creator or destination may cancel a LIVE check; an EXPIRED
         // one, anyone (CancelCheck.cpp:56-66):
@@ -819,6 +944,49 @@ mod tests {
             TxResult::Success,
             "a tagged check satisfies the requirement",
         );
+    }
+
+    /// CheckCreate::preflight (CheckCreate.cpp:40-74): a check to oneself, a
+    /// SendMax that is not a legal positive amount (XRP above 1e17 drops,
+    /// zero, negative), the reserved "XRP" code on an issued SendMax and an
+    /// Expiration of 0 are all refused before any state is read. The fuzzer
+    /// found the first (#108530700 E39C3D86BC35, SendMax 1e17 nudged up).
+    #[test]
+    fn check_create_preflight_shape_rules() {
+        let acct = [0x01u8; 20];
+        let dest = [0x02u8; 20];
+        let tx = |fields: serde_json::Value| TxFields {
+            account: acct,
+            tx_type: "CheckCreate".into(),
+            fee: 12,
+            sequence: 5,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields,
+            inner_batch: false,
+        };
+        let with = |send_max: serde_json::Value, extra: serde_json::Value| {
+            let mut f = serde_json::json!({ "Destination": hex::encode(dest), "SendMax": send_max });
+            for (k, v) in extra.as_object().unwrap() {
+                f[k] = v.clone();
+            }
+            CheckCreateTransactor.preflight(&tx(f))
+        };
+        let usd = |value: &str| serde_json::json!({"currency": "USD", "issuer": hex::encode([0x03u8; 20]), "value": value});
+        assert_eq!(with(serde_json::json!("100000000000000000"), serde_json::json!({})), TxResult::Success, "1e17 drops is legal");
+        assert_eq!(with(serde_json::json!("100000000000000001"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(serde_json::json!("100010000000000000"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(serde_json::json!("0"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(usd("5"), serde_json::json!({})), TxResult::Success);
+        assert_eq!(with(usd("0"), serde_json::json!({})), TxResult::BadAmount);
+        assert_eq!(with(usd("-5"), serde_json::json!({})), TxResult::BadAmount);
+        let mut xrp_code = usd("5");
+        xrp_code["currency"] = serde_json::json!("XRP");
+        assert_eq!(with(xrp_code, serde_json::json!({})), TxResult::BadCurrency);
+        assert_eq!(with(serde_json::json!("1000000"), serde_json::json!({"Expiration": 0})), TxResult::BadExpiration);
+        assert_eq!(with(serde_json::json!("1000000"), serde_json::json!({"Expiration": 1})), TxResult::Success);
+        let to_self = serde_json::json!({ "Destination": hex::encode(acct), "SendMax": "1000000" });
+        assert_eq!(CheckCreateTransactor.preflight(&tx(to_self)), TxResult::Redundant);
     }
 
     #[test]
@@ -1041,6 +1209,60 @@ mod tests {
         );
     }
 
+    /// F1 class (CheckCancel.cpp:35-40, :64-70; CheckCash.cpp:91-96, :304-311): rippled
+    /// reads CheckID through CheckEntryR/W, a keylet typed ltCHECK, so a CheckID naming
+    /// any other entry is "Check does not exist": tecNO_ENTRY. We read the key untyped
+    /// and treated whatever was there as a check: the writer of an Escrow "cancelled"
+    /// it (the escrowed XRP vanished from the ledger), anyone "cancelled" an expired
+    /// PayChannel, and a CheckCash on an Escrow fell to temMALFORMED.
+    #[test]
+    fn a_check_id_naming_another_entry_type_is_no_check() {
+        let writer = [0x01u8; 20];
+        let dest = [0x02u8; 20];
+        let stranger = [0x03u8; 20];
+        let mut state =
+            make_state_with_accounts(&[(&writer, 50_000_000), (&dest, 10_000_000), (&stranger, 10_000_000)]);
+        let escrow = keylet::escrow_key(&writer, 3);
+        let channel = keylet::pay_channel_key(&writer, &dest, 4);
+        for (key, obj) in [
+            (escrow, serde_json::json!({
+                "LedgerEntryType": "Escrow", "Flags": 0, "Account": hex::encode(writer),
+                "Destination": hex::encode(dest), "Amount": "5000000", "FinishAfter": 1000,
+                "OwnerNode": "0", "DestinationNode": "0",
+            })),
+            // Expired (the parent closed at 10): an expired Check may be cancelled by anyone.
+            (channel, serde_json::json!({
+                "LedgerEntryType": "PayChannel", "Flags": 0, "Account": hex::encode(writer),
+                "Destination": hex::encode(dest), "Amount": "10000000", "Balance": "0", "SettleDelay": 100,
+                "Expiration": 5, "OwnerNode": "0", "DestinationNode": "0",
+            })),
+        ] {
+            state.state_map.insert(key, serde_json::to_vec(&obj).unwrap()).unwrap();
+        }
+        let t = |account: [u8; 20], tx_type: &str, id: Hash256| TxFields {
+            account, tx_type: tx_type.into(), fee: 12, sequence: 1, ticket_seq: None, last_ledger_seq: None,
+            fields: serde_json::json!({ "CheckID": hex::encode_upper(id.0), "Amount": "1000000" }),
+            inner_batch: false,
+        };
+        for (who, tx_type, id) in [
+            (writer, "CheckCancel", escrow),
+            (dest, "CheckCancel", escrow),
+            (stranger, "CheckCancel", channel),
+            (dest, "CheckCash", escrow),
+            (dest, "CheckCash", channel),
+        ] {
+            let tx = t(who, tx_type, id);
+            let mut sandbox = Sandbox::new(&state);
+            let (pre, applied) = if tx_type == "CheckCancel" {
+                (CheckCancelTransactor.preclaim(&tx, &sandbox), CheckCancelTransactor.do_apply(&tx, &mut sandbox))
+            } else {
+                (CheckCashTransactor.preclaim(&tx, &sandbox), CheckCashTransactor.do_apply(&tx, &mut sandbox))
+            };
+            assert_eq!((pre, applied), (TxResult::NoEntry, TxResult::NoEntry), "{tx_type} on {}", hex::encode(&id.0[..4]));
+            assert!(sandbox.exists(&escrow) && sandbox.exists(&channel), "{tx_type}: nothing deleted");
+        }
+    }
+
     #[test]
     fn check_cash_exceeds_send_max() {
         let sender = [0x01u8; 20];
@@ -1087,6 +1309,93 @@ mod tests {
 
         // Check should still exist
         assert!(sandbox.exists(&check_key));
+    }
+
+    /// CheckCash cashes an IOU check through `flow()` (CheckCash.cpp:567-586 at 3.4.1) and answers what the strand's
+    /// own checks answer, on mainnet today (commit aa4490a builds that strand first; the direct route used to claim
+    /// tecPATH_DRY for both of these). The fixtures are gw's USD with alice writing bob a check for 10 of her 100.
+    mod strand_checks {
+        use super::*;
+        use crate::tx::lptoken_auth::tests::{blank, cur, line, root, ALICE, BOB, GW};
+        use serde_json::{json, Value};
+
+        const LSF_DEFAULT_RIPPLE: u64 = 0x0080_0000;
+        const LSF_LOW_FREEZE: u64 = 0x0040_0000;
+        const LSF_HIGH_FREEZE: u64 = 0x0080_0000;
+        /// gw sorts above alice and bob: its side of their lines is the high side.
+        const LSF_HIGH_NO_RIPPLE: u64 = 0x0020_0000;
+
+        fn tx(account: [u8; 20], tx_type: &str, fields: Value) -> TxFields {
+            TxFields { account, tx_type: tx_type.into(), fee: 10, sequence: 1, ticket_seq: None, last_ledger_seq: None, fields, inner_batch: false }
+        }
+
+        fn usd(v: &str) -> Value {
+            json!({"currency": hex::encode_upper(cur("USD")), "issuer": hex::encode(GW), "value": v})
+        }
+
+        /// The whole pipeline on `st`, kept when it applied.
+        fn apply(st: &mut LedgerState, t: &TxFields) -> (TxResult, bool) {
+            let mut sb = Sandbox::new(st);
+            let r = crate::tx::dispatch::apply_on_sandbox(t, &mut sb);
+            crate::ledger::sandbox::apply_modifications(st, sb.into_modifications()).unwrap();
+            r
+        }
+
+        /// gw (`gw_flags`) issues USD; alice holds 100 on a line flagged `alice_line`, bob holds none on one flagged
+        /// `bob_line`; alice writes bob a check for 10 USD; then `after` is set on bob's line; bob cashes it for 10.
+        /// The result, whether it applied, whether the check is still there, and bob's balance after.
+        fn cash(gw_flags: u64, alice_line: u64, bob_line: u64, after: u64) -> (TxResult, bool, bool, Value) {
+            let mut st = blank(&[]);
+            root(&mut st, &GW, gw_flags, json!({}));
+            root(&mut st, &ALICE, 0, json!({}));
+            root(&mut st, &BOB, 0, json!({}));
+            line(&mut st, &ALICE, &GW, cur("USD"), "100", alice_line);
+            line(&mut st, &BOB, &GW, cur("USD"), "0", bob_line);
+            let create = tx(ALICE, "CheckCreate", json!({"Destination": hex::encode(BOB), "SendMax": usd("10")}));
+            assert_eq!(apply(&mut st, &create), (TxResult::Success, true));
+            let lk = keylet::ripple_state_key(&BOB, &GW, &cur("USD"));
+            if after != 0 {
+                let mut l: Value = serde_json::from_slice(&Sandbox::new(&st).read(&lk).unwrap()).unwrap();
+                l["Flags"] = json!(l["Flags"].as_u64().unwrap() | after);
+                st.state_map.insert(lk, serde_json::to_vec(&l).unwrap()).unwrap();
+            }
+            let check_id = keylet::check_key(&ALICE, 1);
+            let cash = tx(BOB, "CheckCash", json!({"CheckID": hex::encode_upper(check_id.0), "Amount": usd("10")}));
+            let (r, applied) = apply(&mut st, &cash);
+            let sb = Sandbox::new(&st);
+            let bob_line: Value = serde_json::from_slice(&sb.read(&lk).unwrap()).unwrap();
+            (r, applied, sb.exists(&check_id), bob_line["Balance"]["value"].clone())
+        }
+
+        /// (a) StepChecks.h:70-92 at 3.4.1 and 3.5.0 (checkNoRipple, DirectStepI::check's second step): gw, without
+        /// lsfDefaultRipple, has NoRipple on its side of both alice's and bob's lines, so the default path through
+        /// it is refused: terNO_RIPPLE, nothing applied, the check stays. NoRipple on one of the two lines only is
+        /// no obstacle.
+        #[test]
+        fn an_issuer_with_no_ripple_on_both_lines_is_ter_no_ripple() {
+            let (r, applied, check, _) = cash(0, LSF_HIGH_NO_RIPPLE, LSF_HIGH_NO_RIPPLE, 0);
+            assert_eq!((r, applied, check), (TxResult::NoRipple, false, true));
+            assert_eq!(r.code_str(), "terNO_RIPPLE");
+            let (r, applied, check, bob) = cash(0, LSF_HIGH_NO_RIPPLE, 0, 0);
+            assert_eq!((r, applied, check), (TxResult::Success, true, false));
+            assert_eq!(bob, json!("10"));
+        }
+
+        /// (b) StepChecks.h:36-41 at 3.4.1 and 3.5.0 (checkFreeze of the gw → bob step): bob froze his own side of
+        /// his USD line after the check was written; the strand is refused, terNO_LINE, nothing applied. gw's freeze
+        /// of bob's line is CheckCash::preclaim's own tecFROZEN instead (isFrozen reads the issuer's side), the fee
+        /// claimed; no freeze, the check is cashed.
+        #[test]
+        fn a_casher_that_froze_its_own_side_is_ter_no_line() {
+            let (r, applied, check, bob) = cash(LSF_DEFAULT_RIPPLE, 0, 0, LSF_LOW_FREEZE);
+            assert_eq!((r, applied, check), (TxResult::TerNoLine, false, true));
+            assert_eq!(r.code_str(), "terNO_LINE");
+            assert_eq!(bob, json!("0"));
+            let (r, applied, check, _) = cash(LSF_DEFAULT_RIPPLE, 0, 0, LSF_HIGH_FREEZE);
+            assert_eq!((r, applied, check), (TxResult::Frozen, true, true));
+            let (r, applied, check, bob) = cash(LSF_DEFAULT_RIPPLE, 0, 0, 0);
+            assert_eq!((r, applied, check, bob), (TxResult::Success, true, false, json!("10")));
+        }
     }
 
     #[test]

@@ -30,10 +30,12 @@ pub const NO_CONSENSUS_TIME: u8 = 0x01;
 pub const CLOSE_TIME_CONSENSUS_PCT: usize = 75;
 
 /// `getNextLedgerTimeResolution`: ledger `seq`'s resolution, from its parent's and whether the parent's close
-/// time was agreed. A resolution not in [`RESOLUTIONS`] stays as it is.
+/// time was agreed. A previous resolution not in [`RESOLUTIONS`] gives [`DEFAULT_RESOLUTION`] (rippled 3.5.0,
+/// include/xrpl/ledger/LedgerTiming.h:97-99, commit 0c9096760; 3.4.1 kept it as it was). No valid chain has one:
+/// 3.5.0 also refuses such a ledger at acquisition.
 pub fn next_resolution(previous: u32, previous_agreed: bool, seq: u32) -> u32 {
     let Some(i) = RESOLUTIONS.iter().position(|&r| r == previous) else {
-        return previous;
+        return DEFAULT_RESOLUTION;
     };
     // rippled's `ledgerSeq % kDecreaseLedgerTimeResolutionEvery == 0`: with an every of 1, always.
     if !previous_agreed && seq.is_multiple_of(DECREASE_EVERY) {
@@ -178,7 +180,8 @@ mod tests {
         assert_eq!(next_resolution(10, true, 107_596_008), 10, "already the finest");
         assert_eq!(next_resolution(10, false, 107_596_009), 20, "not agreed: coarser, on any sequence");
         assert_eq!(next_resolution(120, false, 7), 120, "already the coarsest");
-        assert_eq!(next_resolution(15, false, 8), 15, "an unknown resolution stays");
+        assert_eq!(next_resolution(15, false, 8), DEFAULT_RESOLUTION, "an unknown resolution: the default (3.5.0)");
+        assert_eq!(next_resolution(0, true, 16), 30);
     }
 
     #[test]

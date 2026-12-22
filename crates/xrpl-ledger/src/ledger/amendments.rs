@@ -40,6 +40,14 @@ pub const FIX_CLEANUP_3_3_0: &str =
 pub struct LedgerRules {
     /// `sfAmendments` of the parent's Amendments object, as stored.
     enabled: Vec<String>,
+    /// The parent's owner reserves in drops, `(reserve_base, reserve_increment)`,
+    /// from its FeeSettings object — rippled starts a ledger with
+    /// `fees_(prevLedger.fees_)` (Ledger.cpp:258) and re-reads FeeSettings only
+    /// in `setup()` once the ledger is closed (Ledger.cpp:328, :560-590), so a
+    /// SetFee settled mid-ledger moves no reserve until the next ledger.
+    /// `None`: the parent carries no FeeSettings ([`super::fees`] then reads
+    /// the state as before).
+    pub(crate) reserves: Option<(u64, u64)>,
 }
 
 impl LedgerRules {
@@ -52,12 +60,16 @@ impl LedgerRules {
             .and_then(|v| v.get("Amendments").and_then(|a| a.as_array()).cloned())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default();
-        Self { enabled }
+        Self { enabled, reserves: None }
     }
 
     /// The rules of the ledger built on `parent`: its Amendments object as it stands now.
     pub fn of_parent(parent: &LedgerState) -> Self {
-        Self::from_object(parent.read_json(&keylet::amendments_key()).as_deref())
+        let mut rules = Self::from_object(parent.read_json(&keylet::amendments_key()).as_deref());
+        rules.reserves = parent
+            .read_json(&keylet::fee_settings_key())
+            .and_then(|b| super::fees::reserves_of_object(&b));
+        rules
     }
 
     /// Whether the amendment with this 256-bit ID (hex, either case) is enabled.
@@ -143,13 +155,40 @@ pub fn fix_cleanup_3_4_0(sandbox: &Sandbox) -> bool {
 /// for it; and in the loan transactors (`tx::loan`): LoanSet's out-of-range value fields refused
 /// tecPRECISION_LOSS instead of thrown. It also stands in — our choice, not a gate of rippled's —
 /// for "this ledger is made by 3.5.x servers" in LoanPay's fund-conservation balances
-/// (`tx::loan::ConservationModel`), which 3.5.0 changed without an amendment. Nothing else of
-/// 3.5.0 is ported.
+/// (`tx::loan::ConservationModel`), which 3.5.0 changed without an amendment. Ported on branch
+/// port-3.5.0: the direct MPT Payment between holders with a transfer fee (`tx::mpt`, integer
+/// cost / partial delivery, Payment.cpp:722-749) and accountSend / accountSendMulti's MPT fee
+/// (`tx::holding`, addTransferFee, TokenHelpers.cpp:1363-1373, :1485-1500); EscrowFinish's
+/// undeserializable Condition (temMALFORMED, EscrowFinish.cpp:137-153) and the MPT escrow fee's
+/// Number divRound (STAmount.cpp:1670-1685, reached while fixCleanup3_4_0 is off); Quality's
+/// ceil_out keeping an out-of-range XRP product as the offer's in (Quality.cpp:88-127,
+/// `flow::offer_stream`). Unported: the XRPAmount / MPTAmount operator overflow throws
+/// (XRPAmount.cpp, MPTAmount.cpp — no reachable sum found), SponsorshipTransfer (Sponsor is
+/// unported), the invariant changes (no invariant layer).
 pub const FIX_CLEANUP_3_5_0: &str =
     "7300E10109D19BF1E87ACE63D3A79CD4ED6B9851C37D93ED94DE9BD41CF56835";
 
 pub fn fix_cleanup_3_5_0(sandbox: &Sandbox) -> bool {
     enabled(sandbox, FIX_CLEANUP_3_5_0)
+}
+
+/// fixFrozenLPTokenTransfer — `XRPL_FIX(FrozenLPTokenTransfer, …)`, so the
+/// name hashed is "fixFrozenLPTokenTransfer". ON on mainnet (local xrpld 3.4.1
+/// `feature`, 2026-12-04: enabled). An AMM's LPToken is frozen for a holder
+/// while either pool asset is (`isLPTokenFrozen`, 3.4.1 View.cpp:173-181;
+/// 3.5.0 View.cpp:178-186, unchanged). Read at rippled's two sites:
+/// `getLineIfUsable` (3.4.1 TokenHelpers.cpp:293-312; 3.5.0 :296-315), so
+/// every `accountHolds` / `accountFunds` under ZeroIfFrozen —
+/// `flow::view::lp_token_line_unusable`, called by `account_holds_iou`, the
+/// offer stream's cancelView read, `tx::offer::available` and
+/// `tx::holding::account_holds`; and `checkFreeze` (StepChecks.h:50-63 at
+/// both tags) — `flow::view::check_freeze` and the model's
+/// `tx::direct_step::hop_frozen_parts`.
+pub const FIX_FROZEN_LP_TOKEN_TRANSFER: &str =
+    "83FD6594FF83C1D105BD2B41D7E242D86ECB4A8220BD9AF4DA35CB0F69E39B2A";
+
+pub fn fix_frozen_lp_token_transfer(sandbox: &Sandbox) -> bool {
+    enabled(sandbox, FIX_FROZEN_LP_TOKEN_TRANSFER)
 }
 
 /// MPTokensV1 — on mainnet. VaultCreate needs it (`VaultCreate::checkExtraFeatures`,

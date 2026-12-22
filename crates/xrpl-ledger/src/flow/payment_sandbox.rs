@@ -253,9 +253,12 @@ impl DeferredCredits {
 
 /// One nesting level: the sandbox entries as they stood when the layer
 /// opened (the `afView` and the rollback), and the layer's own table.
-struct Layer {
+struct Layer<'a> {
     snapshot: HashMap<Hash256, SandboxEntry>,
     tab: DeferredCredits,
+    /// The `afView` as a [`Sandbox`] ([`PaymentSandbox::af_sandbox`]), built
+    /// at its first use: `snapshot` does not change while the layer is open.
+    af: std::cell::OnceCell<Sandbox<'a>>,
 }
 
 /// rippled `PaymentSandbox`, as a stack of layers over one `Sandbox`.
@@ -263,7 +266,7 @@ pub struct PaymentSandbox<'a, 'b> {
     sandbox: &'b mut Sandbox<'a>,
     /// The outermost table (rippled's root PaymentSandbox, `ps_ == nullptr`).
     root_tab: DeferredCredits,
-    layers: Vec<Layer>,
+    layers: Vec<Layer<'a>>,
 }
 
 impl<'a, 'b> PaymentSandbox<'a, 'b> {
@@ -275,7 +278,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// `PaymentSandbox(PaymentSandbox* base)`: open a nested view.
     pub fn push(&mut self) {
         let snapshot = self.sandbox.snapshot();
-        self.layers.push(Layer { snapshot, tab: DeferredCredits::default() });
+        self.layers.push(Layer { snapshot, tab: DeferredCredits::default(), af: std::cell::OnceCell::new() });
     }
 
     /// `child.apply(parent)`: keep the writes, fold the table into the
@@ -330,15 +333,46 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     }
 
     /// `afView` read: the entry as it stood when the innermost layer opened
-    /// (or the live view outside any layer).
+    /// (or the live view outside any layer). A key the layer's snapshot does
+    /// not hold is the base ledger's, DECODED (`Sandbox::read_base`): under
+    /// state_replay's binary leaves the raw `state_map.lookup` this used to
+    /// make parsed as nothing, so every "original funds" read of an entry
+    /// the flow had not written before the strand opened came back 0
+    /// (OfferStream.cpp:461-473 `ownerFundsUnchanged` at tag 3.5.0; live
+    /// leaves are JSON, so only state_replay was affected).
     pub fn af_read(&self, key: &Hash256) -> Option<Vec<u8>> {
         match self.layers.last() {
             Some(layer) => match layer.snapshot.get(key) {
                 Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => Some(b.clone()),
                 Some(SandboxEntry::Deleted) => None,
-                None => self.sandbox.base().state_map.lookup(key).map(|b| b.to_vec()),
+                None => self.sandbox.read_base(key),
             },
             None => self.sandbox.read(key),
+        }
+    }
+
+    /// The `afView` as a read-only [`Sandbox`]: the base ledger under the
+    /// innermost layer's opening snapshot (or under the live view outside any
+    /// layer) — the entries [`Self::af_read`] answers, for a check that runs a
+    /// whole helper over the `cancelView` (fixCleanup3_5_0's LPToken
+    /// authorization, OfferStream.cpp:327; fixFrozenLPTokenTransfer's
+    /// original-funds read of an LPToken offer, mainnet today).
+    ///
+    /// Built once per layer (rippled's afView is one view per strand,
+    /// StrandFlow.h:133): the layer's snapshot is fixed while it is open, so the
+    /// copy answers every read the same however often it is asked for. It used
+    /// to be rebuilt on every call, a clone of the whole snapshot per LPToken
+    /// offer the stream read: quadratic in a crossing over a book of them. Outside
+    /// any layer the afView is the live view itself, which reads the same as a
+    /// copy of its snapshot.
+    pub fn af_sandbox(&self) -> &Sandbox<'a> {
+        match self.layers.last() {
+            Some(layer) => layer.af.get_or_init(|| {
+                let mut af = Sandbox::new(self.sandbox.base_ref());
+                af.restore_snapshot(layer.snapshot.clone());
+                af
+            }),
+            None => &*self.sandbox,
         }
     }
 
@@ -351,7 +385,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
 
     /// Tables from the innermost layer outward, then the root — the order
     /// `for (curSB = this; curSB; curSB = curSB->ps_)` walks them.
-    fn tabs(&self) -> impl Iterator<Item = &DeferredCredits> {
+    fn tabs(&self) -> impl Iterator<Item = &DeferredCredits> + use<'_, 'a> {
         self.layers.iter().rev().map(|l| &l.tab).chain(std::iter::once(&self.root_tab))
     }
 
@@ -360,7 +394,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// afView's `ps_` chain is its own table (never credited: the offer
     /// stream only reads it) and then the flow's tables — every table but
     /// the innermost layer's, which is the strand trial itself.
-    fn af_tabs(&self) -> impl Iterator<Item = &DeferredCredits> {
+    fn af_tabs(&self) -> impl Iterator<Item = &DeferredCredits> + use<'_, 'a> {
         self.layers.iter().rev().skip(1).map(|l| &l.tab).chain(std::iter::once(&self.root_tab))
     }
 
@@ -579,5 +613,41 @@ mod tests {
         // mainnet shape (#107194228: the line read 1.5e-14, the hook 1e-14).
         assert_eq!(ps.af_balance_hook_iou(&A, &B, &USD, iou(166)), iou(165));
         assert_eq!(ps.af_balance_hook_xrp(&A, 71), 70);
+    }
+
+    /// state_replay keeps its leaves binary behind a `leaf_decoder`. The
+    /// afView's read of a key the strand layer's snapshot does not hold —
+    /// untouched, or written only by the strand trial itself — falls to the
+    /// base ledger, and must come back decoded like any other read: a raw
+    /// lookup parsed as nothing, and every "original funds" read made 0.
+    #[test]
+    fn the_af_view_decodes_binary_base_leaves() {
+        fn decode(_: &Hash256, d: &[u8]) -> Option<Vec<u8>> {
+            d.get(1..).map(<[u8]>::to_vec)
+        }
+        let (k_untouched, k_trial, k_flow) = (Hash256([1; 32]), Hash256([2; 32]), Hash256([3; 32]));
+        let mut state = LedgerState::new_unverified(header());
+        for (k, v) in [(k_untouched, 1), (k_trial, 2), (k_flow, 3)] {
+            // 0x00 ‖ JSON: "binary" to everything but the decoder.
+            let mut leaf = vec![0u8];
+            leaf.extend(serde_json::to_vec(&serde_json::json!({"Balance": v.to_string()})).unwrap());
+            state.state_map.insert(k, leaf).unwrap();
+        }
+        state.leaf_decoder = Some(decode);
+        let mut sb = Sandbox::new(&state);
+        let mut ps = PaymentSandbox::new(&mut sb);
+        ps.push();
+        // An earlier strand, applied: the flow's own write.
+        ps.view().write(k_flow, serde_json::to_vec(&serde_json::json!({"Balance": "30"})).unwrap());
+        assert!(ps.apply_to_parent());
+        // This strand's trial writes k_trial.
+        ps.push();
+        ps.view().write(k_trial, serde_json::to_vec(&serde_json::json!({"Balance": "20"})).unwrap());
+        let bal = |v: Option<serde_json::Value>| v.map(|j| j["Balance"].as_str().unwrap().to_string());
+        assert_eq!(bal(ps.af_json(&k_untouched)), Some("1".into()), "untouched: the base, decoded");
+        assert_eq!(bal(ps.af_json(&k_trial)), Some("2".into()), "the trial's own write is not in the afView");
+        assert_eq!(bal(ps.af_json(&k_flow)), Some("30".into()), "an applied strand's write is");
+        assert_eq!(ps.af_read(&k_untouched), ps.sandbox().read(&k_untouched), "the same bytes the live read gives");
+        assert!(ps.af_json(&Hash256([4; 32])).is_none());
     }
 }

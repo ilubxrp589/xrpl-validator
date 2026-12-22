@@ -436,9 +436,16 @@ fn drop_field_or(tx: &Value, name: &str) -> Value {
 }
 
 /// K mutants sampled from the candidates, distinct operators when possible.
+///
+/// With `DX_FUZZ_ORIGINAL` set, the real transaction itself (unsigned, unchanged) comes first as `orig`, so a
+/// forced-amendment run compares libxrpl and our engine on every real transaction as well as on its K mutants.
 pub fn mutants(tx: &Value, pct: u32, seq: u32, rng: &mut Rng, k: usize) -> Vec<(String, Value)> {
     let mut cands = candidates(tx, pct, seq);
     let mut out = Vec::new();
+    if std::env::var_os("DX_FUZZ_ORIGINAL").is_some() {
+        out.push(("orig".to_string(), unsign(tx)));
+    }
+    let k = k + out.len();
     while !cands.is_empty() && out.len() < k {
         let i = (rng.next() % cands.len() as u64) as usize;
         out.push(cands.swap_remove(i));

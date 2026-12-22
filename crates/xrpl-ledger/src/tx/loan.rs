@@ -428,8 +428,8 @@ fn is_public_key(hex_key: &str) -> bool {
 
 impl LoanSetTransactor {
     /// `LoanSet::preflight` (LoanSet.cpp:61-153) under `batch_v1_1`
-    /// (featureBatchV1_1).
-    fn preflight_rules(tx: &TxFields, batch_v1_1: bool) -> TxResult {
+    /// (featureBatchV1_1) and `fix350` (fixCleanup3_5_0).
+    fn preflight_rules(tx: &TxFields, batch_v1_1: bool, fix350: bool) -> TxResult {
         let inner = tx_flags(tx) & TF_INNER_BATCH_TXN != 0;
         if inner && batch_v1_1 && !has(tx, "Counterparty") {
             return TxResult::BadSigner;
@@ -442,6 +442,16 @@ impl LoanSetTransactor {
             let key = signature.get("SigningPubKey").and_then(|k| k.as_str()).unwrap_or("");
             if !key.is_empty() && !is_public_key(key) {
                 return TxResult::BadSignature;
+            }
+            // fixCleanup3_5_0 (LoanSet.cpp:102-107 at tag 3.5.0): the rest of
+            // `preflightCheckSigningKeys` — weak Ed25519 keys (B-N3,
+            // ae2c8c62c) and, outside a Batch, an empty SigningPubKey beside
+            // Signers (B-N5, c2b95e777: `innerSigObject = !tfInnerBatchTxn`).
+            if fix350 {
+                let keys = crate::ledger::preflight::check_signing_keys_350(signature, !inner);
+                if !keys.is_success() {
+                    return keys;
+                }
             }
         }
         // sfData: empty is allowed, else at most 256 bytes.
@@ -482,6 +492,16 @@ impl LoanSetTransactor {
             ("OverpaymentInterestRate", MAX_OVERPAYMENT_INTEREST_RATE),
         ] {
             if !in_range(field, 0, max as u64) {
+                return TxResult::InvalidTx;
+            }
+        }
+        // fixCleanup3_5_0 (B-N11, cea79d017, LoanSet.cpp:134-145 at tag 3.5.0):
+        // with tfLoanOverpayment, OverpaymentInterestRate + OverpaymentFee of
+        // 100% or more would leave nothing of an overpayment for principal.
+        // Both are range-checked above, so the sum cannot overflow.
+        if fix350 && tx_flags(tx) & TF_LOAN_OVERPAYMENT != 0 {
+            let rate = |field: &str| tx.fields.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
+            if rate("OverpaymentInterestRate") + rate("OverpaymentFee") >= crate::tx::protocol::percentage_to_tenth_bips(100) as u64 {
                 return TxResult::InvalidTx;
             }
         }
@@ -691,13 +711,14 @@ impl LoanSetTransactor {
 impl Transactor for LoanSetTransactor {
     /// The rules-free form: featureBatchV1_1 off.
     fn preflight(&self, tx: &TxFields) -> TxResult {
-        Self::preflight_rules(tx, false)
+        Self::preflight_rules(tx, false, false)
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
         // `checkExtraFeatures` (:49-53), `getFlagsMask` (:55-59).
-        gate(tx, rules, lh::check_lending_protocol_dependencies(rules, tx), TF_LOAN_SET_MASK)
-            .unwrap_or_else(|| Self::preflight_rules(tx, enabled(rules, am::BATCH_V1_1)))
+        gate(tx, rules, lh::check_lending_protocol_dependencies(rules, tx), TF_LOAN_SET_MASK).unwrap_or_else(|| {
+            Self::preflight_rules(tx, enabled(rules, am::BATCH_V1_1), am::fix_cleanup_3_5_0(rules))
+        })
     }
 
     /// `LoanSet::checkSign`'s state lookup (LoanSet.cpp:155-173), then

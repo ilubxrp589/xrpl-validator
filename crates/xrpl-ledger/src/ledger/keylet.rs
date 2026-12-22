@@ -477,7 +477,15 @@ pub fn rate_encode_native(
     };
     let (nm, ne) = norm(pays_m, pays_e, pays_native);
     let (dm, de) = norm(gets_m, gets_e, gets_native);
-    let v = nm * 100_000_000_000_000_000u128 / dm + 5; // trunc muldiv @1e17, +5
+    // `muldiv(numVal, kTenTO17, denVal)` throws past 64 bits (STAmount.cpp:1181-1195 at tag 3.5.0) and
+    // getRate's catch files rate 0 (:425-446). Only a computed native numerator gets there — a ledger
+    // amount is at most 1e17 drops, so its quotient stays under 1e19 — e.g. a single-path AMM offer's XRP
+    // in near int64 (flow/amm_overflow_tests.rs). The `+ 5` is uint64 arithmetic and wraps below 2^64.
+    let q = nm * 100_000_000_000_000_000u128 / dm; // trunc muldiv @1e17
+    if q > u64::MAX as u128 {
+        return None;
+    }
+    let v = (q as u64).wrapping_add(5) as u128;
     // Finding 276: `divide` hands that mantissa to `STAmount(asset, uint64,
     // exponent, negative)`, whose `canonicalize()` builds `Number(negative,
     // value_, offset_)` — and Number's mantissa is a SIGNED 64-bit. A quotient

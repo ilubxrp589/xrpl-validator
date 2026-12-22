@@ -22,6 +22,7 @@ pub mod amm;
 pub mod amounts;
 pub mod book_step;
 pub mod direct_step;
+pub mod exception;
 pub mod offer_cross;
 pub mod offer_stream;
 pub mod pay_steps;
@@ -33,3 +34,14 @@ pub mod steps;
 pub mod strand_flow;
 pub mod view;
 pub mod xrp_endpoint_step;
+
+#[cfg(test)]
+mod af_view_tests;
+#[cfg(test)]
+mod amm_overflow_tests;
+#[cfg(test)]
+mod ceil_out_tests;
+#[cfg(test)]
+mod overflow_tests;
+#[cfg(test)]
+mod payengine_tests;

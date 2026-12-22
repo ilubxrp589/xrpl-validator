@@ -38,6 +38,10 @@ fn pair_of(item: &serde_json::Value) -> (serde_json::Value, serde_json::Value) {
 /// by token pair, as an updated one always is.
 const FIX_PRICE_ORACLE_ORDER: &str = "FF2D1E13CF6D22427111B967BD504917F63A900CECD320D6FD3AC9FA90344631";
 
+/// fixIncludeKeyletFields (mainnet-enabled): an updated Oracle that lacks its
+/// OracleDocumentID gets the transaction's.
+const FIX_INCLUDE_KEYLET_FIELDS: &str = "6143A27B71F7DAF9330ECA7C5EC3D54C8083A4FDEF7016737EEC06AB61E82EE0";
+
 /// rippled `tokenPairKey`: the (BaseAsset, QuoteAsset) Currency pair, as the
 /// 160-bit values a `std::map` orders by.
 fn pair_key(item: &serde_json::Value) -> ([u8; 20], [u8; 20]) {
@@ -255,6 +259,14 @@ impl Transactor for OracleSetTransactor {
                 if let Some(v) = tx.fields.get(f) {
                     oracle[f] = v.clone();
                 }
+            }
+            // fixIncludeKeyletFields (OracleSet.cpp:278-282): an Oracle created
+            // before the amendment carries no OracleDocumentID; the first update
+            // since files the transaction's. (The create path always writes it.)
+            if oracle.get("OracleDocumentID").is_none()
+                && crate::ledger::amendments::enabled(sandbox, FIX_INCLUDE_KEYLET_FIELDS)
+            {
+                oracle["OracleDocumentID"] = serde_json::json!(id);
             }
             let new_units = reserve_units(&oracle["PriceDataSeries"]);
             sandbox.write(key, serde_json::to_vec(&oracle).unwrap_or_default());

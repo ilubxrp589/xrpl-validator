@@ -43,6 +43,10 @@ pub const ENGINE_KNOWN: &[&str] = &[
     "fixTakerDryOfferRemoval", "fixTokenEscrowV1", "fixTrustLinesToSelf", "fixUniversalNumber",
     // Not yet enabled on mainnet; ported.
     "fixCleanup3_4_0",
+    // fixCleanup3_5_0: majority 2026-12-17, activation ~2026-12-31 20:28 UTC. Every arm of rippled 3.5.0 final was
+    // ported in cycle 197 (faffe5e) and checked against libxrpl 3.5.0 with the amendment forced on, plus devnet
+    // (3.5.0, enabled) before activation: no arm differs (readiness tracks A and B, 2026-12-19/20).
+    "fixCleanup3_5_0",
     // Not yet enabled on mainnet; ported on branch port/vault (the six Vault transactors, the LoanBroker and
     // Loan families, the Number scale and the existing-transaction gates; xrpl-ledger tx/vault.rs,
     // tx/loan_broker.rs, tx/loan.rs). Known to the guard is not a yes vote: `validation` decides that.
@@ -53,12 +57,15 @@ pub const ENGINE_KNOWN: &[&str] = &[
 pub const KNOWN_GAP: &[&str] = &[];
 
 /// Amendments xrpld 3.4.1 knows that the engine has not built, named only so a page can say which one it is.
-/// The last three are XRPLF's `xrplf/quantum` (683bd971f0, `features.macro:18-20`): the test branch
+/// `Quantum`, `OnChainManifests` and `WitnessSeparation` are XRPLF's `xrplf/quantum` (683bd971f0, `features.macro:18-20`): the test branch
 /// `pq/verify-dilithium` checks Quantum's ML-DSA-44 signatures (feature `pq`), but no ledger rule of the three is
 /// built, so switched on they are still an alarm, now named.
+/// The last four are new in rippled 3.5.0 as `Supported::No` (features.macro:18-23 at tag 3.5.0): a stock
+/// server never votes for them, so only custom builds could bring them to a majority; named for the page only.
 const OTHER_NAMES: &[&str] = &[
     "ConfidentialTransfer", "CryptoConditionsSuite", "DynamicMPT", "Sponsor", "XChainBridge", "fixXChainRewardRounding",
     "Quantum", "OnChainManifests", "WitnessSeparation",
+    "Cosign", "SmartEscrow", "LendingProtocolV1_2", "ConfidentialMPTKeyRotation",
 ];
 
 /// An amendment's 256-bit ID: SHA-512Half of its name (rippled `Feature.cpp`).
@@ -75,7 +82,8 @@ pub fn amendment_id(name: &str) -> String {
 ///
 /// And (Lether L2, 2026-12-14) `ConfidentialTransferLattice` and `ConfidentialMPTKeyRotation` (`features.macro:18`,
 /// `:25`): the mempool checks their transactions (`mempool::confidential`), no ledger rule is built. Named here, not
-/// in [`OTHER_NAMES`], so the build without `pq` names exactly what it named before.
+/// in [`OTHER_NAMES`], so the build without `pq` names exactly what it named before; `ConfidentialMPTKeyRotation`
+/// is in [`OTHER_NAMES`] since the merge of main on 2026-12-21, because rippled 3.5.0 itself lists it.
 #[cfg(feature = "pq")]
 const PQ_NAMES: &[&str] = &[
     "QuantumFalcon",
@@ -84,7 +92,6 @@ const PQ_NAMES: &[&str] = &[
     "QuantumSphincs",
     "QuantumShrincs",
     "ConfidentialTransferLattice",
-    "ConfidentialMPTKeyRotation",
 ];
 #[cfg(not(feature = "pq"))]
 const PQ_NAMES: &[&str] = &[];
@@ -289,6 +296,48 @@ mod tests {
         let r = assess(1, &sle);
         assert_eq!((r.enabled, r.status()), (99, "ok"), "{r:?}");
         assert!(r.unknown_enabled.is_empty() && r.majority_unknown.is_empty(), "{r:?}");
+    }
+
+    /// fixCleanup3_5_0 (rippled 3.5.0) is built (cycle 197; checked against libxrpl 3.5.0 before its 2026-12-31
+    /// activation): with a majority it is no warning, enabled it is no alarm; the guard's name is the ID the engine
+    /// gates on. Built is not a vote: it is still not voted for (`validation` decides that).
+    #[test]
+    fn fixcleanup350_is_built_so_its_majority_and_activation_are_quiet() {
+        use xrpl_ledger::ledger::amendments::FIX_CLEANUP_3_5_0;
+        assert_eq!(amendment_id("fixCleanup3_5_0"), FIX_CLEANUP_3_5_0);
+        assert!(ENGINE_KNOWN.contains(&"fixCleanup3_5_0") && !OTHER_NAMES.contains(&"fixCleanup3_5_0"));
+        assert_eq!(name_of(FIX_CLEANUP_3_5_0), Some("fixCleanup3_5_0"));
+        let mut sle = live();
+        sle["Majorities"].as_array_mut().unwrap().push(json!({"Majority": {"Amendment": FIX_CLEANUP_3_5_0, "CloseTime": 1}}));
+        let r = assess(1, &sle);
+        assert_eq!(r.status(), "ok", "{r:?}");
+        assert!(r.majority_unknown.is_empty(), "{r:?}");
+        sle["Majorities"] = json!([]);
+        sle["Amendments"].as_array_mut().unwrap().push(json!(FIX_CLEANUP_3_5_0));
+        let r = assess(1, &sle);
+        assert_eq!((r.enabled, r.status()), (98, "ok"), "{r:?}");   // the fixture's 97 + this one
+        assert!(r.unknown_enabled.is_empty(), "{r:?}");
+        assert!(!crate::validation::SUPPORTED_AMENDMENT_NAMES.contains(&"fixCleanup3_5_0"));
+    }
+
+    /// rippled 3.5.0's four new `Supported::No` amendments (features.macro:18-23) are not built and not voted
+    /// for: with a majority they warn and enabled they alarm, like any unbuilt rule, but by name, not by ID.
+    #[test]
+    fn the_new_unsupported_350_amendments_are_named_not_known() {
+        let new = ["Cosign", "SmartEscrow", "LendingProtocolV1_2", "ConfidentialMPTKeyRotation"];
+        let mut sle = live();
+        for n in new {
+            assert!(!ENGINE_KNOWN.contains(&n) && !KNOWN_GAP.contains(&n), "{n}");
+            assert!(!crate::validation::SUPPORTED_AMENDMENT_NAMES.contains(&n), "{n}");
+            assert_eq!(name_of(&amendment_id(n)), Some(n));
+            sle["Majorities"].as_array_mut().unwrap().push(json!({"Majority": {"Amendment": amendment_id(n), "CloseTime": 7}}));
+        }
+        let r = assess(1, &sle);
+        assert_eq!(r.status(), "majority", "{r:?}");
+        assert_eq!(r.majority_unknown, new.iter().map(|n| (n.to_string(), 7)).collect::<Vec<_>>());
+        sle["Amendments"].as_array_mut().unwrap().push(json!(amendment_id("Cosign")));
+        let r = assess(1, &sle);
+        assert_eq!((r.status(), r.unknown_enabled.clone()), ("alarm", vec!["Cosign".to_string()]));
     }
 
     #[test]

@@ -242,6 +242,26 @@ impl BookStep {
         }
     }
 
+    /// `adjustedTipQuality` (P2, 3.5.0 BookStep.cpp:661-680, commit
+    /// 2e915e047): `adjustQualityWithFees` inside a `try`. A composition past
+    /// the IOU range (an offer priced at the limit of the range on a book
+    /// whose in issuer charges a fee) is `std::overflow_error`; under
+    /// fixCleanup3_5_0 the tip has no quality, so the strand drops out of the
+    /// ranking ("The offer itself is removed when a step walks into it").
+    /// Before, it is rethrown: the flow ends tecINTERNAL, as 3.4.1's
+    /// qualityUpperBound / getQualityFunc do (BookStep.cpp, no `try`).
+    fn adjusted_tip_quality(&self, sb: &PaymentSandbox, ofr_q: Quality, prev_dir: DebtDirection, waive: bool, offer_type: OfferType, amm_multi_path: bool) -> Option<Quality> {
+        let (q, thrown) = super::exception::catching(|| self.adjust_quality_with_fees(sb, ofr_q, prev_dir, waive, offer_type, amm_multi_path));
+        match thrown {
+            None => Some(q),
+            Some(super::exception::Thrown::Overflow) if crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) => None,
+            Some(k) => {
+                super::exception::rethrow(k);
+                Some(q)
+            }
+        }
+    }
+
     // ---- the AMM hook (slice 3) ----------------------------------------
 
     /// `getAMMOffer(view, clobQuality)` (BookStep.cpp:967-981). AMM does not support domain books: `tryAMM` never
@@ -283,13 +303,34 @@ impl BookStep {
         let mut counter = StepCounter::new(self.max_offers_to_consume);
         let expire = sb.sandbox().base().header.close_time as u64;
         let mut offers = FlowOfferStream::new(self.book.input, self.book.output, self.book.domain.as_ref(), expire);
+        // P6 (3.5.0 BookStep.cpp:795-806, 7307ec804): "With more than one
+        // strand active, the strands were ranked by the raw book tip, and the
+        // step only consumes offers in that quality directory. The stream reads
+        // the same raw tip. If the first usable offer is in a worse directory
+        // (the tip offers were unfunded, expired, or otherwise unusable), the
+        // step consumes nothing; flow() removes those offers and ranks the
+        // strands again, so the pass is filled at the quality the ranking saw.
+        // [...] A single strand is not ranked and runs as before."
+        // `ammContext_.multiPath()` is the flow's, whether or not this book has
+        // a pool.
+        let strands_ranked = self.amm_ctx.borrow().multi_path() && crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox());
         let mut offer_attempted = false;
         let mut ofr_q: Option<Quality> = None;
+        // `rankedQ` (:809-811): "The quality of the first offer seen, which is
+        // the quality the strand was ranked by. ofrQ moves past it only after a
+        // removal."
+        let mut ranked_q: Option<Quality> = None;
 
         // `execOffer`, written as a closure over the same state.
-        let mut exec_offer = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, offer: &mut Offer, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
+        #[allow(clippy::too_many_arguments)]
+        let mut exec_offer = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, offer: &mut Offer, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, ranked_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
             match ofr_q {
-                None => *ofr_q = Some(offer.quality),
+                None => {
+                    *ofr_q = Some(offer.quality);
+                    if ranked_q.is_none() {
+                        *ranked_q = *ofr_q;
+                    }
+                }
                 Some(q) if *q != offer.quality => return Ok(false),
                 _ => {}
             }
@@ -312,17 +353,54 @@ impl BookStep {
                 return Ok(false);
             }
             let (ofr_in_rate, ofr_out_rate) = offer.adjust_rates(this.ofr_in_rate(&offer.owner, tr_in), this.ofr_out_rate(&offer.owner, tr_out));
-            let mut ofr_amt = StepAmounts { input: offer.amount_in, output: offer.amount_out };
-            let mut stp_amt = StepAmounts { input: mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true), output: ofr_amt.output };
-            // The owner pays the transfer fee.
-            let mut owner_gives = mul_ratio_either(ofr_amt.output, ofr_out_rate, QUALITY_ONE, false);
-            let funds = if offer.is_funded() { owner_gives } else { offers.owner_funds().unwrap_or(owner_gives) };
-            if funds.lt(&owner_gives) {
-                owner_gives = funds;
-                stp_amt.output = mul_ratio_either(owner_gives, QUALITY_ONE, ofr_out_rate, false);
-                let (i, o) = offer.limit_out(ofr_amt.input, ofr_amt.output, stp_amt.output, false);
-                ofr_amt = StepAmounts { input: i, output: o };
-                stp_amt.input = mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true);
+            // The `try` of 3.5.0 BookStep.cpp:892-1046 (3.4.1 :788-866), up to
+            // the callback: the transfer-rate gross-ups and the funds clamp.
+            let ((ofr_amt, stp_amt, owner_gives), thrown) = super::exception::catching(|| {
+                let mut ofr_amt = StepAmounts { input: offer.amount_in, output: offer.amount_out };
+                let mut stp_amt = StepAmounts { input: mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true), output: ofr_amt.output };
+                // The owner pays the transfer fee.
+                let mut owner_gives = mul_ratio_either(ofr_amt.output, ofr_out_rate, QUALITY_ONE, false);
+                let funds = if offer.is_funded() { owner_gives } else { offers.owner_funds().unwrap_or(owner_gives) };
+                if funds.lt(&owner_gives) {
+                    owner_gives = funds;
+                    stp_amt.output = mul_ratio_either(owner_gives, QUALITY_ONE, ofr_out_rate, false);
+                    let (i, o) = offer.limit_out(ofr_amt.input, ofr_amt.output, stp_amt.output, false);
+                    ofr_amt = StepAmounts { input: i, output: o };
+                    stp_amt.input = mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true);
+                }
+                (ofr_amt, stp_amt, owner_gives)
+            });
+            if let Some(kind) = thrown {
+                // P3 (3.5.0 BookStep.cpp:1034-1046, commit 2e915e047): an IOU
+                // offer whose gross-up overflows (priced at the limit of the
+                // range, a fee on the book's in issuer) is removed before the
+                // callback ever runs, and the walk goes on — `removeOffer`
+                // (:836-850), as for an unauthorised owner above.
+                if kind == super::exception::Thrown::Overflow && crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) {
+                    if let Some(key) = offer.key {
+                        offers.perm_rm_offer_pub(key);
+                    }
+                    if !*offer_attempted {
+                        *ofr_q = None;
+                    }
+                    return Ok(true);
+                }
+                // Before fixCleanup3_5_0 the exception escapes flow() and the
+                // transaction is tecINTERNAL (3.4.1 BookStep.cpp:846-866 rethrows
+                // without MPTokensV2). Unwind: the strand stops here.
+                super::exception::rethrow(kind);
+                return Err(FlowError(crate::ledger::transactor::TxResult::TecInternal));
+            }
+            // P6 (3.5.0 BookStep.cpp:1013-1020), the last thing inside the
+            // `try` before the callback: "A ranked strand fills only at the
+            // quality it was ranked by. This offer is usable but in a worse
+            // directory than the offers removed ahead of it, so it waits for
+            // the next pass, when those removals are applied and the strands
+            // are ranked again. The removals are what make flow() retry the
+            // pass; with none, a retry would change nothing, so the fill goes
+            // ahead." It cannot throw, so here, after the catch, is the same.
+            if strands_ranked && *ofr_q != *ranked_q && !offers.perm_to_remove().is_empty() {
+                return Ok(false);
             }
             *offer_attempted = true;
             callback(sb, offer, ofr_amt, stp_amt, owner_gives, ofr_in_rate, ofr_out_rate)
@@ -330,14 +408,15 @@ impl BookStep {
 
         // `tryAMM(lobQuality)`: slice 3 fills `amm_offer`; a domain book
         // never has one.
-        let try_amm = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, lob_quality: Option<Quality>, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
+        #[allow(clippy::too_many_arguments)]
+        let try_amm = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, lob_quality: Option<Quality>, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, ranked_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
             if this.book.domain.is_some() {
                 return Ok(true);
             }
             let quality_threshold = lob_quality.and_then(|lq| this.quality_threshold(lq, this.amm_multi_path()));
             match this.amm_offer(sb, quality_threshold) {
                 None => Ok(true),
-                Some(mut amm) => exec_offer(this, sb, offers, &mut amm, offer_attempted, ofr_q, callback),
+                Some(mut amm) => exec_offer(this, sb, offers, &mut amm, offer_attempted, ofr_q, ranked_q, callback),
             }
         };
 
@@ -353,10 +432,22 @@ impl BookStep {
         }
         if stepped {
             let tip_q = offers.tip().map(|o| o.quality);
-            if try_amm(self, sb, &mut offers, tip_q, &mut offer_attempted, &mut ofr_q, callback)? {
+            // P6 (3.5.0 BookStep.cpp:1063-1076): "The stream removed the tip
+            // offers it stepped over, and the first usable offer is in a worse
+            // quality directory than the raw tip the strand was ranked by. (An
+            // entry skipped without removal would be at the tip again next
+            // pass, so that case fills as before.)"
+            let raw_tip_q = offers.raw_tip_quality();
+            let stale_tip = strands_ranked && !offers.perm_to_remove().is_empty() && raw_tip_q.is_some() && raw_tip_q != tip_q;
+            if stale_tip {
+                // "AMM only, at the ranked quality. The order book offers wait
+                // for the next pass, once the removed offers are gone and the
+                // strands are ranked again."
+                try_amm(self, sb, &mut offers, raw_tip_q, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
+            } else if try_amm(self, sb, &mut offers, tip_q, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)? {
                 loop {
                     let mut offer = offers.tip().cloned().expect("stream sits on an offer");
-                    let cont = exec_offer(self, sb, &mut offers, &mut offer, &mut offer_attempted, &mut ofr_q, callback)?;
+                    let cont = exec_offer(self, sb, &mut offers, &mut offer, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
                     // The callback may have consumed the offer: carry its
                     // amounts back into the stream's copy.
                     if let Some(t) = offers.tip_mut() {
@@ -372,7 +463,13 @@ impl BookStep {
                 }
             }
         } else {
-            try_amm(self, sb, &mut offers, None, &mut offer_attempted, &mut ofr_q, callback)?;
+            // "Might have AMM offer if there are no LOB offers. If the stream
+            // removed every offer it stepped over, the strand was ranked by the
+            // raw tip, and the AMM fills at that quality or waits for the next
+            // pass, as above." (3.5.0 BookStep.cpp:1086-1093)
+            let ranked_tip_removed = strands_ranked && !offers.perm_to_remove().is_empty();
+            let lob_quality = if ranked_tip_removed { offers.raw_tip_quality() } else { None };
+            try_amm(self, sb, &mut offers, lob_quality, &mut offer_attempted, &mut ofr_q, &mut ranked_q, callback)?;
         }
         Ok((offers.perm_to_remove().to_vec(), counter.count()))
     }
@@ -558,6 +655,12 @@ impl BookStep {
 /// `FlowError` each call site's `?` carries out of `forEachOffer` and the
 /// pass, before the offer is consumed; `flow_strand` then fails the strand,
 /// as StrandFlow.h's `catch (FlowException const&)` does.
+///
+/// An IOU total past the range (P1, 3.5.0 BookStep.cpp:1284-1292, `checkIOU`
+/// read at :1314 and :1438): the same FlowException under fixCleanup3_5_0;
+/// before it, `std::overflow_error`, which `checked_step_add` throws — the
+/// `FlowError` then only carries the unwinding to the strand boundary, and
+/// the flow ends tecINTERNAL.
 fn sum(col: &[EitherAmount], xrp: bool) -> Result<EitherAmount, FlowError> {
     if col.is_empty() {
         return Ok(EitherAmount::zero(xrp));
@@ -600,17 +703,37 @@ pub fn limit_step_out(offer: &Offer, mut ofr_amt: StepAmounts, mut stp_amt: Step
     (ofr_amt, stp_amt, owner_gives)
 }
 
-/// `composed_quality(lhs, rhs)`: `mulRound(lhs.rate, rhs.rate, up)` encoded.
+/// `composed_quality(lhs, rhs)`: `mulRound(lhs.rate, rhs.rate, up)` encoded
+/// (3.4.1 Quality.cpp `composed_quality`). A product past the IOU range
+/// throws `std::overflow_error` in rippled, uncaught before 3.5.0: the flow
+/// ends tecINTERNAL ([`super::exception`]; `rhs` is the placeholder the
+/// unwinding carries). It used to be swallowed here and `rhs` used as if it
+/// were the composition. See [`try_composed_quality`] for the catching callers.
 pub fn composed_quality(lhs: Quality, rhs: Quality) -> Quality {
+    try_composed_quality(lhs, rhs).unwrap_or_else(|e| {
+        super::exception::throw_st(e);
+        rhs
+    })
+}
+
+/// [`composed_quality`] without the throw: what the product's STAmount threw.
+///
+/// A zero operand is Quality(0), as in rippled (Quality.cpp:150-168 at 3.5.0;
+/// its asserts are debug-only): `mulRound` of a zero rate is a zero STAmount,
+/// canonical exponent -100, so the stored exponent is 0 and the mantissa 0.
+/// Quality(0) is a real tip: an AMM offer whose amounts (or, for maxOffer, the
+/// pool's balances) getRate cannot represent is built at Quality(0)
+/// (AMMLiquidity.cpp, `Quality{amounts}`), and composes to Quality(0), the best
+/// quality there is, on either side of the composition.
+pub fn try_composed_quality(lhs: Quality, rhs: Quality) -> Result<Quality, super::st_amount::StError> {
     let l = super::st_amount::rate_amount(lhs.0);
     let r = super::st_amount::rate_amount(rhs.0);
-    match super::st_amount::mul_round(&l, &r, false, true) {
-        Ok(p) if p.mantissa != 0 => {
-            let stored_exponent = (p.exponent + 100) as u64;
-            Quality((stored_exponent << 56) | p.mantissa)
-        }
-        _ => rhs,
+    let p = super::st_amount::mul_round(&l, &r, false, true)?;
+    if p.mantissa == 0 {
+        return Ok(Quality(0));
     }
+    let stored_exponent = (p.exponent + 100) as u64;
+    Ok(Quality((stored_exponent << 56) | p.mantissa))
 }
 
 impl Step for BookStep {
@@ -637,7 +760,8 @@ impl Step for BookStep {
         let dir = self.debt_direction(sb, StrandDirection::Forward);
         let Some((q, offer_type)) = self.tip(sb) else { return (None, dir) };
         let waive = offer_type == OfferType::Amm;
-        (Some(self.adjust_quality_with_fees(sb, q, prev_step_dir, waive, offer_type, self.amm_multi_path())), dir)
+        // P2: 3.5.0 BookStep.cpp:616-618 (`adjustedTipQuality`).
+        (self.adjusted_tip_quality(sb, q, prev_step_dir, waive, offer_type, self.amm_multi_path()), dir)
     }
 
     /// `getQualityFunc`: `tipOfferQualityF` — a CLOB tip's constant
@@ -657,7 +781,8 @@ impl Step for BookStep {
                 }
                 // `adjustQualityWithFees(qOne, …, WaiveTransferFee::Yes, AMM)`
                 let q_one = Quality(crate::ledger::keylet::rate_encode_native(1, 0, false, 1, 0, false).unwrap_or(0));
-                let q = self.adjust_quality_with_fees(sb, q_one, prev_step_dir, true, OfferType::Amm, self.amm_multi_path());
+                // P2: 3.5.0 BookStep.cpp:635-639 — no quality, no function.
+                let Some(q) = self.adjusted_tip_quality(sb, q_one, prev_step_dir, true, OfferType::Amm, self.amm_multi_path()) else { return (None, dir) };
                 if std::env::var("XRPL_FLOW_TRACE").is_ok() {
                     eprintln!("FLOW   qf book {}: prev_dir={:?} q_one={:x} q={:x} amm_fn m={:?} b={:?}", self.log_string().split(':').next().unwrap_or(""), prev_step_dir, q_one.0, q.0, res.m_parts(), res.b_parts());
                 }
@@ -672,7 +797,8 @@ impl Step for BookStep {
             }
             None => {
                 let Some(q) = lob_quality else { return (None, dir) };
-                let q = self.adjust_quality_with_fees(sb, q, prev_step_dir, false, OfferType::Clob, self.amm_multi_path());
+                // P2: 3.5.0 BookStep.cpp:647-656.
+                let Some(q) = self.adjusted_tip_quality(sb, q, prev_step_dir, false, OfferType::Clob, self.amm_multi_path()) else { return (None, dir) };
                 (QualityFunction::clob_like(q).ok(), dir)
             }
         }

@@ -169,7 +169,19 @@ fn run() -> i32 {
     // `fetch_mainnet_amendments_at`.
     let amd_index = (seq - 1).to_string();
     println!("Fetching mainnet amendments at #{amd_index} from {rpc_url}…");
-    let amendments = fetch_mainnet_amendments_at(&rpc_url, &amd_index);
+    let mut amendments = fetch_mainnet_amendments_at(&rpc_url, &amd_index);
+    // DX_FORCE_AMENDMENTS (xrpl_node::amendments::FORCE_ENV): amendments mainnet has not enabled, added to libxrpl's
+    // rules. Mainnet's recorded results are then no longer the answer for the transactions they change: every
+    // divergence below is one of the forced amendments' arms (or a later transaction it cascaded into).
+    let forced = xrpl_node::amendments::forced_from_env();
+    if !forced.is_empty() {
+        let n = xrpl_node::amendments::add_forced(&mut amendments, &forced);
+        println!(
+            "DX_FORCE_AMENDMENTS: {} added to libxrpl's rules ({n} new; libxrpl {})",
+            xrpl_node::amendments::describe_forced(&forced),
+            xrpl_ffi::libxrpl_version()
+        );
+    }
     println!("Probing {} txs of #{seq} for mainnet parity…", txs.len());
 
     let stats = new_stats();

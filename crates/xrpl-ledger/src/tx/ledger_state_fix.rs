@@ -75,6 +75,27 @@ impl Transactor for LedgerStateFixTransactor {
         }
     }
 
+    /// fixCleanup3_5_0 (B-N10, b397cccaf, LedgerStateFix.cpp:85-89 at tag
+    /// 3.5.0): a BookExchangeRate fix naming the zero BookDirectory is
+    /// temINVALID, the last check of preflight. rippled refuses the type with
+    /// fixCleanup3_2_0 off (temDISABLED, :69-70) before it gets here; the
+    /// engine judges that in preclaim, so with fixCleanup3_2_0 off the arm
+    /// stays out of the way and today's path answers.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if fix_type(tx) == Some(BOOK_EXCHANGE_RATE)
+            && amendments::fix_cleanup_3_5_0(rules)
+            && amendments::fix_cleanup_3_2_0(rules)
+            && book_directory(tx).is_some_and(|k| k.0 == [0u8; 32])
+        {
+            return TxResult::InvalidTx;
+        }
+        TxResult::Success
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         match fix_type(tx) {
             Some(NFTOKEN_PAGE_LINK) => {
@@ -162,10 +183,12 @@ fn drop_field(page: &mut Value, field: &str) {
     }
 }
 
-/// rippled `nft::repairNFTokenDirectoryLinks` (NFTokenHelpers.cpp:640-758),
-/// step for step, including its walk: every successor is taken with
-/// `succ(page.key().next(), last.next())`, so the search starts one PAST
-/// key+1, and a missing successor falls back to peeking the max page.
+/// rippled `nft::repairNFTokenDirectoryLinks` (NFTokenHelpers.cpp:644-767 at
+/// tag 3.5.0), step for step, including its walk: every successor is taken
+/// with `succ(from, last.next())`, and a missing successor falls back to
+/// peeking the max page. `from` is `page.key().next()` before fixCleanup3_5_0
+/// — the search starts one PAST key+1, so a page at exactly key+1 is skipped
+/// — and `page.key()` with it (B-N9, b0d74afe2, :684-692).
 /// Returns whether anything was repaired.
 pub fn repair_nftoken_directory_links(sb: &mut Sandbox, owner: &[u8; 20]) -> bool {
     let first_bound = page_key(owner, &[0u8; 12]);
@@ -174,6 +197,8 @@ pub fn repair_nftoken_directory_links(sb: &mut Sandbox, owner: &[u8; 20]) -> boo
     // The owner's page keys are the owner id plus a 96-bit bound.
     let keys = sb.keys_with_prefix(&owner[..]);
     let mut did = false;
+    let fix_cleanup_3_5_0 = amendments::fix_cleanup_3_5_0(sb);
+    let succ_from = |k: &Hash256| if fix_cleanup_3_5_0 { *k } else { next_key(k) };
 
     let mut page_k = succ(&keys, &first_bound, &past_last).unwrap_or(last);
     let Some(mut page) = read_typed(sb, &page_k, "NFTokenPage") else { return false };
@@ -199,7 +224,7 @@ pub fn repair_nftoken_directory_links(sb: &mut Sandbox, owner: &[u8; 20]) -> boo
 
     let mut reached_last: Option<Value> = None;
     loop {
-        let next_k = succ(&keys, &next_key(&page_k), &past_last).unwrap_or(last);
+        let next_k = succ(&keys, &succ_from(&page_k), &past_last).unwrap_or(last);
         let Some(mut next) = read_typed(sb, &next_k, "NFTokenPage") else { break };
         if link(&page, "NextPageMin") != Some(next_k) {
             set_link(&mut page, "NextPageMin", &next_k);
@@ -541,5 +566,84 @@ mod tests {
         put(&mut st, m, page(3, Some(a), None));
         let (r, _sb) = run_owner(&st, OWNER);
         assert_eq!(r, "tecFAILED_PROCESSING", "a → max is already consistent once key+1 is skipped");
+    }
+
+    // ---- fixCleanup3_5_0 (rippled 3.5.0 final) ----
+
+    /// fixCleanup3_2_0 and fixCleanup3_5_0 both on.
+    fn state_350() -> LedgerState {
+        let mut st = state(true);
+        let am = json!({"LedgerEntryType": "Amendments", "Flags": 0,
+                        "Amendments": [FIX_CLEANUP_3_2_0, crate::ledger::amendments::FIX_CLEANUP_3_5_0]});
+        st.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&am).unwrap()).unwrap();
+        st
+    }
+
+    /// B-N9 (b0d74afe2, NFTokenHelpers.cpp:684-692): under fixCleanup3_5_0
+    /// the walk takes `succ(page.key(), …)`, so the page at key+1 that the
+    /// test above skips is visited and linked: a → a+1 → max. Ledger-visible:
+    /// tesSUCCESS with three pages rewritten where 3.4.1 answers
+    /// tecFAILED_PROCESSING.
+    #[test]
+    fn nft_page_link_visits_a_page_one_past_the_current_key_under_fix_cleanup_3_5_0() {
+        let mut st = state_350();
+        let a = pk(0x10);
+        let mut a1 = a;
+        a1.0[31] = a1.0[31].wrapping_add(1);
+        let m = max_page_key(&OWNER);
+        put(&mut st, a, page(1, None, Some(m)));
+        put(&mut st, a1, page(2, None, None));
+        put(&mut st, m, page(3, Some(a), None));
+        let (r, sb) = run_owner(&st, OWNER);
+        assert_eq!(r, "tesSUCCESS");
+        let (pa, pa1, pm) = (read(&sb, &a).unwrap(), read(&sb, &a1).unwrap(), read(&sb, &m).unwrap());
+        assert_eq!((link(&pa, "PreviousPageMin"), link(&pa, "NextPageMin")), (None, Some(a1)));
+        assert_eq!((link(&pa1, "PreviousPageMin"), link(&pa1, "NextPageMin")), (Some(a), Some(m)));
+        assert_eq!((link(&pm, "PreviousPageMin"), link(&pm, "NextPageMin")), (Some(a1), None));
+        // A healthy chain through adjacent keys has nothing to repair either way.
+        let mut healthy = state_350();
+        put(&mut healthy, a, page(1, None, Some(a1)));
+        put(&mut healthy, a1, page(2, Some(a), Some(m)));
+        put(&mut healthy, m, page(3, Some(a1), None));
+        assert_eq!(run_owner(&healthy, OWNER).0, "tecFAILED_PROCESSING");
+        // Away from adjacent keys the two walks agree.
+        let mut apart = state_350();
+        let b = pk(0x80);
+        put(&mut apart, a, page(1, None, None));
+        put(&mut apart, b, page(2, None, None));
+        put(&mut apart, m, page(3, None, None));
+        let (r, sb) = run_owner(&apart, OWNER);
+        assert_eq!(r, "tesSUCCESS");
+        assert_eq!(link(&read(&sb, &a).unwrap(), "NextPageMin"), Some(b));
+        assert_eq!(link(&read(&sb, &m).unwrap(), "PreviousPageMin"), Some(b));
+    }
+
+    /// B-N10 (b397cccaf, LedgerStateFix.cpp:85-89): a BookExchangeRate fix
+    /// naming the zero BookDirectory is temINVALID under fixCleanup3_5_0;
+    /// before it, preclaim reads the zero key and answers tecOBJECT_NOT_FOUND
+    /// (rippled's test calls the pre-fix path untestable: Ledger::read's
+    /// contract trips on a zero key). PermissionedDEX_test.cpp:2053-2060.
+    #[test]
+    fn book_exchange_rate_on_the_zero_book_directory_is_invalid_under_fix_cleanup_3_5_0() {
+        let zero = fix_tx(json!({"LedgerFixType": 2, "BookDirectory": "00".repeat(32)}));
+        let st = state_350();
+        let mut sb = Sandbox::new(&st);
+        let (r, applied) = apply_on_sandbox(&zero, &mut sb);
+        assert_eq!((r, applied), (TxResult::InvalidTx, false));
+        assert!(sb.modifications().is_empty());
+        let before = state(true);
+        let mut sb = Sandbox::new(&before);
+        assert_eq!(apply_on_sandbox(&zero, &mut sb), (TxResult::ObjectNotFound, true));
+        // A non-zero key is untouched by the arm; NfTokenPageLink has no BookDirectory.
+        let mut sb = Sandbox::new(&st);
+        let other = fix_tx(json!({"LedgerFixType": 2, "BookDirectory": hex::encode_upper(book_dir_key(9).0)}));
+        assert_eq!(apply_on_sandbox(&other, &mut sb), (TxResult::ObjectNotFound, true));
+        // With fixCleanup3_2_0 off the type is refused first, as today.
+        let mut no_320 = state(false);
+        let am = json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": [crate::ledger::amendments::FIX_CLEANUP_3_5_0]});
+        no_320.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&am).unwrap()).unwrap();
+        let mut sb = Sandbox::new(&no_320);
+        let (r, applied) = apply_on_sandbox(&zero, &mut sb);
+        assert!(!applied && r != TxResult::InvalidTx, "{r:?}");
     }
 }

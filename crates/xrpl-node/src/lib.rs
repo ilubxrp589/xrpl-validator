@@ -16,6 +16,7 @@
 
 pub mod native_apply;
 pub mod meta_check;
+pub mod invariant_watch;
 pub mod native_meta;
 pub mod native_order;
 /// The numbering (codes of types, fields, transactions, results) the engine reads a transaction's bytes with.
@@ -30,6 +31,10 @@ pub mod manifests;
 pub mod ledger_source;
 pub mod peer_fetch;
 pub mod peer_ledgers;
+pub mod fast_resume;
+pub mod skip_list;
+pub mod fast_cold;
+pub mod peer_cache;
 pub mod witness;
 pub mod observe;
 pub mod cold_start;

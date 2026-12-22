@@ -47,13 +47,20 @@ pub struct BookTip {
     entry: Option<OfferEntry>,
     quality: Option<Quality>,
     valid: bool,
+    /// The quality of the first entry [`Self::step`] landed on: the stream's
+    /// `rawTipQuality_` (3.5.0 OfferStream.h:89-92, OfferStream.cpp:269-270;
+    /// 7307ec804), "the raw book tip, which is also what strand ranking
+    /// reads". The stream is `BookTip::step`'s only caller, and rippled sets it
+    /// right after the first `tip_.step()` that returns true, before the step
+    /// counter and every test of the entry. Read only under fixCleanup3_5_0.
+    first_quality: Option<Quality>,
 }
 
 impl BookTip {
     /// `BookTip(view, book)`.
     pub fn new(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> BookTip {
         let base = book_base(input, output, domain);
-        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false }
+        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false, first_quality: None }
     }
 
     pub fn dir(&self) -> Option<Hash256> {
@@ -113,6 +120,9 @@ impl BookTip {
                 self.entry = read_offer(ps.sandbox(), &index);
                 self.quality = Some(Quality(page_quality(&first_page)));
                 self.valid = true;
+                if self.first_quality.is_none() {
+                    self.first_quality = self.quality;
+                }
                 // Next query starts before this directory: the quality
                 // immediately before the next quality (`--m_book`).
                 self.book = first_page;
@@ -335,13 +345,42 @@ fn un_st(a: StAmount) -> EitherAmount {
     }
 }
 
+/// `ceilOutImpl`'s product (Quality.cpp:88-127): `limit · rate` in the IN
+/// asset. Where the arithmetic throws, 3.4.1 propagates (Quality.cpp:90): the
+/// flow leaves with tecINTERNAL ([`super::exception`]), the offer's own in
+/// standing in until then. 3.5.0-rc1's `tryMulRound` (:88-113) catches only
+/// a `std::runtime_error` that is not a `std::overflow_error`, only for an
+/// XRP in side, and only under fixCleanup3_5_0: an XRP product past
+/// STAmount's range is `amount.in` — what the clamp returns anyway.
+fn ceil_out_product(product: Result<StAmount, super::st_amount::StError>, amt_in: EitherAmount) -> EitherAmount {
+    match product {
+        Ok(p) => un_st(p),
+        Err(super::st_amount::StError::OutOfRange) if amt_in.is_xrp() && super::exception::fix_cleanup_3_5_0() => amt_in,
+        Err(e) => {
+            // Typed: an IOU overflow here is the `std::overflow_error` 3.5.0's
+            // forEachOffer catch looks for (BookStep.cpp:1031-1046).
+            super::exception::throw_st(e);
+            amt_in
+        }
+    }
+}
+
+/// `ceilInImpl`'s quotient (Quality.cpp:60-73): `limit / rate` in the OUT
+/// asset. Never caught, under either rule: a throw leaves the flow.
+fn ceil_in_quotient(quotient: Result<StAmount, super::st_amount::StError>, amt_out: EitherAmount) -> EitherAmount {
+    quotient.map(un_st).unwrap_or_else(|e| {
+        super::exception::throw_st(e);
+        amt_out
+    })
+}
+
 /// `Quality::ceil_out_impl<mulRoundStrict>`: when `amount.out > limit`,
 /// `in = mulRoundStrict(limit, rate, in.asset, roundUp)` clamped to the
 /// offer's in, out = limit.
 pub fn ceil_out_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount, round_up: bool) -> (EitherAmount, EitherAmount) {
     if amt_out.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_in = mul_round_strict(&st(limit), &rate, amt_in.is_xrp(), round_up).map(un_st).unwrap_or(amt_in);
+        let mut r_in = ceil_out_product(mul_round_strict(&st(limit), &rate, amt_in.is_xrp(), round_up), amt_in);
         if r_in.gt(&amt_in) {
             r_in = amt_in;
         }
@@ -354,7 +393,7 @@ pub fn ceil_out_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAm
 pub fn ceil_out(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount) -> (EitherAmount, EitherAmount) {
     if amt_out.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_in = mul_round(&st(limit), &rate, amt_in.is_xrp(), true).map(un_st).unwrap_or(amt_in);
+        let mut r_in = ceil_out_product(mul_round(&st(limit), &rate, amt_in.is_xrp(), true), amt_in);
         if r_in.gt(&amt_in) {
             r_in = amt_in;
         }
@@ -369,7 +408,7 @@ pub fn ceil_out(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, l
 pub fn ceil_in(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount) -> (EitherAmount, EitherAmount) {
     if amt_in.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_out = super::st_amount::div_round(&st(limit), &rate, amt_out.is_xrp(), true).map(un_st).unwrap_or(amt_out);
+        let mut r_out = ceil_in_quotient(super::st_amount::div_round(&st(limit), &rate, amt_out.is_xrp(), true), amt_out);
         if r_out.gt(&amt_out) {
             r_out = amt_out;
         }
@@ -382,7 +421,7 @@ pub fn ceil_in(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, li
 pub fn ceil_in_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount, round_up: bool) -> (EitherAmount, EitherAmount) {
     if amt_in.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_out = super::st_amount::div_round_strict(&st(limit), &rate, amt_out.is_xrp(), round_up).map(un_st).unwrap_or(amt_out);
+        let mut r_out = ceil_in_quotient(super::st_amount::div_round_strict(&st(limit), &rate, amt_out.is_xrp(), round_up), amt_out);
         if r_out.gt(&amt_out) {
             r_out = amt_out;
         }
@@ -404,12 +443,58 @@ pub struct FlowOfferStream {
     owner_funds: Option<EitherAmount>,
     /// `permToRemove_`: keys removed for good, whatever the strand's fate.
     perm_to_remove: Vec<Hash256>,
+    /// fixCleanup3_5_0 (P8): `lpTokenIn_` / `lpTokenOut_`, resolved on the
+    /// first offer the stream judges (see [`LpTokenSide`]).
+    lp_tokens: Option<(LpTokenSide, LpTokenSide)>,
+}
+
+/// One book side's `lpTokenPoolAssets(view, asset)` (OfferStream.cpp:56-62):
+/// `Ok(None)` without fixCleanup3_5_0, for XRP, or for an asset that is not an
+/// AMM's LPToken; else `getLPTokenPoolAssets`. rippled resolves both sides when
+/// it builds the stream (:78-79), "so that each offer only checks its owner's
+/// authorization"; here they are resolved on the first offer — the same
+/// answer, as nothing a flow does moves an AMM's assets or its LPToken issue.
+type LpTokenSide = Result<Option<crate::tx::lptoken_auth::PoolAssets>, crate::ledger::transactor::TxResult>;
+
+fn lp_token_side(sb: &crate::ledger::sandbox::Sandbox, asset: &Asset) -> LpTokenSide {
+    match asset.issuer {
+        Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::lp_token_pool_assets(sb, &asset.currency, &issuer),
+        _ => Ok(None),
+    }
 }
 
 impl FlowOfferStream {
     /// `FlowOfferStream(view, cancelView, book, when, counter, j)`.
     pub fn new(book_in: Asset, book_out: Asset, domain: Option<&Hash256>, expire: u64) -> FlowOfferStream {
-        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, expire, offer: None, owner_funds: None, perm_to_remove: Vec::new() }
+        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, expire, offer: None, owner_funds: None, perm_to_remove: Vec::new(), lp_tokens: None }
+    }
+
+    /// fixCleanup3_5_0, P8 (OfferStream.cpp:317-336; 9660c6069, 0641a6607):
+    /// whether `owner` passes `checkLPTokenAuthorization` for every book side
+    /// that is an AMM's LPToken. A side that failed to resolve (tecINTERNAL)
+    /// fails. The owner is judged on the `cancelView` (0641a6607: "Judge
+    /// LPToken offer authorization before the strand runs"), the strand's
+    /// afView ([`PaymentSandbox::af_sandbox`]).
+    fn lp_token_owner_authorized(&mut self, ps: &PaymentSandbox, owner: &[u8; 20]) -> bool {
+        if self.lp_tokens.is_none() {
+            let sides = if crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()) {
+                (lp_token_side(ps.sandbox(), &self.book_in), lp_token_side(ps.sandbox(), &self.book_out))
+            } else {
+                (Ok(None), Ok(None))
+            };
+            self.lp_tokens = Some(sides);
+        }
+        let Some((lp_in, lp_out)) = &self.lp_tokens else { return true };
+        if matches!((lp_in, lp_out), (Ok(None), Ok(None))) {
+            return true;
+        }
+        let af = ps.af_sandbox();
+        let authorized = |side: &LpTokenSide| match side {
+            Err(_) => false,
+            Ok(None) => true,
+            Ok(Some(pool)) => crate::tx::lptoken_auth::check_pool_authorization(af, owner, pool).is_success(),
+        };
+        authorized(lp_in) && authorized(lp_out)
     }
 
     pub fn tip(&self) -> Option<&Offer> {
@@ -432,6 +517,13 @@ impl FlowOfferStream {
         self.perm_rm_offer(key);
     }
 
+    /// `rawTipQuality()` (3.5.0 OfferStream.h:157-161): "Quality of the first
+    /// directory entry stepped over, usable offer or not. Unset until step()
+    /// is called or if the book is empty."
+    pub fn raw_tip_quality(&self) -> Option<Quality> {
+        self.tip.first_quality
+    }
+
     /// `FlowOfferStream::permRmOffer`: recorded, not deleted here — the
     /// flow deletes the set once it is done, "even if the strand fails"
     /// (StrandFlow.h).
@@ -446,24 +538,7 @@ impl FlowOfferStream {
     /// opened — "original_funds"). `accountFundsHelper`: an IOU's issuer is
     /// self-funded for the offer's own amount; XRP is `xrpLiquid`.
     fn funds(&self, ps: &PaymentSandbox, offer: &Offer, original: bool) -> EitherAmount {
-        match offer.amount_out {
-            EitherAmount::Xrp(_) => {
-                if original {
-                    // The flow's opening view: xrpLiquid over the base view
-                    // with no owner-count adjustment recorded.
-                    EitherAmount::Xrp(xrp_liquid_original(ps, &offer.owner))
-                } else {
-                    EitherAmount::Xrp(xrp_liquid(ps, &offer.owner, 0))
-                }
-            }
-            EitherAmount::Iou(amt) => {
-                if original {
-                    EitherAmount::Iou(account_funds_iou_original(ps, &offer.owner, &offer.asset_out, amt))
-                } else {
-                    EitherAmount::Iou(account_funds_iou(ps, &offer.owner, &offer.asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
-                }
-            }
-        }
+        offer_owner_funds(ps, &offer.owner, &offer.asset_out, offer.amount_out, original)
     }
 
     /// `TOfferStreamBase::step` — "Modifying the order or logic of these
@@ -517,6 +592,16 @@ impl FlowOfferStream {
                 self.offer = None;
                 continue;
             }
+            // ── fixCleanup3_5_0, P8 (OfferStream.cpp:317-336) ── "The owner
+            // may have placed the offer before the amendment or lost a
+            // pool-asset authorization since. An unauthorized owner may neither
+            // receive the LPToken nor give it": removed for good.
+            if !self.lp_token_owner_authorized(ps, &offer.owner) {
+                if tr { eprintln!("FLOW   stream: {} owner not authorized for the LPToken's pool assets", hex::encode(&index.0[..6])); }
+                self.perm_rm_offer(index);
+                self.offer = None;
+                continue;
+            }
             // Remove if no longer in its domain (OfferStream.cpp:293-301,
             // `permissioned_dex::offerInDomain`): an offer carrying a DomainID
             // whose owner fails `accountInDomain` — owner, or an accepted
@@ -560,6 +645,36 @@ impl FlowOfferStream {
     }
 }
 
+/// `accountFundsHelper(view, owner, takerGets, asset, ZeroIfFrozen,
+/// ZeroIfUnauthorized)`: what an offer's owner has to deliver its TakerGets
+/// (`amount_out`, the IOU issuer's own default), read through the live view
+/// (`original` false: the stream's `ownerFunds_`) or through the `afView`, the
+/// view as the innermost layer opened (`original` true: the stream's
+/// `cancelView_`). It is also 3.5.0's `offerOwnerFunds` (OfferStream.cpp:152-185,
+/// 4f1af6369), which flow() reads over its base view and over its own:
+/// `flow_strands` calls it with the flow's layer innermost, so the `afView` is
+/// the flow's base view there (see `is_removal_caused_by_prior_passes`).
+pub(crate) fn offer_owner_funds(ps: &PaymentSandbox, owner: &[u8; 20], asset_out: &Asset, amount_out: EitherAmount, original: bool) -> EitherAmount {
+    match amount_out {
+        EitherAmount::Xrp(_) => {
+            if original {
+                // The flow's opening view: xrpLiquid over the base view
+                // with no owner-count adjustment recorded.
+                EitherAmount::Xrp(xrp_liquid_original(ps, owner))
+            } else {
+                EitherAmount::Xrp(xrp_liquid(ps, owner, 0))
+            }
+        }
+        EitherAmount::Iou(amt) => {
+            if original {
+                EitherAmount::Iou(account_funds_iou_original(ps, owner, asset_out, amt))
+            } else {
+                EitherAmount::Iou(account_funds_iou(ps, owner, asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
+            }
+        }
+    }
+}
+
 /// The two `original_funds` reads: `accountFundsHelper(cancelView_, …)`.
 /// The cancelView is the strand's `afView`: the entries as the flow's view
 /// holds them when the strand opened (`af_json`), and — because it is a
@@ -576,13 +691,36 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     }
     // `isFrozen` on the afView: the issuer's global freeze or its side of
     // the line.
-    let global = ps.af_json(&keylet::account_root_key(&issuer)).is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & super::view::LSF_GLOBAL_FREEZE != 0);
+    let issuer_root = ps.af_json(&keylet::account_root_key(&issuer));
+    let global = issuer_root.as_ref().is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & super::view::LSF_GLOBAL_FREEZE != 0);
     if global {
         return IouAmount::ZERO;
     }
     let Some(line) = ps.af_json(&keylet::ripple_state_key(owner, &issuer, &asset.currency)) else { return IouAmount::ZERO };
     let bit: u64 = if issuer > *owner { 0x0080_0000 } else { 0x0040_0000 };
     if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {
+        return IouAmount::ZERO;
+    }
+    // `isDeepFrozen` on the afView (3.4.1 TokenHelpers.cpp:285-291,
+    // RippleStateHelpers.cpp:150-173): either side's deep-freeze bit
+    // (lsfLowDeepFreeze, lsfHighDeepFreeze) and getLineIfUsable gives no line,
+    // as the live read (`account_holds_iou`) has it. Without this, an offer
+    // whose owner's TakerGets line is deep-frozen read zero live and its
+    // balance here, so the stream took it as "became unfunded" and only
+    // stepped over it, where rippled finds it unfunded and removes it for good.
+    if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
+        return IouAmount::ZERO;
+    }
+    // getLineIfUsable's fixFrozenLPTokenTransfer arm on the afView (3.4.1
+    // TokenHelpers.cpp:293-312; 3.5.0 :296-315): an LPToken whose pool asset
+    // is frozen for the owner gives nothing, as the live read
+    // (`account_holds_iou`) has it — so an LPToken offer of such an owner is
+    // "found unfunded" and removed for good, not stepped over. Only an AMM
+    // (or missing) issuer pays for the afView copy.
+    if crate::ledger::amendments::fix_frozen_lp_token_transfer(ps.sandbox())
+        && issuer_root.as_ref().is_none_or(|r| r.get("AMMID").is_some())
+        && super::view::lp_token_line_unusable(ps.af_sandbox(), owner, &issuer)
+    {
         return IouAmount::ZERO;
     }
     let (neg, bal) = signed_value(&line["Balance"]);

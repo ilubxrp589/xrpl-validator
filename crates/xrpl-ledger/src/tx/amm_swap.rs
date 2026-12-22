@@ -592,6 +592,25 @@ pub(crate) fn amm_lp_tokens(a: Me, b: Me) -> Me {
     st_iou(n_sqrt_rnd(n_mul(a, b, Rnd::Down), Rnd::Down), Rnd::Down)
 }
 
+/// rippled `kLPTokenFloorDivisor` (AMMCore.h:27-29 at 3.5.0; 291be0270): "A bid can't leave the LPToken balance
+/// below sqrt(amount * amount2) / this divisor. At AMM creation the LPToken balance equals sqrt(amount * amount2)."
+pub(crate) const LP_TOKEN_FLOOR_DIVISOR: u128 = 10_000;
+
+/// fixCleanup3_5_0's `checkLPTokenFloor` comparison (AMMHelpers.cpp:444-467 at 3.5.0; 291be0270), on the pool's
+/// holdings `amount`/`amount2` (`ammPoolHolds`, freeze and auth ignored): "newLPTokenBalance >= sqrt(amount *
+/// amount2) / kLPTokenFloorDivisor, compared squared to avoid the square root". Three `Number` products at the
+/// ambient nearest rounding (STAmount converts to `Number` implicitly; no STAmount operator*), at the ledger's
+/// mantissa scale — `floorScaled = Number{newLPTokenBalance} * 10000`, then `amount * amount2` against
+/// `floorScaled * floorScaled` — and a STRICT greater-than: true (tecAMM_FAILED) when the pool's product exceeds
+/// the scaled floor squared. XRP counts in drops, as in [`amm_lp_tokens`].
+///
+/// The one helper both callers of rippled's share: AMMBid's burn check (P10, `tx::amm`) and ValidAMM's AMMBid arm
+/// (P11, `ledger::invariants::amm_nft`, on the post-transaction view).
+pub(crate) fn lp_token_floor_breached(amount: Me, amount2: Me, new_lpt: Me) -> bool {
+    let floor_scaled = n_mul(new_lpt, (LP_TOKEN_FLOOR_DIVISOR, 0), Rnd::Near);
+    n_cmp(n_mul(amount, amount2, Rnd::Near), n_mul(floor_scaled, floor_scaled, Rnd::Near)) == Ordering::Greater
+}
+
 fn n_sqrt_rnd(x: Me, rnd: Rnd) -> Me {
     // rippled's `root2` is a NEWTON ITERATION CARRIED OUT IN 16-DIGIT `Number`
     // ARITHMETIC (Number.cpp), not a correctly-rounded square root:
@@ -1009,15 +1028,6 @@ pub(crate) fn to_amount_ambient(x: Me, xrp: bool, rnd: Rnd, ambient: Rnd) -> Me 
     }
 }
 
-fn encode_rate(n: Me) -> u64 {
-    if n.0 == 0 {
-        return 0;
-    }
-    // A quality's mantissa is an STAmount's: sixteen digits at any scale.
-    let n = n_norm_pub(n);
-    (((n.1 + 100) as u64) << 56) | n.0 as u64
-}
-
 fn decode_rate(q: u64) -> Me {
     let m = q & 0x00FF_FFFF_FFFF_FFFF;
     let e = ((q >> 56) as i32) - 100;
@@ -1032,33 +1042,37 @@ fn rate_of_me_pair(inp: Me, out: Me) -> Me {
     n_div(inp, out, Rnd::Near)
 }
 
+/// [`rate_of`] for tests outside this module: rippled's `getRate` of `pays` over `gets`.
+#[cfg(test)]
+pub(crate) fn get_rate_pub(pays: Me, gets: Me) -> u64 {
+    rate_of(pays, gets)
+}
+
+/// rippled `getRate(gets, pays)` (STAmount.cpp:425-446 at 3.5.0): the quotient is an STAmount, its exponent in
+/// [-96, 80]; below that `divide` canonicalizes to zero ("offer is too good") and above it throws, and getRate answers
+/// 0 either way: Quality(0), the best quality there is. Encoding such an exponent wrapped it instead (an AMM pool of
+/// 1e-81 FOO against 1e20 BAR prices at 1e-101).
+///
+/// Both operands are taken as IOU amounts: sixteen digits at any scale ([`n_norm_pub`]). [`rate_of_legs`] with
+/// neither side XRP, which is `keylet::rate_encode_native`'s computation on those sixteen digits.
 fn rate_of(pays: Me, gets: Me) -> u64 {
+    rate_of_legs(pays, gets, false, false)
+}
+
+/// rippled's `Quality{TAmounts<TIn, TOut>}`: `getRate(out, in)` on the STAmounts `toSTAmount` makes of the two sides
+/// (Quality.h; getRate at STAmount.cpp:422-443 at 3.4.1, :425-446 at 3.5.0), `pays` the in side, `gets` the out side,
+/// each flagged XRP or not. `keylet::rate_encode_native` is getRate's `divide` (STAmount.cpp:1220-1285 at 3.5.0, the
+/// same as 3.4.1's while MPTokensV2 is off): an integral (XRP) operand is never scaled down, so drops at or past 1e16
+/// keep all their digits, and a quotient at or past 2^63 wraps as the STAmount constructor reads it. An IOU side is
+/// first an amount's sixteen digits ([`n_norm_pub`], a no-op on a ledger amount). 0 for a zero side, or where getRate
+/// answers 0.
+fn rate_of_legs(pays: Me, gets: Me, pays_xrp: bool, gets_xrp: bool) -> u64 {
     if pays.0 == 0 || gets.0 == 0 {
         return 0;
     }
-    // `getRate` divides STAmounts: sixteen-digit operands at any scale.
-    let (nm, ne) = n_norm_pub(pays);
-    let (dm, de) = n_norm_pub(gets);
-    let v = nm * 100_000_000_000_000_000u128 / dm + 5;
-    let mut e = ne - de - 17;
-    let mut k = 0u32;
-    let mut t = v;
-    while t >= HI {
-        t /= 10;
-        k += 1;
-    }
-    let d = 10u128.pow(k);
-    let (mut q, r) = (v / d, v % d);
-    let twice = r * 2;
-    if twice > d || (twice == d && q & 1 == 1) {
-        q += 1;
-    }
-    e += k as i32;
-    if q >= HI {
-        q /= 10;
-        e += 1;
-    }
-    encode_rate((q, e))
+    let side = |x: Me, xrp: bool| if xrp { x } else { n_norm_pub(x) };
+    let (p, g) = (side(pays, pays_xrp), side(gets, gets_xrp));
+    keylet::rate_encode_native(p.0, p.1, pays_xrp, g.0, g.1, gets_xrp).unwrap_or(0)
 }
 
 /// swapAssetIn (fixAMMv1_1): `out` released for `asset_in` paid into the pool.
@@ -2133,6 +2147,38 @@ pub(crate) fn anchored_slice(
     gets_leg: &Leg,
     clob: u64,
 ) -> Option<(Me, Me)> {
+    anchored_slice_kind(sandbox, amm, pays_leg, gets_leg, clob).map(ClobSlice::amounts)
+}
+
+/// Which offer `AMMLiquidity::getOffer` answers a single-path CLOB tip with ([`anchored_slice_kind`]). rippled files
+/// the two at different qualities: the anchored `changeSpotPriceQuality` offer at its amounts' quality,
+/// `Quality{*amounts}` (AMMLiquidity.cpp:202-206 at 3.4.1, :179-183 at 3.5.0), fixAMMv1_2's fallback at the pool's
+/// SPOT quality, `Quality{balances}`, because `maxOffer` builds every offer that way (:141-142 at 3.4.1, :118-119
+/// at 3.5.0; the fallback returns it at :207-212 / :184-189).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClobSlice {
+    /// `changeSpotPriceQuality`'s offer.
+    Anchored(Me, Me),
+    /// fixAMMv1_2: `maxOffer`, after `changeSpotPriceQuality` failed, its amounts' quality better than the tip's.
+    MaxOffer(Me, Me),
+}
+
+impl ClobSlice {
+    pub(crate) fn amounts(self) -> (Me, Me) {
+        match self {
+            ClobSlice::Anchored(i, o) | ClobSlice::MaxOffer(i, o) => (i, o),
+        }
+    }
+}
+
+/// [`anchored_slice`], saying which of the two offers it is.
+pub(crate) fn anchored_slice_kind(
+    sandbox: &Sandbox,
+    amm: &Amm,
+    pays_leg: &Leg,
+    gets_leg: &Leg,
+    clob: u64,
+) -> Option<ClobSlice> {
     let pool_in = holds_for_offer(sandbox, &amm.account, gets_leg);
     let pool_out = holds_for_offer(sandbox, &amm.account, pays_leg);
     if pool_in.0 == 0 || pool_out.0 == 0 {
@@ -2145,8 +2191,16 @@ pub(crate) fn anchored_slice(
     // tip, and the gate here let the tip take all 6 XRP; mainnet's raw
     // spot is 0.5% better, the pool generates its 52-drop anchored slice,
     // and the tip fills the other 5999948.
-    let spot = rate_of(pool_in, pool_out);
-    if spot == 0 || spot >= clob {
+    //
+    // The spot is getRate's: 0 — Quality(0), the best quality there is — when the pool's price cannot be
+    // represented (1e-81 FOO against 1e20 BAR). rippled's `spotPriceQ <= clobQuality` and `withinRelativeDistance`
+    // are then both false (AMMLiquidity.cpp:150-158 at 3.5.0) and the offer is generated, changeSpotPriceQuality first
+    // and fixAMMv1_2's maxOffer when that fails. This used to stand aside on a spot of 0 as well.
+    //
+    // `Quality{balances}` and `Quality{maxAMMOffer->amount()}` (:152, :186-187) are getRate on the TAmounts' STAmounts,
+    // an XRP side whole ([`rate_of_legs`]), as get_offer's own spot test reads it (flow/amm.rs `quality_of_me`).
+    let spot = rate_of_legs(pool_in, pool_out, gets_leg.xrp, pays_leg.xrp);
+    if spot >= clob {
         return None;
     }
     let (rs, rb) = (decode_rate(spot), decode_rate(clob));
@@ -2154,10 +2208,14 @@ pub(crate) fn anchored_slice(
     if n_cmp(dist, (LO, -22)) == Ordering::Less {
         return None; // within 1e-7 of the book — the pool stands aside
     }
-    anchored_or(pool_in, pool_out, gets_leg.xrp, pays_leg.xrp, clob, amm.tfee, || {
-        max_offer_amounts(pool_in, pool_out, amm.tfee, pays_leg.xrp, gets_leg.xrp)
-            .filter(|(i, o)| rate_of(*i, *o) < clob)
-    })
+    // `anchored_or`, keeping which offer it is.
+    match anchored(pool_in, pool_out, gets_leg.xrp, pays_leg.xrp, clob, amm.tfee) {
+        Anchored::Offer(i, o) => Some(ClobSlice::Anchored(i, o)),
+        Anchored::Empty => None,
+        Anchored::Failed => max_offer_amounts(pool_in, pool_out, amm.tfee, pays_leg.xrp, gets_leg.xrp)
+            .filter(|(i, o)| rate_of_legs(*i, *o, gets_leg.xrp, pays_leg.xrp) < clob)
+            .map(|(i, o)| ClobSlice::MaxOffer(i, o)),
+    }
 }
 
 /// Settle one pool slice: the pool AND the taker, immediately. A slice is
@@ -3202,5 +3260,140 @@ mod large330_tests {
         assert!(!crate::flow::payment_flow::port_enabled() || std::env::var("XRPL_FLOW_ENGINE").is_ok());
         let _scale = ScaleGuard::new(MantissaScale::Large330);
         assert!(crate::flow::payment_flow::port_enabled());
+    }
+}
+
+/// [`rate_of`] now delegates to `keylet::rate_encode_native` ([`rate_of_legs`]), and anchored_slice's spot and
+/// fixAMMv1_2 maxOffer tests read an XRP side whole. Ordinary values encode exactly as before: sixteen-digit IOU
+/// amounts at any exponent, and XRP below 1e16 drops (which sixteen digits hold exactly). Only XRP at or past 1e16
+/// drops moves: getRate's `divide` keeps every digit of an integral operand, and wraps a quotient past 2^63.
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    /// The encoding `rate_of_before` used (verbatim).
+    fn encode_rate(n: Me) -> u64 {
+        if n.0 == 0 {
+            return 0;
+        }
+        // A quality's mantissa is an STAmount's: sixteen digits at any scale.
+        let n = n_norm_pub(n);
+        (((n.1 + 100) as u64) << 56) | n.0 as u64
+    }
+
+    /// `rate_of` as it was before it delegated (verbatim): both sides rounded to sixteen digits, then getRate.
+    fn rate_of_before(pays: Me, gets: Me) -> u64 {
+        if pays.0 == 0 || gets.0 == 0 {
+            return 0;
+        }
+        let (nm, ne) = n_norm_pub(pays);
+        let (dm, de) = n_norm_pub(gets);
+        let v = nm * 100_000_000_000_000_000u128 / dm + 5;
+        let mut e = ne - de - 17;
+        let mut k = 0u32;
+        let mut t = v;
+        while t >= HI {
+            t /= 10;
+            k += 1;
+        }
+        let d = 10u128.pow(k);
+        let (mut q, r) = (v / d, v % d);
+        let twice = r * 2;
+        if twice > d || (twice == d && q & 1 == 1) {
+            q += 1;
+        }
+        e += k as i32;
+        if q >= HI {
+            q /= 10;
+            e += 1;
+        }
+        if !(-96..=80).contains(&e) {
+            return 0;
+        }
+        encode_rate((q, e))
+    }
+
+    /// A deterministic spread of values: xorshift64.
+    fn spread(n: usize, mut seed: u64) -> Vec<u64> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            })
+            .collect()
+    }
+
+    /// Sixteen-digit IOU amounts on both sides, exponents across the whole range (the result's included past
+    /// [-96, 80], where both answer 0), and fewer-digit mantissas that sixteen digits hold: identical encodings.
+    #[test]
+    fn sixteen_digit_iou_rates_are_unchanged() {
+        let r = spread(40_000, 0x9E37_79B9_7F4A_7C15);
+        let mut zeros = 0;
+        for w in r.chunks(4) {
+            let m = |x: u64| u128::from(x % 9_000_000_000_000_000) + LO; // [1e15, 1e16)
+            let e = |x: u64| (x % 190) as i32 - 96; // [-96, 93]
+            let (pays, gets) = ((m(w[0]), e(w[2])), (m(w[1]), e(w[3])));
+            let before = rate_of_before(pays, gets);
+            assert_eq!(rate_of(pays, gets), before, "{pays:?} / {gets:?}");
+            assert_eq!(rate_of_legs(pays, gets, false, false), before);
+            zeros += usize::from(before == 0);
+            // A short mantissa (what a Me may carry before it is an amount): the same value, the same rate.
+            let short = |x: Me| (x.0 / 1000, x.1 + 3);
+            assert_eq!(rate_of(short(pays), short(gets)), rate_of_before(short(pays), short(gets)));
+        }
+        assert!(zeros > 0 && zeros < 10_000 / 2, "the sweep reaches past the exponent range, not mostly: {zeros}");
+        // Seventeen-digit and longer operands round to sixteen first, as before (Large330 intermediates).
+        for w in spread(4000, 7).chunks(2) {
+            let pays = (u128::from(w[0]) * 1000 + 7, -20);
+            let gets = (u128::from(w[1] % 100_000_000_000_000_000) + 1, -3);
+            assert_eq!(rate_of(pays, gets), rate_of_before(pays, gets), "{pays:?} / {gets:?}");
+        }
+    }
+
+    /// XRP below 1e16 drops (whole drops, exponent 0) against IOU amounts and against XRP: the native reading gives
+    /// the encoding the old one did, the boundaries included.
+    #[test]
+    fn xrp_below_1e16_drops_rates_are_unchanged() {
+        let mut drops: Vec<u128> = vec![1, 9, 10, 999_999, 1_000_000, 999_999_999_999_999, 1_000_000_000_000_000, 9_999_999_999_999_999];
+        drops.extend(spread(3000, 0xD1B5_4A32_D192_ED03).iter().map(|x| u128::from(x % 9_999_999_999_999_999) + 1));
+        let ious: Vec<Me> = spread(64, 3).iter().map(|x| (u128::from(x % 9_000_000_000_000_000) + LO, (x % 40) as i32 - 30)).collect();
+        for (i, &d) in drops.iter().enumerate() {
+            let xrp = (d, 0);
+            let iou = ious[i % ious.len()];
+            assert_eq!(rate_of_legs(xrp, iou, true, false), rate_of_before(xrp, iou), "{d} drops / {iou:?}");
+            assert_eq!(rate_of_legs(iou, xrp, false, true), rate_of_before(iou, xrp), "{iou:?} / {d} drops");
+            let other = (drops[(i * 7 + 3) % drops.len()], 0);
+            assert_eq!(rate_of_legs(xrp, other, true, true), rate_of_before(xrp, other), "{d} / {other:?} drops");
+        }
+        // A zero side is 0, as before.
+        assert_eq!(rate_of_legs((0, 0), (5, 0), true, false), 0);
+        assert_eq!(rate_of_legs((5, 0), (0, 0), true, true), 0);
+    }
+
+    /// At or past 1e16 drops the two differ, and the native reading is rippled's `divide`: every digit of the
+    /// integral operand, and the 2^63 wrap (keylet::rate_encode_native, findings 240 and 276).
+    #[test]
+    fn xrp_from_1e16_drops_keeps_every_digit_and_wraps_past_2_63() {
+        let enc = |m: u64, e: i32| (((e + 100) as u64) << 56) | m;
+        // 12345678901234567 drops for 1 of an IOU: muldiv(12345678901234567, 1e17, 1e15) + 5 = 1234567890123456705 at
+        // offset 0 + 15 - 17 = -2, to sixteen digits 1234567890123457e1.
+        let pays = (12_345_678_901_234_567u128, 0);
+        let gets = (1_000_000_000_000_000u128, -15);
+        let native = rate_of_legs(pays, gets, true, false);
+        assert_eq!(native, keylet::rate_encode_native(pays.0, pays.1, true, gets.0, gets.1, false).unwrap());
+        assert_eq!(native, enc(1_234_567_890_123_457, 1));
+        assert_eq!(rate_of_before(pays, gets), enc(1_234_567_890_123_457, 1), "here the 16-digit rounding happens to agree");
+        // ...and here it does not: the dropped digit decides the last one.
+        let pays = (10_000_000_000_000_015u128, 0);
+        let gets = (3_000_000_000_000_000u128, -15);
+        assert_eq!(rate_of_legs(pays, gets, true, false), keylet::rate_encode_native(pays.0, pays.1, true, gets.0, gets.1, false).unwrap());
+        assert_ne!(rate_of_legs(pays, gets, true, false), rate_of_before(pays, gets));
+        // #106963823 13CE0F71D3C6's shape: 1e17 drops for 1e11 of an IOU. muldiv(1e17, 1e17, 1e15) + 5 is past 2^63;
+        // the STAmount keeps 2^64 - v, 8446744073709552e-10, where the arithmetic means 1e6.
+        let (pays, gets) = ((100_000_000_000_000_000u128, 0), (1_000_000_000_000_000u128, -4));
+        assert_eq!(rate_of_legs(pays, gets, true, false), enc(8_446_744_073_709_552, -10));
+        assert_eq!(rate_of_before(pays, gets), enc(1_000_000_000_000_000, -9));
     }
 }

@@ -133,8 +133,11 @@ impl Amount {
 // stored byte values are not compared.
 // ===========================================================================
 
-/// Mainnet owner reserve (drops): base 1 XRP + 0.2 XRP per owned object.
+/// Mainnet owner reserve (drops) today: base 1 XRP + 0.2 XRP per owned object.
+/// Tests only — the engine reads the ledger's own schedule (`ledger::fees`).
+#[cfg(test)]
 pub(crate) const XRP_RESERVE_BASE: u128 = 1_000_000;
+#[cfg(test)]
 pub(crate) const XRP_RESERVE_INC: u128 = 200_000;
 
 pub(crate) type Me = (u128, i32);
@@ -752,12 +755,23 @@ pub(crate) fn signed_value(v: &serde_json::Value) -> (bool, Me) {
 /// zero, both balances are untouched, and its meta is ONE node — the sender's
 /// AccountRoot for the fee — still tesSUCCESS. We moved the value and invented
 /// two Modified nodes.
+///
+/// `IOUAmount(Number)`: an exponent under STAmount's kMinOffset (−96) is zero;
+/// over kMaxOffset (80) rippled throws `std::overflow_error` — and two in-range
+/// operands DO get there (6e95 + 6e95). Mapped to zero here, as it always was;
+/// [`stamount_signed_add_checked`] tells the overflow apart.
 pub(crate) fn stamount_signed_add(aneg: bool, a: Me, bneg: bool, b: Me) -> (bool, Me) {
+    stamount_signed_add_checked(aneg, a, bneg, b).unwrap_or((false, (0, 0)))
+}
+
+/// [`stamount_signed_add`], None where rippled's STAmount sum throws
+/// `std::overflow_error` (a result past kMaxOffset, or past `Number`'s range).
+pub(crate) fn stamount_signed_add_checked(aneg: bool, a: Me, bneg: bool, b: Me) -> Option<(bool, Me)> {
     if b.0 == 0 {
-        return (aneg, a);
+        return Some((aneg, a));
     }
     if a.0 == 0 {
-        return (bneg, b);
+        return Some((bneg, b));
     }
     // Canonicalise to STAmount's 16-digit mantissa BEFORE aligning. rippled
     // keeps every IOU in that form, so its exponent is always tied to the
@@ -790,21 +804,18 @@ pub(crate) fn stamount_signed_add(aneg: bool, a: Me, bneg: bool, b: Me) -> (bool
     // The track-1 fuzz (2026-09-14) put 20,000 subtractions per rounding mode
     // through libxrpl and the port: identical, where the exact model differed
     // on 1,277 / 115 / 91 of them.
-    //
-    // `IOUAmount(Number)`: an exponent under STAmount's kMinOffset (−96) is
-    // zero; over kMaxOffset (80) rippled throws — unreachable from two
-    // in-range operands, mapped to zero here.
     use crate::tx::number::{Number, Rounding};
     let to_number = |neg: bool, m: Me| Number::from_parts(neg, m.0, m.1, Rounding::ToNearest);
     let (Ok(x), Ok(y)) = (to_number(aneg, a), to_number(bneg, b)) else {
-        return (false, (0, 0));
+        return None;
     };
     // `IOUAmount::fromNumber`: back to sixteen digits (a no-op at the Small
     // scale, the sum's one rounding at Large330).
     match x.add(y, Rounding::ToNearest).and_then(|r| r.iou_parts(Rounding::ToNearest)) {
-        Ok((_, m, e)) if m == 0 || !(-96..=80).contains(&e) => (false, (0, 0)),
-        Ok((negative, m, e)) => (negative, (m as u128, e)),
-        Err(_) => (false, (0, 0)),
+        Ok((_, m, e)) if m != 0 && e > 80 => None,
+        Ok((_, m, e)) if m == 0 || e < -96 => Some((false, (0, 0))),
+        Ok((negative, m, e)) => Some((negative, (m as u128, e))),
+        Err(_) => None,
     }
 }
 
@@ -945,7 +956,9 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         // Finding 134: `ownerCountHook` — the larger of the current and the
         // count remembered at the flow's first adjustment.
         let oc = owner_count_remembered(id).map_or(oc_now, |r| r.max(oc_now)) as u128;
-        let reserve = XRP_RESERVE_BASE + XRP_RESERVE_INC * oc;
+        // The ledger's reserves (FeeSettings as of the parent, `fees::`), not constants: rippled's
+        // `xrpLiquid` reads `view.fees().accountReserve` (finding H12, pre-freeze hunt).
+        let reserve = crate::ledger::fees::account_reserve(sandbox, oc as u64) as u128;
         // Finding 192: what the account may SPEND is its original balance
         // less its debits in this flow (PaymentSandbox::balanceHook via
         // xrpLiquid) — XRP credited to it earlier in the same flow does not
@@ -986,6 +999,25 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         let Some(line) = json_at(sandbox, &lkey) else { return (0, 0) };
         let issuer_freeze = if &leg.issuer > id { 0x0080_0000 } else { 0x0040_0000 };
         if line["Flags"].as_u64().unwrap_or(0) & issuer_freeze != 0 {
+            return (0, 0);
+        }
+        // getLineIfUsable (TokenHelpers.cpp:285-291) also refuses a line that
+        // `isDeepFrozen` — EITHER side's deep-freeze bit (lsfLowDeepFreeze
+        // 0x02000000, lsfHighDeepFreeze 0x04000000), so a holder that
+        // deep-froze its own side has nothing to spend.
+        if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
+            return (0, 0);
+        }
+        // getLineIfUsable's fixFrozenLPTokenTransfer arm (3.4.1
+        // TokenHelpers.cpp:293-312; 3.5.0 :296-315): an AMM's LPToken is
+        // unusable while a pool asset is frozen for the holder (the pool
+        // asset's issuer froze the holder's line, or froze globally). On
+        // mainnet since the amendment: OfferCreate's tecUNFUNDED_OFFER
+        // (OfferCreate.cpp:205), CheckCash's tecPATH_PARTIAL (:173), the NFT
+        // offers' tecUNFUNDED_OFFER / tecINSUFFICIENT_FUNDS
+        // (NFTokenHelpers.cpp:878, NFTokenAcceptOffer.cpp:198, :267),
+        // AMMCreate's tecUNFUNDED_AMM ahead of its LPToken refusal (:159-186).
+        if crate::flow::view::lp_token_line_unusable(sandbox, id, &leg.issuer) {
             return (0, 0);
         }
         let (neg, bal) = signed_value(&line["Balance"]);
@@ -1391,7 +1423,18 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
         let (pneg, pmag) = if party_low { (lneg, lbal) } else { (!lneg, lbal) };
         // Finding 165: remember the holding before the first touch, fold debits.
         deferred_record(sandbox, party, leg, pneg && pmag.0 > 0, pmag, amt, receiving);
-        let (nneg, nmag) = stamount_signed_add(pneg && pmag.0 > 0, pmag, !receiving, amt);
+        // A balance past the IOU range: rippled's `rippleCreditIOU` throws at
+        // `saBalance -= saAmount` (3.4.1 TokenHelpers.cpp:728) — an offer owner
+        // already holding ~6e95 that is paid 6e95 more; offers are not capped
+        // by the owner's limit. Inside the ported flow that throw ends the flow
+        // tecINTERNAL; elsewhere (the model engine, other transactors) the old
+        // zero stands.
+        let (nneg, nmag) = stamount_signed_add_checked(pneg && pmag.0 > 0, pmag, !receiving, amt).unwrap_or_else(|| {
+            if crate::flow::exception::in_flow() {
+                crate::flow::exception::throw_overflow();
+            }
+            (false, (0, 0))
+        });
         // DX_LINEADJ=<key prefix|1>: print every balance adjustment landing on
         // a matching RippleState — the credit-granularity receipt for the
         // 1-ulp census class (each flush is one half-even 16-digit add, so the
@@ -1891,7 +1934,7 @@ fn walk_available(
     let oc = (*oc0.entry(*maker).or_insert(cur))
         .max(cur)
         .max(owner_count_remembered(maker).unwrap_or(0));
-    let reserve = XRP_RESERVE_BASE + XRP_RESERVE_INC * oc as u128;
+    let reserve = crate::ledger::fees::account_reserve(sandbox, oc as u64) as u128;
     // Finding 192: the walk's maker funding is `accountFunds` on the
     // PaymentSandbox — the deferred basis (original balance less debits in
     // this flow), never XRP the maker was paid earlier in the same flow.
@@ -9650,6 +9693,20 @@ impl Transactor for OfferCreateTransactor {
                         return TxResult::NoAuth;
                     }
                 }
+                // ── fixCleanup3_5_0, P8 (OfferCreate.cpp:351-367; 9660c6069) ──
+                // "can't acquire an LPToken without authorization for the AMM's
+                // assets": an issuer with sfAMMID, and the taker must pass
+                // `checkLPTokenAuthorization`. rippled answers terNO_LINE /
+                // terNO_AUTH under tapRETRY and the tec otherwise; the passes
+                // retry a preclaim tec under tapRETRY all the same
+                // (`ledger::close::apply_in_passes`), so the tec is returned here,
+                // as for the RequireAuth refusals above.
+                if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) && iss.get("AMMID").is_some() {
+                    let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &pays.cur, &pays.issuer);
+                    if ter != TxResult::Success {
+                        return ter;
+                    }
+                }
                 // Finding 381 (campaign 17 7-14 / 8b-6): checkAcceptAsset's
                 // last test — a line deep-frozen by EITHER side refuses the
                 // asset, tecFROZEN (OfferCreate.cpp:349-356).
@@ -9767,6 +9824,19 @@ impl Transactor for OfferCreateTransactor {
         owner_count_epoch_start();
 
         let tick = tick_size_for(sandbox, &pays_leg, &gets_leg);
+        // An own price that is not representable (getRate 0: TakerPays /
+        // TakerGets past the STAmount range either way) under a tick size:
+        // 3.4.1 skips the rounding only with MPTokensV2 (OfferCreate.cpp:721-
+        // 726, "would make divide() below throw (tefEXCEPTION)"), so
+        // `Quality{gets, pays}.round(tick).rate()` is zero (round maps 0 to 0,
+        // Quality.cpp:134-163). A sell multiplies TakerGets by it — zero,
+        // "Offer rounded to zero", fee only (:733-748); a buy
+        // divides TakerPays by it — "division by zero" thrown out of doApply,
+        // tefEXCEPTION, nothing applied (STAmount.cpp:1229-1230,
+        // applySteps.cpp:488). apply_tick_size would leave both untouched.
+        if tick < 16 && rate_of_me_native(tp0, pays_leg.xrp, tg0, gets_leg.xrp).is_none() {
+            return if sell { TxResult::Success } else { TxResult::TefException };
+        }
         let (tp0, tg0) = apply_tick_size(tp0, tg0, sell, tick, pays_leg.xrp, gets_leg.xrp);
         if tp0.0 == 0 || tg0.0 == 0 {
             return TxResult::Success; // rounded to nothing: fee-only
@@ -9992,10 +10062,45 @@ impl Transactor for OfferCreateTransactor {
         // Track 2: the ported flow engine crosses the books when
         // XRPL_FLOW_ENGINE=port (CreateOffer::flowCross, flow/offer_cross.rs).
         let mut port_after_in: Option<Me> = None;
+        let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) } };
+        let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
+        // flowCross's first test (3.4.1 OfferCreate.cpp:388-409): a taker
+        // whose `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive is
+        // {tecUNFUNDED_OFFER, takerAmount} — before the gross-up and before any
+        // strand is built — and applyGuts returns that tec (:773, :794-798):
+        // the fee only, also under tfFillOrKill / tfImmediateOrCancel and also
+        // when the strand would be refused. The engine's own `available()`
+        // test above answers the same for every funds reading but one: it
+        // prices the reserve on OwnerCount alone, where `xrpLiquid` prices it
+        // on `OwnerCounts::count()` (owner − sponsored + sponsoring, Sponsor
+        // fields; not live on mainnet). The port used to ignore flow_cross's
+        // tecUNFUNDED_OFFER and go on to kill or rest the offer.
+        if crate::flow::payment_flow::port_enabled() && crate::flow::offer_cross::taker_unfunded(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0)) {
+            return TxResult::UnfundedOffer;
+        }
+        // G1: flowCross grosses TakerGets up by the issuer's transfer rate —
+        // and throws, tecINTERNAL, when that is past the IOU range — BEFORE
+        // flow() builds a strand (3.4.1 OfferCreate.cpp:411-414, :577-581), so
+        // the strand refusals below do not spare it.
+        if crate::flow::payment_flow::port_enabled()
+            && (book_refused || freeze_refused)
+            && crate::flow::offer_cross::throws_before_flow(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), amt_of(&pays_leg, tp0), flags)
+        {
+            return TxResult::TecInternal;
+        }
         let (rem_pays, rem_gets_cross, crossed) = if crate::flow::payment_flow::port_enabled() && !(book_refused || freeze_refused) {
-            let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) } };
-            let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
             let r = crate::flow::offer_cross::flow_cross(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), asset_of(&pays_leg), amt_of(&pays_leg, tp0), flags, domain);
+            // The crossing threw: applyGuts returns flowCross's tecINTERNAL
+            // (3.4.1 OfferCreate.cpp:773, :794-798) — no offer placed, only
+            // the fee kept.
+            if r.ter == TxResult::TecInternal {
+                return TxResult::TecInternal;
+            }
+            // flowCross's tecUNFUNDED_OFFER (taker_unfunded above already
+            // answered it; kept so the two cannot drift apart).
+            if r.ter == TxResult::UnfundedOffer {
+                return TxResult::UnfundedOffer;
+            }
             for k in &r.removed {
                 if !stale.contains(k) {
                     stale.push(*k);
@@ -10157,7 +10262,7 @@ impl Transactor for OfferCreateTransactor {
             let acct_key = keylet::account_root_key(&tx.account);
             if let Some(a) = json_at(sandbox, &acct_key) {
                 let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp < XRP_RESERVE_BASE + XRP_RESERVE_INC * (oc + 1) {
+                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
                     return if crossed == 0 {
                         TxResult::InsufReserveOffer
                     } else {
@@ -10438,9 +10543,15 @@ impl Transactor for OfferCreateTransactor {
         // book page undeleted when a same-ledger cancel followed (D63363BB).
         // Finding 240: the filed rate is rippled's `divide`, which does not
         // shrink a native mantissa — see keylet::rate_encode_native.
-        if let Some(q) =
-            keylet::rate_encode_native(tp0.0, tp0.1, pays_leg.xrp, tg0.0, tg0.1, gets_leg.xrp)
+        //
+        // An own price that is not representable is getRate's 0 (STAmount.cpp:
+        // 422-443) and the offer still rests, at `keylet::quality(book, 0)` —
+        // the book base itself, ExchangeRate 0 (3.4.1 OfferCreate.cpp:945-961;
+        // only MPTokensV2 refuses to place it, :873-885). It used to be written
+        // with no BookDirectory and no page (found by the libxrpl 3.4.1
+        // overflow differential, scenario nonpassive_zero).
         {
+            let q = keylet::rate_encode_native(tp0.0, tp0.1, pays_leg.xrp, tg0.0, tg0.1, gets_leg.xrp).unwrap_or(0);
             let base = match &domain {
                 Some(d) => keylet::book_base_domain(&pays_leg.cur, &gets_leg.cur, &pays_leg.issuer, &gets_leg.issuer, d),
                 None => keylet::book_base(&pays_leg.cur, &gets_leg.cur, &pays_leg.issuer, &gets_leg.issuer),

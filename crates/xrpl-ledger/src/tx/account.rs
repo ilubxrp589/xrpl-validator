@@ -69,6 +69,26 @@ impl Transactor for AccountSetTransactor {
         TxResult::Success
     }
 
+    /// fixCleanup3_5_0 (B-N3, ae2c8c62c, AccountSet.cpp:143-155 at tag 3.5.0):
+    /// a non-empty `MessageKey` that is a weak Ed25519 key is temMALFORMED.
+    /// rippled checks it after TransferRate / TickSize and before the
+    /// NFTokenMinter rules; every check of ours that can fail with it is
+    /// either earlier (temBAD_TRANSFER_RATE) or the same code (the minter
+    /// rules' temMALFORMED), so it can follow ours.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        let basic = self.preflight(tx);
+        if !basic.is_success() {
+            return basic;
+        }
+        if crate::ledger::amendments::fix_cleanup_3_5_0(rules) {
+            let mk = tx.fields.get("MessageKey").and_then(|v| v.as_str()).and_then(|h| hex::decode(h).ok());
+            if mk.is_some_and(|k| crate::ledger::preflight::is_weak_ed25519_key(&k)) {
+                return TxResult::Malformed;
+            }
+        }
+        TxResult::Success
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         let Some(acct) = crate::tx::offer::json_at(sandbox, &acct_key) else {
@@ -321,6 +341,10 @@ impl Transactor for AccountSetTransactor {
     }
 }
 
+/// `kMaxDeletableDirEntries` (Protocol.h:74 at 3.4.1, :78 at 3.5.0): the most deletable owner-directory entries an
+/// AccountDelete removes; one more is tefTOO_BIG in preclaim.
+pub const MAX_DELETABLE_DIR_ENTRIES: usize = 1000;
+
 /// AccountDelete transactor.
 pub struct AccountDeleteTransactor;
 
@@ -451,12 +475,22 @@ impl Transactor for AccountDeleteTransactor {
         // directory says otherwise, and mainnet refuses. We deleted the account
         // and paid its balance away: 2 mutations against mainnet's 1, and an
         // account destroyed that mainnet keeps.
+        //
+        // The walk also counts: each deletable entry, AFTER its type was found
+        // deletable, is `if (++deletableDirEntryCount > kMaxDeletableDirEntries)
+        // return tefTOO_BIG;` (AccountDelete.cpp:340-346 at 3.4.1, :341-347 at
+        // 3.5.0; kMaxDeletableDirEntries = 1000; ungated). So the
+        // 1,001st deletable entry is tefTOO_BIG, nothing applied, and an
+        // obligation answers tecHAS_OBLIGATIONS only if the walk reaches it
+        // first. An unreadable entry (unhydrated, not absent: see below) is
+        // counted as a deletable one.
         const DELETABLE: [&str; 9] = [
             "Offer", "SignerList", "Ticket", "DepositPreauth", "NFTokenOffer",
             "DID", "Oracle", "Credential", "Delegate",
         ];
         let dir_root = keylet::owner_dir_key(&tx.account);
         let mut page_key = dir_root;
+        let mut deletable_entries = 0usize;
         for _ in 0..1000 {
             let Some(page) = sandbox
                 .read(&page_key)
@@ -473,9 +507,13 @@ impl Transactor for AccountDeleteTransactor {
                 match kind {
                     // Unreadable means unhydrated, not absent — refusing on it
                     // would invent obligations. Anything we CAN read decides.
-                    None => continue,
-                    Some(t) if DELETABLE.contains(&t.as_str()) => continue,
+                    None => {}
+                    Some(t) if DELETABLE.contains(&t.as_str()) => {}
                     Some(_) => return TxResult::HasObligations,
+                }
+                deletable_entries += 1;
+                if deletable_entries > MAX_DELETABLE_DIR_ENTRIES {
+                    return TxResult::TefTooBig;
                 }
             }
             let next = page
@@ -1020,6 +1058,100 @@ mod tests {
         assert!(!crate::ledger::directory::empty_dir_delete(&mut kept, &dir), "an entry on the last page: rippled's false");
         assert!(kept.exists(&dir) && kept.exists(&page6));
     }
+
+    /// fixCleanup3_5_0 through the whole pipeline (`apply_on_sandbox`):
+    /// AccountSet's weak MessageKey (B-N3, AccountSet.cpp:143-155), and
+    /// preflight1's common checks on an ordinary transaction — a weak
+    /// SigningPubKey / Signers key (B-N3, Transactor.cpp:126-171) and a
+    /// foreign array wrapper (B-N8, Transactor.cpp:348-355).
+    mod cleanup350 {
+        use super::*;
+        use crate::ledger::amendments as am;
+        use crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS;
+
+        const ALICE: [u8; 20] = [0x01; 20];
+        const GOOD_ED: &str = "ED9434799226374926EDA3B54B1B461B4ABF7237962EAE18528FEA67595397FA32";
+
+        fn state(fix: bool) -> LedgerState {
+            let mut st = make_state(&ALICE, 50_000_000);
+            let ids: Vec<&str> = if fix { vec![am::FIX_CLEANUP_3_5_0] } else { vec![] };
+            let obj = serde_json::json!({"LedgerEntryType": "Amendments", "Flags": 0, "Amendments": ids});
+            st.state_map.insert(keylet::amendments_key(), serde_json::to_vec(&obj).unwrap()).unwrap();
+            st
+        }
+
+        fn account_set(fields: serde_json::Value) -> TxFields {
+            TxFields {
+                account: ALICE,
+                tx_type: "AccountSet".to_string(),
+                fee: 12,
+                sequence: 1,
+                ticket_seq: None,
+                last_ledger_seq: None,
+                fields,
+                inner_batch: false,
+            }
+        }
+
+        fn apply(fix: bool, t: &TxFields) -> (TxResult, bool) {
+            let st = state(fix);
+            let mut sb = Sandbox::new(&st);
+            crate::tx::dispatch::apply_on_sandbox(t, &mut sb)
+        }
+
+        fn weak(i: usize) -> String {
+            hex::encode_upper(ED25519_SMALL_ORDER_POINTS[i])
+        }
+
+        #[test]
+        fn a_weak_message_key_is_malformed() {
+            for i in [0, 1, 4, 8] {
+                let t = account_set(serde_json::json!({"MessageKey": weak(i)}));
+                assert_eq!(apply(false, &t), (TxResult::Success, true), "point {i}: before");
+                assert_eq!(apply(true, &t), (TxResult::Malformed, false), "point {i}");
+            }
+            // A sound key and the empty (clearing) key are fine.
+            for mk in [GOOD_ED, ""] {
+                let t = account_set(serde_json::json!({"MessageKey": mk}));
+                assert_eq!(apply(true, &t), (TxResult::Success, true), "{mk:?}");
+            }
+            // TransferRate is checked first (AccountSet.cpp:114-129 before :143).
+            let both = account_set(serde_json::json!({"MessageKey": weak(0), "TransferRate": 1}));
+            assert_eq!(apply(true, &both), (TxResult::BadTransferRate, false));
+        }
+
+        #[test]
+        fn a_weak_signing_key_or_signer_key_is_bad_signature() {
+            let single = account_set(serde_json::json!({"SigningPubKey": weak(5)}));
+            assert_eq!(apply(false, &single), (TxResult::Success, true));
+            assert_eq!(apply(true, &single), (TxResult::BadSignature, false));
+            let multi = account_set(serde_json::json!({"SigningPubKey": "", "Signers": [
+                {"Signer": {"Account": hex::encode([0x09u8; 20]), "SigningPubKey": GOOD_ED, "TxnSignature": "00"}},
+                {"Signer": {"Account": hex::encode([0x0Au8; 20]), "SigningPubKey": weak(3), "TxnSignature": "00"}},
+            ]}));
+            assert_eq!(apply(false, &multi), (TxResult::Success, true));
+            assert_eq!(apply(true, &multi), (TxResult::BadSignature, false));
+            // preflight1's signing keys come before the type's own checks
+            // (Transactor.h:713 before :719): a weak key AND a bad TransferRate.
+            let both = account_set(serde_json::json!({"SigningPubKey": weak(5), "TransferRate": 1}));
+            assert_eq!(apply(true, &both), (TxResult::BadSignature, false));
+            assert_eq!(apply(false, &both), (TxResult::BadTransferRate, false));
+            let sound = account_set(serde_json::json!({"SigningPubKey": GOOD_ED}));
+            assert_eq!(apply(true, &sound), (TxResult::Success, true));
+        }
+
+        #[test]
+        fn a_memo_in_a_foreign_wrapper_is_malformed() {
+            let t = account_set(serde_json::json!({"Memos": [{"Memo": {"MemoData": "AB"}}, {"Signer": {"MemoData": "CD"}}]}));
+            assert_eq!(apply(false, &t), (TxResult::Success, true));
+            assert_eq!(apply(true, &t), (TxResult::Malformed, false));
+            let ok = account_set(serde_json::json!({"Memos": [{"Memo": {"MemoData": "AB"}}]}));
+            assert_eq!(apply(true, &ok), (TxResult::Success, true));
+            // Signing keys first (Transactor.cpp:323 before :348).
+            let both = account_set(serde_json::json!({"SigningPubKey": weak(0), "Memos": [{"Signer": {}}]}));
+            assert_eq!(apply(true, &both), (TxResult::BadSignature, false));
+        }
+    }
 }
 
 /// Inventory Q8 — AccountDelete.cpp:193-216 `nonObligationDeleter` names
@@ -1073,5 +1205,305 @@ mod vault_obligation_tests {
         // The same directory holding something deletable passes.
         let state = build("Ticket");
         assert_eq!(AccountDeleteTransactor.preclaim(&tx, &Sandbox::new(&state)), TxResult::Success);
+    }
+}
+
+/// AccountDelete's 1,000-entry cap (AccountDelete.cpp:340-346 at 3.4.1, :341-347 at 3.5.0; ungated): preclaim counts
+/// each deletable owner-directory entry after its type passed, and the 1,001st is tefTOO_BIG, nothing applied. An
+/// obligation the walk reaches first is tecHAS_OBLIGATIONS. The directories here are laid out by hand, 32 entries a
+/// page in the order given, so the walk's order is the test's.
+#[cfg(test)]
+mod delete_cap_tests {
+    use super::*;
+    use crate::ledger::header::LedgerHeader;
+    use crate::ledger::sandbox::Sandbox;
+    use crate::ledger::state::LedgerState;
+    use serde_json::{json, Value};
+    use xrpl_core::types::Hash256;
+
+    const ALICE: [u8; 20] = [0x01; 20];
+    const BOB: [u8; 20] = [0x02; 20];
+    const GW: [u8; 20] = [0x03; 20];
+    const BALANCE: u64 = 10_000_000_000_000;
+    const FEE: u64 = 2_000_000;
+
+    fn put(sb: &mut Sandbox, k: Hash256, v: Value) {
+        sb.write(k, serde_json::to_vec(&v).unwrap());
+    }
+
+    fn get(sb: &Sandbox, k: &Hash256) -> Option<Value> {
+        crate::tx::offer::json_at(sb, k)
+    }
+
+    /// alice, bob and gw (Sequence 1, nothing owned yet) at ledger 1000: an AccountDelete needs the account's
+    /// Sequence + 255 behind the ledger.
+    fn base() -> LedgerState {
+        let mut st = LedgerState::new_unverified(LedgerHeader {
+            sequence: 1000,
+            total_coins: 100_000_000_000_000_000,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 10,
+            close_time: 10,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        for id in [ALICE, BOB, GW] {
+            let a = json!({
+                "LedgerEntryType": "AccountRoot", "Account": hex::encode(id), "Balance": BALANCE.to_string(),
+                "Sequence": 1, "OwnerCount": 0, "Flags": 0,
+            });
+            st.state_map.insert(keylet::account_root_key(&id), serde_json::to_vec(&a).unwrap()).unwrap();
+        }
+        st
+    }
+
+    fn set_root(sb: &mut Sandbox, owners: usize, tickets: usize) {
+        let k = keylet::account_root_key(&ALICE);
+        let mut a = get(sb, &k).unwrap();
+        a["OwnerCount"] = json!(owners);
+        if tickets > 0 {
+            a["TicketCount"] = json!(tickets);
+        }
+        put(sb, k, a);
+    }
+
+    /// An entry of alice's directory: a ticket, a check (an obligation: no nonObligationDeleter), or a key no
+    /// object is at (unhydrated).
+    #[derive(Clone, Copy)]
+    enum E {
+        Ticket,
+        Check,
+        Missing,
+    }
+
+    /// alice's owner directory holding `entries` in this order, 32 to a page (root 0, then 1, 2, ...), each
+    /// object written with its page as OwnerNode. Returns the keys in order.
+    fn directory(sb: &mut Sandbox, entries: &[E]) -> Vec<Hash256> {
+        let root = keylet::owner_dir_key(&ALICE);
+        let mut keys = Vec::new();
+        let (mut tickets, mut owners) = (0, 0);
+        for (i, e) in entries.iter().enumerate() {
+            let page = (i / 32) as u64;
+            let k = match e {
+                E::Ticket => keylet::ticket_key(&ALICE, 100 + i as u32),
+                E::Check => keylet::check_key(&ALICE, 100 + i as u32),
+                E::Missing => {
+                    let mut h = [0xEE; 32];
+                    h[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                    Hash256(h)
+                }
+            };
+            match e {
+                E::Ticket => {
+                    put(sb, k, json!({"LedgerEntryType": "Ticket", "Account": hex::encode(ALICE), "TicketSequence": 100 + i,
+                                      "OwnerNode": format!("{page:x}"), "Flags": 0}));
+                    tickets += 1;
+                    owners += 1;
+                }
+                E::Check => {
+                    put(sb, k, json!({"LedgerEntryType": "Check", "Account": hex::encode(ALICE), "Destination": hex::encode(BOB),
+                                      "SendMax": "1000000", "Sequence": 100 + i, "OwnerNode": format!("{page:x}"),
+                                      "DestinationNode": "0", "Flags": 0}));
+                    owners += 1;
+                }
+                E::Missing => {}
+            }
+            keys.push(k);
+        }
+        let pages = entries.len().div_ceil(32).max(1);
+        for p in 0..pages {
+            let idx: Vec<String> = keys.iter().skip(p * 32).take(32).map(|k| hex::encode_upper(k.0)).collect();
+            let mut page = json!({"LedgerEntryType": "DirectoryNode", "Owner": hex::encode(ALICE),
+                                  "RootIndex": hex::encode_upper(root.0), "Indexes": idx, "Flags": 0});
+            if pages > 1 {
+                page["IndexNext"] = json!(format!("{:x}", (p + 1) % pages));
+                page["IndexPrevious"] = json!(format!("{:x}", (p + pages - 1) % pages));
+            }
+            let at = if p == 0 { root } else { keylet::dir_page_key(&root, p as u64) };
+            put(sb, at, page);
+        }
+        set_root(sb, owners, tickets);
+        keys
+    }
+
+    fn delete_tx() -> TxFields {
+        TxFields {
+            account: ALICE,
+            tx_type: "AccountDelete".to_string(),
+            fee: FEE,
+            sequence: 1,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields: json!({"Destination": hex::encode(BOB)}),
+            inner_batch: false,
+        }
+    }
+
+    fn tickets(n: usize) -> Vec<E> {
+        vec![E::Ticket; n]
+    }
+
+    /// 1,000 deletable entries are deleted, account and all; the 1,001st is tefTOO_BIG, and the whole pipeline
+    /// then applies nothing: no fee, no sequence, no ticket gone.
+    #[test]
+    fn the_1001st_deletable_entry_is_tef_too_big() {
+        let st = base();
+        let mut sb = Sandbox::new(&st);
+        let keys = directory(&mut sb, &tickets(1000));
+        assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), TxResult::Success);
+        crate::tx::reset_thread_state();
+        assert_eq!(crate::tx::dispatch::apply_on_sandbox(&delete_tx(), &mut sb), (TxResult::Success, true));
+        assert!(!sb.exists(&keylet::account_root_key(&ALICE)), "alice is deleted");
+        assert!(keys.iter().all(|k| !sb.exists(k)), "every ticket goes with her");
+        assert!(!sb.exists(&keylet::owner_dir_key(&ALICE)), "and her directory");
+        let bob = get(&sb, &keylet::account_root_key(&BOB)).unwrap();
+        assert_eq!(bob["Balance"], json!((2 * BALANCE - FEE).to_string()));
+
+        let mut sb = Sandbox::new(&st);
+        let keys = directory(&mut sb, &tickets(1001));
+        let before = get(&sb, &keylet::account_root_key(&ALICE)).unwrap();
+        assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), TxResult::TefTooBig);
+        assert_eq!(TxResult::TefTooBig.code_str(), "tefTOO_BIG");
+        assert!(!TxResult::TefTooBig.is_claimed(), "a tef claims no fee");
+        crate::tx::reset_thread_state();
+        assert_eq!(crate::tx::dispatch::apply_on_sandbox(&delete_tx(), &mut sb), (TxResult::TefTooBig, false));
+        assert_eq!(get(&sb, &keylet::account_root_key(&ALICE)), Some(before), "no fee, no sequence");
+        assert!(keys.iter().all(|k| sb.exists(k)), "no ticket deleted");
+    }
+
+    /// rippled's order: an obligation is tecHAS_OBLIGATIONS where the walk meets it, the count only after an
+    /// entry's type passed. After exactly 1,000 deletable entries the count is not over (tecHAS_OBLIGATIONS);
+    /// after the 1,001st the walk has stopped (tefTOO_BIG).
+    #[test]
+    fn an_obligation_before_the_1001st_deletable_entry_is_tec_has_obligations() {
+        let st = base();
+        let with_check_at = |at: usize, n: usize| {
+            let mut v = tickets(n);
+            v.insert(at, E::Check);
+            v
+        };
+        for (at, n, want) in [
+            (0, 1001, TxResult::HasObligations),
+            (500, 1001, TxResult::HasObligations),
+            (999, 1001, TxResult::HasObligations),
+            (1000, 1001, TxResult::HasObligations),
+            (1000, 1000, TxResult::HasObligations),
+            (1001, 1001, TxResult::TefTooBig),
+            (1001, 1100, TxResult::TefTooBig),
+            (1050, 1100, TxResult::TefTooBig),
+        ] {
+            let mut sb = Sandbox::new(&st);
+            directory(&mut sb, &with_check_at(at, n));
+            assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), want, "a check after {at} of {n} tickets");
+            // Through the pipeline: the tec is claimed (fee and sequence), the tef applies nothing.
+            let before = get(&sb, &keylet::account_root_key(&ALICE)).unwrap();
+            crate::tx::reset_thread_state();
+            let (r, applied) = crate::tx::dispatch::apply_on_sandbox(&delete_tx(), &mut sb);
+            assert_eq!((r, applied), (want, want.is_claimed()), "a check after {at} of {n} tickets");
+            let after = get(&sb, &keylet::account_root_key(&ALICE)).expect("alice stays");
+            if applied {
+                assert_eq!(after["Sequence"], json!(2));
+                assert_eq!(after["Balance"], json!((BALANCE - FEE).to_string()));
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+    }
+
+    /// An entry whose object we cannot read (unhydrated, not absent) is counted as a deletable one.
+    #[test]
+    fn an_unreadable_entry_counts_as_deletable() {
+        let st = base();
+        let mixed = |n: usize| {
+            let mut v = tickets(n);
+            for i in (0..n).step_by(100) {
+                v[i] = E::Missing;
+            }
+            v
+        };
+        let mut sb = Sandbox::new(&st);
+        directory(&mut sb, &mixed(1000));
+        assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), TxResult::Success);
+        let mut sb = Sandbox::new(&st);
+        directory(&mut sb, &mixed(1001));
+        assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), TxResult::TefTooBig);
+        // An obligation after them still answers first while the count is under the cap.
+        let mut v = mixed(1000);
+        v.push(E::Check);
+        let mut sb = Sandbox::new(&st);
+        directory(&mut sb, &v);
+        assert_eq!(AccountDeleteTransactor.preclaim(&delete_tx(), &sb), TxResult::HasObligations);
+    }
+
+    /// AccountDelete_test.cpp testTooManyOffers (tag 3.5.0, :471-571): alice places 1,001 offers, each in its own
+    /// book (gw's AAA, BAA, ... for 1 XRP); deleting her is tefTOO_BIG. She cancels the first, and the delete then
+    /// succeeds: her root, her directory and every offer are gone.
+    #[test]
+    fn too_many_offers() {
+        let st = base();
+        let mut sb = Sandbox::new(&st);
+        let offer_seq0 = 2u32;
+        let mut code = *b"AAA";
+        let mut offers = Vec::new();
+        for i in 0..1001u32 {
+            let seq = offer_seq0 + i;
+            let mut c = [0u8; 20];
+            c[12..15].copy_from_slice(&code);
+            let create = TxFields {
+                account: ALICE,
+                tx_type: "OfferCreate".to_string(),
+                fee: 10,
+                sequence: seq,
+                ticket_seq: None,
+                last_ledger_seq: None,
+                fields: json!({"TakerPays": {"currency": hex::encode_upper(c), "issuer": hex::encode(GW), "value": "1"},
+                               "TakerGets": "1000000"}),
+                inner_batch: false,
+            };
+            assert_eq!(crate::tx::offer::OfferCreateTransactor.do_apply(&create, &mut sb), TxResult::Success, "offer {i}");
+            offers.push(keylet::offer_key(&ALICE, seq));
+            // ++currency[0], carrying into [1] and [2] as the test does.
+            code[0] += 1;
+            if code[0] > b'Z' {
+                code[0] = b'A';
+                code[1] += 1;
+            }
+            if code[1] > b'Z' {
+                code[1] = b'A';
+                code[2] += 1;
+            }
+        }
+        assert!(offers.iter().all(|k| sb.exists(k)));
+        let root = get(&sb, &keylet::account_root_key(&ALICE)).unwrap();
+        assert_eq!(root["OwnerCount"], json!(1001));
+        // alice's directory: 32 entries a page, so pages 0 through 31.
+        let dir = keylet::owner_dir_key(&ALICE);
+        assert!(sb.exists(&dir) && sb.exists(&keylet::dir_page_key(&dir, 31)) && !sb.exists(&keylet::dir_page_key(&dir, 32)));
+
+        crate::tx::reset_thread_state();
+        assert_eq!(crate::tx::dispatch::apply_on_sandbox(&delete_tx(), &mut sb), (TxResult::TefTooBig, false));
+        assert_eq!(get(&sb, &keylet::account_root_key(&ALICE)), Some(root));
+
+        let cancel = TxFields {
+            account: ALICE,
+            tx_type: "OfferCancel".to_string(),
+            fee: 10,
+            sequence: 1,
+            ticket_seq: None,
+            last_ledger_seq: None,
+            fields: json!({"OfferSequence": offer_seq0}),
+            inner_batch: false,
+        };
+        assert_eq!(crate::tx::offer::OfferCancelTransactor.do_apply(&cancel, &mut sb), TxResult::Success);
+        assert!(!sb.exists(&offers[0]));
+
+        crate::tx::reset_thread_state();
+        assert_eq!(crate::tx::dispatch::apply_on_sandbox(&delete_tx(), &mut sb), (TxResult::Success, true));
+        assert!(!sb.exists(&keylet::account_root_key(&ALICE)));
+        assert!(!sb.exists(&dir));
+        assert!((1..=31).all(|p| !sb.exists(&keylet::dir_page_key(&dir, p))), "her former directory pages");
+        assert!(offers.iter().all(|k| !sb.exists(k)), "her former offers");
     }
 }

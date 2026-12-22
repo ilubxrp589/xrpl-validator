@@ -152,7 +152,12 @@ impl AmmLiquidity {
 
     /// `AMMLiquidity::getOffer(view, clobQuality)`.
     pub fn get_offer(&self, sb: &Sandbox, clob_quality: Option<Quality>) -> Option<AmmOffer> {
-        let r = self.get_offer_inner(sb, clob_quality);
+        // AMMLiquidity.cpp:183-226 (3.4.1): the offer is generated inside a
+        // `try` whose `catch (std::overflow_error)` / `catch (std::exception)`
+        // answer "no offer"; an IOU amount past the range (`IouAmount`'s
+        // throw) must not end the flow from here.
+        let (r, thrown) = super::exception::catching(|| self.get_offer_inner(sb, clob_quality));
+        let r = if thrown.is_some() { None } else { r };
         if std::env::var("XRPL_FLOW_TRACE").is_ok() {
             eprintln!("FLOW   amm getOffer clob={:?} multi={} iters={} -> {}", clob_quality.map(|q| format!("{:x}", q.0)), self.ctx.borrow().multi_path(), self.ctx.borrow().cur_iters(), r.as_ref().map(|o| format!("in={} out={} q={:x}", o.amount_in, o.amount_out, o.quality.0)).unwrap_or_else(|| "none".into()));
         }
@@ -171,55 +176,87 @@ impl AmmLiquidity {
             return None; // "frozen accounts"
         }
         let (pays_leg, gets_leg) = (leg(&self.asset_out), leg(&self.asset_in));
-        // `Quality{balances}` — the feeless spot price — against the CLOB:
-        // no offer when the spot is worse-or-equal, or within 1e-7 of it.
+        // `Quality{balances}` — the feeless spot price — against the CLOB
+        // (AMMLiquidity.cpp:150-158 at 3.5.0): no offer when the spot is
+        // worse-or-equal (`spotPriceQ <= clobQuality`), or within 1e-7 of it.
+        // The spot is getRate's: Quality(0) when the pool's price cannot be
+        // represented (an exponent past [-96, 80]), the best quality there is,
+        // so neither test holds and the offer is generated.
         if let Some(clob) = clob_quality {
-            let spot = amm_swap::spot_upper_bound(sb, &self.amm, &pays_leg, &gets_leg);
-            if spot == 0 || spot >= clob.0 || within_relative_distance_q(Quality(spot), clob) {
+            let spot = quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0));
+            if spot.0 >= clob.0 || within_relative_distance_q(spot, clob) {
                 return None; // "higher clob quality"
             }
         }
         let multi = self.ctx.borrow().multi_path();
         let iters = self.ctx.borrow().cur_iters() as u32;
+        // Whether the offer is `maxOffer`'s: the no-CLOB offer, or fixAMMv1_2's fallback beside a CLOB.
+        let mut is_max_offer = false;
         let amounts: Option<(Me, Me)> = if multi {
             // `generateFibSeqOffer`, then `Quality{amounts} < clobQuality`
             // (worse than the CLOB) → no offer.
             let s = amm_swap::fib_slice(sb, &self.amm, self.initial_balances, iters, &pays_leg, &gets_leg)?;
             if let Some(clob) = clob_quality {
-                let q = quality_of_me(s.0, s.1, self.asset_in.is_xrp(), self.asset_out.is_xrp());
-                if q.is_none_or(|q| q.0 > clob.0) {
+                // `Quality{amounts}` is getRate, which answers 0 — the best quality there is — where its
+                // divide throws or comes out zero (STAmount.cpp:425-446); 0 is never worse than the CLOB.
+                let q = quality_of_me(s.0, s.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0));
+                if q.0 > clob.0 {
                     return None;
                 }
             }
             Some(s)
         } else if clob_quality.is_none() {
+            is_max_offer = true;
             amm_swap::max_offer(sb, &self.amm, &pays_leg, &gets_leg)
         } else {
             // changeSpotPriceQuality, then (fixAMMv1_2, and only when that
             // FAILED rather than came out empty) the largest offer if its
-            // quality beats the CLOB — both inside `anchored_slice`.
-            amm_swap::anchored_slice(sb, &self.amm, &pays_leg, &gets_leg, clob_quality.map(|q| q.0).unwrap_or(0))
+            // quality beats the CLOB — both inside `anchored_slice_kind`.
+            match amm_swap::anchored_slice_kind(sb, &self.amm, &pays_leg, &gets_leg, clob_quality.map(|q| q.0).unwrap_or(0)) {
+                Some(amm_swap::ClobSlice::Anchored(i, o)) => Some((i, o)),
+                Some(amm_swap::ClobSlice::MaxOffer(i, o)) => {
+                    is_max_offer = true;
+                    Some((i, o))
+                }
+                None => None,
+            }
         };
         let (inp, out) = amounts?;
-        if inp.0 == 0 || out.0 == 0 {
+        // "no valid offer" (AMMLiquidity.cpp:206-217 at 3.5.0): `offer->amount().in > 0 && offer->amount().out > 0`,
+        // on the amounts as the offer holds them, IOUAmount / XRPAmount (`toAmount`): an IOU side under the IOU
+        // floor (1e-81) is zero there whatever the rounding, and so is an XRP side under a drop. A pool of 1e-81 FOO
+        // in multi-path mode offers 0.00025 of that (`generateFibSeqOffer`): no offer, so the book has no tip and
+        // `activateNext` drops the strand. Testing the computed numbers instead kept that offer, with an in of 0.
+        let (amount_in, amount_out) = (either(self.asset_in.is_xrp(), inp), either(self.asset_out.is_xrp(), out));
+        if inp.0 == 0 || out.0 == 0 || amount_in.signum() <= 0 || amount_out.signum() <= 0 {
             return None; // "no valid offer"
         }
         // The offer's quality: `Quality{amounts}` for the Fibonacci and the
         // changeSpotPriceQuality offers, but `Quality{balances}` — the SPOT
-        // price — for maxOffer (AMMLiquidity.cpp: `AMMOffer(*this,
-        // {swapAssetOut(balances, out), out}, balances, Quality{balances})`).
-        let is_max_offer = !multi && clob_quality.is_none();
+        // price — for every maxOffer (AMMLiquidity.cpp:141-142 at 3.4.1,
+        // :118-119 at 3.5.0: `AMMOffer(*this, {swapAssetOut(balances, out),
+        // out}, balances, Quality{balances})`): the no-CLOB offer (:200 /
+        // :177) and fixAMMv1_2's fallback beside a CLOB tip (:207-212 /
+        // :184-189), whose filter alone reads the amounts' quality. Single
+        // path the quality is the book's tip (`tip`, `qualityUpperBound`), and
+        // a crossing skips a strand whose bound is worse than its limit
+        // (StrandFlow.h:708-713 at 3.4.1): filed at its amounts' quality the
+        // fallback could drop a strand rippled fills (overflow_differential
+        // `ammmax_bridged_cross_fallback`).
+        // getRate's 0 where its divide throws or is zero (STAmount.cpp:425-446): AMMLiquidity.cpp still
+        // builds the offer, at Quality(0). Only a computed amount gets there — an offer's XRP in near
+        // int64 overflows `muldiv` (flow/amm_overflow_tests.rs) — so a real pool never sees it.
         let quality = if is_max_offer {
-            quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp())?
+            quality_of_me(balances.0, balances.1, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
         } else {
-            quality_of_me(inp, out, self.asset_in.is_xrp(), self.asset_out.is_xrp())?
+            quality_of_me(inp, out, self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
         };
         Some(AmmOffer {
             owner: self.amm.account,
             asset_in: self.asset_in,
             asset_out: self.asset_out,
-            amount_in: either(self.asset_in.is_xrp(), inp),
-            amount_out: either(self.asset_out.is_xrp(), out),
+            amount_in,
+            amount_out,
             balances_in: either(self.asset_in.is_xrp(), balances.0),
             balances_out: either(self.asset_out.is_xrp(), balances.1),
             quality,
@@ -304,6 +341,22 @@ impl AmmOffer {
     pub fn check_invariant(&self, consumed_in: EitherAmount, consumed_out: EitherAmount) -> bool {
         if consumed_in.gt(&self.amount_in) || consumed_out.gt(&self.amount_out) {
             return false;
+        }
+        // R10: with XRP in, `balances_.in + consumed.in` (AMMOffer.cpp:146-147 at tag 3.5.0) is
+        // XRPAmount arithmetic in int64 drops. Past int64 it wrapped negative before fixCleanup3_5_0
+        // — a negative new product, the invariant fails, BookStep's FlowException(tecINVARIANT_FAILED)
+        // fails the strand — and under the fix XRPAmount::operator+= throws std::overflow_error
+        // (XRPAmount.cpp:14-24), which tryConsumeOffer and execOffer rethrow without MPTokensV2
+        // (BookStep.cpp:1118-1129, :1031-1048): the flow is left, tecINTERNAL. A pool holds at most
+        // 1e17 drops, so only an offer whose in is itself near int64 gets here: a single-path offer
+        // anchored to a crafted order-book quality (flow/amm_overflow_tests.rs).
+        if let (EitherAmount::Xrp(b), EitherAmount::Xrp(c)) = (self.balances_in, consumed_in) {
+            if b + c > i64::MAX as i128 {
+                if super::exception::fix_cleanup_3_5_0() {
+                    super::exception::throw_overflow();
+                }
+                return false;
+            }
         }
         use amm_swap::{n_add, n_cmp, n_div, n_mul, n_sub, Rnd};
         let (bi, bo) = (me(self.balances_in), me(self.balances_out));

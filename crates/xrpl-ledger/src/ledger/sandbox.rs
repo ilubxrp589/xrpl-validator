@@ -143,14 +143,20 @@ impl<'a> Sandbox<'a> {
                 Some(data.clone())
             }
             Some(SandboxEntry::Deleted) => None,
-            None => {
-                let r = self.base.read_json(key);
-                if r.is_some() {
-                    read_log_note(key);
-                }
-                r
-            }
+            None => self.read_base(key),
         }
+    }
+
+    /// The base ledger's entry, ignoring this sandbox's modifications: the "before" image of a key a snapshot
+    /// does not hold. Decoded like every other read (`LedgerState::read_json`): state_replay keeps its leaves
+    /// binary behind a `leaf_decoder`, and a raw `state_map.lookup` hands back bytes no JSON reader can parse
+    /// (finding 395's class; `PaymentSandbox::af_read` and `settle_expired` read the base raw until p350/audits).
+    pub fn read_base(&self, key: &Hash256) -> Option<Vec<u8>> {
+        let r = self.base.read_json(key);
+        if r.is_some() {
+            read_log_note(key);
+        }
+        r
     }
 
     /// Write an object. If it exists in base, records as Modified; otherwise Created.
@@ -351,6 +357,12 @@ impl<'a> Sandbox<'a> {
 
     /// Access the base ledger state (read-only).
     pub fn base(&self) -> &LedgerState {
+        self.base
+    }
+
+    /// [`Self::base`] for as long as the ledger lives, not the sandbox (a view built over the same base and kept
+    /// beside this sandbox, `PaymentSandbox::af_sandbox`).
+    pub fn base_ref(&self) -> &'a LedgerState {
         self.base
     }
 }

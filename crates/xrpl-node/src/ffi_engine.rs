@@ -1411,6 +1411,17 @@ pub struct FfiStats {
     pub shadow_hash_last: String,
     pub shadow_hash_last_network: String,
     pub shadow_hash_last_matched: bool,
+    /// Phase B (2026-12-04): under the native writer this compare runs beside the ledger loop, one at a time and
+    /// only at the tip. Compares started; ledgers left uncompared because the loop had a backlog (`_behind`) or
+    /// the last compare still ran (`_busy`); compares that ended with no overlay (`compare_failed`: their reads
+    /// over the limit, a failed replay or pre-ledger read); and the newest finished one's ledger and time, from
+    /// its start to its overlay.
+    pub compare_started: u64,
+    pub compare_skipped_behind: u64,
+    pub compare_skipped_busy: u64,
+    pub compare_failed: u64,
+    pub compare_last_seq: u32,
+    pub compare_last_ms: u64,
 }
 
 /// Histogram bucket bounds (in milliseconds) for apply latency.

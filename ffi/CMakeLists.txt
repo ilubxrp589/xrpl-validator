@@ -13,9 +13,14 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # The shim links against libxrpl (built inside vendor/rippled/.build)
 # and the conan-provided C++ dependencies (boost, openssl, etc).
 
-# Point to the vendored rippled build dir
-set(RIPPLED_BUILD_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/rippled/.build)
-set(RIPPLED_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/rippled)
+# Point to the vendored rippled build dir. XRPL_RIPPLED_DIR (default: vendor/rippled) names another rippled
+# checkout with its libxrpl built in .build, so one source tree can keep a shim build per rippled version
+# (cmake -S ffi -B <dir> -DXRPL_RIPPLED_DIR=<checkout>): each build dir's cache then pins its own checkout
+# instead of whatever vendor/rippled points at when it is next rebuilt.
+set(XRPL_RIPPLED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/vendor/rippled CACHE PATH
+    "rippled checkout whose .build holds libxrpl and its conan generators")
+set(RIPPLED_BUILD_DIR ${XRPL_RIPPLED_DIR}/.build)
+set(RIPPLED_SRC_DIR ${XRPL_RIPPLED_DIR})
 
 # Pull in conan's generated find_package helpers
 list(PREPEND CMAKE_PREFIX_PATH ${RIPPLED_BUILD_DIR}/build/generators)

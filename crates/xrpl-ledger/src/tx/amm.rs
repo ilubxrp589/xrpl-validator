@@ -149,6 +149,17 @@ impl Transactor for AMMCreateTransactor {
             }
         }
         for leg in [&l1, &l2] {
+            // `isFrozen` (RippleStateHelpers.cpp:136-138) reads the issuer's
+            // lsfGlobalFreeze BEFORE its `issuer != account` branch: an issuer
+            // pooling its own globally frozen IOU is tecFROZEN too.
+            // `frozen_ter` passes the issuer outright, so test that here.
+            if !leg.xrp
+                && leg.issuer == tx.account
+                && ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer))
+                    .is_some_and(|r| r["Flags"].as_u64().unwrap_or(0) & 0x0040_0000 != 0)
+            {
+                return TxResult::Frozen;
+            }
             if let Some(t) = ox::frozen_ter(sandbox, leg, &tx.account) {
                 if t != TxResult::Success { return t; }
             }
@@ -2295,7 +2306,7 @@ fn withdraw_reserve_ok(sandbox: &Sandbox, account: &[u8; 20], leg: &crate::tx::o
     }
     let Some(root) = ox::json_at(sandbox, &keylet::account_root_key(account)) else { return true };
     let oc = root["OwnerCount"].as_u64().unwrap_or(0) as u128;
-    let reserve = if oc < 2 { 0 } else { ox::XRP_RESERVE_BASE + ox::XRP_RESERVE_INC * (oc + 1) };
+    let reserve = if oc < 2 { 0 } else { crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 };
     let balance: u128 = root["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     pre_fee_xrp.max(balance) >= reserve
 }
@@ -3223,6 +3234,62 @@ fn amm_precision_lost(mean: crate::tx::offer::Me, new_lpt: crate::tx::offer::Me)
     n_cmp(relative, (1, -11)) != std::cmp::Ordering::Less
 }
 
+/// `lptAMMBalance - saBurn` as AMMBid stores it (AMMBid.cpp:295): the same subtraction [`bump_lp_balance`] writes,
+/// so the floor is judged on the balance of record.
+fn lp_balance_after_burn(lpt_amm: crate::tx::offer::Me, sa_burn: crate::tx::offer::Me) -> crate::tx::offer::Me {
+    let (neg, mag) = crate::tx::offer::signed_add(false, lpt_amm, true, sa_burn);
+    if neg {
+        return (0, 0);
+    }
+    round16_nearest(mag)
+}
+
+/// `STAmount == beast::kZero` for an LPToken amount made from a Number (AMMBid.cpp:238): zero, or below the IOU
+/// range — STAmount's canonical form zeroes a value whose normalized exponent falls under -96 (1e-81).
+fn lp_token_amount_is_zero(x: crate::tx::offer::Me) -> bool {
+    let n = crate::tx::amm_swap::n_norm_pub(x);
+    n.0 == 0 || n.1 < -96
+}
+
+#[cfg(test)]
+mod lp_token_floor_tests {
+    use super::*;
+    use crate::tx::amm_swap::lp_token_floor_breached;
+
+    /// `(LPT·10000)² ≥ amount·amount2` passes at equality and fails one unit past it: a 1000/1000 pool (product
+    /// 1e6) holds at an LPToken balance of 0.1 (scaled 1000, squared 1e6) and fails at 0.09999999999999999.
+    #[test]
+    fn the_floor_is_sqrt_of_the_product_over_ten_thousand() {
+        let thousand: crate::tx::offer::Me = (1_000_000_000_000_000, -12);
+        assert!(!lp_token_floor_breached(thousand, thousand, (1_000_000_000_000_000, -16)), "exactly the floor");
+        assert!(lp_token_floor_breached(thousand, thousand, (9_999_999_999_999_999, -17)), "one unit under");
+        assert!(!lp_token_floor_breached(thousand, thousand, (1_000, 0)), "the creation balance");
+        // An XRP side is drops: 1000 XRP against 1000 USD, product 1e12, floor 1e6 / 1e4 = 100.
+        let drops: crate::tx::offer::Me = (1_000_000_000, 0);
+        assert!(!lp_token_floor_breached(drops, thousand, (100, 0)));
+        assert!(lp_token_floor_breached(drops, thousand, (9_999_999_999_999_999, -14)));
+    }
+
+    #[test]
+    fn the_balance_after_the_burn_rounds_like_the_stored_one() {
+        let norm = crate::tx::amm_swap::n_norm_pub;
+        assert_eq!(norm(lp_balance_after_burn((1_000_000_000_000_000, -12), (1, 0))), (9_990_000_000_000_000, -13));
+        // 29320.99190061032 − 993.427226328693 = 28327.564674281627 → 28327.56467428163 (F84's nearest).
+        assert_eq!(
+            norm(lp_balance_after_burn((2_932_099_190_061_032, -11), (9_934_272_263_286_930, -13))),
+            (2_832_756_467_428_163, -11)
+        );
+    }
+
+    #[test]
+    fn an_lptoken_amount_under_the_iou_range_is_zero() {
+        assert!(lp_token_amount_is_zero((0, 0)));
+        assert!(lp_token_amount_is_zero((9_999_999_999_999_999, -98)), "9.99e-82");
+        assert!(!lp_token_amount_is_zero((1_000_000_000_000_000, -96)), "1e-81 is the minimum");
+        assert!(!lp_token_amount_is_zero((4, -2)));
+    }
+}
+
 #[cfg(test)]
 mod precision_loss_tests {
     use super::*;
@@ -3346,6 +3413,15 @@ impl Transactor for AMMBidTransactor {
         if lp_tokens.0 == 0 {
             return TxResult::AmmInvalidTokens;
         }
+        // ── fixCleanup3_5_0, P8 (AMMBid.cpp:139-150; 9660c6069) ── "An account not authorized for both pool assets
+        // may not spend its LPTokens": `checkLPTokenAuthorization(view, account, lpTokensBalance.issue())` — the
+        // pool's LPToken, `lp_leg` (its currency and the AMM account).
+        if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+            let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &lp_leg.cur, &lp_leg.issuer);
+            if ter != TxResult::Success {
+                return ter;
+            }
+        }
         let bid_of = |f: &str| -> Option<crate::tx::offer::Me> {
             tx.fields.get(f).map(|v| ox::signed_value(v).1)
         };
@@ -3370,9 +3446,10 @@ impl Transactor for AMMBidTransactor {
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         use crate::tx::amm_swap::{n_add, n_div, n_mul, n_pow, n_sub, Rnd};
         use crate::tx::offer as ox;
-        let Some((amm_key, _amm_acct, lp_leg)) = amm_ctx(tx, sandbox) else {
+        let Some((amm_key, amm_acct, lp_leg)) = amm_ctx(tx, sandbox) else {
             return TxResult::Success;
         };
+        let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(sandbox);
         let Some(mut amm) = ox::json_at(sandbox, &amm_key) else {
             return TxResult::Success;
         };
@@ -3504,16 +3581,28 @@ impl Transactor for AMMBidTransactor {
             }
             (pay, n_sub(pay, refund, Rnd::Near))
         };
-        // updateSlot: rewrite the slot whole (stale AuthAccounts drop), burn
-        // the bid from the bidder's line and the pool's LPTokenBalance.
+        // updateSlot (AMMBid.cpp:229-297): rewrite the slot whole (stale
+        // AuthAccounts drop), burn the bid from the bidder's line and the
+        // pool's LPTokenBalance. The price and the burn are sized first.
+        // `toSTAmount(lpTokens.asset(), minPrice)`, ambient ToNearest.
+        let price = crate::tx::amm_swap::st_iou(pay_price, Rnd::Near);
+        // `adjustLPTokens(lptAMMBalance, toSTAmount(lptAMMBalance.asset(), burn), IsDeposit::No)`.
+        let sa_burn = crate::tx::amm_swap::adjust_lp_tokens(lpt_amm, crate::tx::amm_swap::st_iou(burn, Rnd::Near), false);
+        // ── fixCleanup3_5_0, P9 (AMMBid.cpp:230-243; f342fbfbf) ── "Neither
+        // the price nor the burn may round to zero LPTokens. Pre-fixCleanup3_5_0:
+        // the bidder gets the slot for free and nothing is burned.
+        // Post-fixCleanup3_5_0: refused." The refund already sent is undone
+        // with the rest of the transaction (rippled's `sb` is not applied).
+        if fix350 && (lp_token_amount_is_zero(price) || sa_burn.0 == 0) {
+            return TxResult::PrecisionLoss;
+        }
         let mut new_slot = serde_json::json!({
             "Account": hex::encode(tx.account),
             "Expiration": current + 86_400,
             "Price": {
                 "currency": hex::encode_upper(lp_leg.cur),
                 "issuer": hex::encode(lp_leg.issuer),
-                // `toSTAmount(lpTokens.asset(), minPrice)` (AMMBid.cpp), ambient ToNearest.
-                "value": ox::me_to_value_string(crate::tx::amm_swap::st_iou(pay_price, Rnd::Near)),
+                "value": ox::me_to_value_string(price),
             },
         });
         if discounted_fee != 0 {
@@ -3540,10 +3629,24 @@ impl Transactor for AMMBidTransactor {
         }
         amm["AuctionSlot"] = new_slot;
         ox::put_json(sandbox, amm_key, &amm);
-        // `adjustLPTokens(lptAMMBalance, toSTAmount(lptAMMBalance.asset(), burn), IsDeposit::No)`.
-        let sa_burn = crate::tx::amm_swap::adjust_lp_tokens(lpt_amm, crate::tx::amm_swap::st_iou(burn, Rnd::Near), false);
         if !ox::me_cmp(sa_burn, lpt_amm).is_lt() {
             return TxResult::AmmFailed; // burn >= pool balance: tecINTERNAL shape
+        }
+        // ── fixCleanup3_5_0, P10 (AMMBid.cpp:272-288; 291be0270) ── "The burn
+        // can't take the LPToken balance below the floor relative to the pool":
+        // `checkLPTokenFloor(sb, ammAccount, asset, asset2, lptAMMBalance - saBurn)`,
+        // tecAMM_FAILED.
+        if fix350 {
+            let pools: Vec<ox::Me> = ["Asset", "Asset2"]
+                .iter()
+                .filter_map(|f| amm.get(*f).and_then(asset_leg))
+                .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
+                .collect();
+            if let [p1, p2] = pools.as_slice() {
+                if crate::tx::amm_swap::lp_token_floor_breached(*p1, *p2, lp_balance_after_burn(lpt_amm, sa_burn)) {
+                    return TxResult::AmmFailed;
+                }
+            }
         }
         if sa_burn.0 > 0 {
             ox::line_adjust(sandbox, &tx.account, &lp_leg, sa_burn, false);

@@ -260,6 +260,21 @@ impl DirectStep {
             }
         }
         // (seenBookOuts / seenDirectIssues loop checks: the strand builder's.)
+        // ── fixCleanup3_5_0, P8 (DirectStep.cpp:906-922; 9660c6069) ──
+        // "As in the offer stream, an unauthorized holder may neither receive
+        // the LPToken from the AMM nor give it back through the AMM": the hop's
+        // holder must pass `checkLPTokenAuthorization` for the LPToken issued
+        // by the hop's other end. Every hop, a one-step strand included; a hop
+        // in a pool asset of the AMM account is not its LPToken and passes.
+        // The tec stands as the payment's result (StepCheckError::Code).
+        if crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) {
+            let from_amm = sle_src.get("AMMID").is_some();
+            let (holder, lpt_issuer) = if from_amm { (self.dst, self.src) } else { (self.src, self.dst) };
+            let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sb.sandbox(), &holder, &self.currency, &lpt_issuer);
+            if ter != crate::ledger::transactor::TxResult::Success {
+                return Err(StepCheckError::Code(ter));
+            }
+        }
         match self.kind {
             DirectKind::OfferCrossing => Ok(()),
             DirectKind::Payment => {

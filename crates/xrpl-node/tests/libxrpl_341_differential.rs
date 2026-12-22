@@ -42,6 +42,12 @@
 //! pinned devnet vectors `tests/vectors/{vault,loan,c27,c28}_*.json`. `DIFF341_VERBOSE=1` prints libxrpl's objects
 //! for every bundle where it parts from devnet. Needs `--features ffi`; one test, sequential (libxrpl's Number
 //! scale and current rules are process state).
+//!
+//! The 3.5.0 oracle (2026-12-04): linked against libxrpl 3.5.0 (`DIFF341_ANY_VERSION=1`), with
+//! `DX_FORCE_AMENDMENTS=fixCleanup3_5_0` every bundle runs with that amendment ON for both legs (see
+//! [`rewrite_amendments`]). An unsigned bundle transaction (a crafted case, a `tx_fuzz` mutant) runs under
+//! `tapDRY_RUN` ([`signing_of`]). A bundle may carry `predict` = {"off": TER, "on": TER}: rippled's answer with
+//! fixCleanup3_5_0 off / on; libxrpl must give it, or the bundle is `PREDICT` (and fails).
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -166,22 +172,61 @@ fn amendments_of(pre: &BTreeMap<Key, Vec<u8>>) -> Result<Vec<Key>, String> {
     Ok(jv["Amendments"].as_array().ok_or("Amendments unreadable")?.iter().filter_map(Value::as_str).map(key32).collect())
 }
 
-/// Delete [`REMOVED`] from the Amendments object. Returns the names actually removed.
+/// Delete [`REMOVED`] from the Amendments object, then turn on the amendments `DX_FORCE_AMENDMENTS` names
+/// (`xrpl_node::amendments::FORCE_ENV`): a forced amendment is kept when [`REMOVED`] names it and added when the
+/// bundle lacks it, so `DX_FORCE_AMENDMENTS=fixCleanup3_5_0` runs every bundle on the 3.5.0 rules with the fix on
+/// (against libxrpl 3.5.0: `DIFF341_ANY_VERSION=1`). Both legs read their rules from this object. Returns the
+/// names actually removed.
 fn rewrite_amendments(pre: &mut BTreeMap<Key, Vec<u8>>) -> Result<Vec<&'static str>, String> {
     let key = keylet::amendments_key().0;
     let mut jv = decode(pre.get(&key).ok_or("the bundle has no Amendments object")?);
+    let forced = xrpl_node::amendments::forced_from_env();
     let list = jv["Amendments"].as_array_mut().ok_or("Amendments unreadable")?;
     let mut removed = Vec::new();
     for name in REMOVED {
-        let id = hex::encode_upper(sha512_half(name.as_bytes()).0);
+        let id = sha512_half(name.as_bytes()).0;
+        if forced.iter().any(|(_, f)| *f == id) {
+            continue;
+        }
+        let id = hex::encode_upper(id);
         let before = list.len();
         list.retain(|a| !a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&id)));
         if list.len() != before {
             removed.push(*name);
         }
     }
+    for (_, id) in &forced {
+        let id = hex::encode_upper(id);
+        if !list.iter().any(|a| a.as_str().is_some_and(|s| s.eq_ignore_ascii_case(&id))) {
+            list.push(Value::String(id));
+        }
+    }
     pre.insert(key, encode(&jv)?);
     Ok(removed)
+}
+
+/// Whether fixCleanup3_5_0 is on for this run (forced through `DX_FORCE_AMENDMENTS`): picks the side of a bundle's
+/// `predict` ({"off": TER, "on": TER}, the crafted fix350 bundles) its libxrpl result is held to.
+fn fix350_forced() -> bool {
+    let id = sha512_half(b"fixCleanup3_5_0").0;
+    xrpl_node::amendments::forced_from_env().iter().any(|(_, f)| *f == id)
+}
+
+/// An unsigned bundle transaction (empty `SigningPubKey`, no `TxnSignature`, no `Signers`: a crafted case or a
+/// `tx_fuzz` mutant) runs under [`TAP_DRY_RUN`], which skips only the signature checks; a signed one under `tapNONE`.
+/// A transaction without a `hash` gets its own id, which our leg stamps as PreviousTxnID.
+fn signing_of(bundle: &Value) -> Result<(Value, u32), String> {
+    let mut bundle = bundle.clone();
+    let tx = &bundle["tx"];
+    let unsigned = tx.get("TxnSignature").is_none()
+        && tx.get("Signers").is_none()
+        && tx.get("SigningPubKey").and_then(Value::as_str).is_some_and(str::is_empty);
+    if bundle["tx"].get("hash").is_none() {
+        let bytes = encode(&bundle["tx"]).map_err(|e| format!("the transaction does not encode: {e}"))?;
+        let id = hex::encode_upper(sha512_half_prefixed(&HASH_PREFIX_TRANSACTION_ID, &bytes).0);
+        bundle["tx"]["hash"] = Value::String(id);
+    }
+    Ok((bundle, if unsigned { TAP_DRY_RUN } else { 0 }))
 }
 
 /// The signed transaction as the network carried it; its id must come out as the bundle records it.
@@ -211,8 +256,14 @@ fn libxrpl_leg_flags(
     tx_bytes: &[u8],
     flags: u32,
 ) -> Result<(String, String, MutMap, Vec<Key>), String> {
-    libxrpl_leg_fees(ledger, pre, tx_bytes, flags, fees_of(pre)?)
+    // A bundle without a FeeSettings object (a `tx_fuzz` bundle carries only what the transaction read): mainnet's
+    // fees, the reserves our engine also falls back to (`fees::reserves_of_object`).
+    let fees = if pre.contains_key(&keylet::fee_settings_key().0) { fees_of(pre)? } else { MAINNET_FEES };
+    libxrpl_leg_fees(ledger, pre, tx_bytes, flags, fees)
 }
+
+/// Mainnet's fees in drops (base, reserve, increment), as `ffi_engine::NetParams::default()`.
+const MAINNET_FEES: (u64, u64, u64) = (10, 1_000_000, 200_000);
 
 /// As [`libxrpl_leg_flags`], the ledger's fees (base, reserve, increment) given by the caller.
 fn libxrpl_leg_fees(
@@ -445,6 +496,8 @@ fn extra_pre(name: &str) -> BTreeMap<Key, Vec<u8>> {
 }
 
 fn run_bundle(name: &str, bundle: &Value) -> Result<Row, String> {
+    let (bundle, flags) = signing_of(bundle)?;
+    let bundle = &bundle;
     let tx_type = bundle["tx"]["TransactionType"].as_str().unwrap_or("?").to_string();
     let devnet = bundle["result"].as_str().unwrap_or("?").to_string();
     let mut pre = pre_of(bundle);
@@ -453,10 +506,19 @@ fn run_bundle(name: &str, bundle: &Value) -> Result<Row, String> {
     }
     rewrite_amendments(&mut pre)?;
     let tx_bytes = tx_bytes_of(bundle)?;
-    let legs = both_legs(bundle, &pre, &tx_bytes, 0)?;
+    let legs = both_legs(bundle, &pre, &tx_bytes, flags)?;
     let mut class = classify(&legs, &pre);
     let vs_devnet = same_as_devnet(bundle, &legs, &pre);
     let mut detail = if class == "AGREE" { Vec::new() } else { describe(&legs) };
+    // A crafted bundle's `predict`: what rippled gives with fixCleanup3_5_0 off / on. libxrpl must say the same.
+    let side = if fix350_forced() { "on" } else { "off" };
+    if let Some(want) = bundle["predict"][side].as_str() {
+        let ok = want == legs.lib_ter;
+        detail.insert(0, format!("predict[fix350 {side}] {want}: libxrpl {} {}", legs.lib_ter, if ok { "ok" } else { "WRONG" }));
+        if !ok {
+            class = "PREDICT";
+        }
+    }
     if bundle["tx"].get("Sponsor").is_some() && !matches!(class, "AGREE" | "NOOP") {
         class = "SPONSOR";
     }
@@ -684,6 +746,13 @@ fn libxrpl_341_against_our_engine_on_the_mainnet_arm() {
     );
     let ids: Vec<String> = REMOVED.iter().map(|n| format!("{n}={}", &hex::encode_upper(sha512_half(n.as_bytes()).0)[..8])).collect();
     println!("D341 amendments removed from every bundle's Amendments object: {}", ids.join(" "));
+    let forced = xrpl_node::amendments::forced_from_env();
+    if !forced.is_empty() {
+        println!(
+            "D341 DX_FORCE_AMENDMENTS: on in every bundle (not removed even if listed above): {}",
+            xrpl_node::amendments::describe_forced(&forced)
+        );
+    }
 
     let files = bundle_files();
     assert!(!files.is_empty(), "no bundles");
@@ -719,7 +788,7 @@ fn libxrpl_341_against_our_engine_on_the_mainnet_arm() {
                 if !r.vs_devnet {
                     *arm.entry((r.tx_type.clone(), r.devnet.clone(), r.lib_ter.clone())).or_default() += 1;
                 }
-                if matches!(r.class, "TER" | "MUT" | "BYTE") {
+                if matches!(r.class, "TER" | "MUT" | "BYTE" | "PREDICT") {
                     failing.push(name.clone());
                 }
                 if !control_done && r.class == "AGREE" && r.tx_type == "VaultDeposit" && r.lib_ter == "tesSUCCESS" {

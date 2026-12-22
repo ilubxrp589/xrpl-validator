@@ -301,6 +301,9 @@ async fn main() {
     let (outbound_tx, _) = broadcast::channel::<Vec<u8>>(relay::OWN_FRAMES);
     // Independence 4.1 (XRPL_PEER_FETCH=1): each validated ledger fetched from peers too, and compared.
     xrpl_node::peer_fetch::start();
+    if xrpl_node::ledger_source::peers() {
+        eprintln!("[fast-resume] {}", xrpl_node::fast_resume::settings().summary());
+    }
     // Independence 7.1 (XRPL_PEER_PONG=1): regular peers' pings answered.
     if peer_pong_on() {
         eprintln!("[peer] pings ANSWERED (XRPL_PEER_PONG=1): regular peers keep their sessions");
@@ -398,7 +401,6 @@ async fn main() {
             list: vec![xrpl_node::peer::protocol::TmManifest {
                 stobject: manifest_bytes.clone(),
             }],
-            history: None,
         };
         let payload = tm_manifest.encode_to_vec();
         let type_code: u16 = 2; // mtMANIFESTS
@@ -584,6 +586,34 @@ async fn main() {
             live_engine.clone(),
             proposal_tx_for_handler.clone(),
         );
+    }
+    // Fast cold start (XRPL_PEER_CACHE, xrpl_node::peer_cache): the addresses that answered the last peer state
+    // fetch, dialled now beside the bootstrap peers instead of waiting for TMEndpoints to name them. Only somewhere to
+    // dial: every message a peer sends is checked as before. At most max_peers of them; the rest wait for discovery.
+    if let Some(path) = std::env::var("XRPL_PEER_CACHE").ok().filter(|p| !p.is_empty()) {
+        let cached: Vec<String> = xrpl_node::peer_cache::read(std::path::Path::new(&path))
+            .into_iter()
+            .filter(|a| !MAINNET_PEERS.contains(&a.as_str()))
+            .take(max_peers)
+            .collect();
+        eprintln!("[peer] {} cached addresses dialled at once ({path})", cached.len());
+        for peer in cached {
+            if known_peers.lock().insert(peer.clone()) {
+                spawn_peer_connection(
+                    peer,
+                    tx2.clone(),
+                    known_peers.clone(),
+                    connected_count.clone(),
+                    max_peers,
+                    seen_msgs.clone(),
+                    connected_peers.clone(),
+                    outbound_tx.clone(),
+                    manifest_frame.clone(),
+                    live_engine.clone(),
+                    proposal_tx_for_handler.clone(),
+                );
+            }
+        }
     }
 
 
@@ -799,6 +829,18 @@ async fn main() {
                 // peer-driven legacy incremental syncer stays off for good, as in the bulk branch — it
                 // would otherwise write later ledgers into state.rocks while the checks run.
                 incremental_syncer.backfilling.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Fast resume (XRPL_EARLY_MIRROR): from peers the mirror loads at once anyway; start it now, beside
+                // the checks below, instead of at ws-sync's first ledger. state.rocks is not written before then.
+                #[cfg(feature = "ffi")]
+                if xrpl_node::ledger_source::peers() && xrpl_node::fast_resume::early_mirror() {
+                    match xrpl_node::resume::read_bookmark(&db) {
+                        Some(at) if xrpl_node::native_shadow::start_early(&db, at) => {
+                            eprintln!("[fast-resume] the mirror loads now, from the store at #{at}, beside the resume checks");
+                        }
+                        Some(_) => eprintln!("[fast-resume] the mirror did not start early: ws-sync loads it at its first ledger"),
+                        None => eprintln!("[fast-resume] no bookmark in state.rocks: the mirror waits for ws-sync"),
+                    }
+                }
                 let clean = startup_integrity == xrpl_node::startup::StartupIntegrity::CleanResume;
                 let warm_db = db.clone();
                 let warm_hash = state_hash_computer.clone();
@@ -1706,10 +1748,10 @@ async fn main() {
                         if !validation_bytes.is_empty() {
                             // Wrap in TMValidation protobuf
                             use prost::Message;
+                            // rippled 3.5.0 removed checkedSignature and hops (xrpl.proto:184, reserved
+                            // 2, 3); a peer counts either as an unknown field (MessageLimits.h:80).
                             let tm_val = xrpl_node::peer::protocol::TmValidation {
                                 validation: validation_bytes,
-                                checked_signature: None,
-                                hops: Some(0),
                             };
                             // Encode as framed peer message: 4-byte len + 2-byte type + payload
                             let payload = tm_val.encode_to_vec();
@@ -1850,6 +1892,7 @@ async fn main() {
                     body.push_str(&xrpl_node::consensus::sig_verify::metrics_text());
                     body.push_str(&xrpl_node::amendment_guard::metrics_text());
                     body.push_str(&xrpl_node::native_meta::metrics_text());
+                    body.push_str(&xrpl_node::invariant_watch::metrics_text());
                     body.push_str(&xrpl_node::native_order::metrics_text());
                     body.push_str(&xrpl_node::peer_fetch::metrics_text());
                     body.push_str(&xrpl_node::own_validated::metrics_text());
@@ -1990,6 +2033,7 @@ async fn main() {
                     }
                     // Independence 2.7: our own transaction records, in shadow.
                     json["native_meta"] = xrpl_node::native_meta::json();
+                    json["invariants"] = xrpl_node::invariant_watch::json();
                     // Independence 3.3: our own order and passes.
                     json["native_order"] = xrpl_node::native_order::json();
                     // Independence 4.1: ledgers fetched from peers.
@@ -2601,11 +2645,10 @@ async fn run_peer_connection(
                             let objects = req.objects.clone();
                             let obj_type = req.r#type;
                             let ledger_hash_req = req.ledger_hash.clone();
-                            let seq = req.seq;
                             tokio::spawn(async move {
                                 serve_get_objects(
                                     &writer_c, &db_c, obj_type, &objects,
-                                    ledger_hash_req.as_deref(), seq,
+                                    ledger_hash_req.as_deref(),
                                 ).await;
                             });
                         }
@@ -2690,11 +2733,30 @@ async fn run_peer_connection(
                         // 30 s and was never counted.
                         let outcome = seen_msgs.check_validation(msg_hash, &v.validation).outcome;
                         if outcome == SigOutcome::Invalid {
+                            // Who sent it decides whether it matters: a trusted validator's failing is worth a
+                            // look (always logged, and counted apart); anyone else's is ignored as before.
+                            use xrpl_node::own_validated::Signer;
                             let (_, fails, _) = sig_verify::VALIDATION_SIG.snapshot();
-                            if fails <= 3 || fails.is_multiple_of(500) {
+                            let f = sig_verify::describe_validation_failure(&v.validation);
+                            let signer = f.signing_key.as_deref().map(xrpl_node::own_validated::signer);
+                            let trusted = matches!(signer, Some(Signer::Trusted(_)));
+                            if trusted {
+                                sig_verify::VALIDATION_FAIL_TRUSTED
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if trusted || fails <= 2000 || fails.is_multiple_of(500) {
+                                let who = match &signer {
+                                    Some(Signer::Trusted(m)) => format!("TRUSTED validator {}", hex::encode_upper(m)),
+                                    Some(Signer::NotListed) => "not on the trusted list".to_string(),
+                                    Some(Signer::ListNotLoaded) => "trusted list not loaded yet".to_string(),
+                                    None => "no signing key in it".to_string(),
+                                };
+                                let key = f.signing_key.as_deref().map_or_else(|| "-".to_string(), hex::encode_upper);
+                                let seq = f.ledger_seq.map_or_else(|| "-".to_string(), |s| format!("#{s}"));
                                 eprintln!(
-                                    "[sig-verify] validation signature FAILED (fail #{fails}, {}B blob)",
-                                    v.validation.len()
+                                    "[sig-verify] validation signature FAILED (fail #{fails}, {}B blob) · {who} · key {key} · ledger {seq} · {} · via peer {peer_addr}",
+                                    v.validation.len(),
+                                    f.reason
                                 );
                             }
                         }
@@ -2830,7 +2892,6 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
     obj_type: i32,
     objects: &[xrpl_node::peer::protocol::TmIndexedObject],
     ledger_hash: Option<&[u8]>,
-    seq: Option<u32>,
 ) {
     use prost::Message;
 
@@ -2842,17 +2903,16 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
             None => return,
         };
 
+        // As rippled 3.5.0 answers (PeerImp.cpp:3683-3739): looked up by hash; each object found carries its
+        // hash, its data and the query's ledgerSeq. TMIndexedObject's nodeID/index and the request's seq/fat are
+        // gone from 3.5.0's xrpl.proto (reserved), so nothing else is copied back.
         let mut found = Vec::new();
         for obj in objects {
-            let key = obj.hash.as_deref()
-                .or(obj.index.as_deref());
-            if let Some(k) = key {
+            if let Some(k) = obj.hash.as_deref() {
                 if k.len() == 32 {
                     if let Some(data) = engine.get(k) {
                         found.push(xrpl_node::peer::protocol::TmIndexedObject {
                             hash: obj.hash.clone(),
-                            node_id: obj.node_id.clone(),
-                            index: obj.index.clone(),
                             data: Some(data),
                             ledger_seq: obj.ledger_seq,
                         });
@@ -2870,9 +2930,7 @@ async fn serve_get_objects<W: tokio::io::AsyncWrite + Unpin + Send>(
     let resp = xrpl_node::peer::protocol::TmGetObjectByHash {
         r#type: obj_type,
         query: false, // This is a reply
-        seq,
         ledger_hash: hash_vec,
-        fat: None,
         objects: found,
     };
 

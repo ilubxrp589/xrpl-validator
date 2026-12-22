@@ -176,6 +176,17 @@ pub fn building(seq: u32) -> Option<[u8; 32]> {
 /// the ledger's own transactions, which is the same set whenever every one was filed. Mainnet #107652744,
 /// #107652745, #107652752 (soak #48): our order differed at position 0 on exactly the three ledgers whose own root
 /// was not the validators' set (13 neighbours agreed).
+///
+/// The set ordered here is always a validated ledger's own transactions (ws-sync's RPC or peer pull): nothing in
+/// this engine applies an agreed set before it validates. When the in-round build (independence 5.4) fetches the
+/// agreed set itself (`liTS_CANDIDATE` leaves, blobs without records), its entries must be parsed the way rippled
+/// 3.5.0's `doAccept` does before they come here (RCLConsensus.cpp:506-518, ungated): an entry whose blob does not
+/// parse as an STTx is left out of the set (`failed.insert`), not applied and not a reason to give up the round.
+/// 3.5.0's parser refuses a blob shorter than 32 or longer than 918,744 bytes (`kTxMinSizeBytes`/`kTxMaxSizeBytes`,
+/// Protocol.h:32,41; STTx.cpp:84-89), an end-of-object marker at the top level (STObject.cpp:228-233), and a nested
+/// object or array without its end marker (STObject.cpp:266-267, STArray.cpp:83-84). Our decoder must refuse the
+/// same blobs, and only those, for that skip to leave the same set. A validated ledger never holds such a blob,
+/// which is why the paths that exist today need no skip (A2/A3 in ~/xrpl-ops/port350/final-vs-rc1.md).
 pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<[u8; 32]>) -> Vec<TransactionEntry> {
     let mut entries: Vec<TransactionEntry> = ordered
         .iter()
@@ -204,12 +215,30 @@ pub fn canonical_set(ordered: &[&Value], skip: &HashSet<String>, agreed: Option<
 /// How BuildLedger's applyTransactions takes one attempt's result: tes applies; ter waits; a tec waits while a
 /// retry is certain, unless doApply returned one of the codes rippled always claims; tef, tem, tel and
 /// anything else fail.
+///
+/// The invariant step's codes (`XRPL_INVARIANTS=enforce`, `ledger::post_apply`) come after rippled's `canApply`,
+/// which the ORIGINAL result decided; for them `from_do_apply` carries whether rippled claims that original under
+/// tapRETRY (`post_apply::claimed_under_retry`, set by native_apply). tecINVARIANT_FAILED is then claimed in the
+/// same passes as the original, and tefINVARIANT_FAILED waits where the original would have waited (rippled never
+/// checks a transaction it does not apply), failing only where the original was applied. rippled 3.5.0's record
+/// bound (`native_apply::bound_record`, Transactor.cpp:1802-1828) also runs after `canApply` and sets the flag the
+/// same way: its tecOVERSIZE is claimed, and its tefTOO_BIG fails, only where the original was applied.
+///
+/// Only the post-canApply step's tefINVARIANT_FAILED / tefTOO_BIG may wait. Every other tef fails in every pass
+/// (apply.cpp:302 `applyTransaction`: `isTefFailure` → Fail, at 3.4.1 and 3.5.0), the same code from preclaim
+/// included: AccountDelete's preclaim refuses a 1,001st deletable directory entry with tefTOO_BIG
+/// (AccountDelete.cpp:345-346 at 3.4.1, :346-347 at 3.5.0). `native_apply`'s staged applies report such a tef
+/// with `from_do_apply` set (`native_apply::pass_flag`), and leave it unset only for the post-canApply step's own
+/// tef after an original that waits.
 pub fn classify(code: &str, certain_retry: bool, from_do_apply: bool) -> ApplyOutcome {
     match &code[..3.min(code.len())] {
         "tes" => ApplyOutcome::Success,
         "ter" => ApplyOutcome::Retry,
-        "tec" if certain_retry && !(from_do_apply && ALWAYS_CLAIMED.contains(&code)) => ApplyOutcome::Retry,
+        "tec" if certain_retry && !(from_do_apply && (ALWAYS_CLAIMED.contains(&code) || code == "tecINVARIANT_FAILED")) => {
+            ApplyOutcome::Retry
+        }
         "tec" => ApplyOutcome::Success,
+        "tef" if certain_retry && !from_do_apply && (code == "tefINVARIANT_FAILED" || code == "tefTOO_BIG") => ApplyOutcome::Retry,
         _ => ApplyOutcome::Fail,
     }
 }
@@ -446,6 +475,13 @@ mod tests {
         assert_eq!(classify("tecKILLED", true, true), ApplyOutcome::Success, "doApply's tecKILLED is always claimed");
         assert_eq!(classify("tecEXPIRED", true, false), ApplyOutcome::Retry, "the same code from preclaim waits");
         assert_eq!(classify("tefPAST_SEQ", true, false), ApplyOutcome::Fail);
+        // The post-canApply step's tefTOO_BIG (the record bound) after an original that waits: it waits too, then
+        // fails. Any other tefTOO_BIG (AccountDelete's preclaim cap) comes with the flag set and fails at once.
+        assert_eq!(classify("tefTOO_BIG", true, false), ApplyOutcome::Retry, "the bound's, after a tec that waits");
+        assert_eq!(classify("tefTOO_BIG", false, false), ApplyOutcome::Fail);
+        assert_eq!(classify("tefTOO_BIG", true, true), ApplyOutcome::Fail, "AccountDelete's, or the bound's after a tes");
+        assert_eq!(classify("tefINVARIANT_FAILED", true, false), ApplyOutcome::Retry);
+        assert_eq!(classify("tefINVARIANT_FAILED", true, true), ApplyOutcome::Fail);
         assert_eq!(classify("temMALFORMED", false, false), ApplyOutcome::Fail);
         assert_eq!(classify("", false, false), ApplyOutcome::Fail);
     }

@@ -467,7 +467,7 @@ fn loan_set_preflight() {
     refused(json!({"Flags": TF_INNER_BATCH_TXN, "CounterpartySignature": null}), TxResult::BadSigner, "an inner without sfCounterparty");
     passes(json!({"Flags": TF_INNER_BATCH_TXN, "CounterpartySignature": null, "Counterparty": hex::encode(OWNER)}), "an inner naming it");
     assert_eq!(
-        LoanSetTransactor::preflight_rules(&fx.loan_set(json!({"Flags": TF_INNER_BATCH_TXN, "CounterpartySignature": null})), false),
+        LoanSetTransactor::preflight_rules(&fx.loan_set(json!({"Flags": TF_INNER_BATCH_TXN, "CounterpartySignature": null})), false, false),
         TxResult::Success,
         "without BatchV1_1 the inner rule is off"
     );
@@ -504,6 +504,57 @@ fn loan_set_preflight() {
     passes(json!({"GracePeriod": 600}), "a grace period of the interval");
     refused(json!({"PaymentInterval": null, "GracePeriod": 61}), TxResult::InvalidTx, "a grace period above the default interval");
     refused(json!({"LoanBrokerID": "00".repeat(32)}), TxResult::InvalidTx, "a zero sfLoanBrokerID");
+}
+
+/// fixCleanup3_5_0 in LoanSet's preflight (3.5.0 final, not live while
+/// LendingProtocol is off): the counterparty signature's weak Ed25519 keys
+/// (B-N3, ae2c8c62c) and, outside a Batch, its empty SigningPubKey beside
+/// Signers (B-N5, c2b95e777) — LoanSet.cpp:102-107; and overpayment charges
+/// of 100% or more (B-N11, cea79d017, :134-145; LoanValidation_test.cpp
+/// `testOverpaymentChargesConsumeOverpayment`'s cases).
+#[test]
+fn loan_set_preflight_under_fix_cleanup_3_5_0() {
+    let off = Fx::xrp();
+    let mut on = Fx::xrp();
+    set_rules(&mut on.state, &rules_with(&[am::FIX_CLEANUP_3_5_0]));
+    let not_tem = |fx: &Fx, fields: &Value, why: &str| {
+        let r = result(&fx.state, &fx.loan_set(fields.clone()));
+        assert!(!r.code_str().starts_with("tem"), "{why}: {}", r.code_str());
+    };
+    let weak = hex::encode_upper(crate::ledger::preflight::ED25519_SMALL_ORDER_POINTS[4]);
+    let good = format!("02{}", "11".repeat(32));
+    let signer = |key: &str| json!([{"Signer": {"Account": hex::encode(CAROL), "SigningPubKey": key, "TxnSignature": "3044"}}]);
+    for (why, sig) in [
+        ("a weak key", json!({"SigningPubKey": weak, "TxnSignature": "3044"})),
+        ("a weak signer key", json!({"Signers": signer(&weak)})),
+        ("an empty key beside Signers", json!({"SigningPubKey": "", "Signers": signer(&good)})),
+    ] {
+        let fields = json!({"CounterpartySignature": sig});
+        not_tem(&off, &fields, why);
+        assert_eq!(result(&on.state, &on.loan_set(fields)), TxResult::BadSignature, "{why}");
+    }
+    // The key absent beside Signers is how a multi-signed inner signature object looks now.
+    not_tem(&on, &json!({"CounterpartySignature": {"Signers": signer(&good)}}), "an absent key beside Signers");
+    // Inside a Batch the counterparty signature is no inner signature object
+    // (`innerSigObject = !tfInnerBatchTxn`): the empty key passes, a weak one does not.
+    let inner = |sig: Value| {
+        on.loan_set(json!({"Flags": TF_INNER_BATCH_TXN, "Counterparty": hex::encode(OWNER), "CounterpartySignature": sig}))
+    };
+    let empty_beside = inner(json!({"SigningPubKey": "", "Signers": signer(&good)}));
+    assert_eq!(LoanSetTransactor::preflight_rules(&empty_beside, true, true), TxResult::Success);
+    let weak_inner = inner(json!({"SigningPubKey": weak, "TxnSignature": "3044"}));
+    assert_eq!(LoanSetTransactor::preflight_rules(&weak_inner, true, true), TxResult::BadSignature);
+    assert_eq!(LoanSetTransactor::preflight_rules(&weak_inner, true, false), TxResult::Success);
+
+    // B-N11: OverpaymentInterestRate + OverpaymentFee >= 100% with tfLoanOverpayment.
+    let charges = |flags: u64, rate: u64, fee: u64| json!({"Flags": flags, "OverpaymentInterestRate": rate, "OverpaymentFee": fee});
+    for (rate, fee) in [(50_000, 50_000), (0, 100_000), (100_000, 0), (100_000, 100_000)] {
+        let fields = charges(TF_LOAN_OVERPAYMENT, rate, fee);
+        not_tem(&off, &fields, "before the fix");
+        assert_eq!(result(&on.state, &on.loan_set(fields)), TxResult::InvalidTx, "{rate} + {fee}");
+    }
+    not_tem(&on, &charges(TF_LOAN_OVERPAYMENT, 50_000, 49_999), "just under 100%");
+    not_tem(&on, &charges(0, 100_000, 100_000), "without tfLoanOverpayment the rates are unused");
 }
 
 /// LoanSet.cpp:155-173 (checkSign's lookup) and :231-317: the broker, the

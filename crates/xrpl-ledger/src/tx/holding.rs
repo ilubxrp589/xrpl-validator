@@ -677,24 +677,21 @@ pub fn xrp_liquid(sandbox: &Sandbox, account: &[u8; 20]) -> u64 {
 /// - XRP: [`xrp_liquid`] (:386-389);
 /// - an IOU: the line's balance in the account's terms — negative when the
 ///   account owes — or zero without a line; with ZeroIfFrozen zero when the
-///   line is frozen or deep-frozen (:269-291, :391-399). The authorization
-///   argument does not reach an IOU;
+///   line is frozen or deep-frozen (:269-291, :391-399), or — under
+///   fixFrozenLPTokenTransfer — is an AMM's LPToken whose pool asset is
+///   frozen for the account (:293-312). The authorization argument does not
+///   reach an IOU;
 /// - an MPT: `tx::mpt::account_holds` (:409-476).
 ///
-/// Not ported: `getLineIfUsable`'s LP-token arm (:293-322, an AMM LP token
-/// whose pool assets are frozen or non-transferable). A vault's or a loan
-/// broker's asset is never an LP token — its issuer may not be a
-/// pseudo-account (VaultCreate::preclaim) — so no caller here can meet it.
+/// Not ported: `getLineIfUsable`'s `canTransferLPToken` arm (:314-322, an
+/// MPT pool asset; needs MPTokensV2). A vault's or a loan broker's asset is
+/// never an LP token — its issuer may not be a pseudo-account
+/// (VaultCreate::preclaim) — so no caller here meets either LP-token arm.
 pub fn account_holds(sandbox: &Sandbox, account: &[u8; 20], asset: &HeldAsset, zero_if_frozen: bool, zero_if_unauthorized: bool) -> Amount {
     match asset {
         HeldAsset::Xrp => Amount { asset: *asset, negative: false, mantissa: xrp_liquid(sandbox, account), exponent: 0 },
         HeldAsset::Iou { currency, issuer } => {
-            let view_asset = iou_asset(currency, issuer);
-            if !sandbox.exists(&keylet::ripple_state_key(account, issuer, currency))
-                || (zero_if_frozen
-                    && (crate::flow::view::is_frozen(sandbox, account, &view_asset)
-                        || (account != issuer && crate::flow::view::is_deep_frozen(sandbox, account, &view_asset))))
-            {
+            if !sandbox.exists(&keylet::ripple_state_key(account, issuer, currency)) || (zero_if_frozen && iou_line_frozen(sandbox, account, currency, issuer)) {
                 return Amount::zero(*asset);
             }
             // getTrustLineBalance (:325-357): the balance, negated for the
@@ -710,6 +707,16 @@ pub fn account_holds(sandbox: &Sandbox, account: &[u8; 20], asset: &HeldAsset, z
             exponent: 0,
         },
     }
+}
+
+/// `getLineIfUsable`'s ZeroIfFrozen test for an existing line (TokenHelpers.cpp
+/// 3.4.1 :283-312): frozen, deep-frozen, or — under fixFrozenLPTokenTransfer —
+/// an LPToken whose pool asset is frozen for `account`.
+fn iou_line_frozen(sandbox: &Sandbox, account: &[u8; 20], currency: &[u8; 20], issuer: &[u8; 20]) -> bool {
+    let view_asset = iou_asset(currency, issuer);
+    crate::flow::view::is_frozen(sandbox, account, &view_asset)
+        || (account != issuer && crate::flow::view::is_deep_frozen(sandbox, account, &view_asset))
+        || crate::flow::view::lp_token_line_unusable(sandbox, account, issuer)
 }
 
 /// `accountSend(view, from, to, amount, journal, sponsor = {}, waiveFee,
@@ -820,12 +827,19 @@ fn send_mpt(sandbox: &mut Sandbox, from: &[u8; 20], to: &[u8; 20], mptid: &[u8; 
         }
         return mpt::direct_send_no_fee(sandbox, &issuance_key, from, to, value);
     }
+    // The cost (directSendNoLimitMPT): 3.4.1's `multiply(saAmount, rate)`
+    // (TokenHelpers.cpp:1345-1347), to nearest; under fixCleanup3_5_0
+    // `addTransferFee(saAmount, rate)` (3.5.0-rc1 TokenHelpers.cpp:1363-1373,
+    // :555-561), exact and rounded up. Either one past int64 throws:
+    // tefEXCEPTION.
     let actual = if waive_fee {
         value
     } else {
-        match mpt::mpt_multiply_rate(value, mpt::issuance_transfer_rate(&issuance)) {
+        let rate = mpt::issuance_transfer_rate(&issuance);
+        let cost = if amendments::fix_cleanup_3_5_0(sandbox) { mpt::mpt_mul_ratio(value, rate, PARITY_RATE, true) } else { mpt::mpt_multiply_rate(value, rate) };
+        match cost {
             Some(actual) => actual,
-            None => return TxResult::TecInternal,
+            None => return TxResult::TefException,
         }
     };
     let delivered = mpt::direct_send_no_fee(sandbox, &issuance_key, &issuer, to, value);
@@ -948,6 +962,7 @@ pub fn account_send_multi(
             let maximum = issuance.get("MaximumAmount").map(|_| mpt::dec_field(&issuance, "MaximumAmount")).unwrap_or(mpt::MAX_MPT_AMOUNT);
             let outstanding = mpt::dec_field(&issuance, "OutstandingAmount");
             let aggregate_cap = enabled(sandbox, amendments::FIX_CLEANUP_3_1_3);
+            let fix_cleanup_3_5_0 = amendments::fix_cleanup_3_5_0(sandbox);
             let rate = mpt::issuance_transfer_rate(&issuance);
             let (mut total_sent, mut actual, mut take): (u64, u64, u64) = (0, 0, 0);
             for (receiver, value) in receivers {
@@ -979,13 +994,14 @@ pub fn account_send_multi(
                     actual = sum;
                     continue;
                 }
+                // 3.4.1 `multiply(amount, rate)` (TokenHelpers.cpp:1458-1460);
+                // fixCleanup3_5_0 `addTransferFee` (3.5.0-rc1 :1485-1500). Past
+                // int64 either throws.
                 let actual_send = if waive_fee {
                     send
                 } else {
-                    match mpt::mpt_multiply_rate(send, rate) {
-                        Some(with_fee) => with_fee,
-                        None => return Ok(TxResult::TecInternal),
-                    }
+                    let cost = if fix_cleanup_3_5_0 { mpt::mpt_mul_ratio(send, rate, PARITY_RATE, true) } else { mpt::mpt_multiply_rate(send, rate) };
+                    cost.ok_or(crate::flow::st_amount::StError::Overflow)?
                 };
                 let Some(sum) = actual.checked_add(actual_send) else { return Ok(TxResult::TecInternal) };
                 actual = sum;
@@ -1336,12 +1352,8 @@ pub fn account_holds_full(
                 return Ok(Amount { asset: *asset, negative: false, mantissa: 9_999_999_999_999_999, exponent: 80 });
             }
             let simple = account_holds(sandbox, account, asset, zero_if_frozen, zero_if_unauthorized);
-            let view_asset = iou_asset(currency, issuer);
             let Some(line) = json_at(sandbox, &keylet::ripple_state_key(account, issuer, currency)) else { return Ok(simple) };
-            if zero_if_frozen
-                && (crate::flow::view::is_frozen(sandbox, account, &view_asset)
-                    || crate::flow::view::is_deep_frozen(sandbox, account, &view_asset))
-            {
+            if zero_if_frozen && iou_line_frozen(sandbox, account, currency, issuer) {
                 return Ok(simple);
             }
             let opposite = if account > issuer { "LowLimit" } else { "HighLimit" };
@@ -2731,4 +2743,6 @@ mod tests {
         assert!(!is_representable(&USD, n(1, 97)));
         assert!(is_representable(&USD, n(1, -200)), "an IOU underflow is zero, not a throw");
     }
+
+    mod transfer_fee_350;
 }

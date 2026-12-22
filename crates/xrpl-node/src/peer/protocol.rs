@@ -10,10 +10,6 @@ pub struct TmManifest {
 pub struct TmManifests {
     #[prost(message, repeated, tag = "1")]
     pub list: ::prost::alloc::vec::Vec<TmManifest>,
-    /// The manifests sent when a peer first connects to another peer are `history`.
-    #[deprecated]
-    #[prost(bool, optional, tag = "2")]
-    pub history: ::core::option::Option<bool>,
 }
 /// The status of a node in our cluster
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -115,20 +111,6 @@ pub struct TmProposeSet {
     pub signature: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", required, tag = "6")]
     pub previousledger: ::prost::alloc::vec::Vec<u8>,
-    /// not required if number is large
-    #[prost(bytes = "vec", repeated, tag = "10")]
-    pub added_transactions: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// not required if number is large
-    #[prost(bytes = "vec", repeated, tag = "11")]
-    pub removed_transactions: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
-    /// node vouches signature is correct
-    #[deprecated]
-    #[prost(bool, optional, tag = "7")]
-    pub checked_signature: ::core::option::Option<bool>,
-    /// Number of hops traveled
-    #[deprecated]
-    #[prost(uint32, optional, tag = "12")]
-    pub hops: ::core::option::Option<u32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TmHaveTransactionSet {
@@ -175,14 +157,6 @@ pub struct TmValidation {
     /// The serialized validation
     #[prost(bytes = "vec", required, tag = "1")]
     pub validation: ::prost::alloc::vec::Vec<u8>,
-    /// node vouches signature is correct
-    #[deprecated]
-    #[prost(bool, optional, tag = "2")]
-    pub checked_signature: ::core::option::Option<bool>,
-    /// Number of hops traveled
-    #[deprecated]
-    #[prost(uint32, optional, tag = "3")]
-    pub hops: ::core::option::Option<u32>,
 }
 /// An array of Endpoint messages
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -210,10 +184,6 @@ pub mod tm_endpoints {
 pub struct TmIndexedObject {
     #[prost(bytes = "vec", optional, tag = "1")]
     pub hash: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "2")]
-    pub node_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "3")]
-    pub index: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "4")]
     pub data: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(uint32, optional, tag = "5")]
@@ -226,15 +196,9 @@ pub struct TmGetObjectByHash {
     /// is this a query or a reply?
     #[prost(bool, required, tag = "2")]
     pub query: bool,
-    /// used to match replies to queries
-    #[prost(uint32, optional, tag = "3")]
-    pub seq: ::core::option::Option<u32>,
     /// the hash of the ledger these queries are for
     #[prost(bytes = "vec", optional, tag = "4")]
     pub ledger_hash: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
-    /// return related nodes
-    #[prost(bool, optional, tag = "5")]
-    pub fat: ::core::option::Option<bool>,
     /// the specific objects requested
     #[prost(message, repeated, tag = "6")]
     pub objects: ::prost::alloc::vec::Vec<TmIndexedObject>,

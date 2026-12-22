@@ -507,6 +507,31 @@ mod tests {
         assert_ne!(tx_hash, raw_hash);
     }
 
+    /// The fields no single signature covers in rippled 3.5.0's definitions, as the codec embeds them, are the seven
+    /// this build's list holds (production reads them from the definitions; this branch keeps the list, `sign`).
+    #[test]
+    fn the_not_signing_fields_are_rippled_3_5_0s() {
+        let defs: serde_json::Value =
+            serde_json::from_str(xrpl_core::codec::definitions::DEFINITIONS_JSON).expect("definitions");
+        let mut got: Vec<(u8, u8)> = defs["FIELDS"]
+            .as_array()
+            .expect("FIELDS")
+            .iter()
+            .filter(|f| f[1]["isSerialized"] == true && f[1]["isSigningField"] == false)
+            .filter_map(|f| {
+                let def = xrpl_core::codec::lookup_field_def(f[0].as_str()?)?;
+                Some((u8::try_from(def.type_code).ok()?, u8::try_from(def.field_code).ok()?))
+            })
+            .collect();
+        got.sort_unstable();
+        // This branch's SDK embeds rippled 3.5.0's definitions with XRPLF's `xrplf/quantum` items added (workspace
+        // Cargo.toml), and one of those is not signed either: PQKeySignature (7,53). It must be there, and only it.
+        let mut want = super::super::sign::NOT_SIGNING_CLASSIC.to_vec();
+        want.push((7, 53));
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn invalid_blob_fails_decode() {
         // Random bytes won't decode as a valid XRPL transaction

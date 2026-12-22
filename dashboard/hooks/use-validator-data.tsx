@@ -83,12 +83,19 @@ export function ValidatorProvider({ children }: { children: ReactNode }) {
       ])) as [EngineData, ConsensusData, StateHashStatus];
       const peers = peerRes?.ok ? await peerRes.json() : null;
 
-      // engine.ledger_seq (top-level) can freeze; the FFI verifier's
-      // round_ledger_seq is the live edge-tracking value. Normalize so the whole
-      // UI (hero ledger #, navbar, disagreement fallback) and the live/stale
-      // detection below all reflect the real current ledger.
-      if (engine?.ffi_verifier?.round_ledger_seq) {
-        engine.ledger_seq = engine.ffi_verifier.round_ledger_seq;
+      // engine.ledger_seq (top-level) can freeze. The live edge is the newer of
+      // the FFI verifier's round_ledger_seq and the state hash's ledger_seq:
+      // since cycle 196 the FFI compare runs beside the loop and skips ledgers
+      // while it is busy or behind, so round_ledger_seq alone can sit still for
+      // minutes while the validator keeps matching and signing. Normalize so the
+      // whole UI (hero ledger #, navbar, disagreement fallback) and the
+      // live/stale detection below all reflect the real current ledger.
+      const liveSeq = Math.max(
+        engine?.ffi_verifier?.round_ledger_seq || 0,
+        stateHash?.ledger_seq || 0,
+      );
+      if (liveSeq) {
+        engine.ledger_seq = liveSeq;
       }
 
       const now = Date.now();

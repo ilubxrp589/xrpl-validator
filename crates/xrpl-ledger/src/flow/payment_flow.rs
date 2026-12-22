@@ -139,7 +139,14 @@ pub fn flow(
     amm_ctx.borrow_mut().set_multi_path(strands.len() > 1);
     // The flow's own view: a layer over the caller's, applied on success.
     ps.push();
-    let r = flow_strands(ps, &mut strands, deliver.amount, partial_payment, offer_crossing, limit_quality, send_max.map(|s| s.amount), &amm_ctx);
+    // A throw anywhere in the flow is tecINTERNAL, nothing applied and no
+    // offer removed (3.4.1 RippleCalc.cpp:95-103, OfferCreate.cpp:577-581).
+    let guard = super::exception::FlowGuard::enter(crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()));
+    let mut r = flow_strands(ps, &mut strands, deliver.amount, partial_payment, offer_crossing, limit_quality, send_max.map(|s| s.amount), &amm_ctx);
+    if super::exception::thrown() {
+        r = FlowResult { input: EitherAmount::zero(src_issue.is_xrp()), out: EitherAmount::zero(deliver.asset.is_xrp()), removable_offers: Default::default(), ter: TxResult::TecInternal };
+    }
+    drop(guard);
     if r.ter == TxResult::Success {
         ps.apply_to_parent();
     } else {
@@ -211,8 +218,11 @@ pub fn apply_ripple_payment(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
             }
         }
     }
-    // A ter (retry) from the flow is tecPATH_DRY once the ledger closes.
-    if matches!(ter, TxResult::NoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::NoAuth) {
+    // A ter (retry) from the flow is tecPATH_DRY once the ledger closes
+    // (Payment.cpp `isTerRetry`). A tec stays: fixCleanup3_5_0's LPToken
+    // authorization fails a DirectStep with tecNO_LINE / tecNO_AUTH
+    // (DirectStep.cpp:906-922), and those are the payment's result.
+    if matches!(ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth) {
         ter = TxResult::PathDry;
     }
     ter

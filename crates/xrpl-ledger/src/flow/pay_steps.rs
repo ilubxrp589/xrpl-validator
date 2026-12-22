@@ -128,12 +128,13 @@ impl Issue {
 fn ter(e: StepCheckError) -> TxResult {
     match e {
         StepCheckError::BadPath | StepCheckError::BadPathLoop => TxResult::BadPath,
-        StepCheckError::NoLine => TxResult::NoLine,
+        StepCheckError::NoLine => TxResult::TerNoLine,
         StepCheckError::NoRipple => TxResult::NoRipple,
         StepCheckError::NoAccount => TxResult::NoAccount,
-        StepCheckError::NoAuth => TxResult::NoAuth,
+        StepCheckError::NoAuth => TxResult::TerNoAuth,
         StepCheckError::PathDry => TxResult::PathDry,
         StepCheckError::NoIssuer => TxResult::NoIssuer,
+        StepCheckError::Code(t) => t,
     }
 }
 
@@ -244,7 +245,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             if let Some(prev_src) = prev.direct_step_src_acct() {
                 let cur = input.issuer.unwrap_or([0; 20]);
                 let Some(line) = crate::tx::offer::json_at(self.sb.sandbox(), &crate::ledger::keylet::ripple_state_key(&prev_src, &cur, &input.currency)) else {
-                    return Err(TxResult::NoLine);
+                    return Err(TxResult::TerNoLine);
                 };
                 let bit: u64 = if cur > prev_src { 0x0020_0000 } else { 0x0010_0000 };
                 if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {

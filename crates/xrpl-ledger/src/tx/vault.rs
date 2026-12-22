@@ -374,8 +374,8 @@ impl Transactor for VaultCreateTransactor {
             return if matches!(asset, HeldAsset::Mpt(_)) { TxResult::Locked } else { TxResult::Frozen };
         }
         if let Some(domain) = mpt::key_field(&tx.fields, "DomainID") {
-            // keylet::permissionedDomain(id) is the id.
-            if !sandbox.exists(&domain) {
+            // keylet::permissionedDomain(id) is the id, typed (VaultCreate.cpp:159-163).
+            if crate::tx::misc::read_domain(sandbox, &domain).is_none() {
                 return TxResult::ObjectNotFound;
             }
         }
@@ -1219,7 +1219,7 @@ impl Transactor for VaultSetTransactor {
             if obj_flags(&vault) & LSF_VAULT_PRIVATE == 0 {
                 return TxResult::NoPermission;
             }
-            if !is_zero_key(&domain) && !sandbox.exists(&domain) {
+            if !is_zero_key(&domain) && crate::tx::misc::read_domain(sandbox, &domain).is_none() {
                 return TxResult::ObjectNotFound;
             }
             // VaultCreate's doing; a sanity check.
@@ -3168,6 +3168,25 @@ mod tests {
         let (domain, _) = domain_with_member(&mut st, BOB, None);
         let (key, _, _) = make_vault(&mut st, json!({"Asset": xrp_asset()}));
         assert_eq!(result(&st, &vault_set(OWNER, &key, json!({"DomainID": hex::encode_upper(domain.0)}))), TxResult::NoPermission);
+    }
+
+    /// F1 class (VaultCreate.cpp:159-163, VaultSet.cpp:109-113): the domain is
+    /// `view.read(keylet::permissionedDomain(id))`, typed, so a DomainID naming
+    /// another entry is tecOBJECT_NOT_FOUND. We asked only that something be at
+    /// the key: a vault "in" its owner's AccountRoot, or in itself.
+    #[test]
+    fn a_domain_id_naming_another_entry_type_is_no_domain() {
+        let mut st = state();
+        let root = keylet::account_root_key(&OWNER);
+        let create = tx("VaultCreate", OWNER, json!({
+            "Asset": xrp_asset(), "Flags": TF_VAULT_PRIVATE, "DomainID": hex::encode_upper(root.0),
+        }));
+        assert_eq!(result(&st, &create), TxResult::ObjectNotFound);
+        let (key, _, _) = make_vault(&mut st, json!({"Asset": xrp_asset(), "Flags": TF_VAULT_PRIVATE}));
+        for not_a_domain in [root, key] {
+            let set = vault_set(OWNER, &key, json!({"DomainID": hex::encode_upper(not_a_domain.0)}));
+            assert_eq!(result(&st, &set), TxResult::ObjectNotFound);
+        }
     }
 
     // -----------------------------------------------------------------------
