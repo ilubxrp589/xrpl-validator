@@ -135,6 +135,36 @@ fn multi(mut t: Value, signers: &[&Key]) -> Vec<u8> {
     DEFS.encode(&t).expect("encodes")
 }
 
+/// A Batch from `outer` (sequence 5) in `mode`: each inner transaction of its account, with the signature of every
+/// account but `outer`'s.
+fn batch(outer: &Key, mode: u32, inners: Vec<(&Key, Value)>) -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut data = [&b"BCH\0"[..], &outer.id(), &5u32.to_be_bytes(), &mode.to_be_bytes(), &(inners.len() as u32).to_be_bytes()].concat();
+    for (_, t) in &inners {
+        let mut t = t.clone();
+        t["Fee"] = json!("0");
+        t["Flags"] = json!(t["Flags"].as_u64().unwrap() | 0x4000_0000);
+        t["SigningPubKey"] = json!("");
+        data.extend_from_slice(&sha512_half(&[&b"TXN\0"[..], &DEFS.encode(&t).unwrap()].concat()));
+        raw.push(json!({"RawTransaction": t}));
+    }
+    let mut others: Vec<&Key> = inners.iter().map(|(k, _)| *k).filter(|k| k.id() != outer.id()).collect();
+    others.sort_by_key(|k| k.id());
+    others.dedup_by_key(|k| k.id());
+    let signers: Vec<Value> = others
+        .iter()
+        .map(|k| {
+            let sig = k.sign(&[&data[..], &k.id()[..]].concat());
+            json!({"BatchSigner": {"Account": k.addr(), "SigningPubKey": h(&k.pk), "TxnSignature": h(&sig)}})
+        })
+        .collect();
+    let mut t = tx("Batch", outer, 5, 1_000, json!({"Flags": mode, "RawTransactions": raw}));
+    if !signers.is_empty() {
+        t["BatchSigners"] = json!(signers);
+    }
+    single(t, outer)
+}
+
 fn signer_entries(list: &[(&Key, u16)]) -> Value {
     json!(list.iter().map(|(k, w)| json!({"SignerEntry": {"Account": k.addr(), "SignerWeight": w}})).collect::<Vec<_>>())
 }
@@ -424,6 +454,80 @@ fn who_may_sign_through_the_overlay() {
     t.finish();
 }
 
+const ALL_OR_NOTHING: u32 = 0x0001_0000;
+const MODES: [(&str, u32); 4] = [("AllOrNothing", ALL_OR_NOTHING), ("OnlyOne", 0x0002_0000), ("UntilFailure", 0x0004_0000),
+                                 ("Independent", 0x0008_0000)];
+
+/// Who may sign, changed inside a pending Batch. xrpld applies the inner transactions only when it builds a closed
+/// ledger (`apply.cpp:536-542`, called from `BuildLedger.cpp`; `OpenLedger::applyOne` applies the outer one alone), and
+/// one may not apply at all (its own failure, a sibling's, the mode). So a refusal that reads what one may change is
+/// held, with the record and with the overlay; nothing passes on its strength, and nothing new is refused.
+#[test]
+fn who_may_sign_inside_a_batch() {
+    let _g = serial();
+    let on = ["MPTokensV1", "fixCleanup3_4_0", "Credentials", "BatchV1_1", "Passkey"];
+    context::force_amendments(Some(on.iter().map(|n| context::amendment_id(n)).collect()));
+    let (a, r, x, s1, s2, pk) = (key(41), key(42), key(43), key(44), key(45), key(47));
+    let base = World::new().root(&s1, 0, json!({})).root(&s2, 0, json!({}));
+    let w = base.clone().root(&a, 0, json!({}));
+    let wr = base.clone().root(&a, 0, json!({"RegularKey": r.addr()}));
+    let wd = base.clone().root(&a, DISABLE_MASTER, json!({"RegularKey": r.addr()}));
+    let of_a = |kind: &str, extra: Value| vec![(&a, tx(kind, &a, 6, 0, extra)), (&a, payment(&a, 7))];
+    let set_rk = json!({"RegularKey": r.addr()});
+    let (by_r, by_a, by_x) = (single(payment(&a, 8), &r), single(payment(&a, 8), &a), single(payment(&a, 8), &x));
+    for overlay in [false, true] {
+        let mut t = Table { overlay, ..Table::default() };
+        for (name, mode) in MODES {
+            let b = batch(&a, mode, of_a("SetRegularKey", set_rk.clone()));
+            assert_eq!(judge(&b, &w).0, "Valid", "{name}: the Batch itself");
+            t.row(&format!("B1 SetRegularKey in a Batch ({name}), then the new key"), &[&b], &by_r, &w,
+                  ("Held tefBAD_AUTH", "None", Some("Batch")), ("Invalid tefBAD_AUTH", "None"));
+        }
+        let one = |kind: &str, extra: Value| batch(&a, ALL_OR_NOTHING, of_a(kind, extra));
+        let list = one("SignerListSet", json!({"SignerQuorum": 2, "SignerEntries": signer_entries(&[(&s1, 1), (&s2, 1)])}));
+        t.row("B2 SignerListSet in a Batch, then multi-signed", &[&list], &multi(payment(&a, 8), &[&s1, &s2]), &w,
+              ("Held tefNOT_MULTI_SIGNING", "None", Some("Batch")), ("Invalid tefNOT_MULTI_SIGNING", "None"));
+        let keys = one("PasskeyListSet", json!({"Passkeys": [{"Passkey": {"PublicKey": h(&pk.pk)}}]}));
+        t.row("B3 PasskeyListSet in a Batch, then the passkey", &[&keys], &single(payment(&a, 8), &pk), &w,
+              ("Held tefBAD_AUTH", "None", Some("Batch")), ("Invalid tefBAD_AUTH", "None"));
+        let enable = batch(&a, ALL_OR_NOTHING, of_a("AccountSet", json!({"ClearFlag": 4})));
+        t.row("B4 the master key enabled in a Batch, then master-signed", &[&enable], &by_a, &wd,
+              ("Held tefMASTER_DISABLED", "None", Some("Batch")), ("Invalid tefMASTER_DISABLED", "None"));
+        // The inner transaction's own account, not the Batch's.
+        let other = batch(&a, ALL_OR_NOTHING, vec![(&a, payment(&a, 6)), (&s1, tx("SetRegularKey", &s1, 5, 0, set_rk.clone()))]);
+        assert_eq!(judge(&other, &w).0, "Valid", "B5: the Batch itself");
+        t.row("B5 another account's SetRegularKey in the Batch, then its new key", &[&other], &single(payment(&s1, 6), &r), &w,
+              ("Held tefBAD_AUTH", "None", Some("Batch")), ("Invalid tefBAD_AUTH", "None"));
+        t.row("B6 the same Batch, the outer account signed by a random key: final", &[&other], &by_x, &w,
+              ("Invalid tefBAD_AUTH", "None", Some("Batch")), ("Invalid tefBAD_AUTH", "None"));
+        t.row("B7 the same Batch, a third account: final", &[&other], &single(payment(&s2, 5), &r), &w,
+              ("Invalid tefBAD_AUTH", "None", None), ("Invalid tefBAD_AUTH", "None"));
+        // No new refusal: what an inner transaction may take away still passes.
+        t.row("B8 the master key disabled in a Batch, then master-signed", &[&one("AccountSet", json!({"SetFlag": 4}))], &by_a, &wr,
+              ("Valid", "None", Some("Batch")), ("Valid", "None"));
+        t.row("B9 the RegularKey removed in a Batch, then signed by it", &[&one("SetRegularKey", json!({}))], &by_r, &wr,
+              ("Valid", "None", Some("Batch")), ("Valid", "None"));
+        // Payments alone change nothing about who may sign; a used sequence stays final.
+        let pays = batch(&a, ALL_OR_NOTHING, vec![(&a, payment(&a, 6)), (&a, payment(&a, 7))]);
+        t.row("B10 a Batch of payments, then a random key: final", &[&pays], &by_x, &w,
+              ("Invalid tefBAD_AUTH", "None", Some("Batch")), ("Invalid tefBAD_AUTH", "None"));
+        let b = one("SetRegularKey", set_rk.clone());
+        t.row("B11 a used sequence stays final", &[&b], &single(payment(&a, 4), &r), &w,
+              ("Invalid tefPAST_SEQ", "None", Some("Batch")), ("Invalid tefPAST_SEQ", "None"));
+        // With another change pending outside a Batch, which the overlay does take.
+        let set_x = single(tx("SetRegularKey", &a, 9, 100, json!({"RegularKey": x.addr()})), &a);
+        t.row("B12 the Batch's key, while a plain SetRegularKey sets another", &[&b, &set_x], &by_r, &w,
+              ("Held tefBAD_AUTH", "None", Some("in a validated ledger")), ("Invalid tefBAD_AUTH", "None"));
+        let taken = if overlay { "Valid" } else { "Held tefBAD_AUTH" };
+        t.row("B13 the plain one's key", &[&b, &set_x], &by_x, &w, (taken, "None", Some("in a validated ledger")),
+              ("Invalid tefBAD_AUTH", "None"));
+        let n = t.rows;
+        assert!(t.bad.is_empty(), "overlay {overlay}: {} of {n} rows differ:\n{}", t.bad.len(), t.bad.join("\n"));
+        println!("overlay {overlay}: {n} rows as expected");
+    }
+    done();
+}
+
 #[test]
 fn predictions_in_flight() {
     let _g = serial();
@@ -511,6 +615,13 @@ fn tokens_named_in_amounts_and_types_that_name_nothing() {
         "IssuerEncryptionKey": h(&vec![0x11; KEY]), "ZKProof": h(&vec![0xAB; 2000]), "Sequence": 6}));
     t.row("T8 MPTokenIssuanceCreate, then its key", &[&create], &set, &w, ("Valid", "Unknown in flight: transaction type 54", issuance),
           ("Valid", "Code tecOBJECT_NOT_FOUND"));
+
+    let inside = batch(&p.c, ALL_OR_NOTHING, vec![(&p.c, tx("Payment", &p.c, 6, 0, json!({"Destination": p.a.addr(), "Amount": token}))),
+                                                  (&p.c, payment(&p.c, 7))]);
+    t.row("T16 a Payment of the token inside a Batch", &[&inside], &s, &w, ("Valid", "Unknown in flight: Batch", holding), bad);
+    let inside = batch(&p.c, ALL_OR_NOTHING, vec![(&p.c, tx("OfferCreate", &p.c, 6, 0, json!({"TakerGets": token, "TakerPays": "1000000"}))),
+                                                  (&p.c, payment(&p.c, 7))]);
+    t.row("T17 an offer of the token inside a Batch", &[&inside], &s, &w, ("Valid", "Unknown in flight: Batch", issuance), bad);
 
     // What the fields do not name.
     let names_nothing = Some("do not name every entry");

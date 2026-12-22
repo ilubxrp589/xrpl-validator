@@ -526,6 +526,10 @@ fn what_stays_unknown() {
     let to_new = send(&p, 5, json!({"Destination": addr(&[0x77; 20])}));
     t.row("U25 a Payment may create the destination", &[&made], &to_new, &w,
           (u, &["Payment", "may create this account"]), u, "Code tecNO_TARGET");
+    // A ballot type's prediction is the record's, with the overlay on too.
+    let no_ballot = signed("BallotDelete", &p.b, 5, json!({"BallotID": h(&[7; 32])}));
+    t.row("U26 an EscrowFinish, then a ballot type", &[&finish], &no_ballot, &w,
+          (u, &["transaction type 2", "do not name"]), u, "Code tecNO_ENTRY");
     t.finish();
 }
 

@@ -744,6 +744,25 @@ fn a_quantum_recover_in_flight_changes_who_may_sign_for_owner() {
     assert!(xrpl_node::mempool::note_in_flight(&recover));
     t.row("in flight: signed by the sender, now its RegularKey", &by_q, &w, "Valid", "None");
     t.row("in flight: signed by its master, now disabled", &by_master, &w, "Held tefMASTER_DISABLED", "None");
+    // The same inside a Batch: it may not apply, so Owner's payment signed by the sender is held, and one signed by the
+    // master key still passes. With the overlay and with the record alone.
+    let inner = |kind: &str, seq: u32, extra: Value| {
+        let mut i = tx(kind, &q.addr(), 0, extra);
+        for (k, v) in [("Fee", json!("0")), ("Sequence", json!(seq)), ("Flags", json!(0x4000_0000u32)), ("SigningPubKey", json!(""))] {
+            i[k] = v;
+        }
+        json!({"RawTransaction": i})
+    };
+    let raw = json!([inner("QuantumRecover", 6, json!({"Owner": MASTER, "ZKProof": h(&proof)})),
+                     inner("Payment", 7, json!({"Destination": addr(&[0x99; 20]), "Amount": "1000000"}))]);
+    let in_batch = single(tx("Batch", &q.addr(), 400_000, json!({"Flags": 0x0001_0000u32, "RawTransactions": raw})), &q);
+    for overlay in [true, false] {
+        xrpl_node::mempool::set_in_flight(true);
+        xrpl_node::mempool::set_in_flight_overlay(overlay);
+        assert!(xrpl_node::mempool::note_in_flight(&in_batch));
+        t.row(&format!("in a Batch: signed by the sender (overlay {overlay})"), &by_q, &w, "Held tefBAD_AUTH", "None");
+        t.row(&format!("in a Batch: signed by its master (overlay {overlay})"), &by_master, &w, "Valid", "None");
+    }
     xrpl_node::mempool::set_signing_authority(false);
     xrpl_node::mempool::set_in_flight_overlay(false);
     xrpl_node::mempool::set_in_flight(false);
