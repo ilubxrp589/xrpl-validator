@@ -8,7 +8,7 @@
 //! |---|---|---|
 //! | rippled 3.5.0 (mainnet, testnet; the build without `pq`) | rippled 3.5.0's `server_definitions` | [`rippled`]: the SDK's develop definitions less the items of `xrplf/quantum` it adds to them ([`QUANTUM_ITEMS`]) |
 //! | XRPLF `xrplf/quantum` @683bd971f0 (`pq`, profile `Quantum`) | rippled 3.5.0's and `PQKeySet` 96, `SetManifest` 97, … | the SDK's `Definitions::develop()` |
-//! | AlphaNet's code (`pq`, profile `AlphaNet`) | AlphaNet's: `PQKeySet` 242, `SetManifest` 253, … | AlphaNet's own `server_definitions` at xrpld 5f17c29 (hash `42FEACC3…AEA7`, vendored; since 2026-12-14, Lether L2), not bound to network 24100 ([`alphanet`]); without `pq`, the SDK's bundled copy (hash `3E5A4A09…8E2B`) |
+//! | AlphaNet's code (`pq`, profile `AlphaNet`) | AlphaNet's: `PQKeySet` 242, `SetManifest` 253, … | AlphaNet's own `server_definitions` at xrpld c755b98 (hash `2E6A6538…4065`, vendored; since 2026-12-21; from 2026-12-14 5f17c29's `42FEACC3…AEA7`, which it only adds to), not bound to network 24100 ([`alphanet`]); without `pq`, the SDK's bundled copy (hash `3E5A4A09…8E2B`) |
 //!
 //! AlphaNet runs a composed build (`3.5.0-alphanet.3+3d9b1ab`: develop and 25 feature branches, one of them
 //! `xrplf/alphanet-uov-falcon` @8b755aec22, "AUF"). A private network of AUF alone numbers every item it has as AlphaNet
@@ -100,9 +100,21 @@ pub const ALPHANET_5F17C29_JSON: &str = include_str!("../tests/vectors/server_de
 #[cfg(feature = "pq")]
 pub const ALPHANET_5F17C29_HASH: &str = "42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7";
 
+/// Feature `pq`: AlphaNet's `server_definitions` answer at xrpld c755b98 (AlphaNet's build since about 2026-12-18,
+/// read 2026-12-22 02:46Z, `docs/post-quantum/key-moves-2026-12-21.md` §1), vendored as it came. It only adds to
+/// [`ALPHANET_5F17C29_JSON`]: the fields `PreviousKeyExpiration` (UInt32 186) and `PreviousPublicKey` (Blob 244), the
+/// transactions `QuantumRecover` (198), `PaymentChannelRotate` (199) and `ConfidentialMPTMigrate` (254), and
+/// `tefKEY_RETIRED` (-106). The engine's AlphaNet numbering since 2026-12-21.
+#[cfg(feature = "pq")]
+pub const ALPHANET_C755B98_JSON: &str = include_str!("../tests/vectors/server_definitions_alphanet_c755b98_2026-12-21.json");
+
+/// The hash [`ALPHANET_C755B98_JSON`] carries.
+#[cfg(feature = "pq")]
+pub const ALPHANET_C755B98_HASH: &str = "2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065";
+
 static ALPHANET: LazyLock<Definitions> = LazyLock::new(|| {
     #[cfg(feature = "pq")]
-    let (json, want) = (ALPHANET_5F17C29_JSON, Some(ALPHANET_5F17C29_HASH));
+    let (json, want) = (ALPHANET_C755B98_JSON, Some(ALPHANET_C755B98_HASH));
     #[cfg(not(feature = "pq"))]
     let (json, want): (&str, Option<&str>) = (ALPHANET_DEFINITIONS_JSON, None);
     serde_json::from_str::<Value>(json)
@@ -119,7 +131,7 @@ static ALPHANET: LazyLock<Definitions> = LazyLock::new(|| {
 });
 
 /// AlphaNet's numbering for any network that runs AlphaNet's code: AlphaNet's `server_definitions` (with `pq`, xrpld
-/// 5f17c29's, [`ALPHANET_5F17C29_JSON`]; without it, as the SDK bundles it), read with
+/// c755b98's, [`ALPHANET_C755B98_JSON`]; without it, as the SDK bundles it), read with
 /// `Definitions::from_server_definitions` (hash-checked), so not bound to AlphaNet's network ID 24100 as
 /// `Definitions::alphanet()` is (a private network of AlphaNet's code uses its own ID, 24199 in our drills).
 pub fn alphanet() -> &'static Definitions {

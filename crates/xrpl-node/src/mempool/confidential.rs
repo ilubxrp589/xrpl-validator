@@ -42,10 +42,13 @@ pub(crate) const TT_SEND: u16 = 88;
 pub(crate) const TT_CLAWBACK: u16 = 89;
 pub(crate) const TT_MIRROR_UPDATE: u16 = 92;
 pub(crate) const TT_HOLDER_KEY_UPDATE: u16 = 93;
+/// AlphaNet's `c755b98`: `ConfidentialMPTMigrate` (XRPLF's `xrplf/confidential-balance-move` @fb83da2288,
+/// `transactions.macro`, amendment ConfidentialMPTMigration; `docs/post-quantum/key-moves-2026-12-21.md`).
+pub(crate) const TT_MIGRATE: u16 = 254;
 
 /// A confidential type (whose template E1 checks).
 pub(crate) fn is_confidential(tt: u16) -> bool {
-    matches!(tt, TT_ISSUANCE_SET | TT_CONVERT..=TT_CLAWBACK | TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE)
+    matches!(tt, TT_ISSUANCE_SET | TT_CONVERT..=TT_CLAWBACK | TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE | TT_MIGRATE)
 }
 
 // ---- fields (type, nth) in AlphaNet's numbering (42FEACC3) ----------------------------------------------------------
@@ -264,8 +267,9 @@ fn issuance_id(top: &[Field<'_>]) -> Option<[u8; 24]> {
 
 // ---- E1: the template ------------------------------------------------------------------------------------------------
 
-/// A transaction format of the vendored 42FEACC3 answer: the fields it requires and the ones it allows (with the common
-/// fields), by code; names for the messages.
+/// A transaction format of the vendored answer (`2E6A6538…`, AlphaNet's `c755b98`; until 2026-12-21 `42FEACC3…`, whose
+/// formats are the same for every type it has): the fields it requires and the ones it allows (with the common fields),
+/// by code; names for the messages. The confidential and ballot types, and since `c755b98` the two key moves.
 struct Template {
     required: Vec<(F, String)>,
     allowed: HashSet<F>,
@@ -273,7 +277,7 @@ struct Template {
 
 static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
     let mut out = HashMap::new();
-    let Ok(v) = serde_json::from_str::<Value>(crate::numbering::ALPHANET_5F17C29_JSON) else { return out };
+    let Ok(v) = serde_json::from_str::<Value>(crate::numbering::ALPHANET_C755B98_JSON) else { return out };
     let r = v.get("result").unwrap_or(&v);
     let defs = crate::numbering::alphanet();
     let code = |name: &str| defs.field(name).and_then(|d| Some((u8::try_from(d.type_code).ok()?, u8::try_from(d.field_code).ok()?)));
@@ -291,7 +295,7 @@ static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
     let Some(types) = r.get("TRANSACTION_TYPES").and_then(Value::as_object) else { return out };
     for (name, number) in types {
         let Some(tt) = number.as_u64().and_then(|n| u16::try_from(n).ok()) else { continue };
-        if !is_confidential(tt) && !is_ballot(tt) {
+        if !is_confidential(tt) && !is_ballot(tt) && !matches!(tt, super::key_moves::TT_QUANTUM_RECOVER | super::key_moves::TT_PAYCHAN_ROTATE) {
             continue;
         }
         let mut t = Template { required: Vec::new(), allowed: HashSet::new() };
@@ -361,6 +365,8 @@ pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
     match tt {
         TT_SEND if has(top, CREDENTIAL_IDS) && off("Credentials") => Err(tem("temDISABLED")),
         TT_MIRROR_UPDATE if off("ConfidentialTransfer") => Err(tem("temDISABLED")),
+        // `ConfidentialMPTMigrate::checkExtraFeatures`: ConfidentialTransferLattice.
+        TT_MIGRATE if off("ConfidentialTransferLattice") => Err(tem("temDISABLED")),
         _ => Ok(()),
     }
 }
@@ -382,6 +388,7 @@ pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
         TT_SEND => send(top, lattice),
         TT_CLAWBACK => clawback(top, lattice),
         TT_ISSUANCE_SET => issuance_set(top, lattice),
+        TT_MIGRATE => migrate(top),
         // No lattice form (`T/ConfidentialMPTMirrorUpdate.cpp:32-34`, `T/ConfidentialMPTHolderKeyUpdate.cpp:41-43`).
         TT_MIRROR_UPDATE | TT_HOLDER_KEY_UPDATE if lattice == Some(true) => Err(tem("temDISABLED")),
         _ => Ok(()),
@@ -660,6 +667,27 @@ fn issuance_set(top: &[Field<'_>], lattice: Option<bool>) -> Result<(), Refusal>
     }
 }
 
+/// `ConfidentialMPTMigrate::preflight` (`ConfidentialMPTMigrate.cpp:58-80`, `c755b98`'s), in its order: not by the
+/// issuer (`temMALFORMED`); `HolderEncryptionKey` a lattice key (`temMALFORMED`); `IssuerEncryptedAmount` one part
+/// and the joined encryption decoding (`temBAD_CIPHERTEXT`); `ZKProof` the 223,290-byte receipt, then a register proof
+/// of 1 to 49,152 bytes (`temMALFORMED`).
+fn migrate(top: &[Field<'_>]) -> Result<(), Refusal> {
+    if submitter_is_issuer(top) {
+        return Err(tem_because("temMALFORMED", "the issuer holds no confidential balance"));
+    }
+    if !key_ok(top, HOLDER_KEY) {
+        return Err(tem_because("temMALFORMED", "HolderEncryptionKey is not a lattice key"));
+    }
+    let (h, i) = (val(top, HOLDER_AMOUNT).unwrap_or_default(), val(top, ISSUER_AMOUNT).unwrap_or_default());
+    if i.len() != POLY_BYTES || !is_encryption(&[h, i].concat(), 2) {
+        return Err(tem("temBAD_CIPHERTEXT"));
+    }
+    if xrpl_zk::transaction::migrate::split_proof(val(top, ZK_PROOF).unwrap_or_default()).is_none() {
+        return Err(tem_because("temMALFORMED", "ZKProof is not the receipt and a register proof"));
+    }
+    Ok(())
+}
+
 // ---- E3: the fee ---------------------------------------------------------------------------------------------------
 
 /// The extra base fees the type adds (`calculateBaseFee(view, tx, m)`, `Transactor.cpp:586-593`): `kConfidentialFee
@@ -680,6 +708,9 @@ pub(crate) fn fee_multiplier(top: &[Field<'_>], tt: u16) -> Option<u64> {
         TT_CONVERT_BACK | TT_SEND | TT_CLAWBACK if lattice => 34,
         TT_CONVERT_BACK | TT_SEND | TT_CLAWBACK => 9,
         TT_ISSUANCE_SET if lattice && has(top, ZK_PROOF) => 9,
+        // `ConfidentialMPTMigrate::calculateBaseFee`: kLatticeFeeMultiplier, always (it exists only under the lattice
+        // rules).
+        TT_MIGRATE => 34,
         _ => 0,
     })
 }
@@ -719,7 +750,7 @@ pub fn set_parent_close_time(seconds: Option<u32>) {
     PARENT_CLOSE_TIME.store(seconds.map_or(u64::MAX, u64::from), Ordering::Relaxed);
 }
 
-fn parent_close_time() -> Option<u32> {
+pub(crate) fn parent_close_time() -> Option<u32> {
     u32::try_from(PARENT_CLOSE_TIME.load(Ordering::Relaxed)).ok()
 }
 
@@ -1021,6 +1052,7 @@ pub(crate) fn predict(top: &[Field<'_>], tt: u16, state: State<'_>) -> Predictio
         TT_SEND => send_claim(top, &c, &account),
         TT_CLAWBACK => clawback_claim(top, &c, &account),
         TT_ISSUANCE_SET => issuance_set_claim(top, &c, &account),
+        TT_MIGRATE => migrate_claim(top, &c, &account),
         _ => Ok(unknown("no lattice form")),
     };
     step.unwrap_or_else(|p| p)
@@ -1278,14 +1310,65 @@ fn issuance_set_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Ste
     if len(&iss, SCHEMA) > 0 && len(&iss, METADATA) > 0 {
         return Err(unknown("the issuance's schema and metadata (dataMatchesSchema) are not ported"));
     }
-    need(!has(&iss, ISSUER_KEY), "tecNO_PERMISSION", "a lattice issuer key is never replaced")?;
+    // `c755b98` (`MPTokenIssuanceSet.cpp`, `isIssuerKeyMigration`): under ConfidentialMPTMigration a lattice key may
+    // replace a stored key that is not a lattice key, also with a confidential outstanding amount, unless that amount
+    // is above what a lattice ciphertext holds.
+    let migrates = amendment_on("ConfidentialMPTMigration") && has(&iss, ISSUER_KEY) && !key_ok(&iss, ISSUER_KEY);
+    need(!has(&iss, ISSUER_KEY) || migrates, "tecNO_PERMISSION", "a lattice issuer key is never replaced")?;
     need(c.can_hold(), "tecNO_PERMISSION", "no confidential balances")?;
-    need(u64_of(&iss, COA).unwrap_or(0) == 0, "tecNO_PERMISSION", "a confidential outstanding amount")?;
+    let coa = u64_of(&iss, COA).unwrap_or(0);
+    need(coa == 0 || migrates, "tecNO_PERMISSION", "a confidential outstanding amount")?;
+    need(!(migrates && coa > MAX_LATTICE_AMOUNT), "tecLIMIT_EXCEEDED", "the confidential outstanding amount is above 2^32 - 1")?;
     // L4 §1.2: the register proof (`:391-401`), the last step; a key that does not decode is `tecBAD_PROOF` too.
     let context = xrpl_lattice::context::issuance_set(account, &c.id, seq_proxy(top));
     let proof = val(top, ZK_PROOF).unwrap_or_default();
     let ok = lt_key(top, ISSUER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(proof, &context, &key)));
     Ok(proof_verdict("register", ok))
+}
+
+/// `ConfidentialMPTMigrate::preclaim` (`ConfidentialMPTMigrate.cpp:88-130`, `c755b98`'s), after the issuance
+/// (`tecOBJECT_NOT_FOUND`, in [`predict`]): the issuance holds confidential balances under a lattice key; the MPToken
+/// exists and holds an EC balance (a 33-byte key, two 66-byte ciphertexts, each valid); `checkFrozen`; `requireAuth`;
+/// the register proof of the new key (type 254's context) before the receipt; the receipt against `getMigrateBinding`.
+fn migrate_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
+    let iss = c.iss();
+    need(c.can_hold() && key_ok(&iss, ISSUER_KEY), "tecNO_PERMISSION", "no confidential balances or no lattice issuer key")?;
+    let Some(m_raw) = c.mptoken(account) else { return Err(tec("tecOBJECT_NOT_FOUND", "no MPToken")) };
+    let m = fields(&m_raw).unwrap_or_default();
+    let ec = |f: F, n: usize, ok: fn(&[u8]) -> bool| val(&m, f).is_some_and(|v| v.len() == n && ok(v));
+    need(
+        ec(HOLDER_KEY, 33, ec_point) && ec(SPENDING, EC_CIPHERTEXT, ec_ciphertext) && ec(INBOX, EC_CIPHERTEXT, ec_ciphertext),
+        "tecNO_PERMISSION",
+        "no EC balance, or it moved already",
+    )?;
+    c.check_frozen(account)?;
+    c.require_auth(account)?;
+    let proof = val(top, ZK_PROOF).unwrap_or_default();
+    let Some((receipt, register)) = xrpl_zk::transaction::migrate::split_proof(proof) else {
+        return Err(unknown("ZKProof does not split (preflight refuses it)"));
+    };
+    let reg_context = xrpl_zk::transaction::migrate::register_context(account, &c.id, seq_proxy(top));
+    let ok = lt_key(top, HOLDER_KEY).is_some_and(|key| timed(|| xrpl_lattice::verify::register(register, &reg_context, &key)));
+    if !ok {
+        return Err(tec("tecBAD_PROOF", "the register proof of the new key does not verify"));
+    }
+    let context = xrpl_zk::transaction::migrate::context(account, &c.id, seq_proxy(top), version(&m));
+    let parts = xrpl_zk::transaction::migrate::MigrateFields {
+        stored_key: val(&m, HOLDER_KEY).unwrap_or_default(),
+        spending: val(&m, SPENDING).unwrap_or_default(),
+        inbox: val(&m, INBOX).unwrap_or_default(),
+        new_key: val(top, HOLDER_KEY).unwrap_or_default(),
+        issuer_key: val(&iss, ISSUER_KEY).unwrap_or_default(),
+        holder_amount: val(top, HOLDER_AMOUNT).unwrap_or_default(),
+        issuer_amount: val(top, ISSUER_AMOUNT).unwrap_or_default(),
+    };
+    let Ok(binding) = xrpl_zk::transaction::migrate::binding(&context, &parts) else {
+        return Err(unknown("a field of the binding is not of its length"));
+    };
+    if !super::key_moves::zk::migrate_verify(receipt, &binding) {
+        return Err(tec("tecBAD_PROOF", "the receipt does not hold for this transaction's binding"));
+    }
+    Ok(Prediction::Code("tesSUCCESS".into()))
 }
 
 #[cfg(test)]

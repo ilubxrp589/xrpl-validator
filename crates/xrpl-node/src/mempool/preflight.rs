@@ -92,6 +92,14 @@ fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
         if super::confidential::is_ballot(tt) && super::confidential::applies() {
             return Ok(Some("ConfidentialVoting"));
         }
+        // AlphaNet `c755b98` (`docs/post-quantum/key-moves-2026-12-21.md`): QuantumRecover 198 under QuantumSunset,
+        // PaymentChannelRotate 199 under its own, ConfidentialMPTMigrate 254 under ConfidentialMPTMigration.
+        if let Some(feature) = super::key_moves::type_feature(tt) {
+            return Ok(Some(feature));
+        }
+        if tt == super::confidential::TT_MIGRATE && super::confidential::applies() {
+            return Ok(Some("ConfidentialMPTMigration"));
+        }
     }
     let post_quantum_branch = cfg!(feature = "pq");
     Ok(match tt {
@@ -271,9 +279,12 @@ pub(crate) fn preflight(
         }
         _ => {
             // With `pq`, on AlphaNet's profile: the confidential types' preflight, with and without the lattice rules
-            // (xrpld 5f17c29; `confidential::preflight`, `docs/post-quantum/lether-l2-2026-12-14.md` §3).
+            // (xrpld 5f17c29; `confidential::preflight`, `docs/post-quantum/lether-l2-2026-12-14.md` §3); AlphaNet
+            // `c755b98`'s key moves (`key_moves::preflight`).
             #[cfg(feature = "pq")]
             super::confidential::preflight(top, tt)?;
+            #[cfg(feature = "pq")]
+            super::key_moves::preflight(top, tt)?;
             type_preflight(top, tt)?
         }
     }
@@ -346,6 +357,8 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
         if let Some(sponsor) = get(top, 14, 38).and_then(super::stobject::inner) {
             super::passkey::check_passkey(&sponsor)?;
         }
+        // AlphaNet `c755b98`: QuantumSunset's tefKEY_RETIRED, over every signing object (`key_moves::preflight1`).
+        super::key_moves::preflight1(top)?;
     }
     // A Ticket and AccountTxnID together (`:283-284`).
     let seq = get(top, 2, 4).and_then(|f| be_u32(f.value)).unwrap_or(0);
@@ -411,7 +424,7 @@ pub const MESSAGE_KEY_NOT_ENABLED: &str = "the MessageKey is of a key type these
 /// `KeyAlgorithm.cpp:45-52`): secp256k1, Ed25519, ML-DSA-44 under Quantum. Without feature `pq`, mainline xrpld's
 /// rule (`develop` b099b259f, `PublicKey.cpp:208-219`): secp256k1 and Ed25519 only; mainline has no Passkey. Passkey
 /// follows the mempool's rule for any amendment: unknown rules refuse nothing.
-fn key_type_enabled(key: &[u8]) -> bool {
+pub(crate) fn key_type_enabled(key: &[u8]) -> bool {
     if key.len() == 33 && matches!(key[0], 0x02 | 0x03 | 0xED) {
         return true;
     }

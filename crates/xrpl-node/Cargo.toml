@@ -25,7 +25,13 @@ ffi = ["dep:xrpl-ffi"]
 # engine is unchanged. See src/pq.rs.
 # Since 2026-12-15 (the test branch pq/lattice) it also verifies the lattice proofs of ConfidentialTransferLattice in
 # the confidential MPT prediction (src/mempool/confidential.rs), which the live listener does not call.
-pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice"]
+# Since 2026-12-21 also AlphaNet c755b98's QuantumSunset, PaymentChannelRotate, QuantumRecover and ConfidentialMPTMigrate
+# (`docs/post-quantum/key-moves-2026-12-21.md`), whose receipts it checks through the SDK's `zk-receipts` (`xrpl-zk`).
+pq = ["dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice", "dep:xrpl-zk"]
+# LAB ONLY, never in a normal build: receipt checks against image IDs the lab gives (`mempool::set_lab_image_ids`), for a
+# lab server whose guests we built ourselves (a guest's image ID depends on its build). The same checks as the SDK's,
+# with the ID as a parameter; risc0-zkvm and bincode are the ones `xrpl-zk` already brings (no new crate).
+lab-image-ids = ["pq", "dep:risc0-zkvm", "dep:bincode"]
 
 [dependencies]
 # The same crate and version the SDK's `pq/dilithium` branch checked against NIST's ACVP vectors and
@@ -46,6 +52,11 @@ xrpl-shrincs = { workspace = true, optional = true }
 # The lattice proofs of ConfidentialTransferLattice (feature `pq`): see the workspace Cargo.toml. The engine only verifies
 # (and reads the byte forms); no key, randomness or proving is used.
 xrpl-lattice = { workspace = true, optional = true }
+# AlphaNet c755b98's receipts (feature `pq`): see the workspace Cargo.toml.
+xrpl-zk = { workspace = true, optional = true }
+# Feature `lab-image-ids` only: the very versions xrpl-zk uses.
+risc0-zkvm = { version = "=3.2.0", default-features = false, features = ["std", "disable-dev-mode"], optional = true }
+bincode = { version = "1.3", optional = true }
 xrpl-core = { workspace = true }
 xrpl-ledger = { path = "../xrpl-ledger" }
 xrpl-ffi = { path = "../xrpl-ffi", optional = true }

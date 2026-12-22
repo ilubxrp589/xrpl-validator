@@ -432,6 +432,10 @@ pub fn validate(blob: &[u8], tx_hash: Hash256, state: State<'_>) -> (ValidationR
     if let Some(reason) = algo_gate(&keys) {
         return invalid(reason.into(), Some(tf));
     }
+    // AlphaNet `c755b98`: QuantumSunset's gate, right after the ML-DSA-65 gate (`key_moves::sunset_gates`).
+    if super::key_moves::sunset_gates(&top) {
+        return invalid(super::key_moves::RETIRED_BY_SUNSET.into(), Some(tf));
+    }
     // AlphaNet's rules: a UOV account reference before QuantumUOV (apply.cpp:177-186).
     if pq::profile() == pq::Profile::AlphaNet && !pq::quantum_uov_enabled() && keys.iter().any(|k| pq::is_account_reference(k)) {
         return invalid(pq::BEFORE_QUANTUM_UOV.into(), Some(tf));

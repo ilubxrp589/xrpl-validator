@@ -226,6 +226,12 @@ fn check(rpc: &Rpc, blob: &[u8], spec: &str) -> Result<Value, String> {
         // L9: how many transactions were in flight, and the one this check's verdict or prediction names.
         "in_flight": in_flight,
         "in_flight_note": xrpl_node::mempool::in_flight_note(),
+        // AlphaNet c755b98: the image IDs the receipt checks used (XRPLF's unless a lab build was given its own).
+        "receipt_image_ids": {
+            "recover": hex::encode_upper(xrpl_node::mempool::image_ids().0),
+            "migrate": hex::encode_upper(xrpl_node::mempool::image_ids().1),
+            "xrplf": xrpl_node::mempool::image_ids().2,
+        },
     }))
 }
 
@@ -266,6 +272,19 @@ fn main() {
                 } else {
                     Some(v.parse::<u64>().unwrap_or_else(|e| die(&format!("--max-fee-drops: {e}"))))
                 }));
+            }
+            // LAB ONLY (feature `lab-image-ids`, never in a normal build): `<recover hex>,<migrate hex>`, the image IDs of
+            // a lab server's own guests; `-` keeps XRPLF's for that one.
+            #[cfg(feature = "lab-image-ids")]
+            "--lab-image-ids" => {
+                let v = value();
+                let id = |h: &str| -> Option<[u8; 32]> {
+                    (h != "-").then(|| {
+                        hex::decode(h).ok().and_then(|b| b.try_into().ok()).unwrap_or_else(|| die("--lab-image-ids: 64 hex digits each"))
+                    })
+                };
+                let (r, m) = v.split_once(',').unwrap_or_else(|| die("--lab-image-ids <recover hex>,<migrate hex>"));
+                xrpl_node::mempool::set_lab_image_ids(id(r), id(m));
             }
             other => die(&format!("unknown argument {other}")),
         }

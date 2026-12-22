@@ -55,6 +55,8 @@ const CODES: &[(&str, i32, &str)] = &[
     ("tefBAD_SIGNATURE", -186, "A signature is provided for a non-signer."),
     ("tefBAD_QUORUM", -185, "Signatures provided do not meet the quorum."),
     ("tefNOT_MULTI_SIGNING", -184, "Account has no appropriate list of multi-signers."),
+    // AlphaNet `c755b98` (`xrplf/quantum-sunset`, `TER.h`, `TER.cpp`): QuantumSunset (feature `pq`'s rules).
+    ("tefKEY_RETIRED", -106, "A signing key is of a type that QuantumSunset retired."),
     ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),
     ("terNO_ACCOUNT", -96, "The source account does not exist."),
 ];

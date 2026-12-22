@@ -38,6 +38,13 @@ xrpl-shrincs = { package = "halcyon-xrpl-shrincs", git = "https://github.com/ilu
 #   features; the default build compiles those two newer versions and nothing else new (`cargo update -p zeroize
 #   --precise 1.9.2` on a lock that holds 1.8.2). sha3 0.10.9 and keccak 0.1.6 are new and `pq` only.
 xrpl-lattice = { package = "halcyon-xrpl-lattice", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "d42d07bc72cc28d4d974252d58b91c9e08f5375f", features = ["std"] }
+# - `xrpl-zk`: the SDK's `halcyon-xrpl-core` at 7709245 (2026-12-21, branch `pq/lattice`), feature `pq` of xrpl-node
+#   only, for AlphaNet c755b98's receipts (`docs/post-quantum/key-moves-2026-12-21.md`): its `transaction::recover`
+#   (QuantumRecover's binding and seed-proof check) and `transaction::migrate` (getMigrateBinding, the receipt check),
+#   with its `zk-receipts` feature (risc0-zkvm 3.2.0, verify only: XRPLF's crates/recover and crates/migrate). A second
+#   copy of the SDK's core under another name: `xrpl-core` stays a5cd7d7 for every build, so the default build is
+#   unchanged; the 98 crates `zk-receipts` adds come with `pq` alone.
+xrpl-zk = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "7709245c883a15ee649b000f85b85cc0862b1bee", default-features = false, features = ["std", "zk-receipts"] }
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }

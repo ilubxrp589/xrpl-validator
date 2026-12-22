@@ -8,14 +8,15 @@
 //! - a refusal from the signing-authority check (`authority.rs`: `tefBAD_AUTH`, `tefMASTER_DISABLED`,
 //!   `tefBAD_QUORUM`, `tefNOT_MULTI_SIGNING`, `tefBAD_SIGNATURE`) is `Held`, not final, while an in-flight transaction
 //!   changes who may sign for an entry the check read (SetRegularKey, SignerListSet, AccountSet setting or clearing
-//!   asfDisableMaster, PasskeyListSet);
+//!   asfDisableMaster, PasskeyListSet, and AlphaNet c755b98's QuantumRecover for its Owner);
 //! - a predicted result becomes `Unknown`, naming the in-flight transaction;
 //! - a `Valid` verdict stays `Valid`, with the note.
 //!
 //! L10b, option B for who may sign only ([`set_in_flight_overlay`], on top of the record): the signing-authority check
 //! runs on the validated state plus the in-flight effects of SetRegularKey (the RegularKey), AccountSet setting or
-//! clearing asfDisableMaster (the master flag), SignerListSet (the list, or none at quorum 0) and PasskeyListSet (the
-//! list, replaced), in the order they arrived. A pass through that view is `Valid`, as xrpld's open ledger would say;
+//! clearing asfDisableMaster (the master flag), SignerListSet (the list, or none at quorum 0), PasskeyListSet (the
+//! list, replaced) and QuantumRecover (Owner's RegularKey, and its master flag when the proof names the master key),
+//! in the order they arrived. A pass through that view is `Valid`, as xrpld's open ledger would say;
 //! a refusal that the in-flight changes decide (it read one, and the validated state alone does not refuse) is
 //! `Held`, naming them, since they may still fail; a refusal both views make is final.
 //!
@@ -70,6 +71,8 @@ enum Kind {
     VoteLock,
     /// A Ballot or a BallotVote.
     Ballot,
+    /// A payment channel: its key (PaymentChannelRotate) or its funds and balance.
+    Channel,
 }
 
 impl Kind {
@@ -86,6 +89,7 @@ impl Kind {
             Kind::PqKey => "a PQ key that signatures reference",
             Kind::VoteLock => "the voter's sequence and balance, and its vote lock (VoteLockedAmount on its MPToken)",
             Kind::Ballot => "a ballot or a ballot vote",
+            Kind::Channel => "a payment channel (its key, funds or balance)",
         }
     }
 }
@@ -101,6 +105,9 @@ enum Effect {
     SignerList(Option<(u32, Vec<([u8; 20], u32)>)>),
     /// The PasskeyList replaced: the accounts its keys sign for.
     Passkeys(Vec<[u8; 20]>),
+    /// AlphaNet `c755b98`'s QuantumRecover (`QuantumRecover::doApply`): `Owner`'s RegularKey becomes the sender, and
+    /// its master key is disabled when the proof was for it. (owner, regular key, master disabled)
+    Recover([u8; 20], [u8; 20], bool),
 }
 
 #[derive(Clone, Debug)]
@@ -185,6 +192,11 @@ fn type_name(tt: u16) -> String {
         super::confidential::TT_BALLOT_CAST_VOTE => "BallotCastVote",
         super::confidential::TT_BALLOT_FINALIZE => "BallotFinalize",
         super::confidential::TT_BALLOT_DELETE => "BallotDelete",
+        super::confidential::TT_MIGRATE => "ConfidentialMPTMigrate",
+        super::key_moves::TT_QUANTUM_RECOVER => "QuantumRecover",
+        super::key_moves::TT_PAYCHAN_ROTATE => "PaymentChannelRotate",
+        14 => "PaymentChannelFund",
+        15 => "PaymentChannelClaim",
         t => return format!("transaction type {t}"),
     };
     name.to_string()
@@ -243,6 +255,13 @@ fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<([u8; 32], K
         t if t == super::passkey::TT_PASSKEY_LIST_SET => {
             let key = sha512_half(&[&[0x00, 0x47][..], &account[..], &0u32.to_be_bytes()].concat());
             w.push((key, Kind::Authority));
+        }
+        // AlphaNet `c755b98`: a QuantumRecover changes who may sign for Owner (its RegularKey, and maybe its master
+        // flag).
+        super::key_moves::TT_QUANTUM_RECOVER if super::key_moves::applies() => {
+            if let Some(owner) = acct(top, 8, 2) {
+                w.push((root(&owner), Kind::Authority));
+            }
         }
         // A PQKeySet publishes a key under its id, or deletes the one its PQKeyID names (`PQKeySet.cpp:160-204`).
         t if t == n.pq_key_set => {
@@ -303,6 +322,12 @@ fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<([u8; 32], K
             }
         }
     }
+    // A payment channel a transaction names (Fund, Claim; AlphaNet `c755b98`'s Rotate replaces its key).
+    if matches!(tt, 14 | 15 | super::key_moves::TT_PAYCHAN_ROTATE) {
+        if let Some(c) = get(top, 5, 22).and_then(|x| <[u8; 32]>::try_from(x.value).ok()) {
+            w.push((c, Kind::Channel));
+        }
+    }
     if let Some(d) = acct(top, 8, 3) {
         w.push((root(&d), Kind::Destination));
     }
@@ -356,6 +381,9 @@ fn effect_of(top: &[Field<'_>], tt: u16) -> Option<Effect> {
             }
             entries.sort();
             Some(Effect::SignerList(Some((quorum, entries))))
+        }
+        super::key_moves::TT_QUANTUM_RECOVER if super::key_moves::applies() => {
+            super::key_moves::recover_effect(top).map(|(owner, key, master)| Effect::Recover(owner, key, master))
         }
         t if t == super::passkey::TT_PASSKEY_LIST_SET => {
             let mut ids = Vec::new();
@@ -448,6 +476,12 @@ pub(crate) fn overlay() -> Option<Overlay> {
             }
             Effect::Passkeys(p) => {
                 o.passkeys.insert(e.account, (p.clone(), by));
+            }
+            Effect::Recover(owner, key, master) => {
+                o.regular_key.insert(*owner, (Some(*key), by.clone()));
+                if *master {
+                    o.master.insert(*owner, (true, by));
+                }
             }
         }
     }

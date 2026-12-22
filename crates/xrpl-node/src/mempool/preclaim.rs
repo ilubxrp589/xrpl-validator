@@ -121,6 +121,12 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
     if let Some(m) = super::confidential::fee_multiplier(top, tt) {
         return default.saturating_add(base.saturating_mul(m));
     }
+    // AlphaNet `c755b98`: QuantumRecover costs one owner reserve (`QuantumRecover::calculateBaseFee`,
+    // `calculateOwnerReserveFee`), as AccountDelete does.
+    #[cfg(feature = "pq")]
+    if tt == super::key_moves::TT_QUANTUM_RECOVER && super::key_moves::applies() {
+        return fees.increment;
+    }
     match tt {
         // AccountDelete, AMMCreate, LedgerStateFix: one owner reserve, in place of the base fee
         // (`calculateOwnerReserveFee`, `Transactor.cpp:492-510`).

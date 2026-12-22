@@ -28,6 +28,10 @@ pub(crate) mod passkey;
 /// ConfidentialVoting's ballot types up to their first proof (`docs/post-quantum/ballots-2026-12-17.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod confidential;
+/// Feature `pq`, AlphaNet's profile: AlphaNet `c755b98`'s key moves (PaymentChannelRotate, QuantumRecover) and
+/// QuantumSunset (`docs/post-quantum/key-moves-2026-12-21.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod key_moves;
 /// Feature `pq`, behind a switch: who may sign (xrpld 5f17c29's `checkSingleSign` and `checkMultiSign`;
 /// `docs/post-quantum/signing-authority-2026-12-15.md`).
 #[cfg(feature = "pq")]
@@ -51,3 +55,7 @@ pub use in_flight::{
 pub use confidential::{set_parent_close_time, verify_timing as lattice_verify_timing, Prediction, VerifyTiming};
 #[cfg(feature = "pq")]
 pub use validate::{predict_unchecked, validate_transaction_predicted};
+#[cfg(feature = "pq")]
+pub use key_moves::{image_ids, RETIRED_BY_SUNSET};
+#[cfg(feature = "lab-image-ids")]
+pub use key_moves::set_lab_image_ids;

@@ -80,6 +80,10 @@ pub fn validate_transaction_predicted(
         if let Some(top) = super::stobject::fields(tx_blob) {
             let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
             predicted = super::confidential::predict(&top, tt, &watched);
+            // AlphaNet `c755b98`'s key moves, and a claim's key against a rotated channel (`key_moves::predict`).
+            if predicted == super::Prediction::None {
+                predicted = super::key_moves::predict(&top, tt, &watched);
+            }
             // Who may sign was not decided (`authority.rs`): xrpld may refuse before the type's own checks.
             if let (super::Prediction::Code(_), Some(why)) = (&predicted, super::authority_note()) {
                 predicted = super::Prediction::Unknown(format!("who may sign: {why}"));
@@ -117,7 +121,19 @@ pub fn predict_unchecked(tx_blob: &[u8], state: &dyn Fn(&[u8; 32]) -> Option<Vec
         return super::Prediction::Unknown("the transaction's fields do not parse".into());
     };
     let tt = super::preflight::tx_type(&top).unwrap_or(u16::MAX);
-    super::confidential::predict(&top, tt, state)
+    match super::confidential::predict(&top, tt, state) {
+        super::Prediction::None => super::key_moves::predict(&top, tt, state),
+        p => p,
+    }
+}
+
+/// The largest blob the mempool reads: 250,000 bytes, or with `pq` on AlphaNet's profile xrpld's 1 MB.
+fn max_tx_bytes() -> usize {
+    #[cfg(feature = "pq")]
+    if super::key_moves::applies() {
+        return 1 << 20;
+    }
+    250_000
 }
 
 /// The state reader the checks take.
@@ -131,8 +147,10 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     if tx_blob.len() < 20 {
         return (ValidationResult::Invalid("transaction too small".into()), tx_hash, None);
     }
-    // SECURITY(3.4): Reduced from 1MB to 250KB to match rippled's practical limit.
-    if tx_blob.len() > 250_000 {
+    // SECURITY(3.4): Reduced from 1MB to 250KB to match rippled's practical limit. With `pq` on AlphaNet's profile,
+    // xrpld's own limit (`kTxMaxSizeBytes`, 1 MB, `STTx.cpp:86`): a `c755b98` ConfidentialMPTMigrate carries a
+    // 223,290-byte receipt, an 8,800-byte key, a 10,560-byte encryption and its register proof.
+    if tx_blob.len() > max_tx_bytes() {
         return (ValidationResult::Invalid("transaction too large".into()), tx_hash, None);
     }
 
@@ -241,6 +259,13 @@ fn validate(tx_blob: &[u8], state: State<'_>) -> (ValidationResult, Hash256, Opt
     #[cfg(feature = "pq")]
     if let Some(reason) = super::pq_tx::algo_gate(&super::pq_tx::json_signature_keys(&decoded)) {
         return refuse(reason.into());
+    }
+    // AlphaNet `c755b98`: once QuantumSunset is enabled, a secp256k1 or Ed25519 key in any signature object signs
+    // nothing (`sunsetGatesSignature`, `checkValidity`, right after the ML-DSA-65 gate): refused unverified, no verdict
+    // cached, with xrpld's reason. A P-256 key is not retired.
+    #[cfg(feature = "pq")]
+    if super::key_moves::sunset_gates(&top) {
+        return refuse(super::key_moves::RETIRED_BY_SUNSET.into());
     }
     // On AlphaNet's rules, a UOV account reference in any signature object before QuantumUOV (checkValidity,
     // xrplf/alphanet-uov-falcon apply.cpp:177-186): refused unverified, no verdict cached.
