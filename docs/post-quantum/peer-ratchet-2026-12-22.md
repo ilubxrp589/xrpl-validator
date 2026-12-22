@@ -35,8 +35,26 @@ a fresh node identity each time, a ratchet asked for more often than xrpld's 300
 | 420 s, every 35 s | 6 (at 35, 105, 175, 245, 315 and 385 s) | 785 proposals, 776 validations, 260 status changes, 7 pings |
 
 Both ended because their time was up; no record failed its tag and AlphaNet did not close the link. The messages'
-signatures were not checked in these runs. The inbound side has met only our own outbound side, in the unit tests.
+signatures were not checked in these runs. The inbound side is below.
+
+## The inbound side, with xrpld dialling us
+`handshake::inbound_handshake_sealed` (feature `pq`; the live engine still accepts no peer) and
+`examples/pq_ratchet_accept.rs`, on two private networks of three validators: XRPLF's public branches with
+`xrplf/alphanet-pq-peering`, and the same code without it. xrpld was told to dial our tool. Expected results were written
+into the driver first (the lab's `privnet/peerlink_drill.py`): 4 of 4 as expected.
+
+| Run | Result |
+|---|---|
+| a peering node dials us, 720 s | sealed; xrpld started 2 ratchets by its own timer (300 s and 660 s), both finished, and its `peers` showed the same epoch; 718 proposals and 720 validations read, 490 messages of ours opened by xrpld; the link lasted |
+| one byte of one of our records flipped | xrpld closed the link within the second (its log, at `warning`, gave no reason) |
+| a node without the branch dials us, 60 s | no offer, an ordinary link, 60 proposals and 60 validations read |
+| the peering nodes' own links (control) | SecP384r1MLKEM1024, ratchet on |
+
+The TLS group of our link was X25519, so the limit under "Not ported" holds for inbound links too.
 
 ## Tests
+With the inbound side: `pq` 2,699 passed, 0 failed, 8 ignored (3 more: `tests/pq_ratchet_inbound.rs`); default 2,503
+passed, 0 failed, 6 ignored, unchanged. Before it:
+
 xrpl-node `--lib --bins --tests`: with `pq` 2,683 passed, 0 failed, 7 ignored (2,677 before: the 6 tests of `ratchet.rs`);
 default 2,503 passed, 0 failed, 6 ignored, as before.

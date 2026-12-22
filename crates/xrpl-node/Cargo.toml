@@ -121,6 +121,10 @@ name = "pq_ratchet_check"
 required-features = ["pq"]
 
 [[example]]
+name = "pq_ratchet_accept"
+required-features = ["pq"]
+
+[[example]]
 name = "pq_mempool_check"
 required-features = ["pq"]
 

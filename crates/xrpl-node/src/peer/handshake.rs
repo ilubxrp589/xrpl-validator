@@ -66,6 +66,121 @@ pub async fn outbound_handshake_sealed(
     handshake_with(addr, identity, network_id, "X-Protocol-Ctl: pqratchet=1;\r\n").await
 }
 
+/// The inbound side of the handshake, for the checks of [`super::ratchet`] against an xrpld that dials us
+/// (`examples/pq_ratchet_accept.rs`); the live engine accepts no peer. Reads the request, refuses another network or a
+/// session signature that does not hold, answers `101`, and takes `pqratchet` when the peer offered it, as xrpld's
+/// `PeerImp::doAccept` does.
+#[cfg(feature = "pq")]
+pub async fn inbound_handshake_sealed(
+    tcp: TcpStream,
+    acceptor: &openssl::ssl::SslAcceptor,
+    identity: &NodeIdentity,
+    network_id: u32,
+) -> Result<HandshakeResult, NodeError> {
+    use tokio::io::AsyncReadExt;
+    let refuse = |m: &str| NodeError::HandshakeFailed(m.to_string());
+    let ssl = openssl::ssl::Ssl::new(acceptor.context()).map_err(|e| NodeError::Connection(format!("SSL create: {e}")))?;
+    let mut tls = tokio_openssl::SslStream::new(ssl, tcp).map_err(|e| NodeError::Connection(format!("SSL stream: {e}")))?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    tokio::time::timeout_at(deadline, std::pin::Pin::new(&mut tls).accept())
+        .await
+        .map_err(|_| refuse("TLS accept timed out"))?
+        .map_err(|e| NodeError::Connection(format!("TLS accept: {e}")))?;
+    let mut shared_value = compute_shared_value(&tls)?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16384 {
+            return Err(refuse("headers too large"));
+        }
+        let n = tokio::time::timeout_at(deadline, tls.read_buf(&mut buf))
+            .await
+            .map_err(|_| refuse("header read timed out"))?
+            .map_err(|e| NodeError::HandshakeFailed(format!("read request: {e}")))?;
+        if n == 0 {
+            return Err(refuse("connection closed during headers"));
+        }
+    };
+    let remaining_bytes = buf.split_off(header_end);
+    let head = String::from_utf8_lossy(&buf);
+    let header = |name: &str| {
+        head.split("\r\n").skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
+    };
+    if !head.starts_with("GET / HTTP/1.1") {
+        return Err(refuse("not a peer request"));
+    }
+    if let Some(n) = header("Network-ID").filter(|n| n.parse() != Ok(network_id)) {
+        return Err(NodeError::HandshakeFailed(format!("the peer is on network {n}")));
+    }
+    let version = ["XRPL/2.2", "XRPL/2.1", "XRPL/2.0"]
+        .into_iter()
+        .find(|v| header("Upgrade").is_some_and(|u| u.split(',').any(|o| o.trim() == *v)))
+        .ok_or_else(|| refuse("no protocol version in common"))?;
+    let peer_public_key = header("Public-Key").and_then(decode_node_public_key).ok_or_else(|| refuse("no Public-Key"))?;
+    let signature = base64_decode(header("Session-Signature").ok_or_else(|| refuse("no Session-Signature"))?)
+        .map_err(|_| refuse("invalid base64 in Session-Signature"))?;
+    if !session_signature_valid(&peer_public_key, &shared_value, &signature)? {
+        return Err(refuse("peer session signature verification failed"));
+    }
+    let sealed = header("X-Protocol-Ctl").is_some_and(super::ratchet::accepted);
+
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: {version}\r\n\
+         Connect-As: Peer\r\n\
+         Server: {}\r\n\
+         Crawl: private\r\n\
+         {}\
+         Network-ID: {network_id}\r\n\
+         Public-Key: {}\r\n\
+         Session-Signature: {}\r\n\r\n",
+        crate::version::PEER_VERSION,
+        if sealed { "X-Protocol-Ctl: pqratchet=1;\r\n" } else { "" },
+        encode_node_public_key(identity.public_key()),
+        base64_encode(&identity.sign(&shared_value)?),
+    );
+    shared_value.zeroize();
+    let ratchet = if sealed {
+        Some(super::ratchet::PqRatchet::from_exporter(tls.ssl(), super::ratchet::Side::Inbound)?)
+    } else {
+        None
+    };
+    tls.write_all(response.as_bytes()).await.map_err(|e| NodeError::HandshakeFailed(format!("write response: {e}")))?;
+    Ok(HandshakeResult { stream: tls, peer_public_key, peer_ledger_seq: None, remaining_bytes, ratchet })
+}
+
+/// A TLS acceptor with a fresh self-signed certificate, for [`inbound_handshake_sealed`]: peers do not verify it, the
+/// session signature names the node.
+#[cfg(feature = "pq")]
+pub fn self_signed_acceptor() -> Result<openssl::ssl::SslAcceptor, NodeError> {
+    use openssl::{asn1::Asn1Time, bn::BigNum, ec, hash::MessageDigest, nid::Nid, pkey::PKey, ssl, x509};
+    let build = || -> Result<ssl::SslAcceptor, openssl::error::ErrorStack> {
+        let key = PKey::from_ec_key(ec::EcKey::generate(ec::EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?.as_ref())?)?;
+        let mut name = x509::X509NameBuilder::new()?;
+        name.append_entry_by_nid(Nid::COMMONNAME, "peer")?;
+        let name = name.build();
+        let mut cert = x509::X509Builder::new()?;
+        cert.set_version(2)?;
+        cert.set_serial_number(BigNum::from_u32(1)?.to_asn1_integer()?.as_ref())?;
+        cert.set_subject_name(&name)?;
+        cert.set_issuer_name(&name)?;
+        cert.set_pubkey(&key)?;
+        cert.set_not_before(Asn1Time::days_from_now(0)?.as_ref())?;
+        cert.set_not_after(Asn1Time::days_from_now(30)?.as_ref())?;
+        cert.sign(&key, MessageDigest::sha256())?;
+        let mut a = ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls())?;
+        a.set_verify(SslVerifyMode::NONE);
+        a.set_private_key(&key)?;
+        a.set_certificate(&cert.build())?;
+        Ok(a.build())
+    };
+    build().map_err(|e| NodeError::Connection(format!("SSL acceptor: {e}")))
+}
+
 /// The handshake, with `offers` (whole header lines, or nothing) added to the request.
 async fn handshake_with(
     addr: &str,
