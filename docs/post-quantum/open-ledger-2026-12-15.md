@@ -181,6 +181,22 @@ affected, and neither were the drills of §7 and §9: they had no such transacti
 
 Both come from one function, `ledger_overlay::touched`, which the overlay of §10 uses too.
 
+**Who may sign, changed inside a Batch (2026-12-22).** Until then a SetRegularKey, SignerListSet, PasskeyListSet or
+master-key change that was an inner transaction of a pending Batch was not recorded as one, here or in §8's overlay: a
+transaction signed by the new key was `Invalid`, for good. Now it is recorded for the inner transaction's own account (a
+QuantumRecover's for its Owner), and such a refusal is `Held`, naming the Batch.
+
+It is `Held` with the overlay on too, never passed on the strength of the inner change, because no open ledger has it:
+- xrpld runs the inner transactions only when it builds a closed ledger (`applyBatchTransactions`, `apply.cpp:447-509`,
+  reached from `BuildLedger.cpp:141` and `:258`). The open ledger applies the outer transaction alone
+  (`OpenLedger::applyOne`, `OpenLedger.cpp:172-189`);
+- then one may still not apply. AllOrNothing undoes all of them when one is not `tesSUCCESS`, UntilFailure stops
+  there, OnlyOne stops at the first `tesSUCCESS`, and Independent runs each on its own.
+
+A transaction signed by a key that a Batch may take away stays `Valid`, with the note: nothing new is refused. While
+such a Batch is pending, any refusal that reads what it may change is held, also for a key that no inner
+transaction names.
+
 It never adds a refusal. It works by entry, not by field: an in-flight transaction from the same account changes its
 sequence and balance, so every later prediction that reads that account's root names it. That is coarse, and the drill
 counts what it costs.
@@ -390,7 +406,8 @@ things through the overlay, for the account and for each multi-signer, and its r
 - **a refusal that depends on an in-flight change** (the check read one, and the validated state alone does not
   refuse) is `Held`, its reason followed by "(not final: in flight: <type> <hash>… from <account> …)": that transaction
   may still fail;
-- **a refusal that does not** (it read no in-flight change, or the validated state alone refuses too) stays final.
+- **a refusal that does not** (it read no in-flight change, or the validated state alone refuses too) stays final;
+  since 2026-12-22, unless a pending Batch may change what it read (§5): then it is `Held`.
 
 This replaces §5's rule for who may sign while the overlay is on. The notes and the `Unknown` predictions are as in §5.
 The `current` check (`set_in_flight_considered(false)`) and the record-off check never see the overlay.

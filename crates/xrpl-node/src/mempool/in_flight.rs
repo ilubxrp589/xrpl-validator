@@ -24,6 +24,10 @@
 //! or ballot prediction is `Unknown` while one is pending), are in the record since 2026-12-22 ([`Touched`], the
 //! overlay's own list).
 //!
+//! Who may sign, changed inside a pending Batch (since 2026-12-22, [`authority_inside`]): in the record for the inner
+//! transaction's own account (a QuantumRecover's Owner), never in the overlay. xrpld applies the inner transactions
+//! only when it builds a closed ledger, and one may not apply, so a refusal that reads what one may change is `Held`.
+//!
 //! With the overlay on, a confidential prediction is made on the entries the pending transactions leave
 //! (`ledger_overlay.rs`, the Lether half of option B): this file keeps the record both read.
 //!
@@ -253,6 +257,7 @@ fn type_name(tt: u16) -> String {
         TT_CREDENTIAL_DELETE => "CredentialDelete",
         56 => "MPTokenIssuanceSet",
         57 => "MPTokenAuthorize",
+        71 => "Batch",
         85 => "ConfidentialMPTConvert",
         86 => "ConfidentialMPTMergeInbox",
         87 => "ConfidentialMPTConvertBack",
@@ -407,6 +412,22 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
     w
 }
 
+/// The entries of who may sign that a Batch's inner transactions may change, each for its own account. The Batch's
+/// result does not say whether they apply: `applyBatchTransactions` (`apply.cpp:447-509`) runs them in order, each on
+/// what the ones before it left. AllOrNothing undoes all when one is not `tesSUCCESS`; UntilFailure stops there; OnlyOne
+/// stops at the first `tesSUCCESS`; Independent runs them all. And only a closed ledger's build runs it
+/// (`applyTransaction`, `apply.cpp:536-542`, from `BuildLedger.cpp:141`, `:258`): the open ledger applies the outer
+/// transaction alone (`OpenLedger::applyOne`, `OpenLedger.cpp:172-189`).
+fn authority_inside(top: &[Field<'_>]) -> Vec<([u8; 32], Kind)> {
+    let mut out = Vec::new();
+    for m in get(top, 15, 30).and_then(inner).unwrap_or_default() {
+        let one = inner(&m).unwrap_or_default();
+        let (Some(who), Some(tt)) = (acct(&one, 8, 1), super::preflight::tx_type(&one)) else { continue };
+        out.extend(writes_of(&one, tt, &who).into_iter().filter(|(_, k)| *k == Kind::Authority));
+    }
+    out
+}
+
 fn sha512_half(b: &[u8]) -> [u8; 32] {
     xrpl_core::crypto::signing::sha512_half(b)
 }
@@ -432,6 +453,9 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     // The entries `writes_of` does not name (a token in an amount, an inner transaction's), before the account's root.
     let more: Vec<_> = touched.keys.iter().filter(|(k, _)| !writes.iter().any(|(w, _)| w == k)).copied().collect();
     writes.splice(0..0, more);
+    if tt == super::sign::TT_BATCH {
+        writes.splice(0..0, authority_inside(&top));
+    }
     let effect = effect_of(&top, tt);
     let last_ledger = u32_of(&top, 2, 27);
     let kept = OVERLAY.load(Ordering::Relaxed).then(|| {
@@ -601,7 +625,8 @@ pub fn prune_in_flight(validated: u32, state: State<'_>) {
 /// What a check that read `reads` should know: the in-flight transaction (not `hash` itself) that writes one of them.
 pub(crate) struct Hit {
     pub note: String,
-    /// The note of an in-flight transaction that changes who may sign for an entry the check read.
+    /// The note of an in-flight transaction that changes who may sign for an entry the check read. With the overlay on,
+    /// only one whose change the overlay does not hold (inside a Batch): the check itself has judged the others.
     pub authority: Option<String>,
 }
 
@@ -634,17 +659,22 @@ pub(crate) fn hit(hash: &[u8; 32], reads: &[[u8; 32]]) -> Option<Hit> {
     let f = flight();
     let mut first = None;
     let mut authority = None;
+    let mut not_held = None;
+    let overlay = overlay_on();
     for e in f.iter().filter(|e| e.hash != *hash) {
         for (k, kind) in &e.writes {
             if reads.contains(k) {
                 first.get_or_insert_with(|| describe(e, *kind));
                 if *kind == Kind::Authority {
                     authority.get_or_insert_with(|| describe(e, *kind));
+                    if !overlay || e.effect.is_none() {
+                        not_held.get_or_insert_with(|| describe(e, *kind));
+                    }
                 }
             }
         }
     }
     let note = first?;
-    NOTE.with(|n| *n.borrow_mut() = Some(authority.clone().unwrap_or_else(|| note.clone())));
-    Some(Hit { note, authority })
+    NOTE.with(|n| *n.borrow_mut() = Some(authority.unwrap_or_else(|| note.clone())));
+    Some(Hit { note, authority: not_held })
 }

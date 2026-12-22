@@ -282,8 +282,8 @@ fn check_one(v: &View<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_uncreat
 /// The check, where `preclaim` runs `checkSign` (`T:1295-1310`). `tt` is the transaction type.
 ///
 /// L10b (the in-flight overlay on, `in_flight.rs`): judged on the overlay. A pass is a pass. A refusal is final when
-/// it read no in-flight change, or when the validated state alone refuses too; otherwise it is `Held`, naming the
-/// in-flight transactions it read.
+/// it read no in-flight change, or when the validated state alone refuses too (and no pending Batch may change what it
+/// read: `in_flight.rs`); otherwise it is `Held`, naming the in-flight transactions it read.
 pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), Refusal> {
     set_note(None);
     REFUSED.with(|r| r.set(false));
@@ -310,6 +310,8 @@ pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), 
         Err(Stop::Refuse(code)) => {
             let used = ov.used();
             if used.is_empty() || matches!(judge(top, tt, &View { state, ov: None }), Err(Stop::Refuse(_))) {
+                // Final, unless a change the overlay does not hold is pending (inside a Batch: `in_flight::hit`).
+                REFUSED.with(|r| r.set(true));
                 return Err(Refusal::Invalid(ter::reason(code)));
             }
             Err(Refusal::Held(format!("{} (not final: in flight: {})", ter::reason(code), used.join("; "))))
