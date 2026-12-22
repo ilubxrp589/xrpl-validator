@@ -473,6 +473,70 @@ fn predictions_in_flight() {
     t.finish();
 }
 
+/// A token named in an amount, an issue or an inner transaction, and a type that does not name what it writes. Until
+/// 2026-12-22 the record saw none of these: it read a token's name from `MPTokenIssuanceID` alone.
+#[test]
+fn tokens_named_in_amounts_and_types_that_name_nothing() {
+    let _g = serial();
+    let on = ["MPTokensV1", "fixCleanup3_4_0", "ConfidentialTransfer", "ConfidentialMPTKeyRotation",
+              "ConfidentialTransferLattice", "Credentials", "BatchV1_1"];
+    context::force_amendments(Some(on.iter().map(|n| context::amendment_id(n)).collect()));
+    let (p, w) = lattice();
+    let mut t = Table::default();
+    let token = json!({"mpt_issuance_id": h(&mptid(&p.i)), "value": "5"});
+    let other = json!({"mpt_issuance_id": h(&mptid(&p.c)), "value": "5"});
+    let usd = json!({"currency": "USD", "issuer": p.c.addr(), "value": "5"});
+    let far = addr(&[0x99; 20]);
+    let s = send(&p, 5, json!({}));
+    let bad = ("Valid", "Code tecBAD_PROOF");
+    let by = |k: &Key, kind: &str, extra: Value| single(tx(kind, k, 5, 100, extra), k);
+    let (holding, issuance) = (Some("an MPToken"), Some("the issuance"));
+
+    let issue = by(&p.i, "Payment", json!({"Destination": far, "Amount": token}));
+    t.row("T1 the issuer pays the token (Amount)", &[&issue], &s, &w, ("Valid", "Unknown in flight: Payment", issuance), bad);
+    let max = by(&p.c, "Payment", json!({"Destination": far, "Amount": usd, "SendMax": token}));
+    t.row("T2 a Payment that spends the token (SendMax)", &[&max], &s, &w, ("Valid", "Unknown in flight: Payment", issuance), bad);
+    let min = by(&p.c, "Payment", json!({"Destination": far, "Amount": token, "DeliverMin": token, "Flags": 0x0002_0000}));
+    t.row("T3 a partial Payment of the token (DeliverMin)", &[&min], &s, &w, ("Valid", "Unknown in flight: Payment", issuance), bad);
+    for (n, field, rest) in [("T4", "TakerPays", "TakerGets"), ("T5", "TakerGets", "TakerPays")] {
+        let offer = by(&p.c, "OfferCreate", json!({field: token, rest: "1000000"}));
+        t.row(&format!("{n} an offer ({field})"), &[&offer], &s, &w, ("Valid", "Unknown in flight: transaction type 7", issuance), bad);
+    }
+    let claw = by(&p.i, "Clawback", json!({"Amount": token, "Holder": p.a.addr()}));
+    t.row("T6 a Clawback from A (Amount, Holder)", &[&claw], &s, &w, ("Valid", "Unknown in flight: transaction type 30", holding), bad);
+    let cash = by(&p.c, "CheckCash", json!({"CheckID": h(&[7; 32]), "Amount": token}));
+    t.row("T7 a CheckCash (Amount)", &[&cash], &s, &w, ("Valid", "Unknown in flight: transaction type 17", issuance), bad);
+    let create = by(&p.a, "MPTokenIssuanceCreate", json!({}));
+    let set = by(&p.a, "MPTokenIssuanceSet", json!({"MPTokenIssuanceID": h(&[&5u32.to_be_bytes()[..], &p.a.id()].concat()),
+        "IssuerEncryptionKey": h(&vec![0x11; KEY]), "ZKProof": h(&vec![0xAB; 2000]), "Sequence": 6}));
+    t.row("T8 MPTokenIssuanceCreate, then its key", &[&create], &set, &w, ("Valid", "Unknown in flight: transaction type 54", issuance),
+          ("Valid", "Code tecOBJECT_NOT_FOUND"));
+
+    // What the fields do not name.
+    let names_nothing = Some("do not name every entry");
+    let finish = by(&p.c, "EscrowFinish", json!({"Owner": p.c.addr(), "OfferSequence": 3}));
+    t.row("T9 an EscrowFinish", &[&finish], &s, &w, ("Valid", "Unknown in flight: transaction type 2", names_nothing), bad);
+    let claim = by(&p.c, "PaymentChannelClaim", json!({"Channel": h(&[8; 32])}));
+    t.row("T10 a PaymentChannelClaim", &[&claim], &s, &w, ("Valid", "Unknown in flight: PaymentChannelClaim", names_nothing), bad);
+    let paths = by(&p.c, "Payment", json!({"Destination": far, "Amount": usd, "SendMax": "1000000",
+        "Paths": [[{"currency": "USD", "issuer": p.c.addr()}]]}));
+    t.row("T11 a Payment with Paths", &[&paths], &s, &w, ("Valid", "Unknown in flight: Payment", Some("paths")), bad);
+
+    // What stays as it was: another token, a payment in another asset, and an answer that is not a confidential
+    // prediction.
+    let elsewhere = by(&p.c, "Payment", json!({"Destination": far, "Amount": other}));
+    t.row("T12 a Payment of another token", &[&elsewhere], &s, &w, (bad.0, bad.1, None), bad);
+    let iou = by(&p.c, "Payment", json!({"Destination": far, "Amount": usd}));
+    t.row("T13 a Payment of an IOU", &[&iou], &s, &w, (bad.0, bad.1, None), bad);
+    let pays = single(payment(&p.a, 5), &p.a);
+    t.row("T14 a Payment judged while an EscrowFinish is pending", &[&finish], &pays, &w, ("Valid", "None", None), ("Valid", "None"));
+    let r = key(60);
+    let wrong = single(payment(&p.a, 5), &r);
+    t.row("T15 a refusal while it is pending stays final", &[&finish], &wrong, &w,
+          ("Invalid tefBAD_AUTH", "None", None), ("Invalid tefBAD_AUTH", "None"));
+    t.finish();
+}
+
 #[test]
 fn the_open_ledger_and_what_a_validated_ledger_settles() {
     let _g = serial();

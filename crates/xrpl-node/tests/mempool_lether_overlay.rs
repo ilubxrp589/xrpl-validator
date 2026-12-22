@@ -459,10 +459,9 @@ fn what_stays_unknown() {
     let pays = signed("Payment", &p.c, 5, json!({"Destination": p.a.addr(), "Amount": token(5)}));
     t.row("U1 a Payment of the token to A, then A's Convert", &[&pays], &convert(&p, &p.a, 5, 1), &w,
           (u, &["Payment", "a payment of a token is not ported"]), u, "Code tesSUCCESS");
-    // The record (option A) misses this one: a Payment names its token in Amount, not in MPTokenIssuanceID.
     let issues = signed("Payment", &p.i, 5, json!({"Destination": p.c.addr(), "Amount": token(5)}));
     t.row("U2 the issuer pays the token to C, then A's Convert: the outstanding amount", &[&issues], &convert(&p, &p.a, 5, 1), &w,
-          (u, &["Payment"]), "Code tesSUCCESS", "Code tesSUCCESS");
+          (u, &["Payment"]), u, "Code tesSUCCESS");
     t.row("U3 a Send whose own prediction is tecBAD_PROOF, then another", &[&s(5)], &s(6), &w,
           (u, &["ConfidentialMPTSend", "its own prediction is tecBAD_PROOF"]), u, BAD);
     t.row("U4 that Send, then B's MergeInbox", &[&s(5)], &merge(&p, &p.b, 5), &w,
@@ -492,12 +491,11 @@ fn what_stays_unknown() {
         {"currency": "USD", "issuer": p.c.addr(), "value": "1"}}));
     t.row("U13 an offer by B, B's MergeInbox after it, then a Send to B", &[&offer, &merge(&p, &p.b, 6)], &s(5), &w,
           (u, &["ConfidentialMPTMergeInbox", "it follows transaction type 7"]), u, BAD);
-    // The record misses these two as well.
     let token_offer = signed("OfferCreate", &p.c, 5, json!({"TakerPays": "1000000", "TakerGets": token(1)}));
-    t.row("U14 an offer of the token by C: it may cross anyone's", &[&token_offer], &s(5), &w, (u, &["transaction type 7"]), BAD, BAD);
+    t.row("U14 an offer of the token by C: it may cross anyone's", &[&token_offer], &s(5), &w, (u, &["transaction type 7"]), u, BAD);
     let finish = signed("EscrowFinish", &p.c, 5, json!({"Owner": p.b.addr(), "OfferSequence": 3}));
     t.row("U15 an EscrowFinish: its fields do not name the token", &[&finish], &s(5), &w,
-          (u, &["transaction type 2", "do not name"]), BAD, BAD);
+          (u, &["transaction type 2", "do not name"]), u, BAD);
     let ballot = signed("BallotCastVote", &p.b, 5, json!({"BallotID": h(&[7; 32]), "BallotWeight": "1", "ZKProof": h(&[1; 64])}));
     t.row("U16 a vote by B, then a Send to B", &[&ballot], &s(5), &w, (u, &["BallotCastVote"]), u, BAD);
     let drain = signed("Payment", &p.a, 5, json!({"Destination": p.c.addr(), "Amount": "999999800"}));
