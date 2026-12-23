@@ -97,7 +97,8 @@ fn a_condition_on_an_escrow() {
     amendments(&[KEY, FIX]);
     t.row("C1 a key's", &make(&named), &w, ok);
     t.row("C2 a preimage's", &make(&hash), &w, ok);
-    t.row("C3 none", &make(""), &w, ok);
+    // Neither a condition nor a time from which it may be finished.
+    t.row("C3 none", &make(""), &w, ("Invalid temMALFORMED", "none"));
     t.row("C4 Ed25519-SHA-256, which rippled does not take", &make(&format!("A4{}", &named[2..])), &w, BAD);
     t.row("C5 a byte after it", &make(&format!("{named}00")), &w, BAD);
     // The hash of a key this ledger does not know: it does not show.

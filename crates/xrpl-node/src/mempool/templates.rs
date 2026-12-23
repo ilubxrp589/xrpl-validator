@@ -21,20 +21,23 @@ struct Template {
 }
 
 struct Formats {
+    flags: HashMap<String, u32>,
     transactions: HashMap<u16, Template>,
     entries: HashMap<u16, HashSet<F>>,
 }
 
+/// Not a pseudo-transaction (100 and above that no account sends), and not what `pq_tx.rs` reads from its bytes.
 fn covered(tt: u16) -> bool {
     use super::{alphanet_types, confidential, key_moves};
-    confidential::is_confidential(tt)
+    tt < 100
+        || confidential::is_confidential(tt)
         || confidential::is_ballot(tt)
         || matches!(tt, key_moves::TT_QUANTUM_RECOVER | key_moves::TT_PAYCHAN_ROTATE)
         || alphanet_types::feature_of(tt).is_some()
 }
 
 static FORMATS: LazyLock<Formats> = LazyLock::new(|| {
-    let mut out = Formats { transactions: HashMap::new(), entries: HashMap::new() };
+    let mut out = Formats { flags: HashMap::new(), transactions: HashMap::new(), entries: HashMap::new() };
     let Ok(v) = serde_json::from_str::<Value>(crate::numbering::ALPHANET_C755B98_JSON) else { return out };
     let r = v.get("result").unwrap_or(&v);
     let defs = crate::numbering::alphanet();
@@ -53,6 +56,10 @@ static FORMATS: LazyLock<Formats> = LazyLock::new(|| {
         let map = r.get(section).and_then(Value::as_object);
         map.into_iter().flatten().filter_map(|(n, x)| Some((n.clone(), u16::try_from(x.as_u64()?).ok()?))).collect()
     };
+    for (name, flags) in r.get("TRANSACTION_FLAGS").and_then(Value::as_object).into_iter().flatten() {
+        let all = flags.as_object().into_iter().flatten().filter_map(|(_, f)| u32::try_from(f.as_u64()?).ok());
+        out.flags.insert(name.clone(), all.fold(0, |a, b| a | b));
+    }
     let common = list("TRANSACTION_FORMATS", "common");
     for (name, tt) in numbers("TRANSACTION_TYPES").into_iter().filter(|(_, tt)| covered(*tt)) {
         let mut t = Template { required: Vec::new(), allowed: HashSet::new() };
@@ -78,6 +85,10 @@ static FORMATS: LazyLock<Formats> = LazyLock::new(|| {
 /// outside its format. xrpld throws while it builds the transaction, so `submit` answers `invalidTransaction`.
 pub(crate) fn check(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     let Some(t) = FORMATS.transactions.get(&tt) else { return Ok(()) };
+    // Read with another network's numbers: these are not its templates.
+    if crate::numbering::active().hash() != crate::numbering::alphanet().hash() {
+        return Ok(());
+    }
     // XRPLF's newer firewall branches give two of the Firewall's types fields that AlphaNet's build does not know.
     if super::authority::firewall::next() && super::alphanet_types::is_a_firewalls(tt) {
         return Ok(());
@@ -92,6 +103,12 @@ pub(crate) fn check(top: &[Field<'_>], tt: u16) -> Result<(), String> {
         return Err(format!("invalidTransaction: Field '{name}' found in disallowed location."));
     }
     Ok(())
+}
+
+/// The flags a transaction of this type may have, those every type may have among them.
+pub(crate) fn flags_of(kind: &str) -> u32 {
+    let of = |k: &str| FORMATS.flags.get(k).copied().unwrap_or(0);
+    of("universal") | of(kind)
 }
 
 /// Whether a ledger entry of type `ty` may have the field: xrpld throws when it reads one that its template does not have

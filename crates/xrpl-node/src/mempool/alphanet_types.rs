@@ -183,6 +183,10 @@ pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     }
     super::authority::firewall::preflight(top, tt).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
     super::own_rules::preflight(top, tt).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
+    super::known_types::preflight(top, tt).map_err(|code| match &code[..3] {
+        "tel" => Refusal::Held(ter::reason(code)),
+        _ => Refusal::Invalid(ter::reason(code)),
+    })?;
     let second = get(top, COUNTERPARTY_SIGNATURE.0, COUNTERPARTY_SIGNATURE.1);
     if let Some(second) = second.filter(|_| tt != TT_LOAN_SET) {
         super::passkey::check_passkey(&inner(second).unwrap_or_default())?;

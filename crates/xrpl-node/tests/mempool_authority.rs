@@ -414,7 +414,7 @@ fn where_a_counterparty_signature_may_stand() {
             bad.push(format!("{name}: {got}, want {want}"));
         }
     };
-    let misplaced = "invalidTransaction: CounterpartySignature is not a field";
+    let misplaced = "invalidTransaction: Field 'CounterpartySignature' found in disallowed location.";
     let on = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "fixCleanup3_4_0"];
     amendments(&on);
     row("a Payment", &co(payment(&a.addr(), 100)), misplaced);
@@ -437,7 +437,7 @@ fn where_a_counterparty_signature_may_stand() {
     row("a FirewallLimitSet, Firewall off", &co(limit), "temDISABLED");
     amendments(&on);
     pq::force_profile(Some(Profile::Quantum));
-    row("a SetRegularKey, xrplf/quantum's rules", &co(regkey()), misplaced);
+    row("a SetRegularKey, xrplf/quantum's rules", &co(regkey()), "invalidTransaction: CounterpartySignature is not a field");
     done();
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }

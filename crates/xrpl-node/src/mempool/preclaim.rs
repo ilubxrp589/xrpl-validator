@@ -285,6 +285,9 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     // The rest of it for AlphaNet's own types, where it refuses (`own_rules.rs`); what it takes the fee for is predicted.
     #[cfg(feature = "pq")]
     super::own_rules::refusal(top, ctx.tx_type, ctx.state)?;
+    // And for the types the main network has (`known_types/refused.rs`).
+    #[cfg(feature = "pq")]
+    super::known_types::refusal(top, ctx.state)?;
     Ok(())
 }
 

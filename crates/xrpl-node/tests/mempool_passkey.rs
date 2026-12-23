@@ -350,7 +350,7 @@ enum Rules {
 }
 
 fn set_rules(r: Rules) {
-    let mut names = vec!["BatchV1_1", "LendingProtocol", "fixCleanup3_4_0"];
+    let mut names = vec!["BatchV1_1", "LendingProtocol", "SingleAssetVault", "MPTokensV1", "fixCleanup3_4_0"];
     match r {
         Rules::Unknown => return context::force_amendments(None),
         Rules::On => names.push("Passkey"),
@@ -543,7 +543,7 @@ fn passkey_and_p256_signatures_in_every_place() {
     t.row("a BatchSigner carrying a PasskeySignature", &bspk, &s, &bad_sig_everywhere("invalidTransaction"));
 
     // ---- a CounterpartySignature (LoanSet; fixCleanup3_4_0 on: CPT\0) ----
-    let mut loan = json!({"TransactionType": "LoanSet", "Account": a.addr(), "Sequence": 5, "Fee": "20", "Flags": 0,
+    let mut loan = json!({"TransactionType": "LoanSet", "PrincipalRequested": "5", "Account": a.addr(), "Sequence": 5, "Fee": "20", "Flags": 0,
                           "LoanBrokerID": h(&[7u8; 32]), "Counterparty": p.addr(), "SigningPubKey": h(&a.pk)});
     let cdata = [&b"CPT\0"[..], &signing(&loan)].concat();
     loan["CounterpartySignature"] = json!({"SigningPubKey": h(&p.pk), "TxnSignature": h(&p.sign(&cdata))});

@@ -1258,10 +1258,13 @@ fn clawback_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
 
 /// MPTokenIssuanceSet registering a lattice issuer key and changing nothing else (`T/MPTokenIssuanceSet.cpp:193-404`);
 /// any other IssuanceSet is not predicted.
+/// A change to an issuance that is not a confidential key: not told here (`known_types::predict` does).
+pub(crate) const OTHER_RULES: &str = "MPTokenIssuanceSet's other rules are not ported";
+
 fn issuance_set_claim(top: &[Field<'_>], c: &Ctx<'_>, account: &[u8; 20]) -> Step {
     let others = [HOLDER, DOMAIN_ID, METADATA, SCHEMA, TRANSFER_FEE, IMMUTABLE_FLAGS, AUDITOR_KEY];
     if !has(top, ISSUER_KEY) || !has(top, ZK_PROOF) || others.iter().any(|f| has(top, *f)) || flags_of(top) & !TF_FULLY_CANONICAL_SIG != 0 {
-        return Ok(unknown("MPTokenIssuanceSet's other rules are not ported"));
+        return Ok(unknown(OTHER_RULES));
     }
     let iss = c.iss();
     if flags_of(&iss) & LSF_MPT_CAN_LOCK == 0 {

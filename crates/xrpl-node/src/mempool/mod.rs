@@ -55,6 +55,9 @@ pub(crate) mod templates;
 /// (`docs/post-quantum/alphanet-own-rules-2026-12-23.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod own_rules;
+/// Feature `pq`, AlphaNet's profile: the first checks of the types the main network has too (`known_types.rs`).
+#[cfg(feature = "pq")]
+pub(crate) mod known_types;
 /// Feature `pq`: an amount and an asset read from their bytes.
 #[cfg(feature = "pq")]
 pub(crate) mod amount;

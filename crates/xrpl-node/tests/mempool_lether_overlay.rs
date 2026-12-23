@@ -705,8 +705,10 @@ fn the_overlay_holds_what_xrpld_wrote() {
             println!("{} {id} {}: {} {} | {us} us, of them the proof {verify} us | {}", c["rows"], step["type"], got.0, got.1,
                      got.2.as_deref().unwrap_or("no note").chars().take(200).collect::<String>());
             let kind = step["type"].as_str().unwrap();
-            let want = if kind.starts_with("Confidential") || kind == "MPTokenIssuanceSet" { "Code tesSUCCESS" } else { "None" };
-            if got.0 != "Valid" || got.1 != want {
+            let want = if kind.starts_with("Confidential") || kind == "MPTokenIssuanceSet" { "Code tesSUCCESS" } else { "Code tesSUCCESS, or what is in flight" };
+            // The types the main network has are told by its rules, unless something in flight has a part in them.
+            let told = got.1 == "Code tesSUCCESS" || (want.contains(", or") && got.1.starts_with("Unknown in flight"));
+            if got.0 != "Valid" || !told {
                 bad.push(format!("{id}: {got:?}; want Valid {want}"));
             }
             if made.count - before.count > 1 {

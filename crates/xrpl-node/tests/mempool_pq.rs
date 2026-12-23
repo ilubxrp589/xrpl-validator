@@ -361,7 +361,7 @@ fn counterparty_signatures_of_every_post_quantum_type() {
     let mut state = ledger(&[a.id()]);
     publish(&mut state, &u);
     let loan = |cp: &[&Key], prefix: &[u8; 4], fee: u64| {
-        let mut tx = json!({"TransactionType": "LoanSet", "Account": a.addr(), "Sequence": 5, "Fee": fee.to_string(),
+        let mut tx = json!({"TransactionType": "LoanSet", "PrincipalRequested": "5", "Account": a.addr(), "Sequence": 5, "Fee": fee.to_string(),
                             "Flags": 0, "LoanBrokerID": h(&[7u8; 32]), "Counterparty": cp[0].addr(),
                             "SigningPubKey": h(&a.spk())});
         let data = [&prefix[..], &signing(&tx)].concat();
@@ -375,7 +375,7 @@ fn counterparty_signatures_of_every_post_quantum_type() {
     for era in ["fixCleanup3_4_0 on", "fixCleanup3_4_0 off"] {
         let new = era.ends_with("on");
         context::force_amendments(Some(
-            if new { vec!["LendingProtocol", "fixCleanup3_4_0"] } else { vec!["LendingProtocol"] }.iter().map(|n| context::amendment_id(n)).collect(),
+            if new { &["LendingProtocol", "SingleAssetVault", "MPTokensV1", "fixCleanup3_4_0"][..] } else { &["LendingProtocol", "SingleAssetVault", "MPTokensV1"][..] }.iter().map(|n| context::amendment_id(n)).collect(),
         ));
         let (s1, s2) = if new { (b"CPT\0", b"CPM\0") } else { (b"STX\0", b"SMT\0") };
         let (o1, o2) = if new { (b"STX\0", b"SMT\0") } else { (b"CPT\0", b"CPM\0") };

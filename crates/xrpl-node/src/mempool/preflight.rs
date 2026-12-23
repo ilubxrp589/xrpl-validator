@@ -134,7 +134,7 @@ pub(crate) fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
 /// Whether the type takes the universal flag mask: its transactor does not define `getFlagsMask` (in AUF and in
 /// `xrplf/quantum` alike, the 26 that do are listed here by number). Of those 26, only Batch and PaymentChannelClaim
 /// are checked; the others are not checked at all.
-fn universal_mask(tt: u16) -> bool {
+pub(crate) fn universal_mask(tt: u16) -> bool {
     !matches!(
         tt,
         0 | 3 | 7 | 12 | 15 | 20 | 25 | 27 | 31 | 36 | 37 | 54 | 56 | 57 | 58 | 59 | 60 | 65 | 71 | 74 | 80 | 82 | 84 | 90 | 91 | 93

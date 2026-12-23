@@ -133,14 +133,20 @@ fn the_mempool_reads_with_the_networks_numbering() {
     // xrpld c755b98's set since 2026-12-21 (`docs/post-quantum/key-moves-2026-12-21.md`); from 2026-12-14 (Lether L2)
     // 5f17c29's, the SDK's bundled one plus ConfidentialAdds, to which c755b98's only adds.
     assert_eq!(numbering::active().hash(), Some("2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065"));
-    for b in [&vote, &key, &date] {
-        assert_eq!(judge(b), ValidationResult::Valid);
+    // Read, and named: a Payment has none of them (`applyTemplate`).
+    for (b, name) in [(&vote, "VoteLockedAmount"), (&key, "IssuerEncryptionKey"), (&date, "SubscriptionDate")] {
+        assert_eq!(judge(b), ValidationResult::Invalid(format!("invalidTransaction: Field '{name}' found in disallowed location.")));
     }
-    // A byte of the field's value flipped (the signature covers it): a forgery, judged as one (the field is read).
+    // A field a Payment has, and a byte of it flipped (the signature covers it): a forgery, judged as one.
+    let tagged = payment(vec![(2, 14, 7u32.to_be_bytes().to_vec())]);
+    assert_eq!(judge(&tagged), ValidationResult::Valid);
+    let mut other_tag = tagged.clone();
+    let at = other_tag.windows(5).position(|w| w == [0x2E, 0, 0, 0, 7]).unwrap() + 4;
+    other_tag[at] ^= 1;
+    assert_eq!(judge(&other_tag), ValidationResult::Invalid("signature verification failed".into()));
     let mut forged = vote.clone();
     let at = forged.windows(2).position(|w| w == [0x30, 0xFD]).unwrap() + 9;
     forged[at] ^= 1;
-    assert_eq!(judge(&forged), ValidationResult::Invalid("signature verification failed".into()));
     // AUF's own numbering, given as the network's: VoteLockedAmount is no field there.
     numbering::set(Some(numbering::from_server_definitions_file(&auf_path()).unwrap()));
     assert_eq!(numbering::active().hash(), Some(AUF_HASH));

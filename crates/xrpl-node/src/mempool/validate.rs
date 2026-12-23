@@ -100,6 +100,15 @@ pub fn validate_transaction_predicted(
             if predicted == super::Prediction::None {
                 predicted = super::own_rules::predict(&top, tt, &watched);
             }
+            // The types the main network has too, by its rules (`known_types::predict`), a change to a token's issuance
+            // that is not about confidential amounts among them.
+            let not_there = matches!(&predicted, super::Prediction::Unknown(why) if why == super::confidential::OTHER_RULES);
+            if predicted == super::Prediction::None || not_there {
+                match super::known_types::predict(&top, &watched) {
+                    super::Prediction::None => {}
+                    told => predicted = told,
+                }
+            }
             // Who may sign was not decided (`authority.rs`): xrpld may refuse before the type's own checks.
             if let (super::Prediction::Code(_), Some(why)) = (&predicted, super::authority_note()) {
                 predicted = super::Prediction::Unknown(format!("who may sign: {why}"));

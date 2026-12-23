@@ -996,6 +996,11 @@ fn uov_gates_every_signature_object_and_what_signs_nothing() {
 fn as_its_type(tx: &mut Value) {
     if tx.get("CounterpartySignature").is_some() {
         tx["TransactionType"] = json!("LoanSet");
+        tx["LoanBrokerID"] = json!("07".repeat(32));
+        tx["PrincipalRequested"] = json!("5");
+        for f in ["Destination", "Amount"] {
+            tx.as_object_mut().unwrap().remove(f);
+        }
     }
     if let Some(signers) = tx.get("BatchSigners").and_then(Value::as_array).cloned() {
         tx["TransactionType"] = json!("Batch");
@@ -1007,6 +1012,9 @@ fn as_its_type(tx: &mut Value) {
         let mut raw = vec![inner(&tx["Account"])];
         raw.extend(signers.iter().map(|s| inner(&s["BatchSigner"]["Account"])));
         tx["RawTransactions"] = json!(raw);
+        for f in ["Destination", "Amount"] {
+            tx.as_object_mut().unwrap().remove(f);
+        }
     }
 }
 

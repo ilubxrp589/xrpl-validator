@@ -31,6 +31,8 @@ use super::preflight::{tx_type, Refusal};
 use super::sign::State;
 use super::stobject::{account20, be_u32, get, xrp_drops, Field};
 use super::{ter, Prediction};
+pub(crate) use ledger::{empty_ledger, filled, is_locked};
+pub(crate) use pools::pool_key;
 use ledger::Ledger;
 use xrpl_ledger::tx::mpt::HeldAsset;
 
@@ -90,7 +92,7 @@ fn index(space: u8, parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// `badCurrency()`: the letters XRP as an issued currency's code.
-fn is_bad_currency(asset: &HeldAsset) -> bool {
+pub(crate) fn is_bad_currency(asset: &HeldAsset) -> bool {
     let mut bad = [0u8; 20];
     bad[12..15].copy_from_slice(b"XRP");
     matches!(asset, HeldAsset::Iou { currency, .. } if *currency == bad)

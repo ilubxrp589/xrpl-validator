@@ -48,18 +48,21 @@ thread_local! {
     /// The keys a base did not hold while the log was armed (`None` = off, the default): the mempool's check runs the
     /// transactors' helpers on a base it fills with what they ask for (`xrpl-node`, `mempool/own_rules/ledger.rs`).
     static MISS_LOG: RefCell<Option<HashSet<Hash256>>> = const { RefCell::new(None) };
+    /// Whether keys were listed by their prefix while that log was armed: what such a base does not hold cannot be missed.
+    static LISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Arm the log of misses for this thread (clears any earlier keys).
 pub fn miss_log_begin() {
     MISS_LOG.with(|l| *l.borrow_mut() = Some(HashSet::new()));
+    LISTED.with(|l| l.set(false));
 }
 
-/// Disarm the log of misses and hand back the keys it saw, sorted.
-pub fn miss_log_take() -> Vec<Hash256> {
+/// Disarm the log of misses and hand back the keys it saw, sorted, and whether keys were listed by a prefix.
+pub fn miss_log_take() -> (Vec<Hash256>, bool) {
     let mut v: Vec<Hash256> = MISS_LOG.with(|l| l.borrow_mut().take()).map(|s| s.into_iter().collect()).unwrap_or_default();
     v.sort_by(|a, b| a.0.cmp(&b.0));
-    v
+    (v, LISTED.with(std::cell::Cell::get))
 }
 
 fn miss_log_note(key: &Hash256) {
@@ -141,6 +144,7 @@ impl<'a> Sandbox<'a> {
     /// Keys beginning with `prefix` as visible through this sandbox: base
     /// state keys plus keys written here, minus deletions. Sorted ascending.
     pub fn keys_with_prefix(&self, prefix: &[u8]) -> Vec<Hash256> {
+        LISTED.with(|l| l.set(true));
         let mut keys = self.base.state_map.keys_with_prefix(prefix);
         for (k, e) in &self.modifications {
             if *k == AUX_KEY {
@@ -456,9 +460,12 @@ mod tests {
         miss_log_begin();
         assert!(sandbox.exists(&here) && sandbox.read(&here).is_some());
         assert!(!sandbox.exists(&gone) && sandbox.read(&Hash256([0x33; 32])).is_none());
-        assert_eq!(miss_log_take(), vec![gone, Hash256([0x33; 32])]);
+        assert_eq!(miss_log_take(), (vec![gone, Hash256([0x33; 32])], false));
         assert!(!sandbox.exists(&gone));
-        assert_eq!(miss_log_take(), Vec::<Hash256>::new());
+        assert_eq!(miss_log_take(), (Vec::<Hash256>::new(), false));
+        miss_log_begin();
+        sandbox.keys_with_prefix(&[0x33]);
+        assert!(miss_log_take().1, "keys were listed");
     }
 
     #[test]

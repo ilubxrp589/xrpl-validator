@@ -45,7 +45,7 @@ fn long(v: Option<&[u8]>) -> u64 {
 }
 
 /// `keylet::amm(asset, asset2, curveType)`: the lesser asset first; an issued one is more than a token.
-fn pool_key(a: &HeldAsset, b: &HeldAsset, curve: u8) -> [u8; 32] {
+pub(crate) fn pool_key(a: &HeldAsset, b: &HeldAsset, curve: u8) -> [u8; 32] {
     let of = |a: &HeldAsset| match a {
         HeldAsset::Mpt(id) => (0, id.to_vec(), Vec::new()),
         HeldAsset::Xrp => (1, vec![0; 20], vec![0; 20]),

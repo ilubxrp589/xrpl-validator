@@ -19,8 +19,8 @@ const NO_PERMISSION: &str = "Held terNO_DELEGATE_PERMISSION";
 /// The ledger's time in these tests.
 const NOW: u32 = 10_000;
 /// AlphaNet's amendments these rules read.
-const ON: [&str; 12] = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "Sponsor", "SingleAssetVault", "LendingProtocol",
-                        "BatchV1_1", "MPTokensV1", "Credentials", "Cosign", "Beneficiary", "fixCleanup3_4_0"];
+const ON: [&str; 13] = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "Sponsor", "SingleAssetVault", "LendingProtocol",
+                        "BatchV1_1", "MPTokensV1", "Credentials", "Cosign", "Beneficiary", "fixCleanup3_4_0", "NFTokenMintOffer"];
 
 /// The entry of `Account` and another account that lets value past the firewall (`keylet::withdrawPreauth`).
 fn preauth(mut w: World, owner: &Key, to: &[u8; 20], tag: u32) -> World {
@@ -164,10 +164,21 @@ fn what_a_firewall_lets_out() {
         ("AMMDeposit", json!({"Asset": {"currency": "XRP"}, "Asset2": {"currency": "USD", "issuer": i.addr()}, "Amount": "5", "Flags": 0x0008_0000})),
         ("VaultDeposit", json!({"VaultID": token, "Amount": "5"})),
         ("LoanPay", json!({"LoanID": token, "Amount": "5"})),
-        ("TransactionProposalCreate", json!({"RawTransaction": {"TransactionType": "AccountSet", "Account": a.addr(), "Fee": "0",
+        ("TransactionProposalCreate", json!({"Expiration": NOW + 9, "ProposedTransaction": {"TransactionType": "AccountSet", "Account": a.addr(), "Fee": "0",
                                              "Sequence": 9, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})),
         ("BeneficiarySet", json!({"Beneficiary": d.addr(), "TimeLock": 5})),
     ];
+    // The pool one of them pays into.
+    let usd = {
+        let mut c = [0u8; 20];
+        c[12..15].copy_from_slice(b"USD");
+        c
+    };
+    let pool = json!({"LedgerEntryType": "AMM", "Account": addr(&[0x77; 20]), "Asset": {"currency": "XRP"}, "Asset2": {"currency": "USD", "issuer": i.addr()},
+                      "LPTokenBalance": {"currency": "03930D02208264E2E40EC1B0C09E4DB96EE197B1", "issuer": addr(&[0x77; 20]), "value": "5"},
+                      "OwnerNode": "0", "Flags": 0});
+    let key = xrpl_ledger::ledger::keylet::amm_key(&[0; 20], &[0; 20], &usd, &i.id()).0;
+    let (open, w) = (put(open, key, pool.clone()), put(w, key, pool));
     for (kind, extra) in &blocked {
         let x = one(typed(kind, &a, 100, extra.clone()));
         t.row(&format!("B1 {kind}, no firewall"), &x, &open, "Valid", false);
@@ -527,7 +538,8 @@ fn what_a_delegate_may_do() {
 
     // Trust lines: one of three acts, on a line there is, its limit unchanged.
     let (set_auth, freeze, thaw) = (0x0001_0000, 0x0010_0000, 0x0020_0000);
-    let lined = line(plain.clone(), &a, &i, 0, "10", "0", None);
+    // Who authorizes a line must have asked for it.
+    let lined = line(plain.clone().root(&a.id(), 0x0004_0000, json!({})), &a, &i, 0, "10", "0", None);
     let trust = |limit: &str, flags: u32, extra: Value| {
         by(with(typed("TrustSet", &a, 100, json!({"LimitAmount": iou(&i, limit), "Flags": flags})), extra), &g)
     };

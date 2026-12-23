@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use xrpl_core::types::Hash256;
 use xrpl_ledger::ledger::amendments::LedgerRules;
 use xrpl_ledger::ledger::header::LedgerHeader;
@@ -175,11 +175,8 @@ impl<'a> Ledger<'a> {
         Some(root.value(BALANCE).and_then(xrp_drops)?.saturating_sub(reserve))
     }
 
-    /// `isTokenLocked`: AlphaNet's issuers may lock a whole currency of theirs (a `TokenIssuance`), which freezes it.
     fn is_token_locked(&self, asset: &HeldAsset) -> bool {
-        let HeldAsset::Iou { currency, issuer } = asset else { return false };
-        let key = index(b'J', &[issuer, currency]);
-        self.read(&key, LT_TOKEN_ISSUANCE).is_some_and(|t| t.flags() & LSF_TOKEN_LOCKED != 0)
+        is_locked(self.state, asset)
     }
 
     /// `isFrozen(view, id, asset)`.
@@ -290,39 +287,65 @@ impl<'a> Ledger<'a> {
     /// What `f` says of the ledger: run on a base that holds what it asked for before, until it asks for nothing more that
     /// there is. None when the rules are not known here (`context::amendment_enabled`), which the helpers read.
     pub(super) fn on<T>(&self, f: impl Fn(&Sandbox<'_>) -> T) -> Option<T> {
-        let on: Vec<String> = context::enabled_amendments()?.iter().map(hex::encode_upper).collect();
-        let rules = serde_json::to_vec(&json!({"Amendments": on})).ok()?;
-        let zero = Hash256([0; 32]);
-        let mut base = LedgerState::new_unverified(LedgerHeader {
-            sequence: 0,
-            total_coins: 0,
-            parent_hash: zero,
-            transaction_hash: zero,
-            account_hash: zero,
-            parent_close_time: 0,
-            // The engine's transactors read the parent close time here (`holding::has_expired`).
-            close_time: self.now.unwrap_or(0),
-            close_time_resolution: 10,
-            close_flags: 0,
-        });
-        base.rules = Some(Arc::new(LedgerRules::from_object(Some(&rules))));
-        let defs = crate::numbering::active();
-        let mut asked = HashSet::new();
-        loop {
-            miss_log_begin();
-            let said = f(&Sandbox::new(&base));
-            let mut more = false;
-            for key in miss_log_take().into_iter().filter(|k| asked.insert(k.0)) {
-                let entry = (self.state)(&key.0).and_then(|b| crate::numbering::decode(&defs, &b).ok());
-                if let Some(bytes) = entry.and_then(|e| serde_json::to_vec(&e).ok()) {
-                    more |= base.state_map.insert(key, bytes).is_ok();
-                }
-            }
-            if !more {
-                return Some(said);
+        let mut base = empty_ledger(self.now)?;
+        Some(filled(&mut base, self.state, |_| (), |ledger| f(&Sandbox::new(ledger))).0)
+    }
+}
+
+/// A ledger with nothing in it but the rules, for the transactors' own code to read. None when the rules are not known here.
+pub(crate) fn empty_ledger(now: Option<u32>) -> Option<LedgerState> {
+    let on: Vec<String> = context::enabled_amendments()?.iter().map(hex::encode_upper).collect();
+    let rules = serde_json::to_vec(&json!({"Amendments": on})).ok()?;
+    let zero = Hash256([0; 32]);
+    let mut base = LedgerState::new_unverified(LedgerHeader {
+        sequence: 0,
+        total_coins: 0,
+        parent_hash: zero,
+        transaction_hash: zero,
+        account_hash: zero,
+        parent_close_time: 0,
+        // The engine's transactors read the parent close time here (`holding::has_expired`).
+        close_time: now.unwrap_or(0),
+        close_time_resolution: 10,
+        close_flags: 0,
+    });
+    base.rules = Some(Arc::new(LedgerRules::from_object(Some(&rules))));
+    Some(base)
+}
+
+/// What `f` says of the ledger, run until it asks for no entry more that `state` has, each `look`ed at on its way in; and
+/// whether it listed keys, which `state` cannot.
+pub(crate) fn filled<T>(
+    base: &mut LedgerState,
+    state: State<'_>,
+    mut look: impl FnMut(&mut Value),
+    f: impl Fn(&LedgerState) -> T,
+) -> (T, bool) {
+    let defs = crate::numbering::active();
+    let mut asked = HashSet::new();
+    loop {
+        miss_log_begin();
+        let said = f(base);
+        let (missed, listed) = miss_log_take();
+        let mut more = false;
+        for key in missed.into_iter().filter(|k| asked.insert(k.0)) {
+            let Some(mut entry) = state(&key.0).and_then(|b| crate::numbering::decode(&defs, &b).ok()) else { continue };
+            look(&mut entry);
+            if let Ok(bytes) = serde_json::to_vec(&entry) {
+                more |= base.state_map.insert(key, bytes).is_ok();
             }
         }
+        if !more {
+            return (said, listed);
+        }
     }
+}
+
+/// `isTokenLocked`: AlphaNet's issuers may lock a whole currency of theirs (a `TokenIssuance`), which freezes it.
+pub(crate) fn is_locked(state: State<'_>, asset: &HeldAsset) -> bool {
+    let HeldAsset::Iou { currency, issuer } = asset else { return false };
+    let entry = state(&index(b'J', &[issuer, currency])).map(Entry);
+    entry.is_some_and(|t| t.kind() == LT_TOKEN_ISSUANCE && t.flags() & LSF_TOKEN_LOCKED != 0)
 }
 
 /// An `STNumber`'s value: its mantissa, eight bytes, and its exponent, four.
