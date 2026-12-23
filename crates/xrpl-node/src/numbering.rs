@@ -224,6 +224,13 @@ pub fn decode(defs: &Definitions, bytes: &[u8]) -> Result<Value, CoreError> {
             }
             Ok(v)
         }
+        // A contract's parameters are of two types the codec does not know; what they hold is read from the bytes
+        // (`own_rules/contracts.rs`).
+        #[cfg(feature = "pq")]
+        Err(e) => match crate::mempool::stobject::without_data(bytes) {
+            Some(rest) => defs.decode(&rest),
+            None => Err(e),
+        },
         other => other,
     }
 }

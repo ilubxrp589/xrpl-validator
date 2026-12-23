@@ -25,6 +25,12 @@ pub(crate) struct Field<'a> {
 const STI_OBJECT: u8 = 14;
 const STI_ARRAY: u8 = 15;
 
+/// AlphaNet's two (`SField.h`: `STI_DATA`, `STI_DATATYPE`).
+#[cfg(feature = "pq")]
+const STI_DATA: u8 = 27;
+#[cfg(feature = "pq")]
+const STI_DATA_TYPE: u8 = 28;
+
 /// The end marker of an object (`E1`) and of an array (`F1`): field 1 of those types.
 const OBJECT_END: u8 = 0xE1;
 const ARRAY_END: u8 = 0xF1;
@@ -127,39 +133,7 @@ fn walk(b: &[u8], mut i: usize, end: Option<u8>, depth: u8) -> Option<(Vec<Field
             return None; // an end marker out of place
         }
         let v = i + hdr;
-        let fixed = |n: usize| (v, v + n, v + n);
         let (vs, ve, e) = match t {
-            1 => fixed(2),
-            2 | 10 => fixed(4),
-            3 | 11 => fixed(8),
-            4 => fixed(16),
-            5 => fixed(32),
-            // Number (mantissa 8, exponent 4) and UInt96.
-            9 | 20 => fixed(12),
-            16 => fixed(1),
-            17 | 26 => fixed(20),
-            21 => fixed(24),
-            22 => fixed(48),
-            23 => fixed(64),
-            // Amount: an IOU (first bit) is 48 bytes, an MPT amount (bit 0x20) 33, XRP 8.
-            6 => {
-                let first = *b.get(v)?;
-                fixed(if first & 0x80 != 0 {
-                    48
-                } else if first & 0x20 != 0 {
-                    33
-                } else {
-                    8
-                })
-            }
-            // Blob, AccountID, Vector256: a VL length prefix.
-            7 | 8 | 19 => {
-                let (n, p) = read_vl_length(b, v)?;
-                (v + p, v + p + n, v + p + n)
-            }
-            18 => fixed(path_set_len(b, v)?),
-            24 => fixed(issue_len(b, v)?),
-            25 => fixed(xchain_bridge_len(b, v)?),
             STI_OBJECT => {
                 let (_, after) = walk(b, v, Some(OBJECT_END), depth + 1)?;
                 (v, after - 1, after)
@@ -172,7 +146,20 @@ fn walk(b: &[u8], mut i: usize, end: Option<u8>, depth: u8) -> Option<(Vec<Field
                 }
                 (v, after - 1, after)
             }
-            _ => return None,
+            // `STData` (a contract's parameter): the serialized type of what follows, and a value of it; `STDataType`: only
+            // the type (AlphaNet's build, `STData.cpp`, `STDataType.cpp`).
+            #[cfg(feature = "pq")]
+            STI_DATA => {
+                let of = b.get(v..v + 2).and_then(be_u16)?;
+                if !matches!(of, 1..=9 | 16 | 17 | 21 | 24 | 26) {
+                    return None;
+                }
+                let (_, _, e) = extent(b, v + 2, of as u8)?;
+                (v, e, e)
+            }
+            #[cfg(feature = "pq")]
+            STI_DATA_TYPE => (v, v + 2, v + 2),
+            _ => extent(b, v, t)?,
         };
         if e > b.len() {
             return None;
@@ -180,6 +167,69 @@ fn walk(b: &[u8], mut i: usize, end: Option<u8>, depth: u8) -> Option<(Vec<Field
         out.push(Field { t, f, raw: &b[start..e], value: &b[vs..ve] });
         i = e;
     }
+}
+
+/// Where a value of the serialized type `t` that starts at `v` begins and ends, and where the next field starts (not an
+/// object's or an array's).
+fn extent(b: &[u8], v: usize, t: u8) -> Option<(usize, usize, usize)> {
+    let fixed = |n: usize| (v, v + n, v + n);
+    Some(match t {
+        1 => fixed(2),
+        2 | 10 => fixed(4),
+        3 | 11 => fixed(8),
+        4 => fixed(16),
+        5 => fixed(32),
+        // Number (mantissa 8, exponent 4) and UInt96.
+        9 | 20 => fixed(12),
+        16 => fixed(1),
+        17 | 26 => fixed(20),
+        21 => fixed(24),
+        22 => fixed(48),
+        23 => fixed(64),
+        // Amount: an IOU (first bit) is 48 bytes, an MPT amount (bit 0x20) 33, XRP 8.
+        6 => {
+            let first = *b.get(v)?;
+            fixed(if first & 0x80 != 0 {
+                48
+            } else if first & 0x20 != 0 {
+                33
+            } else {
+                8
+            })
+        }
+        // Blob, AccountID, Vector256: a VL length prefix.
+        7 | 8 | 19 => {
+            let (n, p) = read_vl_length(b, v)?;
+            (v + p, v + p + n, v + p + n)
+        }
+        18 => fixed(path_set_len(b, v)?),
+        24 => fixed(issue_len(b, v)?),
+        25 => fixed(xchain_bridge_len(b, v)?),
+        _ => return None,
+    })
+}
+
+/// The same bytes without every `Data` and `DataType` field, at any depth (None: there is none, or they do not read): what a
+/// codec that does not know the two types can decode.
+#[cfg(feature = "pq")]
+pub(crate) fn without_data(b: &[u8]) -> Option<Vec<u8>> {
+    fn copy(f: &[Field<'_>], out: &mut Vec<u8>, left: &mut bool) {
+        for x in f {
+            match x.t {
+                STI_DATA | STI_DATA_TYPE => *left = true,
+                STI_OBJECT | STI_ARRAY => {
+                    let start = x.value.as_ptr() as usize - x.raw.as_ptr() as usize;
+                    out.extend_from_slice(&x.raw[..start]);
+                    copy(&inner(x).unwrap_or_default(), out, left);
+                    out.push(if x.t == STI_OBJECT { OBJECT_END } else { ARRAY_END });
+                }
+                _ => out.extend_from_slice(x.raw),
+            }
+        }
+    }
+    let (mut out, mut left) = (Vec::with_capacity(b.len()), false);
+    copy(&fields(b)?, &mut out, &mut left);
+    left.then_some(out)
 }
 
 /// Every field of a whole STObject (a transaction or a ledger entry), or None.

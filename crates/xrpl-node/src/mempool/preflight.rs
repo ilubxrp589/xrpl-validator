@@ -135,10 +135,6 @@ pub(crate) fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
 /// `xrplf/quantum` alike, the 26 that do are listed here by number). Of those 26, only Batch and PaymentChannelClaim
 /// are checked; the others are not checked at all.
 fn universal_mask(tt: u16) -> bool {
-    #[cfg(feature = "pq")]
-    if super::alphanet_types::own_flags(tt) {
-        return false;
-    }
     !matches!(
         tt,
         0 | 3 | 7 | 12 | 15 | 20 | 25 | 27 | 31 | 36 | 37 | 54 | 56 | 57 | 58 | 59 | 60 | 65 | 71 | 74 | 80 | 82 | 84 | 90 | 91 | 93
@@ -239,6 +235,11 @@ pub(crate) fn local_checks(top: &[Field<'_>]) -> Result<(), String> {
     }
     if matches!(tx_type(top), Some(100..=102)) {
         return Err("Cannot submit pseudo transactions.".into());
+    }
+    // With `pq`, on AlphaNet's profile, for its own types: an MPT in a field that takes none (`invalidMPTAmountInTx`).
+    #[cfg(feature = "pq")]
+    if super::own_rules::mpt_where_none_may_be(top) {
+        return Err("Amount can not be MPT.".into());
     }
     if tx_type(top) == Some(TT_BATCH) {
         if let Some(raw) = get(top, 15, 30) {
@@ -359,8 +360,8 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
         #[cfg(feature = "pq")]
         super::confidential::TT_BALLOT_CREATE if super::confidential::applies() => Some(super::confidential::TF_BALLOT_CREATE_MASK),
         #[cfg(feature = "pq")]
-        super::alphanet_types::TT_FIREWALL_LIMIT_SET if super::alphanet_types::applies() => {
-            Some(super::alphanet_types::TF_FIREWALL_LIMIT_SET_MASK)
+        _ if super::alphanet_types::own_flags(tt).is_some() => {
+            super::alphanet_types::own_flags(tt).map(|own| TF_UNIVERSAL_MASK & !own)
         }
         _ if universal_mask(tt) => Some(TF_UNIVERSAL_MASK),
         _ => None,

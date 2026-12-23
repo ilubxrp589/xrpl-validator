@@ -12,12 +12,10 @@
 //! ConfidentialVoting's ballot types (214-217) up to their first proof are in [`ballot`]
 //! (`docs/post-quantum/ballots-2026-12-17.md`); this file routes them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::LazyLock;
 use std::time::Instant;
 
-use serde_json::Value;
 
 use super::context::amendment_enabled;
 use super::preflight::Refusal;
@@ -268,51 +266,6 @@ fn issuance_id(top: &[Field<'_>]) -> Option<[u8; 24]> {
 
 // ---- E1: the template ------------------------------------------------------------------------------------------------
 
-/// A transaction format of the vendored answer (`2E6A6538…`, AlphaNet's `c755b98`; until 2026-12-21 `42FEACC3…`, whose
-/// formats are the same for every type it has): the fields it requires and the ones it allows (with the common fields),
-/// by code; names for the messages. The confidential and ballot types, and since `c755b98` the two key moves.
-struct Template {
-    required: Vec<(F, String)>,
-    allowed: HashSet<F>,
-}
-
-static TEMPLATES: LazyLock<HashMap<u16, Template>> = LazyLock::new(|| {
-    let mut out = HashMap::new();
-    let Ok(v) = serde_json::from_str::<Value>(crate::numbering::ALPHANET_C755B98_JSON) else { return out };
-    let r = v.get("result").unwrap_or(&v);
-    let defs = crate::numbering::alphanet();
-    let code = |name: &str| defs.field(name).and_then(|d| Some((u8::try_from(d.type_code).ok()?, u8::try_from(d.field_code).ok()?)));
-    let list = |name: &str| -> Vec<(String, u64)> {
-        r.pointer(&format!("/TRANSACTION_FORMATS/{name}"))
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|e| Some((e.get("name")?.as_str()?.to_string(), e.get("optionality")?.as_u64()?)))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let common = list("common");
-    let Some(types) = r.get("TRANSACTION_TYPES").and_then(Value::as_object) else { return out };
-    for (name, number) in types {
-        let Some(tt) = number.as_u64().and_then(|n| u16::try_from(n).ok()) else { continue };
-        if !is_confidential(tt) && !is_ballot(tt) && !matches!(tt, super::key_moves::TT_QUANTUM_RECOVER | super::key_moves::TT_PAYCHAN_ROTATE) {
-            continue;
-        }
-        let mut t = Template { required: Vec::new(), allowed: HashSet::new() };
-        for (field, optionality) in common.iter().chain(list(name).iter()) {
-            let Some(c) = code(field) else { continue };
-            t.allowed.insert(c);
-            // `optionality`: 0 soeREQUIRED, 1 soeOPTIONAL, 2 soeDEFAULT.
-            if *optionality == 0 {
-                t.required.push((c, field.clone()));
-            }
-        }
-        out.insert(tt, t);
-    }
-    out
-});
-
 /// E1 (`STObject::applyTemplate`, `STObject.cpp:160-205`, from `STTx.cpp:77`, `:94`): `ConfidentialAdds` belongs to no
 /// transaction; a confidential type's required fields, and no field outside its format. xrpld throws while it builds
 /// the transaction, so `submit` answers `invalidTransaction`. The ballot types too, their arrays' members first (they are
@@ -325,17 +278,7 @@ pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
         return Err("invalidTransaction: Field 'ConfidentialAdds' found in disallowed location.".into());
     }
     ballot::inner_formats(top, tt)?;
-    let Some(t) = TEMPLATES.get(&tt) else { return Ok(()) };
-    if let Some((_, name)) = t.required.iter().find(|(c, _)| !has(top, *c)) {
-        return Err(format!("invalidTransaction: Field '{name}' is required but missing."));
-    }
-    if let Some(x) = top.iter().find(|x| !t.allowed.contains(&(x.t, x.f))) {
-        let name = crate::numbering::alphanet()
-            .field_by_id(u16::from(x.t), u16::from(x.f))
-            .map_or_else(|| format!("({}, {})", x.t, x.f), |d| d.name.clone());
-        return Err(format!("invalidTransaction: Field '{name}' found in disallowed location."));
-    }
-    Ok(())
+    super::templates::check(top, tt)
 }
 
 // ---- E2 and E4: the gates and each type's preflight ------------------------------------------------------------------

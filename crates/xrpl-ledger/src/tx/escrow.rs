@@ -1454,7 +1454,7 @@ impl Transactor for EscrowCancelTransactor {
 /// and the sum fits when `|lhs| + |rhs| <= 1e-4`. Sums go through the ported
 /// STAmount addition (`stamount_signed_add`), the quotients through STAmount
 /// `divide` (`st_divide_legacy`), as rippled computes them.
-fn can_add_iou(a: (u128, i32), b: (u128, i32)) -> bool {
+pub fn can_add_iou(a: (u128, i32), b: (u128, i32)) -> bool {
     use crate::tx::offer::{me_cmp, st_divide_legacy, stamount_signed_add as add};
     if a.0 == 0 || b.0 == 0 {
         return true;

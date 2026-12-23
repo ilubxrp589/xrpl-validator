@@ -155,10 +155,11 @@ pub(crate) fn covers(tt: u16) -> bool {
         && matches!(tt, confidential::TT_ISSUANCE_SET | confidential::TT_CONVERT..=confidential::TT_CLAWBACK | confidential::TT_MIGRATE)
 }
 
-/// Whether a transaction's prediction reads a token's entries: the types [`covers`] has, and the ballot types.
+/// Whether a transaction's prediction reads a token's entries: the types [`covers`] has, the ballot types, and AlphaNet's
+/// own types whose rules the engine has (`own_rules.rs`), which read balances, freezes and one another's entries.
 pub(crate) fn reads_tokens(tx_blob: &[u8]) -> bool {
     let tt = fields(tx_blob).and_then(|top| super::preflight::tx_type(&top));
-    tt.is_some_and(|tt| covers(tt) || (confidential::applies() && confidential::is_ballot(tt)))
+    tt.is_some_and(|tt| covers(tt) || super::own_rules::has(tt) || (confidential::applies() && confidential::is_ballot(tt)))
 }
 
 /// Every MPTokenIssuanceID an amount or an issue names, at any depth (`STAmount`: a 33-byte MPT amount ends with it;

@@ -1,0 +1,1732 @@
+{
+ "_source": "XRPLF rippled, transactions.macro and TxFlags.h as AlphaNet's build c755b98 has them (its published code with the branches merged): the fields of the 49 types that had no rules in this engine, and the flags each allows of its own; the codes are the network's server_definitions' 2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065",
+ "types": [
+  {
+   "type": 227,
+   "name": "AMMCollectFees",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Asset2",
+     "type": 24,
+     "nth": 4,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "CurveType",
+     "type": 16,
+     "nth": 251,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "PositionID",
+     "type": 5,
+     "nth": 248,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "BinID",
+     "type": 10,
+     "nth": 250,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 228,
+   "name": "AMMPositionTransfer",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Destination",
+     "type": 8,
+     "nth": 3,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "PositionID",
+     "type": 5,
+     "nth": 248,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 229,
+   "name": "AMMBinCreate",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Asset2",
+     "type": 24,
+     "nth": 4,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "BinID",
+     "type": 10,
+     "nth": 250,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 230,
+   "name": "AMMBinDestroy",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Asset2",
+     "type": 24,
+     "nth": 4,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "BinID",
+     "type": 10,
+     "nth": 250,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 243,
+   "name": "LoanTransfer",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "LoanID",
+     "type": 5,
+     "nth": 38,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LoanBrokerID",
+     "type": 5,
+     "nth": 37,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Counterparty",
+     "type": 8,
+     "nth": 26,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CounterpartySignature",
+     "type": 14,
+     "nth": 37,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 223,
+   "name": "PaymentChannelClawback",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Channel",
+     "type": 5,
+     "nth": 22,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Optional",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 200,
+   "name": "BeneficiarySet",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Beneficiary",
+     "type": 8,
+     "nth": 254,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "TimeLock",
+     "type": 2,
+     "nth": 254,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 103,
+   "name": "ContractCreate",
+   "flags": 983040,
+   "fields": [
+    {
+     "field": "ContractCode",
+     "type": 7,
+     "nth": 51,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "ContractHash",
+     "type": 5,
+     "nth": 43,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Functions",
+     "type": 15,
+     "nth": 32,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "InstanceParameters",
+     "type": 15,
+     "nth": 33,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "InstanceParameterValues",
+     "type": 15,
+     "nth": 34,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "URI",
+     "type": 7,
+     "nth": 5,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 104,
+   "name": "ContractModify",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ContractAccount",
+     "type": 8,
+     "nth": 33,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Owner",
+     "type": 8,
+     "nth": 2,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "ContractCode",
+     "type": 7,
+     "nth": 51,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "ContractHash",
+     "type": 5,
+     "nth": 43,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Functions",
+     "type": 15,
+     "nth": 32,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "InstanceParameters",
+     "type": 15,
+     "nth": 33,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "InstanceParameterValues",
+     "type": 15,
+     "nth": 34,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "URI",
+     "type": 7,
+     "nth": 5,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 105,
+   "name": "ContractDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ContractAccount",
+     "type": 8,
+     "nth": 33,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 106,
+   "name": "ContractClawback",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ContractAccount",
+     "type": 8,
+     "nth": 33,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 107,
+   "name": "ContractUserDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ContractAccount",
+     "type": 8,
+     "nth": 33,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Gas",
+     "type": 2,
+     "nth": 84,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 108,
+   "name": "ContractCall",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ContractAccount",
+     "type": 8,
+     "nth": 33,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "FunctionName",
+     "type": 7,
+     "nth": 52,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Parameters",
+     "type": 15,
+     "nth": 35,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Gas",
+     "type": 2,
+     "nth": 84,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 202,
+   "name": "TokenIssuanceCreate",
+   "flags": 1,
+   "fields": [
+    {
+     "field": "Currency",
+     "type": 26,
+     "nth": 254,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MaximumAmount",
+     "type": 3,
+     "nth": 24,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "TokenScale",
+     "type": 16,
+     "nth": 253,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "TransferFee",
+     "type": 1,
+     "nth": 4,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MPTokenMetadata",
+     "type": 7,
+     "nth": 30,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 203,
+   "name": "TokenIssuanceSet",
+   "flags": 7,
+   "fields": [
+    {
+     "field": "Currency",
+     "type": 26,
+     "nth": 254,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "TransferFee",
+     "type": 1,
+     "nth": 4,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MPTokenMetadata",
+     "type": 7,
+     "nth": 30,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 204,
+   "name": "TokenIssuanceDestroy",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Currency",
+     "type": 26,
+     "nth": 254,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 205,
+   "name": "TokenConvert",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 206,
+   "name": "RepoCreate",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Counterparty",
+     "type": 8,
+     "nth": 26,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CollateralAmount",
+     "type": 6,
+     "nth": 253,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "PurchasePrice",
+     "type": 6,
+     "nth": 252,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "InterestRate",
+     "type": 2,
+     "nth": 65,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MaturityDate",
+     "type": 2,
+     "nth": 243,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "GracePeriod",
+     "type": 2,
+     "nth": 56,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Data",
+     "type": 7,
+     "nth": 27,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 207,
+   "name": "RepoAccept",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "RepoID",
+     "type": 5,
+     "nth": 253,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 208,
+   "name": "RepoCancel",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "RepoID",
+     "type": 5,
+     "nth": 253,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 209,
+   "name": "RepoClose",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "RepoID",
+     "type": 5,
+     "nth": 253,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 210,
+   "name": "RepoDefault",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "RepoID",
+     "type": 5,
+     "nth": 253,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 218,
+   "name": "CouponScheduleCreate",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CouponAsset",
+     "type": 24,
+     "nth": 254,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "CouponAmount",
+     "type": 6,
+     "nth": 251,
+     "style": "Optional",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "CouponInterval",
+     "type": 2,
+     "nth": 240,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "FirstCouponTime",
+     "type": 2,
+     "nth": 239,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CallNoticePeriod",
+     "type": 2,
+     "nth": 238,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "EarliestCallTime",
+     "type": 2,
+     "nth": 237,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 219,
+   "name": "CouponScheduleSet",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 220,
+   "name": "CouponScheduleDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 221,
+   "name": "CouponClaim",
+   "flags": 65536,
+   "fields": [
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Optional",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 222,
+   "name": "CouponPay",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "MPTokenIssuanceID",
+     "type": 21,
+     "nth": 1,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 224,
+   "name": "SubscriptionSet",
+   "flags": 65536,
+   "fields": [
+    {
+     "field": "Destination",
+     "type": 8,
+     "nth": 3,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Frequency",
+     "type": 2,
+     "nth": 233,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "StartTime",
+     "type": 2,
+     "nth": 232,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "DestinationTag",
+     "type": 2,
+     "nth": 14,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "SubscriptionID",
+     "type": 5,
+     "nth": 250,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 225,
+   "name": "SubscriptionCancel",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "SubscriptionID",
+     "type": 5,
+     "nth": 250,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 226,
+   "name": "SubscriptionClaim",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "SubscriptionID",
+     "type": 5,
+     "nth": 250,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 231,
+   "name": "PerpExchangeSet",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ExchangeID",
+     "type": 5,
+     "nth": 245,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Optional",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Scale",
+     "type": 16,
+     "nth": 4,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "DomainID",
+     "type": 5,
+     "nth": 34,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MakerFee",
+     "type": 2,
+     "nth": 204,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "TakerFee",
+     "type": 2,
+     "nth": 205,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "OwnerFeeShare",
+     "type": 2,
+     "nth": 206,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "BuilderFeeMax",
+     "type": 2,
+     "nth": 207,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CoverRateMinimum",
+     "type": 2,
+     "nth": 62,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LiquidationPenalty",
+     "type": 2,
+     "nth": 215,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LiquidationRewardMin",
+     "type": 9,
+     "nth": 218,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LiquidationChunkMin",
+     "type": 9,
+     "nth": 219,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Data",
+     "type": 7,
+     "nth": 27,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 232,
+   "name": "PerpExchangeDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "ExchangeID",
+     "type": 5,
+     "nth": 245,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 233,
+   "name": "PerpMarketSet",
+   "flags": 196608,
+   "fields": [
+    {
+     "field": "ExchangeID",
+     "type": 5,
+     "nth": 245,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarketID",
+     "type": 5,
+     "nth": 246,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "BaseAsset",
+     "type": 26,
+     "nth": 1,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "QuoteAsset",
+     "type": 26,
+     "nth": 2,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "IndexOracles",
+     "type": 15,
+     "nth": 246,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "IndexMaxLedgers",
+     "type": 2,
+     "nth": 211,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "PriceTick",
+     "type": 9,
+     "nth": 214,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LotSize",
+     "type": 9,
+     "nth": 215,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarginTiers",
+     "type": 15,
+     "nth": 247,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "OpenInterestMax",
+     "type": 9,
+     "nth": 217,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "OrderPriceBand",
+     "type": 2,
+     "nth": 214,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 234,
+   "name": "PerpMarketDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "MarketID",
+     "type": 5,
+     "nth": 246,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 235,
+   "name": "MarginDeposit",
+   "flags": 65536,
+   "fields": [
+    {
+     "field": "ExchangeID",
+     "type": 5,
+     "nth": 245,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 236,
+   "name": "MarginWithdraw",
+   "flags": 458752,
+   "fields": [
+    {
+     "field": "ExchangeID",
+     "type": 5,
+     "nth": 245,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "Destination",
+     "type": 8,
+     "nth": 3,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 237,
+   "name": "PerpOrderCreate",
+   "flags": 2031616,
+   "fields": [
+    {
+     "field": "MarketID",
+     "type": 5,
+     "nth": 246,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "LimitPrice",
+     "type": 9,
+     "nth": 236,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Size",
+     "type": 9,
+     "nth": 230,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "OfferSequence",
+     "type": 2,
+     "nth": 25,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Builder",
+     "type": 8,
+     "nth": 252,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "BuilderFee",
+     "type": 2,
+     "nth": 208,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 238,
+   "name": "PerpOrderCancel",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "OfferSequence",
+     "type": 2,
+     "nth": 25,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Owner",
+     "type": 8,
+     "nth": 2,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 239,
+   "name": "PerpLiquidate",
+   "flags": 196608,
+   "fields": [
+    {
+     "field": "MarginAccountID",
+     "type": 5,
+     "nth": 247,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarketID",
+     "type": 5,
+     "nth": 246,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Size",
+     "type": 9,
+     "nth": 230,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 240,
+   "name": "PerpRefresh",
+   "flags": 65536,
+   "fields": [
+    {
+     "field": "MarketID",
+     "type": 5,
+     "nth": 246,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarginAccountID",
+     "type": 5,
+     "nth": 247,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 244,
+   "name": "VaultManagerSet",
+   "flags": 458752,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Manager",
+     "type": 8,
+     "nth": 249,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Valuer",
+     "type": 8,
+     "nth": 250,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Guardian",
+     "type": 8,
+     "nth": 251,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Mandate",
+     "type": 15,
+     "nth": 244,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "DeployedMaximum",
+     "type": 9,
+     "nth": 199,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CoverRateMinimum",
+     "type": 2,
+     "nth": 62,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "CoverRateLiquidation",
+     "type": 2,
+     "nth": 63,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "ManagementFeeRate",
+     "type": 1,
+     "nth": 22,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "PerformanceFeeRate",
+     "type": 2,
+     "nth": 191,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarkMoveLimit",
+     "type": 2,
+     "nth": 193,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarkHaltPeriod",
+     "type": 2,
+     "nth": 194,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "MarkStaleAfter",
+     "type": 2,
+     "nth": 195,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Timelock",
+     "type": 2,
+     "nth": 196,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 245,
+   "name": "VaultTrade",
+   "flags": 131072,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "SendMax",
+     "type": 6,
+     "nth": 9,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "DeliverMin",
+     "type": 6,
+     "nth": 10,
+     "style": "Optional",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "DomainID",
+     "type": 5,
+     "nth": 34,
+     "style": "Optional",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 246,
+   "name": "VaultMark",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    },
+    {
+     "field": "MarkPrice",
+     "type": 9,
+     "nth": 202,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 247,
+   "name": "VaultManagerCover",
+   "flags": 458752,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Amount",
+     "type": 6,
+     "nth": 1,
+     "style": "Required",
+     "mpt": true,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 248,
+   "name": "VaultManagerClaim",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 249,
+   "name": "VaultManagerDelete",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "VaultID",
+     "type": 5,
+     "nth": 35,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 250,
+   "name": "OptionPairCreate",
+   "flags": 0,
+   "fields": [
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": false,
+     "amount": true
+    },
+    {
+     "field": "Asset2",
+     "type": 24,
+     "nth": 4,
+     "style": "Required",
+     "mpt": false,
+     "amount": true
+    }
+   ]
+  },
+  {
+   "type": 251,
+   "name": "OptionCreate",
+   "flags": 720896,
+   "fields": [
+    {
+     "field": "StrikePrice",
+     "type": 6,
+     "nth": 239,
+     "style": "Required",
+     "mpt": false,
+     "amount": true
+    },
+    {
+     "field": "Asset",
+     "type": 24,
+     "nth": 3,
+     "style": "Required",
+     "mpt": false,
+     "amount": true
+    },
+    {
+     "field": "Expiration",
+     "type": 2,
+     "nth": 10,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "Premium",
+     "type": 6,
+     "nth": 240,
+     "style": "Required",
+     "mpt": false,
+     "amount": true
+    },
+    {
+     "field": "Quantity",
+     "type": 2,
+     "nth": 188,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  },
+  {
+   "type": 252,
+   "name": "OptionSettle",
+   "flags": 458752,
+   "fields": [
+    {
+     "field": "OptionID",
+     "type": 5,
+     "nth": 241,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    },
+    {
+     "field": "OptionOfferID",
+     "type": 5,
+     "nth": 242,
+     "style": "Required",
+     "mpt": false,
+     "amount": false
+    }
+   ]
+  }
+ ]
+}

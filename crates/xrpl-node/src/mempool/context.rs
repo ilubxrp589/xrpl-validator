@@ -90,6 +90,13 @@ pub fn amendment_enabled(name: &str) -> Option<bool> {
     crate::amendment_guard::enabled().map(|(_, ids)| ids.contains(&id))
 }
 
+/// The IDs [`amendment_enabled`] answers from (None when the rules are unknown).
+#[cfg(feature = "pq")]
+pub(crate) fn enabled_amendments() -> Option<Vec<[u8; 32]>> {
+    let forced = forced_amendments().read().unwrap_or_else(|e| e.into_inner()).clone();
+    forced.or_else(|| crate::amendment_guard::enabled().map(|(_, ids)| ids))
+}
+
 // ---- the fee cap: a local policy ---------------------------------------------------------------------------------
 
 /// The mempool's default fee cap: 10 XRP. **A local policy, not an xrpld rule.** xrpld refuses a fee only when it is

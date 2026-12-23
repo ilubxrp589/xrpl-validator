@@ -48,6 +48,13 @@ pub(crate) mod escrow_key;
 /// (`docs/post-quantum/second-signer-2026-12-23.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod alphanet_types;
+/// Feature `pq`, AlphaNet's profile: the fields a transaction of a type may and must have, from the network's own answer.
+#[cfg(feature = "pq")]
+pub(crate) mod templates;
+/// Feature `pq`, AlphaNet's profile: the own rules of the types above, a family at a time
+/// (`docs/post-quantum/alphanet-own-rules-2026-12-23.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod own_rules;
 /// Feature `pq`: an amount and an asset read from their bytes.
 #[cfg(feature = "pq")]
 pub(crate) mod amount;

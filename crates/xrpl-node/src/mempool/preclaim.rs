@@ -34,6 +34,9 @@ pub(crate) struct Fees {
     pub base: u64,
     pub reserve: u64,
     pub increment: u64,
+    /// Millionths of a drop for each unit of a contract's gas (`GasPrice`; `kDefaultGasPrice`, a drop, where the entry has
+    /// none, as AlphaNet's has not).
+    pub gas_price: u64,
 }
 
 pub(crate) fn read_fees(state: State<'_>) -> Option<Fees> {
@@ -47,7 +50,7 @@ pub(crate) fn read_fees(state: State<'_>) -> Option<Fees> {
         Some(d) => xrp_drops(d.value).unwrap_or(0),
         None => get(&f, 2, old).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0),
     };
-    Some(Fees { base, reserve: drops(23, 31), increment: drops(24, 32) })
+    Some(Fees { base, reserve: drops(23, 31), increment: drops(24, 32), gas_price: get(&f, 2, 83).and_then(|x| be_u32(x.value)).map_or(1_000_000, u64::from) })
 }
 
 /// An account's root, as far as these checks read it.
@@ -133,7 +136,7 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
     // on AlphaNet `calculateCounterpartyFee`, `LoanTransfer::calculateBaseFee`).
     let second = base.saturating_mul(get(top, 14, 37).and_then(inner).map_or(0, |o| signers_in(&o)));
     #[cfg(feature = "pq")]
-    if let Some(fee) = super::alphanet_types::base_fee(top, tt, default, fees.increment) {
+    if let Some(fee) = super::alphanet_types::base_fee(top, tt, default, fees) {
         return fee.saturating_add(second);
     }
     let own = match tt {
@@ -231,13 +234,17 @@ fn fee_funds(top: &[Field<'_>], id: &[u8; 20], root: &AccountRoot, state: State<
     let payer = read_account(state, &sponsor).ok_or_else(no_account)?;
     let sle = state(&xrpl_ledger::ledger::keylet::account_root_key(&sponsor).0).ok_or_else(no_account)?;
     let f = fields(&sle).unwrap_or_default();
-    let count = |n: u8| get(&f, 2, n).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0);
-    // `accountReserve` with Sponsor on: OwnerCount less SponsoredOwnerCount plus SponsoringOwnerCount; and the account
-    // itself unless another sponsors it, plus SponsoringAccountCount.
-    let objects = (count(13) + count(71)).saturating_sub(count(70));
-    let accounts = u64::from(get(&f, 8, 27).is_none()) + count(72);
-    let reserve = fees.reserve.saturating_mul(accounts).saturating_add(fees.increment.saturating_mul(objects));
-    Ok(payer.balance.saturating_sub(reserve))
+    Ok(payer.balance.saturating_sub(account_reserve(&f, fees, 0)))
+}
+
+/// `accountReserve` with Sponsor on, of an account's root, with `more` entries beside the ones it owns: OwnerCount less
+/// SponsoredOwnerCount plus SponsoringOwnerCount; and the account itself unless another sponsors it, plus
+/// SponsoringAccountCount.
+pub(crate) fn account_reserve(root: &[Field<'_>], fees: Fees, more: u64) -> u64 {
+    let count = |n: u8| get(root, 2, n).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0);
+    let objects = (count(13) + count(71) + more).saturating_sub(count(70));
+    let accounts = u64::from(get(root, 8, 27).is_none()) + count(72);
+    fees.reserve.saturating_mul(accounts).saturating_add(fees.increment.saturating_mul(objects))
 }
 
 /// The preclaim subset, in xrpld's order.
@@ -275,6 +282,9 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     // The type's own preclaim: a second signature the Firewall's types check there (`authority/second.rs`).
     #[cfg(feature = "pq")]
     super::authority::check_after_fee(top, ctx.tx_type, ctx.state)?;
+    // The rest of it for AlphaNet's own types, where it refuses (`own_rules.rs`); what it takes the fee for is predicted.
+    #[cfg(feature = "pq")]
+    super::own_rules::refusal(top, ctx.tx_type, ctx.state)?;
     Ok(())
 }
 
@@ -288,7 +298,7 @@ mod tests {
 
     #[test]
     fn the_default_fee_counts_every_signer() {
-        let fees = Fees { base: 10, reserve: 1_000_000, increment: 200_000 };
+        let fees = Fees { base: 10, reserve: 1_000_000, increment: 200_000, gas_price: 0 };
         // A Payment (type 0) with two Signers: base × 3.
         let signer = |b: u8| tx(&[&[0xE0, 0x10], &[0x81, 0x14], &[b; 20], &[0xE1]]);
         let blob = tx(&[&[0x12, 0x00, 0x00], &[0xF3], &signer(1), &signer(2), &[0xF1]]);

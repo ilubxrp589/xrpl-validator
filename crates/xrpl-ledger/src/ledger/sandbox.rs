@@ -44,6 +44,32 @@ pub fn read_log_take() -> Vec<Hash256> {
     v
 }
 
+thread_local! {
+    /// The keys a base did not hold while the log was armed (`None` = off, the default): the mempool's check runs the
+    /// transactors' helpers on a base it fills with what they ask for (`xrpl-node`, `mempool/own_rules/ledger.rs`).
+    static MISS_LOG: RefCell<Option<HashSet<Hash256>>> = const { RefCell::new(None) };
+}
+
+/// Arm the log of misses for this thread (clears any earlier keys).
+pub fn miss_log_begin() {
+    MISS_LOG.with(|l| *l.borrow_mut() = Some(HashSet::new()));
+}
+
+/// Disarm the log of misses and hand back the keys it saw, sorted.
+pub fn miss_log_take() -> Vec<Hash256> {
+    let mut v: Vec<Hash256> = MISS_LOG.with(|l| l.borrow_mut().take()).map(|s| s.into_iter().collect()).unwrap_or_default();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+fn miss_log_note(key: &Hash256) {
+    MISS_LOG.with(|l| {
+        if let Some(set) = l.borrow_mut().as_mut() {
+            set.insert(*key);
+        }
+    });
+}
+
 #[inline]
 fn read_log_note(key: &Hash256) {
     READ_LOG.with(|l| {
@@ -155,6 +181,8 @@ impl<'a> Sandbox<'a> {
         let r = self.base.read_json(key);
         if r.is_some() {
             read_log_note(key);
+        } else {
+            miss_log_note(key);
         }
         r
     }
@@ -226,7 +254,13 @@ impl<'a> Sandbox<'a> {
         match self.modifications.get(key) {
             Some(SandboxEntry::Created(_)) | Some(SandboxEntry::Modified(_)) => true,
             Some(SandboxEntry::Deleted) => false,
-            None => self.base.state_map.lookup(key).is_some(),
+            None => {
+                let there = self.base.state_map.lookup(key).is_some();
+                if !there {
+                    miss_log_note(key);
+                }
+                there
+            }
         }
     }
 
@@ -410,6 +444,21 @@ mod tests {
         let mut h = [0u8; 32];
         h[0] = n;
         Hash256(h)
+    }
+
+    #[test]
+    fn what_a_base_does_not_hold_is_logged_while_asked() {
+        let mut state = test_state();
+        let (here, gone) = (Hash256([0x11; 32]), Hash256([0x22; 32]));
+        state.state_map.insert(here, vec![0xAA]).unwrap();
+        let sandbox = Sandbox::new(&state);
+        assert!(!sandbox.exists(&gone));
+        miss_log_begin();
+        assert!(sandbox.exists(&here) && sandbox.read(&here).is_some());
+        assert!(!sandbox.exists(&gone) && sandbox.read(&Hash256([0x33; 32])).is_none());
+        assert_eq!(miss_log_take(), vec![gone, Hash256([0x33; 32])]);
+        assert!(!sandbox.exists(&gone));
+        assert_eq!(miss_log_take(), Vec::<Hash256>::new());
     }
 
     #[test]

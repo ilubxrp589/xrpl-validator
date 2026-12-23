@@ -109,6 +109,8 @@ pub(crate) enum Kind {
     NewChannel,
     /// An escrow: created, finished or cancelled.
     Escrow,
+    /// An entry of one of AlphaNet's own types (`own_rules.rs`).
+    Own,
 }
 
 impl Kind {
@@ -134,6 +136,7 @@ impl Kind {
             Kind::Line => "a trust line's limit and flags",
             Kind::NewChannel => "whether a payment channel exists",
             Kind::Escrow => "an escrow",
+            Kind::Own => "an entry of its type",
         }
     }
 }
@@ -484,6 +487,7 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
         _ => None,
     };
     w.extend(escrow.map(|(owner, n)| (keylet::escrow_key(&owner, n).0, Kind::Escrow)));
+    w.extend(super::own_rules::writes(top, tt, account).into_iter().map(|k| (k, Kind::Own)));
     // A payment channel a transaction names (Fund, Claim; AlphaNet `c755b98`'s Rotate replaces its key).
     if matches!(tt, 14 | 15 | super::key_moves::TT_PAYCHAN_ROTATE) {
         if let Some(c) = get(top, 5, 22).and_then(|x| <[u8; 32]>::try_from(x.value).ok()) {

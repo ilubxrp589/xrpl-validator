@@ -27,13 +27,14 @@ pub(crate) const TT_WITHDRAW_PREAUTH: u16 = 213;
 pub(crate) const TT_FIREWALL_LIMIT_SET: u16 = 241;
 pub(crate) const TT_LOAN_TRANSFER: u16 = 243;
 
-/// `CounterpartySignature`, `FirewallID`, `UnlistedAssets`, `LimitAmount`, `Period`, `ContractCode`.
+/// `CounterpartySignature`, `FirewallID`, `UnlistedAssets`, `LimitAmount`, `Period`, `ContractCode`, `Gas`.
 pub(crate) const COUNTERPARTY_SIGNATURE: (u8, u8) = (14, 37);
 pub(crate) const FIREWALL_ID: (u8, u8) = (5, 252);
 const UNLISTED_ASSETS: (u8, u8) = (16, 248);
 const LIMIT_AMOUNT: (u8, u8) = (6, 3);
 const PERIOD: (u8, u8) = (2, 201);
 const CONTRACT_CODE: (u8, u8) = (7, 51);
+const GAS: (u8, u8) = (2, 84);
 /// `createByteMultiplier` (`ContractUtils.h`): drops for each byte of a contract's code.
 const CONTRACT_BYTE_DROPS: u64 = 500;
 
@@ -44,9 +45,11 @@ pub(crate) fn applies() -> bool {
 
 /// The type's amendment (None: not one of these types, or not these rules).
 pub(crate) fn type_feature(tt: u16) -> Option<&'static str> {
-    if !applies() {
-        return None;
-    }
+    feature_of(tt).filter(|_| applies())
+}
+
+/// The same, whatever the profile.
+pub(crate) fn feature_of(tt: u16) -> Option<&'static str> {
     Some(match tt {
         103..=108 => "SmartContract",
         200 => "Beneficiary",
@@ -66,10 +69,22 @@ pub(crate) fn type_feature(tt: u16) -> Option<&'static str> {
     })
 }
 
-/// Whether the type has flags of its own, which are not checked. (Some of these types define `getFlagsMask` and return the
-/// universal mask: they are not here.)
-pub(crate) fn own_flags(tt: u16) -> bool {
-    applies() && matches!(tt, 103 | 202 | 203 | 221 | 224 | 233 | 235..=237 | 239..=241 | 244 | 245 | 247 | 251 | 252)
+/// The flags a type has of its own (`TxFlags.h`; None: only the universal ones). Some of these types define
+/// `getFlagsMask` and return the universal mask: they are not here.
+pub(crate) fn own_flags(tt: u16) -> Option<u32> {
+    let flags = match tt {
+        202 | TT_FIREWALL_LIMIT_SET => 0x0000_0001,
+        203 => 0x0000_0007,
+        221 | 224 | 235 | 240 => 0x0001_0000,
+        245 => 0x0002_0000,
+        233 | 239 => 0x0003_0000,
+        236 | 244 | 247 | 252 => 0x0007_0000,
+        251 => 0x000B_0000,
+        103 => 0x000F_0000,
+        237 => 0x001F_0000,
+        _ => return None,
+    };
+    applies().then_some(flags)
 }
 
 /// Whether the type's template has a `CounterpartySignature`.
@@ -140,6 +155,9 @@ pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
         TT_WITHDRAW_PREAUTH if super::authority::firewall::next() && (has(top, LIMIT_AMOUNT) || has(top, PERIOD)) => {
             "FirewallLimits"
         }
+        _ if super::own_rules::needs(top, tt).iter().any(|f| amendment_enabled(f) == Some(false)) => {
+            return Err(Refusal::Invalid(ter::reason("temDISABLED")));
+        }
         _ => return Ok(()),
     };
     if applies() && amendment_enabled(needs) == Some(false) {
@@ -148,21 +166,23 @@ pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// `tfFirewallLimitSetMask`: every flag but tfLimitDelete and the universal ones.
-pub(crate) const TF_FIREWALL_LIMIT_SET_MASK: u32 = !(0xC000_0000 | super::authority::firewall::TF_LIMIT_DELETE);
+/// Whether it is one of the Firewall's own four types.
+pub(crate) fn is_a_firewalls(tt: u16) -> bool {
+    matches!(tt, TT_FIREWALL_SET | TT_FIREWALL_DELETE | TT_WITHDRAW_PREAUTH | TT_FIREWALL_LIMIT_SET)
+}
 
 /// The Firewall's own types' `preflight` (`authority/firewall.rs`; never inside a Batch, which cannot carry the second
 /// signature), DelegateSet's (`authority/delegate.rs`), and the second signature's key (`preflightCheckSigningKey`, here
 /// its Passkey gates; LoanSet's own is in `preflight.rs`).
 pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
-    let walls = [TT_FIREWALL_SET, TT_FIREWALL_DELETE, TT_WITHDRAW_PREAUTH, TT_FIREWALL_LIMIT_SET];
-    if applies() && walls.contains(&tt) && super::preflight::is_inner_batch_txn(top) {
+    if applies() && is_a_firewalls(tt) && super::preflight::is_inner_batch_txn(top) {
         return Err(Refusal::Invalid(ter::reason("temINVALID_INNER_BATCH")));
     }
     if !applies() {
         return Ok(());
     }
     super::authority::firewall::preflight(top, tt).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
+    super::own_rules::preflight(top, tt).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
     let second = get(top, COUNTERPARTY_SIGNATURE.0, COUNTERPARTY_SIGNATURE.1);
     if let Some(second) = second.filter(|_| tt != TT_LOAN_SET) {
         super::passkey::check_passkey(&inner(second).unwrap_or_default())?;
@@ -173,19 +193,22 @@ pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// `calculateBaseFee` where it is not the usual one, without the second signature (`default`: the usual; `increment`: an
-/// owner reserve). A ContractCall's gas is not counted, so its floor here is lower than xrpld's.
-pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, default: u64, increment: u64) -> Option<u64> {
+/// `calculateBaseFee` where it is not the usual one, without the second signature (`default`: the usual).
+pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, default: u64, fees: super::preclaim::Fees) -> Option<u64> {
     if !applies() {
         return None;
     }
+    let code = get(top, CONTRACT_CODE.0, CONTRACT_CODE.1).map_or(0, |f| f.value.len() as u64).saturating_mul(CONTRACT_BYTE_DROPS);
     match tt {
-        // AMMBinCreate, OptionPairCreate.
-        229 | 250 => Some(increment),
-        // ContractCreate, ContractModify.
-        103 | 104 => {
-            let code = get(top, CONTRACT_CODE.0, CONTRACT_CODE.1).map_or(0, |f| f.value.len() as u64);
-            Some(default.saturating_add(increment).saturating_add(code.saturating_mul(CONTRACT_BYTE_DROPS)))
+        // AMMBinCreate, OptionPairCreate: an owner reserve.
+        229 | 250 => Some(fees.increment),
+        // ContractCreate: one more, and its code; ContractModify: only its code.
+        103 => Some(default.saturating_add(fees.increment).saturating_add(code)),
+        104 => Some(default.saturating_add(code)),
+        // ContractCall: its gas, in millionths of a drop, rounded up.
+        108 => {
+            let gas = get(top, GAS.0, GAS.1).and_then(|f| super::stobject::be_u32(f.value)).map_or(0, u64::from);
+            Some(default.saturating_add(gas.saturating_mul(fees.gas_price).div_ceil(1_000_000)))
         }
         _ => None,
     }

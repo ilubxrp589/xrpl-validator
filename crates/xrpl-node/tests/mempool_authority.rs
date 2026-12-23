@@ -11,6 +11,7 @@
 
 mod authority_world;
 
+use authority_world::own::{self, complete};
 use authority_world::*;
 use serde_json::{json, Value};
 use xrpl_core::crypto::signing::sha512_half;
@@ -357,13 +358,13 @@ fn alphanets_own_types_are_not_refused_for_their_number() {
     let _g = serial();
     let a = secp(81);
     let w = World::new().root(&a.id(), 0, json!({}));
-    let all: Vec<&str> = ALPHANET_TYPES.iter().map(|(n, _)| *n).chain(["fixCleanup3_4_0"]).collect();
+    let all: Vec<&str> = ALPHANET_TYPES.iter().map(|(n, _)| *n).chain(["MPTokensV1", "fixCleanup3_2_0", "fixCleanup3_4_0", "fixTokenEscrowV1"]).collect();
     let mut bad = Vec::new();
     let mut n = 0;
     for (amendment, kinds) in ALPHANET_TYPES {
         for kind in *kinds {
             n += 1;
-            let t = typed(kind, &a, 1_000_000, json!({}));
+            let t = complete(kind, &a, 1_000_000);
             // Two of them must carry the second signature.
             let blob = if matches!(*kind, "FirewallDelete" | "WithdrawPreauth") {
                 cosigned(t, &a, "CounterpartySignature", CPT, &[(a.id(), &a)], false)
@@ -372,7 +373,9 @@ fn alphanets_own_types_are_not_refused_for_their_number() {
             };
             amendments(&all);
             let on = reason(&blob, &w);
-            if on.contains("invalidTransaction") || on.starts_with("temDISABLED") {
+            // Two of the contracts' types are off whatever the amendments (`preflight` answers temDISABLED).
+            let off = matches!(*kind, "ContractClawback" | "ContractUserDelete");
+            if on.contains("invalidTransaction") || on.starts_with("temDISABLED") != off {
                 bad.push(format!("{kind}, all on: {on}"));
             }
             let without: Vec<&str> = all.iter().filter(|x| *x != amendment).copied().collect();
@@ -460,9 +463,11 @@ fn loan_transfer_signing_authority() {
         none = none.root(&k.id(), 0, json!({}));
     }
     let mut w = none.clone();
-    for (id, owner) in [(selling, &s), (buying, &b)] {
+    for (id, owner, vault) in [(selling, &s, [0xC1; 32]), (buying, &b, [0xC2; 32])] {
         let e = json!({"LedgerEntryType": "LoanBroker", "Owner": owner.addr(), "Account": addr(&[0x77; 20]), "Flags": 0,
-                       "Sequence": 3, "LoanSequence": 1, "OwnerNode": "0", "VaultNode": "0", "VaultID": h(&[0xCD; 32])});
+                       "Sequence": 3, "LoanSequence": 1, "OwnerNode": "0", "VaultNode": "0", "VaultID": h(&vault)});
+        w = own::put(w, vault, json!({"LedgerEntryType": "Vault", "Flags": 0, "Owner": owner.addr(), "Account": addr(&[vault[0]; 20]), "Sequence": 2,
+            "Asset": {"currency": "XRP"}, "ShareMPTID": h(&[vault[0]; 24]), "OwnerNode": "0"}));
         w.entries.insert(id, DEFS.encode(&e).unwrap());
     }
     let e = json!({"LedgerEntryType": "Loan", "Borrower": x.addr(), "LoanBrokerID": h(&selling), "Flags": 0, "LoanSequence": 1});
@@ -669,6 +674,15 @@ fn what_a_second_signature_costs() {
         }
     };
     let id = json!({"FirewallID": h(&[7; 32])});
+    let usd = json!({"currency": "USD", "issuer": c.addr()});
+    // A pool of bins, of XRP and those dollars.
+    let bins = xrpl_core::crypto::signing::sha512_half(&[&[0, b'A'][..], &[0; 40], &c.id(), &own::currency("USD"), &[3]].concat());
+    let pool = json!({"LedgerEntryType": "AMM", "Flags": 0, "Account": addr(&[0x50; 20]), "Asset": {"currency": "XRP"}, "Asset2": usd,
+                      "CurveType": 3, "OwnerNode": "0"});
+    let pooled = own::put(w.clone(), bins, pool);
+    // A contract's code, there already.
+    let coded = own::put(w.clone(), own::index(b'Z', &[&[1; 32]]), json!({"LedgerEntryType": "ContractSource", "Flags": 0,
+        "ContractHash": h(&[1; 32]), "ContractCode": "0061", "ReferenceCount": "1"}));
     // (the type, its second signers, its fields, the ledger, the fee due)
     let rows: Vec<(&str, usize, Value, &World, u64)> = vec![
         ("FirewallSet", 1, id.clone(), &w, 20),
@@ -682,9 +696,9 @@ fn what_a_second_signature_costs() {
         // Its free key, then the free key spent.
         ("SetRegularKey", 1, json!({}), &w, 10),
         ("SetRegularKey", 1, json!({}), &spent, 20),
-        ("AMMBinCreate", 0, json!({}), &w, 200_000),
-        ("OptionPairCreate", 0, json!({}), &w, 200_000),
-        ("ContractCreate", 0, json!({}), &w, 200_010),
+        ("AMMBinCreate", 0, json!({"Asset": {"currency": "XRP"}, "Asset2": usd, "BinID": 1}), &pooled, 200_000),
+        ("OptionPairCreate", 0, json!({"Asset": {"currency": "XRP"}, "Asset2": usd}), &w, 200_000),
+        ("ContractCreate", 0, json!({"ContractHash": h(&[1; 32])}), &coded, 200_010),
         ("BeneficiarySet", 0, json!({}), &w, 10),
     ];
     let mut bad = Vec::new();
