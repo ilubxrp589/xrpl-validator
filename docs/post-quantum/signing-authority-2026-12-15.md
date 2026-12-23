@@ -124,8 +124,9 @@ and words (`tef…` is final, as for every other `tef`).
 | Beneficiary on | the beneficiary may sign once the account has been silent for the TimeLock (`LastInteraction`, the parent close time), else `tefBAD_AUTH`. Before, **no** foreign key was refused while the amendment was on, the sender's own included: it is `Supported::Yes` since `c755b98`, and this check still treated it as 5f17c29 did |
 | a LoanSet's `CounterpartySignature` | the same check, after the sender's, on the `Counterparty`, or on the LoanBroker's Owner when none is named (`temBAD_SIGNER` with no such broker; `terNO_ACCOUNT`, held, with no account) |
 
-The fee is not judged for a sponsored transaction: whose balance pays (`getFeePayer`), and the sponsor's reserve, are
-not ported.
+Who pays a sponsored transaction's fee is judged in `preclaim.rs` (`fee_funds`: `getFeePayer`, `checkFee`), with this check
+on or off: a Sponsorship's FeeAmount, at most its MaxFee, even when the sponsor signed; without one the sponsor's XRP above
+its reserve; the sender when only the reserve is sponsored. Too little is `terINSUF_FEE_B`, held.
 
 **Not applicable.** A batch's inner transaction (xrpld skips its signatures; the mempool refuses one alone at ingress)
 and a dry run (`simulate`).

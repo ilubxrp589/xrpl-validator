@@ -26,11 +26,13 @@ use super::sign::{State, TT_BATCH, TT_LOAN_SET};
 use super::stobject::{account20, be_u32, fields, get, inner, xrp_drops, Field};
 use super::ter;
 
-/// The ledger's fees (`FeeSettings`): with XRPFees `BaseFeeDrops` (6,22) and `ReserveIncrementDrops` (6,24), before it
-/// `BaseFee` (UInt64 5) and `ReserveIncrement` (UInt32 32).
+/// The ledger's fees (`FeeSettings`): with XRPFees `BaseFeeDrops` (6,22), `ReserveBaseDrops` (6,23) and
+/// `ReserveIncrementDrops` (6,24), before it `BaseFee` (UInt64 5), `ReserveBase` (UInt32 31) and `ReserveIncrement`
+/// (UInt32 32).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Fees {
     pub base: u64,
+    pub reserve: u64,
     pub increment: u64,
 }
 
@@ -41,11 +43,11 @@ pub(crate) fn read_fees(state: State<'_>) -> Option<Fees> {
         Some(d) => xrp_drops(d.value)?,
         None => u64::from_be_bytes(get(&f, 3, 5)?.value.try_into().ok()?),
     };
-    let increment = match get(&f, 6, 24) {
+    let drops = |new: u8, old: u8| match get(&f, 6, new) {
         Some(d) => xrp_drops(d.value).unwrap_or(0),
-        None => get(&f, 2, 32).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0),
+        None => get(&f, 2, old).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0),
     };
-    Some(Fees { base, increment })
+    Some(Fees { base, reserve: drops(23, 31), increment: drops(24, 32) })
 }
 
 /// An account's root, as far as these checks read it.
@@ -191,6 +193,49 @@ fn held_no_key() -> Refusal {
     }
 }
 
+/// A Sponsorship entry's type, and `spfSponsorFee` in SponsorFlags.
+const LT_SPONSORSHIP: [u8; 2] = [0x00, 0x90];
+const SPF_SPONSOR_FEE: u32 = 1;
+
+/// The key of the Sponsorship between two accounts (`keylet::sponsorship`: namespace `>`).
+pub(crate) fn sponsorship_key(sponsor: &[u8; 20], sponsee: &[u8; 20]) -> [u8; 32] {
+    xrpl_core::crypto::signing::sha512_half(&[&[0x00, 0x3E][..], &sponsor[..], &sponsee[..]].concat())
+}
+
+/// The drops that may pay the transaction's fee (`getFeePayer`, `checkFee`): the initiator's balance (the Delegate's when
+/// there is one, `STTx::getFeePayerID`); or, when a sponsor pays the fee, what a Sponsorship between the two holds
+/// (FeeAmount, at most MaxFee), even if the sponsor signed; or without one the sponsor's balance above its reserve.
+/// `root` is the root of the transaction's account, `id`.
+fn fee_funds(top: &[Field<'_>], id: &[u8; 20], root: &AccountRoot, state: State<'_>, fees: Fees) -> Result<u64, Refusal> {
+    let no_account = || Refusal::Held(ter::reason("terNO_ACCOUNT"));
+    let delegate = get(top, 8, 12).and_then(|f| account20(f.value));
+    let pays = get(top, 2, 74).and_then(|x| be_u32(x.value)).unwrap_or(0) & SPF_SPONSOR_FEE != 0;
+    let Some(sponsor) = get(top, 8, 27).and_then(|f| account20(f.value)).filter(|_| pays) else {
+        return match delegate {
+            Some(d) => read_account(state, &d).map(|r| r.balance).ok_or_else(no_account),
+            None => Ok(root.balance),
+        };
+    };
+    if let Some(sle) = state(&sponsorship_key(&sponsor, &delegate.unwrap_or(*id))) {
+        let f = fields(&sle).unwrap_or_default();
+        if get(&f, 1, 1).map(|x| x.value) == Some(&LT_SPONSORSHIP[..]) {
+            let drops = |n: u8| get(&f, 6, n).and_then(|x| xrp_drops(x.value));
+            let amount = drops(32).unwrap_or(0);
+            return Ok(drops(33).map_or(amount, |most| amount.min(most)));
+        }
+    }
+    let payer = read_account(state, &sponsor).ok_or_else(no_account)?;
+    let sle = state(&xrpl_ledger::ledger::keylet::account_root_key(&sponsor).0).ok_or_else(no_account)?;
+    let f = fields(&sle).unwrap_or_default();
+    let count = |n: u8| get(&f, 2, n).and_then(|x| be_u32(x.value)).map(u64::from).unwrap_or(0);
+    // `accountReserve` with Sponsor on: OwnerCount less SponsoredOwnerCount plus SponsoringOwnerCount; and the account
+    // itself unless another sponsors it, plus SponsoringAccountCount.
+    let objects = (count(13) + count(71)).saturating_sub(count(70));
+    let accounts = u64::from(get(&f, 8, 27).is_none()) + count(72);
+    let reserve = fees.reserve.saturating_mul(accounts).saturating_add(fees.increment.saturating_mul(objects));
+    Ok(payer.balance.saturating_sub(reserve))
+}
+
 /// The preclaim subset, in xrpld's order.
 pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), Refusal> {
     let Some(fees) = read_fees(ctx.state) else {
@@ -220,19 +265,10 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     if !ctx.fee_pinned && fee < base_fee(top, ctx.tx_type, fees, Some(&root)) {
         return Err(Refusal::Held(ter::reason("telINSUF_FEE_P")));
     }
-    if fee == 0 || get(top, 8, 27).is_some() {
-        // Nothing to pay, or a sponsor pays (the engine's codec cannot decode Sponsor fields today).
+    if fee == 0 {
         return Ok(());
     }
-    // The fee payer is the initiator: the Delegate when there is one (`getFeePayer`, `STTx::getFeePayerID`).
-    let payer = match get(top, 8, 12).and_then(|f| account20(f.value)) {
-        Some(d) => match read_account(ctx.state, &d) {
-            Some(r) => r,
-            None => return Err(Refusal::Held(ter::reason("terNO_ACCOUNT"))),
-        },
-        None => root,
-    };
-    if payer.balance < fee {
+    if fee_funds(top, &id, &root, ctx.state, fees)? < fee {
         return Err(Refusal::Held(ter::reason("terINSUF_FEE_B")));
     }
     Ok(())
@@ -248,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_default_fee_counts_every_signer() {
-        let fees = Fees { base: 10, increment: 200_000 };
+        let fees = Fees { base: 10, reserve: 1_000_000, increment: 200_000 };
         // A Payment (type 0) with two Signers: base × 3.
         let signer = |b: u8| tx(&[&[0xE0, 0x10], &[0x81, 0x14], &[b; 20], &[0xE1]]);
         let blob = tx(&[&[0x12, 0x00, 0x00], &[0xF3], &signer(1), &signer(2), &[0xF1]]);

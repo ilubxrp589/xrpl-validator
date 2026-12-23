@@ -425,7 +425,7 @@ fn sponsor_signing_authority() {
     t.row("P5 the sponsor's signer list", &list(&[(m1.id(), &m1), (m2.id(), &m2)]), &wl, "Valid", false);
     t.row("P6 the same below its quorum", &list(&[(m1.id(), &m1)]), &wl, "Invalid tefBAD_QUORUM", false);
     t.row("P7 signers, and the sponsor has no list", &list(&[(m1.id(), &m1)]), &w, "Invalid tefNOT_MULTI_SIGNING", false);
-    t.row("P8 the sponsor has no account", &by(&s), &base, "Held terNO_ACCOUNT", false);
+    // P8, a sponsor with no account, is F19 below: the fee check says so too.
     let stranger = cosigned(tx(1), &x, "SponsorSignature", (b"SPN\0", b"SPM\0"), &[(s.id(), &s)], false);
     t.row("P9 a good sponsor, the sender's key is another's", &stranger, &w, "Invalid tefBAD_AUTH", false);
 
@@ -433,7 +433,7 @@ fn sponsor_signing_authority() {
     let sponsorship = |flags: u32| {
         let mut w = w.clone();
         let e = json!({"LedgerEntryType": "Sponsorship", "Owner": s.addr(), "Sponsee": a.addr(), "Flags": flags,
-                       "OwnerNode": "0"});
+                       "OwnerNode": "0", "FeeAmount": "1000"});
         let key = sha512_half(&[&[0x00, 0x3E][..], &s.id()[..], &a.id()[..]].concat());
         w.entries.insert(key, DEFS.encode(&e).unwrap());
         w
@@ -519,4 +519,71 @@ fn beneficiary_signing_authority() {
     amendments(&["Quantum"]);
     t.row("H12 the beneficiary, the amendment off", &by(&b), &last(1_000), "Invalid tefBAD_AUTH", false);
     t.finish();
+}
+
+/// Who pays a sponsored transaction's fee (`getFeePayer`, `checkFee`, `accountReserve`): a Sponsorship's FeeAmount, at most
+/// its MaxFee, even when the sponsor signed; without one the sponsor's XRP above its reserve; the sender when only the
+/// reserve is sponsored. The same with the signing-authority check on or off. The fee is 100 drops, the reserve 1,000,000
+/// and 200,000 for each object.
+#[test]
+fn who_pays_a_sponsored_fee() {
+    let _g = serial();
+    amendments(&["Sponsor", "fixCleanup3_4_0"]);
+    let (a, s) = (secp(71), secp(72));
+    let tx = |flags: u32| {
+        let mut t = payment(&a.addr(), 100);
+        t["Sponsor"] = json!(s.addr());
+        t["SponsorFlags"] = json!(flags);
+        t
+    };
+    let signed = |flags: u32| cosigned(tx(flags), &a, "SponsorSignature", (b"SPN\0", b"SPM\0"), &[(s.id(), &s)], false);
+    let world = |sender: u64, sponsor: Value| {
+        World::new().root(&a.id(), 0, json!({"Balance": sender.to_string()})).root(&s.id(), 0, sponsor)
+    };
+    let prepaid = |mut w: World, extra: Value| {
+        let mut e = json!({"LedgerEntryType": "Sponsorship", "Owner": s.addr(), "Sponsee": a.addr(), "Flags": 0, "OwnerNode": "0"});
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        let key = sha512_half(&[&[0x00, 0x3E][..], &s.id()[..], &a.id()[..]].concat());
+        w.entries.insert(key, DEFS.encode(&e).unwrap());
+        w
+    };
+    let rich = || world(0, json!({}));
+    let (ok, poor) = ("Valid", "Held terINSUF_FEE_B");
+    let owns = |n: u64, xrp: u64| json!({"OwnerCount": n, "Balance": xrp.to_string()});
+    let counts = |xrp: u64| json!({"OwnerCount": 2, "SponsoredOwnerCount": 1, "SponsoringOwnerCount": 3, "Balance": xrp.to_string()});
+    let accounts = |xrp: u64| json!({"Sponsor": addr(&[0x55; 20]), "SponsoringAccountCount": 2, "Balance": xrp.to_string()});
+    let rows: Vec<(&str, Vec<u8>, World, &str)> = vec![
+        ("F1 the sponsor's reserve and the fee", signed(1), world(0, owns(0, 1_000_100)), ok),
+        ("F2 a drop less", signed(1), world(0, owns(0, 1_000_099)), poor),
+        ("F3 with two objects", signed(1), world(0, owns(2, 1_400_100)), ok),
+        ("F4 a drop less", signed(1), world(0, owns(2, 1_400_099)), poor),
+        ("F5 two objects, one sponsored, and it sponsors three", signed(1), world(0, counts(1_800_100)), ok),
+        ("F6 a drop less", signed(1), world(0, counts(1_800_099)), poor),
+        ("F7 a sponsored account that sponsors two", signed(1), world(0, accounts(2_000_100)), ok),
+        ("F8 a drop less", signed(1), world(0, accounts(2_000_099)), poor),
+        ("F9 less than its reserve", signed(1), world(1_000_000_000, owns(0, 500)), poor),
+        ("F10 prepaid, the fee exactly", single(tx(1), &a), prepaid(rich(), json!({"FeeAmount": "100"})), ok),
+        ("F11 prepaid, a drop less", single(tx(1), &a), prepaid(rich(), json!({"FeeAmount": "99"})), poor),
+        ("F12 prepaid, MaxFee the fee", single(tx(1), &a), prepaid(rich(), json!({"FeeAmount": "5000", "MaxFee": "100"})), ok),
+        ("F13 prepaid, MaxFee a drop less", single(tx(1), &a), prepaid(rich(), json!({"FeeAmount": "5000", "MaxFee": "99"})), poor),
+        ("F14 a Sponsorship without FeeAmount", single(tx(1), &a), prepaid(rich(), json!({})), poor),
+        ("F15 signed, but the Sponsorship pays", signed(1), prepaid(rich(), json!({"FeeAmount": "99"})), poor),
+        ("F16 only the reserve is sponsored: the sender pays", signed(2), world(100, json!({})), ok),
+        ("F17 the sender a drop short", signed(2), world(99, json!({})), poor),
+        ("F18 the same, whatever the Sponsorship holds", signed(2), prepaid(world(100, json!({})), json!({"FeeAmount": "1"})), ok),
+        ("F19 the sponsor has no account", signed(1), World::new().root(&a.id(), 0, json!({})), "Held terNO_ACCOUNT"),
+    ];
+    let mut bad = Vec::new();
+    for (name, blob, w, want) in &rows {
+        for on in [true, false] {
+            let (got, _) = judge(blob, w, on);
+            if got != *want {
+                bad.push(format!("{name} (authority {on}): {got}, want {want}"));
+            }
+        }
+    }
+    done();
+    assert!(bad.is_empty(), "{} of {} rows differ:\n{}", bad.len(), 2 * rows.len(), bad.join("\n"));
 }

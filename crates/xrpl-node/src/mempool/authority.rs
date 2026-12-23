@@ -326,7 +326,7 @@ fn check_sponsor(v: &View<'_>, sponsor: &[u8; 20], account: &[u8; 20], top: &[Fi
     if get(top, 14, 38).is_some() {
         return Ok(());
     }
-    let key = sha512_half(&[&[0x00, 0x3E][..], &sponsor[..], &account[..]].concat());
+    let key = super::preclaim::sponsorship_key(sponsor, account);
     let Some(sle) = read(v.state, &key, LT_SPONSORSHIP) else { return Err(Stop::Hold("terNO_PERMISSION")) };
     let allowed = flags(&fields(&sle).unwrap_or_default());
     let asked = get(top, 2, 74).and_then(|x| be_u32(x.value)).unwrap_or(0);
