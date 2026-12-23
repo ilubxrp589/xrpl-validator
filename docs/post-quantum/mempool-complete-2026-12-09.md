@@ -100,7 +100,7 @@ failed".
 | The transaction type's amendment (`transactions.macro` `.amendment`; the table per branch: 3.5.0 still gates AMM on `featureAMM` and has XChainBridge, the post-quantum branches do not) | `Transactor.h:693-696` | `temDISABLED` |
 | A type the branch does not have (since 2026-12-23 AlphaNet's other types are no longer among them: `second-signer-2026-12-23.md`) | `STTx.cpp:57-69` | `Invalid` ("Invalid transaction type N") |
 | `checkExtraFeatures`: `PQKeySet` needs QuantumUOV (AUF); a channel claim's CredentialIDs need Credentials | `PQKeySet.cpp:43-47`; `PaymentChannelClaim.cpp:30-34` | `temDISABLED` |
-| `Delegate`: PermissionDelegationV1_1; not the account itself | `Transactor.cpp:237-254` | `temDISABLED`, `temBAD_SIGNER` |
+| `Delegate`: PermissionDelegationV1_1; not the account itself; on AlphaNet's profile since 2026-12-23 only on a type that may be delegated (`firewall-and-delegates-2026-12-23.md`) | `Transactor.cpp:237-254` | `temDISABLED`, `temBAD_SIGNER`, `temINVALID` |
 | **`NetworkID`**: at or below 1024 none; above, present and equal | `:77-99` | `telNETWORK_ID_MAKES_TX_NON_CANONICAL`, `telREQUIRES_NETWORK_ID`, `telWRONG_NETWORK` (held) |
 | Flags: the universal mask for every type whose transactor defines no mask of its own; `tfBatchMask`, `tfPaymentChannelClaimMask` | `:109-114`; `TxFlags.h:43-46`, `:125-128`, `:197-202` | `temINVALID_FLAG` |
 | A zero account; a fee not XRP, negative or above 100 billion XRP | `:259-272` | `temBAD_SRC_ACCOUNT`, `temBAD_FEE` |
@@ -115,7 +115,7 @@ failed".
 
 **Not run** (each would only refuse more; the mempool never refuses what xrpld accepts by leaving them out): the full
 SOTemplate of each type; the per-type preflight of every other type; the flag masks of the 24 other types that define
-their own (Payment among them); `preflightUniversal` (fixCleanup3_2_0's amount rule); a Delegate's permission table
+their own (Payment among them); `preflightUniversal` (fixCleanup3_2_0's amount rule); a Delegate's permission table (AlphaNet's profile has it since 2026-12-23)
 (`temINVALID`); the Sponsor fields (the engine's codec cannot decode `Sponsor`, `SponsorFlags` or `SponsorSignature`
 today, so such a transaction is refused at decode: §9); the local MPT-amount rule.
 

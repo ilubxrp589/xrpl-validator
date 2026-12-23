@@ -99,12 +99,14 @@ pub fn validate_transaction_predicted(
         }
     }
     // A transaction the engine judged and no validated ledger holds yet writes an entry these checks read: a refusal
-    // of who may sign is not final while who may sign is in flight; a prediction is not made. No refusal is added.
+    // of who may sign is not final while who may sign is in flight, nor a firewall's while what it lets out is; a
+    // prediction is not made. No refusal is added.
     let hit = super::in_flight::hit(&hash.0, &reads.borrow());
     if let Some(hit) = hit {
-        let held = match (&result, &hit.authority) {
-            (ValidationResult::Invalid(r), Some(why)) if super::authority::refused() => {
-                Some(format!("{r} (not final: in flight: {why})"))
+        let held = match &result {
+            ValidationResult::Invalid(r) if super::authority::refused() => {
+                let firewall = hit.firewall.as_ref().filter(|_| r.starts_with("tefFIREWALL"));
+                hit.authority.as_ref().or(firewall).map(|why| format!("{r} (not final: in flight: {why})"))
             }
             _ => None,
         };

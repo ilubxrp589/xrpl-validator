@@ -5,7 +5,8 @@
 //!
 //! For these types it checks what every transaction shares: the amendment, the flags of a type that defines none of its
 //! own, the signatures, the sequence, the fee. Their own rules are not ported, so the mempool may call such a transaction
-//! `Valid` where xrpld refuses it. Who must sign second is `authority/second.rs`'s.
+//! `Valid` where xrpld refuses it; the Firewall's four are (`authority/firewall.rs`). Who must sign second is
+//! `authority/second.rs`'s.
 //!
 //! Read in XRPLF's public branches as AlphaNet's `server_definitions` `2E6A6538…` numbers them: `transactions.macro`
 //! (`.amendment`, the fields), each type's `getFlagsMask`, `checkExtraFeatures` and `calculateBaseFee`.
@@ -26,9 +27,12 @@ pub(crate) const TT_WITHDRAW_PREAUTH: u16 = 213;
 pub(crate) const TT_FIREWALL_LIMIT_SET: u16 = 241;
 pub(crate) const TT_LOAN_TRANSFER: u16 = 243;
 
-/// `CounterpartySignature`, `FirewallID`, `ContractCode`.
+/// `CounterpartySignature`, `FirewallID`, `UnlistedAssets`, `LimitAmount`, `Period`, `ContractCode`.
 pub(crate) const COUNTERPARTY_SIGNATURE: (u8, u8) = (14, 37);
 pub(crate) const FIREWALL_ID: (u8, u8) = (5, 252);
+const UNLISTED_ASSETS: (u8, u8) = (16, 248);
+const LIMIT_AMOUNT: (u8, u8) = (6, 3);
+const PERIOD: (u8, u8) = (2, 201);
 const CONTRACT_CODE: (u8, u8) = (7, 51);
 /// `createByteMultiplier` (`ContractUtils.h`): drops for each byte of a contract's code.
 const CONTRACT_BYTE_DROPS: u64 = 500;
@@ -87,6 +91,34 @@ fn has(top: &[Field<'_>], f: (u8, u8)) -> bool {
     get(top, f.0, f.1).is_some()
 }
 
+/// How an account's firewall treats a type (`FirewallAction`, `transactions.macro`; checked against it below).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FirewallAction {
+    /// Only to a destination the account preauthorized.
+    Check,
+    Allow,
+    Block,
+}
+
+pub(crate) fn firewall_action(tt: u16) -> FirewallAction {
+    match tt {
+        0 | 1 | 13 | 14 | 16 | 25 | 27 => FirewallAction::Check,
+        2..=5 | 8 | 10 | 12 | 15 | 17..=21 | 26 | 28 | 30 | 31 | 49..=64 | 71 | 86 | 89..=94 | 100..=102 | 211..=213 | 241 => {
+            FirewallAction::Allow
+        }
+        _ => FirewallAction::Block,
+    }
+}
+
+/// Whether an account may delegate the whole type (`.delegable`, `transactions.macro`).
+pub(crate) fn delegable(tt: u16) -> bool {
+    matches!(
+        tt,
+        0..=2 | 4 | 7 | 8 | 10 | 13..=20 | 25..=31 | 35..=40 | 49..=63 | 86..=89 | 91 | 92 | 103..=108 | 221 | 223..=230 | 235
+            | 237..=240 | 250..=252
+    )
+}
+
 /// The two types whose template requires it.
 pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     if applies() && matches!(tt, TT_FIREWALL_DELETE | TT_WITHDRAW_PREAUTH) && !has(top, COUNTERPARTY_SIGNATURE) {
@@ -96,12 +128,18 @@ pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
 }
 
 /// `checkExtraFeatures`: the second signature on a SetRegularKey or a SignerListSet needs Firewall, on a DelegateSet
-/// FirewallLimits; a FirewallLimitSet needs Firewall beside its own amendment.
+/// FirewallLimits; UnlistedAssets on a FirewallSet needs FirewallLimits, and a FirewallLimitSet Firewall, beside their own
+/// amendment.
 pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     let needs = match tt {
         TT_SET_REGULAR_KEY | TT_SIGNER_LIST_SET if has(top, COUNTERPARTY_SIGNATURE) => "Firewall",
         TT_DELEGATE_SET if has(top, COUNTERPARTY_SIGNATURE) => "FirewallLimits",
+        TT_FIREWALL_SET if has(top, UNLISTED_ASSETS) => "FirewallLimits",
         TT_FIREWALL_LIMIT_SET => "Firewall",
+        // Not on AlphaNet yet: a destination allowed with a limit (`authority/firewall.rs`).
+        TT_WITHDRAW_PREAUTH if super::authority::firewall::next() && (has(top, LIMIT_AMOUNT) || has(top, PERIOD)) => {
+            "FirewallLimits"
+        }
         _ => return Ok(()),
     };
     if applies() && amendment_enabled(needs) == Some(false) {
@@ -110,20 +148,29 @@ pub(crate) fn extra_features(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> 
     Ok(())
 }
 
-/// What these types' `preflight` says of the second signature: the Firewall's own types are never inside a Batch, which
-/// cannot carry it; its key (`preflightCheckSigningKey`, here its Passkey gates; LoanSet's own is in `preflight.rs`); and
-/// none on a FirewallSet that creates a firewall.
+/// `tfFirewallLimitSetMask`: every flag but tfLimitDelete and the universal ones.
+pub(crate) const TF_FIREWALL_LIMIT_SET_MASK: u32 = !(0xC000_0000 | super::authority::firewall::TF_LIMIT_DELETE);
+
+/// The Firewall's own types' `preflight` (`authority/firewall.rs`; never inside a Batch, which cannot carry the second
+/// signature), DelegateSet's (`authority/delegate.rs`), and the second signature's key (`preflightCheckSigningKey`, here
+/// its Passkey gates; LoanSet's own is in `preflight.rs`).
 pub(crate) fn preflight(top: &[Field<'_>], tt: u16) -> Result<(), Refusal> {
     let walls = [TT_FIREWALL_SET, TT_FIREWALL_DELETE, TT_WITHDRAW_PREAUTH, TT_FIREWALL_LIMIT_SET];
     if applies() && walls.contains(&tt) && super::preflight::is_inner_batch_txn(top) {
         return Err(Refusal::Invalid(ter::reason("temINVALID_INNER_BATCH")));
     }
-    let second = get(top, COUNTERPARTY_SIGNATURE.0, COUNTERPARTY_SIGNATURE.1);
-    let Some(second) = second.filter(|_| applies() && tt != TT_LOAN_SET) else { return Ok(()) };
-    if tt == TT_FIREWALL_SET && !has(top, FIREWALL_ID) {
-        return Err(Refusal::Invalid(ter::reason("temMALFORMED")));
+    if !applies() {
+        return Ok(());
     }
-    super::passkey::check_passkey(&inner(second).unwrap_or_default())
+    super::authority::firewall::preflight(top, tt).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
+    let second = get(top, COUNTERPARTY_SIGNATURE.0, COUNTERPARTY_SIGNATURE.1);
+    if let Some(second) = second.filter(|_| tt != TT_LOAN_SET) {
+        super::passkey::check_passkey(&inner(second).unwrap_or_default())?;
+    }
+    if tt == TT_DELEGATE_SET {
+        super::authority::delegate::preflight(top).map_err(|code| Refusal::Invalid(ter::reason(code)))?;
+    }
+    Ok(())
 }
 
 /// `calculateBaseFee` where it is not the usual one, without the second signature (`default`: the usual; `increment`: an
@@ -141,5 +188,43 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, default: u64, increment: u64)
             Some(default.saturating_add(increment).saturating_add(code.saturating_mul(CONTRACT_BYTE_DROPS)))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every type of AlphaNet's build, as its own `transactions.macro` declares it: its amendment, whether it may be
+    /// delegated, and how a firewall treats it. A number it does not have is blocked.
+    #[test]
+    fn the_types_as_alphanets_source_declares_them() {
+        crate::pq::force_profile(Some(crate::pq::Profile::AlphaNet));
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/alphanet_types_c755b98.json");
+        let all: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let types = all["types"].as_array().unwrap();
+        let mut bad = Vec::new();
+        for t in types {
+            let tt = u16::try_from(t["type"].as_u64().unwrap()).unwrap();
+            let ours = (
+                format!("{:?}", firewall_action(tt)),
+                delegable(tt),
+                super::super::preflight::type_feature(tt).map(|f| f.map(str::to_string)),
+            );
+            let theirs = (
+                t["firewall"].as_str().unwrap().to_string(),
+                t["delegable"].as_bool().unwrap(),
+                Ok(t["amendment"].as_str().map(str::to_string)),
+            );
+            if ours != theirs {
+                bad.push(format!("{} {tt}: {ours:?}, theirs {theirs:?}", t["name"]));
+            }
+        }
+        crate::pq::force_profile(None);
+        assert_eq!(types.len(), 141);
+        assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+        for tt in [6, 9, 11, 22, 96, 255] {
+            assert_eq!((firewall_action(tt), delegable(tt)), (FirewallAction::Block, false), "{tt}");
+        }
     }
 }

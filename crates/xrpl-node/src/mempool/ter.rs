@@ -32,6 +32,8 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temMALFORMED", -299, "Malformed transaction."),
     ("temBAD_AMOUNT", -298, "Malformed: Bad amount."),
     ("temBAD_FEE", -295, "Invalid fee, negative or not XRP."),
+    // AlphaNet `c755b98` (`TER.h`, `TER.cpp`): the Firewall's own types (feature `pq`'s rules), with the two below.
+    ("temBAD_ISSUER", -294, "Malformed: Bad issuer."),
     ("temBAD_REGKEY", -289, "Malformed: Regular key cannot be same as master key."),
     ("temBAD_SIGNATURE", -282, "Malformed: Bad signature."),
     ("temBAD_SRC_ACCOUNT", -281, "Malformed: Bad source account."),
@@ -39,8 +41,9 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temINVALID_FLAG", -276, "The transaction has an invalid flag."),
     ("temREDUNDANT", -275, "The transaction is redundant."),
     ("temDISABLED", -273, "The transaction requires logic that is currently disabled."),
-    ("tefFIREWALL_BLOCK", -101, "Transaction was blocked by the account's firewall."),
     ("temBAD_SIGNER", -272, "Malformed: No signer may duplicate account or other signers."),
+    ("temINVALID_ACCOUNT_ID", -268, "Malformed: A field contains an invalid account ID."),
+    ("temCANNOT_PREAUTH_SELF", -267, "Malformed: An account may not preauthorize itself."),
     // xrpld 5f17c29 (`TER.h:110`, `TER.cpp:235`): BallotCreate's OptionCount (feature `pq`'s rules).
     ("temINVALID_COUNT", -266, "Malformed: Count field outside valid range."),
     ("temUNKNOWN", -264, "The transaction requires logic that is not implemented yet."),
@@ -58,8 +61,11 @@ const CODES: &[(&str, i32, &str)] = &[
     ("tefNOT_MULTI_SIGNING", -184, "Account has no appropriate list of multi-signers."),
     // AlphaNet `c755b98` (`xrplf/quantum-sunset`, `TER.h`, `TER.cpp`): QuantumSunset (feature `pq`'s rules).
     ("tefKEY_RETIRED", -106, "A signing key is of a type that QuantumSunset retired."),
+    ("tefFIREWALL_LIMIT", -102, "Transaction would exceed a spending limit of the account's firewall."),
+    ("tefFIREWALL_BLOCK", -101, "Transaction was blocked by the account's firewall."),
     ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),
     ("terNO_ACCOUNT", -96, "The source account does not exist."),
+    ("terNO_DELEGATE_PERMISSION", -85, "Delegated account lacks permission to perform this transaction."),
     ("terNO_PERMISSION", -83, "No permission to perform requested operation."),
 ];
 

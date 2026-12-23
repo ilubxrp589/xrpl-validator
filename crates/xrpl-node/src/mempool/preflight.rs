@@ -12,10 +12,11 @@
 //! where xrpld refuses it; it never refuses one xrpld accepts): the full SOTemplate of each type (required and allowed
 //! fields; only the role-signature fields' placement is checked here); the per-type `preflight` of every type but
 //! `PaymentChannelClaim`, `Batch`, `SetRegularKey` (and, with `pq`, `PQKeySet`, `SetManifest`, and on AlphaNet's
-//! profile the confidential and ballot types); the flag masks of the types that define their own (all but `Batch` and
-//! `PaymentChannelClaim`, and with `pq` on AlphaNet's profile `BallotCreate`; every other type gets the universal
-//! mask); `preflightUniversal` (`fixCleanup3_2_0`'s amount check); a `Delegate`'s permission table; the MPT-amount
-//! local check; the `Sponsor` fields (the engine's codec cannot decode them, so such a transaction never gets here).
+//! profile the confidential and ballot types, the Firewall's own and `DelegateSet`); the flag masks of the types that
+//! define their own (all but `Batch` and `PaymentChannelClaim`, and with `pq` on AlphaNet's profile `BallotCreate` and
+//! `FirewallLimitSet`; every other type gets the universal mask); `preflightUniversal` (`fixCleanup3_2_0`'s amount
+//! check); whether a `Delegate` may stand on the type (but on AlphaNet's profile); the MPT-amount local check; the
+//! `Sponsor` fields (the engine's codec cannot decode them, so such a transaction never gets here).
 
 use super::context::{amendment_enabled, network_id};
 use super::sign::{TT_BATCH, TT_LOAN_SET};
@@ -70,7 +71,7 @@ pub(crate) fn tx_type(top: &[Field<'_>]) -> Option<u16> {
 /// `STTx.cpp:57-69`). Classic types are the same in rippled 3.5.0, `xrplf/quantum` and AUF except AMM (35-40), whose
 /// `featureAMM` 3.5.0 still names and the two post-quantum branches retired, and XChainBridge (41-48), which only 3.5.0
 /// has (and does not enable on mainnet). The post-quantum types are the profile's ([`crate::pq::Numbers`]).
-fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
+pub(crate) fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
     #[cfg(feature = "pq")]
     {
         let n = crate::pq::numbers();
@@ -318,14 +319,18 @@ pub(crate) fn preflight(
 
 /// `preflight1` with `preflight0` (`Transactor.cpp:68-117`, `:235-300`).
 fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
-    // Delegate (`:237-254`): PermissionDelegationV1_1, and not the account itself. (Not run: whether the type may be
-    // delegated at all, temINVALID.)
+    // Delegate (`:237-254`): PermissionDelegationV1_1, not the account itself, and with `pq` on AlphaNet's profile only on
+    // a type that may be delegated, or a part of it (`authority/delegate.rs`).
     if let Some(d) = get(top, 8, 12) {
         if amendment_enabled("PermissionDelegationV1_1") == Some(false) {
             return Err(invalid("temDISABLED"));
         }
         if Some(d.value) == get(top, 8, 1).map(|f| f.value) {
             return Err(invalid("temBAD_SIGNER"));
+        }
+        #[cfg(feature = "pq")]
+        if super::alphanet_types::applies() && !super::authority::delegate::may_stand_on(tt) {
+            return Err(invalid("temINVALID"));
         }
     }
     // preflight0: the NetworkID rule for this node's network (`:77-99`), then the flags.
@@ -350,6 +355,10 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
         // the universal mask.
         #[cfg(feature = "pq")]
         super::confidential::TT_BALLOT_CREATE if super::confidential::applies() => Some(super::confidential::TF_BALLOT_CREATE_MASK),
+        #[cfg(feature = "pq")]
+        super::alphanet_types::TT_FIREWALL_LIMIT_SET if super::alphanet_types::applies() => {
+            Some(super::alphanet_types::TF_FIREWALL_LIMIT_SET_MASK)
+        }
         _ if universal_mask(tt) => Some(TF_UNIVERSAL_MASK),
         _ => None,
     };

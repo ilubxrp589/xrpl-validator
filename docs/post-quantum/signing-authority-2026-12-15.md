@@ -107,8 +107,8 @@ and words (`tef…` is final, as for every other `tef`).
 
 | Case | Why |
 |---|---|
-| a `Delegate` | `checkPermission` runs first and is not ported; the authority would be the delegate's |
-| a FirewallLimitSet nobody else signed | whether it loosens a limit is not ported (`second-signer-2026-12-23.md`) |
+| a `Delegate`, on `xrplf/quantum`'s profile | what it may do was read in AlphaNet's code only |
+| more than is left of a firewall limit's period, and the parent close time is unknown | the next period may have begun (`firewall-and-delegates-2026-12-23.md`) |
 | the account's beneficiary signs, and the parent close time (or whether Beneficiary is on) is unknown | the rule needs both |
 | a pseudo-account signs while the three gating amendments are unknown | the engine does not know whether xrpld refuses it |
 | a `SetManifest` without OnChainManifests | not a case xrpld's mempool sees on AlphaNet's rules |
@@ -119,11 +119,13 @@ and words (`tef…` is final, as for every other `tef`).
 
 | Case | The rule |
 |---|---|
-| a `Sponsor` (no `Delegate`) | `checkSponsor`: its account exists (`terNO_ACCOUNT`, held); without a `SponsorSignature`, a Sponsorship between the two exists and does not want a signature for what is sponsored (`terNO_PERMISSION`, held) |
+| a `Sponsor` | `checkSponsor`: its account exists (`terNO_ACCOUNT`, held); without a `SponsorSignature`, a Sponsorship between the two exists and does not want a signature for what is sponsored (`terNO_PERMISSION`, held) |
 | a `SponsorSignature` | the same check as the sender's, on the sponsor's account, before the sender's |
 | Beneficiary on | the beneficiary may sign once the account has been silent for the TimeLock (`LastInteraction`, the parent close time), else `tefBAD_AUTH`. Before, **no** foreign key was refused while the amendment was on, the sender's own included: it is `Supported::Yes` since `c755b98`, and this check still treated it as 5f17c29 did |
 | a LoanSet's `CounterpartySignature` | the same check, after the sender's, on the `Counterparty`, or on the LoanBroker's Owner when none is named (`temBAD_SIGNER` with no such broker, held: it may be in the open ledger; `terNO_ACCOUNT`, held, with no account) |
 | the `CounterpartySignature` of the eight other types AlphaNet lets carry one | `second-signer-2026-12-23.md` |
+| a `Delegate`, on AlphaNet's profile: what it may do, then its own signature | `firewall-and-delegates-2026-12-23.md` |
+| what the account's firewall lets out | the same |
 
 Who pays a sponsored transaction's fee is judged in `preclaim.rs` (`fee_funds`: `getFeePayer`, `checkFee`), with this check
 on or off: a Sponsorship's FeeAmount, at most its MaxFee, even when the sponsor signed; without one the sponsor's XRP above
@@ -166,7 +168,7 @@ switch. L9 covers this (`open-ledger-2026-12-15.md`).
 | B1, B3 | a BatchSigner's own key; an uncreated BatchSigner's own key | `Valid` |
 | B2, B4 | a BatchSigner signed by another key; an uncreated one signed by another key | `tefBAD_AUTH` |
 
-A `Delegate` transaction gets the same verdict with the check on and off, with a note when it is `Valid`.
+A `Delegate` transaction got the same verdict with the check on and off, with a note when it was `Valid`, until 2026-12-23.
 
 Red (commit ce29ecc6, the check a stub): 13 of the 24 single and multi rows differ (S4, S5, S6, S8, S10, S11, S13;
 M2, M3, M4, M6, M7, M10). The batch test stops before its table, at the Delegate check: the stub writes no note.

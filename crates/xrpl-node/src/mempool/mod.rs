@@ -44,6 +44,9 @@ pub(crate) mod in_flight;
 /// (`docs/post-quantum/second-signer-2026-12-23.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod alphanet_types;
+/// Feature `pq`: an amount and an asset read from their bytes.
+#[cfg(feature = "pq")]
+pub(crate) mod amount;
 /// Feature `pq`, AlphaNet's profile, with the in-flight overlay on: the entries the confidential predictions read, as
 /// the pending transactions leave them (the Lether half of option B; `docs/post-quantum/open-ledger-2026-12-15.md` §10).
 #[cfg(feature = "pq")]
@@ -52,6 +55,8 @@ pub(crate) mod ledger_overlay;
 pub use queue::TransactionQueue;
 pub use relay::RelayFilter;
 pub use validate::{validate_transaction, validate_transaction_with_state, TxFields, ValidationResult, BAD_SIGNATURE};
+#[cfg(feature = "pq")]
+pub use authority::firewall::set_firewall_next;
 #[cfg(feature = "pq")]
 pub use authority::{authority_note, set_signing_authority};
 #[cfg(feature = "pq")]

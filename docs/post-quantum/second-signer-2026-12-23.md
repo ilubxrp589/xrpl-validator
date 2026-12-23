@@ -30,7 +30,7 @@ takes that signature. `xrplf/quantum`'s profile stays as it is too.
 
 `mempool/alphanet_types.rs`, for the 53 types: the amendment (`temDISABLED`), the universal flag mask where the type uses
 it, the signatures, the sequence, the fee floor and who may sign. **Their own rules are not ported**: such a transaction may be
-`Valid` here and refused by xrpld.
+`Valid` here and refused by xrpld (the Firewall's four are, since later the same day).
 
 The fee: each signer of the second signature adds a base fee, on every type that takes one (`calculateCounterpartyFee`), for
 SetRegularKey's free key too. AMMBinCreate and OptionPairCreate cost an owner reserve; ContractCreate and ContractModify that
@@ -57,9 +57,9 @@ LoanTransfer change whose signature a later transaction needs. A refusal that re
 it. A loan or a broker that is not in the validated ledger is `Held` as well (`temBAD_SIGNER`; for LoanSet too, which was
 `Invalid`): it may be in the open ledger already.
 
-**Not decided, and said so:** whether a FirewallLimitSet nobody else signed loosens a limit (`temBAD_SIGNER` in xrpld).
-**Not ported:** the rest of `checkFirewall` (the types a firewall blocks, its `MaxFee`, its preauthorized destinations, its
-limits).
+**Since later the same day** (`firewall-and-delegates-2026-12-23.md`): whether a FirewallLimitSet nobody else signed loosens a limit
+(`temBAD_SIGNER`), and the rest of `checkFirewall` (the types a firewall blocks, its `MaxFee`, its preauthorized destinations, its
+limits). `checkFirewall` is `mempool/authority/firewall.rs` now.
 
 Found on the way: the token an `Issue` names was read with its sequence bytes in the wrong order (`ledger_overlay.rs`). It
 changed no answer: every type with such a field is one whose writes the record calls unclear.

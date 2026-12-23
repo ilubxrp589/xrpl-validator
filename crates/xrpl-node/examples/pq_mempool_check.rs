@@ -43,7 +43,8 @@
 //! signing-authority check on the validated state plus the in-flight changes to who may sign, and (§10) the confidential
 //! predictions on the entries the pending transactions leave. `--overlay-entries on` adds those entries to each check
 //! against a validated ledger ("overlay_entries": the bytes, who wrote them, why one is unclear), for a drill to compare
-//! with xrpld's open ledger.
+//! with xrpld's open ledger. `--firewall-next on`: judge firewalls by the two branches XRPLF has published and AlphaNet does
+//! not run yet (`docs/post-quantum/firewall-and-delegates-2026-12-23.md` §5).
 //!
 //!   cargo build -p xrpl-node --features pq --example pq_mempool_check
 //!   pq_mempool_check --rpc http://127.0.0.1:15921 --network-id 24199 --profile alphanet < requests.jsonl
@@ -274,6 +275,12 @@ fn main() {
                 "on" => xrpl_node::mempool::set_signing_authority(true),
                 "off" => xrpl_node::mempool::set_signing_authority(false),
                 v => die(&format!("--signing-authority is on or off, got {v}")),
+            },
+            // What XRPLF has published of the Firewall and AlphaNet does not run yet (`authority/firewall.rs`).
+            "--firewall-next" => match value().as_str() {
+                "on" => xrpl_node::mempool::set_firewall_next(true),
+                "off" => xrpl_node::mempool::set_firewall_next(false),
+                v => die(&format!("--firewall-next is on or off, got {v}")),
             },
             // L9: note what was judged and kept until a validated ledger settles it; off unless asked for.
             // L10b: `overlay`: the record, and the signing-authority check on its in-flight changes to who may sign.

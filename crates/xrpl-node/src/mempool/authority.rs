@@ -25,9 +25,13 @@
 //!   broker's owner when none is named (no such broker: `temBAD_SIGNER`, held: it may be new), after the sender's;
 //! - the other eight types AlphaNet lets carry one: `authority/second.rs`.
 //!
+//! On AlphaNet's profile, since 2026-12-23: what a `Delegate` may do (`checkPermission`, before the signatures;
+//! `authority/delegate.rs`), and what the account's firewall lets out (`checkFirewall`, after them;
+//! `authority/firewall.rs`).
+//!
 //! What the engine cannot decide it does not refuse: it says why ([`authority_note`]).
-//! - a `Delegate` (`checkPermission` runs first and is not ported);
-//! - a FirewallLimitSet nobody else signed, when it might loosen a limit;
+//! - a `Delegate` on `xrplf/quantum`'s profile, whose permissions were not read;
+//! - more than is left of a firewall limit's period, while the parent close time is unknown;
 //! - the account's beneficiary signs (`T:1687-1701`; since 2026-12-23) while the parent close time, or whether
 //!   Beneficiary is on, is unknown. Known: it may once the account has been silent for the TimeLock, else `tefBAD_AUTH`.
 //!
@@ -43,6 +47,8 @@ use super::sign::{State, TT_BATCH, TT_LOAN_SET};
 use super::stobject::{account20, be_u16, be_u32, fields, get, inner, Field};
 use super::ter;
 
+pub(crate) mod delegate;
+pub(crate) mod firewall;
 pub(crate) mod second;
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -321,8 +327,13 @@ fn check_one(v: &View<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_uncreat
     single(v, &signer, account, &rf)
 }
 
-/// `Transactor::checkSponsor`, for a transaction that has a `Sponsor` and no `Delegate`.
+/// `Transactor::checkSponsor`, for a transaction that has a `Sponsor`: `account` is its initiator, the `Delegate` when it
+/// has one, whose reserve no one may sponsor.
 fn check_sponsor(v: &View<'_>, sponsor: &[u8; 20], account: &[u8; 20], top: &[Field<'_>]) -> Step {
+    let asked = get(top, 2, 74).and_then(|x| be_u32(x.value)).unwrap_or(0);
+    if get(top, 8, 12).is_some() && asked & SPONSORED[1].0 != 0 {
+        return Err(refuse("temINVALID"));
+    }
     if root(v.state, sponsor).is_none() {
         return Err(Stop::Hold("terNO_ACCOUNT"));
     }
@@ -332,7 +343,6 @@ fn check_sponsor(v: &View<'_>, sponsor: &[u8; 20], account: &[u8; 20], top: &[Fi
     let key = super::preclaim::sponsorship_key(sponsor, account);
     let Some(sle) = read(v.state, &key, LT_SPONSORSHIP) else { return Err(Stop::Hold("terNO_PERMISSION")) };
     let allowed = flags(&fields(&sle).unwrap_or_default());
-    let asked = get(top, 2, 74).and_then(|x| be_u32(x.value)).unwrap_or(0);
     if SPONSORED.iter().any(|(what, wants)| asked & what != 0 && allowed & wants != 0) {
         return Err(Stop::Hold("terNO_PERMISSION"));
     }
@@ -410,19 +420,28 @@ fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
             Err(Stop::Unknown("a SetManifest without OnChainManifests".into()))
         };
     }
-    if get(top, 8, 12).is_some() {
-        return Err(Stop::Unknown("a Delegate: checkPermission, which runs first, is not ported".into()));
-    }
     let Some(account) = acct(top, 8, 1) else { return Ok(()) };
-    if let Some(sponsor) = acct(top, 8, 27) {
-        check_sponsor(v, &sponsor, &account, top)?;
-        if let Some(signature) = get(top, 14, 38).and_then(inner) {
-            // `Transactor::checkSign` looks at the sender's root first, then at the sponsor's signature.
-            pseudo(&root(v.state, &account).as_deref().and_then(fields).unwrap_or_default())?;
-            check_one(v, &sponsor, &signature, false)?;
-        }
+    let named = acct(top, 8, 12);
+    if named.is_some() && !super::alphanet_types::applies() {
+        return Err(Stop::Unknown("a Delegate: its permissions are AlphaNet's rules".into()));
     }
-    check_one(v, &account, top, false)?;
+    let signer = named.unwrap_or(account);
+    let sponsor = acct(top, 8, 27);
+    if let Some(sponsor) = &sponsor {
+        check_sponsor(v, sponsor, &signer, top)?;
+    }
+    if let Some(delegate) = &named {
+        delegate::check(v, top, tt, &account, delegate)?;
+    }
+    if let (Some(sponsor), Some(signature)) = (&sponsor, get(top, 14, 38).and_then(inner)) {
+        // `Transactor::checkSign` looks at the sender's root first, then at the sponsor's signature.
+        pseudo(&root(v.state, &signer).as_deref().and_then(fields).unwrap_or_default())?;
+        check_one(v, sponsor, &signature, false)?;
+    }
+    if named.is_some() && get(top, 15, 3).is_none() && root(v.state, &signer).is_none() {
+        return Err(Stop::Hold("terNO_ACCOUNT"));
+    }
+    check_one(v, &signer, top, false)?;
     if tt == TT_LOAN_SET {
         check_counterparty(v, top)?;
     }
@@ -435,5 +454,5 @@ fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
             check_one(v, &a, &o, true)?;
         }
     }
-    second::key_change(v, top, tt, &account)
+    firewall::check(v, top, tt, &account)
 }

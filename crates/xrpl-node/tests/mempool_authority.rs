@@ -9,241 +9,14 @@
 //!   cargo test -p xrpl-node --features pq --test mempool_authority -- --nocapture
 #![cfg(feature = "pq")]
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+mod authority_world;
 
+use authority_world::*;
 use serde_json::{json, Value};
-use slh_dsa::{Sha2_128s, SigningKey};
-use xrpl_core::codec::definitions::Definitions;
-use xrpl_core::crypto::secp256k1;
-use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
+use xrpl_core::crypto::signing::sha512_half;
 use xrpl_ledger::ledger::keylet;
-use xrpl_node::mempool::{authority_note, context, set_signing_authority, validate_transaction_predicted, ValidationResult};
+use xrpl_node::mempool::context;
 use xrpl_node::pq::{self, Profile};
-
-static SERIAL: Mutex<()> = Mutex::new(());
-fn serial() -> MutexGuard<'static, ()> {
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    pq::force_profile(Some(Profile::AlphaNet));
-    for f in [pq::force_quantum, pq::force_quantum_sphincs, pq::force_on_chain_manifests] {
-        f(Some(true));
-    }
-    context::force_amendments(None);
-    context::set_network_id(0);
-    context::set_max_fee_drops(None);
-    g
-}
-
-fn done() {
-    set_signing_authority(false);
-    pq::force_profile(None);
-    for f in [pq::force_quantum, pq::force_quantum_sphincs, pq::force_on_chain_manifests] {
-        f(None);
-    }
-    context::force_amendments(None);
-}
-
-static DEFS: LazyLock<Definitions> = LazyLock::new(|| {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/server_definitions_alphanet_5f17c29_2026-12-14.json");
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let d = Definitions::from_server_definitions(&v).unwrap();
-    assert_eq!(d.hash(), Some("42FEACC3E793389C5C866D7F34DB4B4BF6486468591DFA4AC634C9F43E64AEA7"));
-    d
-});
-
-fn h(b: &[u8]) -> String {
-    hex::encode_upper(b)
-}
-
-fn addr(id: &[u8; 20]) -> String {
-    xrpl_core::address::encode_account_id(id)
-}
-
-// ---- keys -----------------------------------------------------------------------------------------------------------
-
-/// A signing key: secp256k1, or SLH-DSA-SHA2-128s (`F5` ‖ its 32 bytes), which signs the raw data.
-enum Key {
-    Secp { sk: Vec<u8>, pk: Vec<u8> },
-    Slh { sk: Box<SigningKey<Sha2_128s>>, pk: Vec<u8> },
-}
-
-fn secp(seed: u8) -> Key {
-    let (sk, pk) = secp256k1::derive_keypair(&[seed; 16]).map(|(s, p)| (s.to_vec(), p)).unwrap();
-    Key::Secp { sk, pk }
-}
-
-fn slh(seed: u8) -> Key {
-    let sk = SigningKey::<Sha2_128s>::slh_keygen_internal(&[seed; 16], &[seed ^ 0x5A; 16], &[seed ^ 0xA5; 16]);
-    let vk: &slh_dsa::VerifyingKey<Sha2_128s> = sk.as_ref();
-    let mut pk = vec![0xF5];
-    pk.extend_from_slice(&vk.to_bytes());
-    Key::Slh { sk: Box::new(sk), pk }
-}
-
-impl Key {
-    fn pk(&self) -> &[u8] {
-        match self {
-            Key::Secp { pk, .. } | Key::Slh { pk, .. } => pk,
-        }
-    }
-    /// The account the key signs for (`calcAccountID`).
-    fn id(&self) -> [u8; 20] {
-        public_key_to_account_id(self.pk())
-    }
-    fn addr(&self) -> String {
-        addr(&self.id())
-    }
-    /// Over `data` (prefix included): secp256k1 over its SHA-512Half, SLH-DSA over the bytes.
-    fn sign(&self, data: &[u8]) -> Vec<u8> {
-        match self {
-            Key::Secp { sk, .. } => secp256k1::sign(sk, &sha512_half(data)).unwrap(),
-            Key::Slh { sk, .. } => sk.try_sign_with_context(data, &[], None).expect("sign").to_bytes().to_vec(),
-        }
-    }
-}
-
-// ---- transactions ---------------------------------------------------------------------------------------------------
-
-fn payment(from: &str, fee: u64) -> Value {
-    json!({"TransactionType": "Payment", "Account": from, "Destination": addr(&[0x99; 20]), "Amount": "1000000",
-           "Fee": fee.to_string(), "Sequence": 5, "Flags": 0})
-}
-
-/// `tx` signed by `k` alone.
-fn single(mut tx: Value, k: &Key) -> Vec<u8> {
-    tx["SigningPubKey"] = json!(h(k.pk()));
-    let data = DEFS.encode_for_signing(&tx).expect("encodes for signing");
-    tx["TxnSignature"] = json!(h(&k.sign(&data)));
-    DEFS.encode(&tx).expect("encodes")
-}
-
-/// `tx` multi-signed: each `(account, key)` signs `SMT\0` ‖ fields ‖ account.
-fn multi(mut tx: Value, signers: &[([u8; 20], &Key)]) -> Vec<u8> {
-    tx["SigningPubKey"] = json!("");
-    let data = DEFS.encode_for_signing(&tx).expect("encodes for signing");
-    let start = [&b"SMT\0"[..], &data[4..]].concat();
-    let mut e: Vec<([u8; 20], Value)> = signers
-        .iter()
-        .map(|(a, k)| {
-            let sig = k.sign(&[&start[..], &a[..]].concat());
-            (*a, json!({"Signer": {"Account": addr(a), "SigningPubKey": h(k.pk()), "TxnSignature": h(&sig)}}))
-        })
-        .collect();
-    e.sort_by(|x, y| x.0.cmp(&y.0));
-    tx["Signers"] = json!(e.into_iter().map(|(_, v)| v).collect::<Vec<_>>());
-    DEFS.encode(&tx).expect("encodes")
-}
-
-/// A Batch from `outer` (sequence 5, all-or-nothing) of a payment from `outer` and one from `other`, with `other`'s
-/// BatchSigner signed by `key`.
-fn batch(outer: &Key, other: &[u8; 20], key: &Key) -> Vec<u8> {
-    let inner = |acct: &str, seq: u32| {
-        json!({"RawTransaction": {"TransactionType": "Payment", "Account": acct, "Destination": addr(&[0x99; 20]),
-               "Amount": "1000000", "Fee": "0", "Sequence": seq, "Flags": 0x4000_0000u32, "SigningPubKey": ""}})
-    };
-    let inners = vec![inner(&outer.addr(), 6), inner(&addr(other), 5)];
-    let mut data = b"BCH\0".to_vec();
-    data.extend_from_slice(&outer.id());
-    data.extend_from_slice(&5u32.to_be_bytes());
-    data.extend_from_slice(&0x0001_0000u32.to_be_bytes());
-    data.extend_from_slice(&(inners.len() as u32).to_be_bytes());
-    for i in &inners {
-        let blob = DEFS.encode(&i["RawTransaction"]).unwrap();
-        data.extend_from_slice(&sha512_half(&[&b"TXN\0"[..], &blob].concat()));
-    }
-    let sig = key.sign(&[&data[..], &other[..]].concat());
-    let signer = json!({"BatchSigner": {"Account": addr(other), "SigningPubKey": h(key.pk()), "TxnSignature": h(&sig)}});
-    let tx = json!({"TransactionType": "Batch", "Account": outer.addr(), "Sequence": 5, "Flags": 0x0001_0000u32,
-                    "Fee": "100", "RawTransactions": inners, "BatchSigners": [signer]});
-    single(tx, outer)
-}
-
-// ---- ledger state ---------------------------------------------------------------------------------------------------
-
-const DISABLE_MASTER: u32 = 0x0010_0000;
-
-#[derive(Clone, Default)]
-struct World {
-    entries: HashMap<[u8; 32], Vec<u8>>,
-}
-
-impl World {
-    fn new() -> Self {
-        let mut w = World::default();
-        let fees = json!({"LedgerEntryType": "FeeSettings", "BaseFeeDrops": "10", "ReserveBaseDrops": "1000000",
-                          "ReserveIncrementDrops": "200000", "Flags": 0});
-        w.entries.insert(keylet::fee_settings_key().0, DEFS.encode(&fees).unwrap());
-        w
-    }
-    /// An account root: `flags`, and a RegularKey and other fields when given.
-    fn root(mut self, id: &[u8; 20], flags: u32, extra: Value) -> Self {
-        let mut r = json!({"LedgerEntryType": "AccountRoot", "Account": addr(id), "Balance": "1000000000",
-                           "Flags": flags, "OwnerCount": 0, "Sequence": 5});
-        for (k, v) in extra.as_object().unwrap() {
-            r[k] = v.clone();
-        }
-        self.entries.insert(keylet::account_root_key(id).0, DEFS.encode(&r).unwrap());
-        self
-    }
-    fn signer_list(mut self, id: &[u8; 20], quorum: u32, list: &[([u8; 20], u16)]) -> Self {
-        let entries: Vec<Value> =
-            list.iter().map(|(a, w)| json!({"SignerEntry": {"Account": addr(a), "SignerWeight": w}})).collect();
-        let l = json!({"LedgerEntryType": "SignerList", "Flags": 0, "OwnerNode": "0", "SignerQuorum": quorum,
-                       "SignerEntries": entries, "SignerListID": 0});
-        self.entries.insert(keylet::signers_key(id).0, DEFS.encode(&l).unwrap());
-        self
-    }
-    fn passkeys(mut self, id: &[u8; 20], keys: &[&[u8]]) -> Self {
-        let list: Vec<Value> = keys.iter().map(|k| json!({"Passkey": {"PublicKey": h(k)}})).collect();
-        let l = json!({"LedgerEntryType": "PasskeyList", "Owner": addr(id), "OwnerNode": "0", "Passkeys": list});
-        let key = sha512_half(&[&[0x00, 0x47][..], &id[..], &0u32.to_be_bytes()].concat());
-        self.entries.insert(key, DEFS.encode(&l).unwrap());
-        self
-    }
-}
-
-// ---- the table ------------------------------------------------------------------------------------------------------
-
-/// The verdict as a short string: `Valid`, or the class and the code its reason starts with.
-fn verdict(r: &ValidationResult) -> String {
-    let code = |s: &str| s.split(':').next().unwrap_or_default().to_string();
-    match r {
-        ValidationResult::Valid => "Valid".into(),
-        ValidationResult::Invalid(s) => format!("Invalid {}", code(s)),
-        ValidationResult::Held(s) => format!("Held {}", code(s)),
-    }
-}
-
-fn judge(blob: &[u8], w: &World, on: bool) -> (String, Option<String>) {
-    set_signing_authority(on);
-    let state = |k: &[u8; 32]| w.entries.get(k).cloned();
-    let (r, _, _, _) = validate_transaction_predicted(blob, &state);
-    (verdict(&r), authority_note())
-}
-
-#[derive(Default)]
-struct Table {
-    rows: usize,
-    bad: Vec<String>,
-}
-
-impl Table {
-    /// With the check on: `want`, and a note iff `note`; off: Valid.
-    fn row(&mut self, name: &str, blob: &[u8], w: &World, want: &str, note: bool) {
-        self.rows += 1;
-        let (on, n) = judge(blob, w, true);
-        let (off, _) = judge(blob, w, false);
-        if on != want || n.is_some() != note || off != "Valid" {
-            self.bad.push(format!("{name}: on {on} (note {n:?}), off {off}; want on {want} (note {note}), off Valid"));
-        }
-    }
-    fn finish(self) {
-        let n = self.rows;
-        done();
-        assert!(self.bad.is_empty(), "{} of {n} rows differ:\n{}", self.bad.len(), self.bad.join("\n"));
-        println!("{n} rows as expected");
-    }
-}
 
 #[test]
 fn single_signing_authority() {
@@ -343,7 +116,7 @@ fn multi_signing_authority() {
 }
 
 #[test]
-fn batch_signers_and_what_is_not_decided() {
+fn batch_signers_and_an_unnamed_delegate() {
     let _g = serial();
     let (a, b, x) = (secp(31), secp(32), secp(33));
     let mut t = Table::default();
@@ -354,47 +127,13 @@ fn batch_signers_and_what_is_not_decided() {
     t.row("B3 an uncreated BatchSigner's own key", &batch(&a, &b.id(), &b), &wa, "Valid", false);
     t.row("B4 an uncreated BatchSigner, another key", &batch(&a, &b.id(), &x), &wa, "Invalid tefBAD_AUTH", false);
 
-    // A Delegate: checkPermission runs first and is not ported, so who may sign is not decided (a note, no refusal).
+    // A Delegate the account named nowhere (`mempool_firewall.rs` has the rest of what one may do).
     let d = secp(34);
     let wd = World::new().root(&a.id(), 0, json!({})).root(&d.id(), 0, json!({}));
     let mut tx = payment(&a.addr(), 100);
     tx["Delegate"] = json!(d.addr());
-    let blob = single(tx, &x);
-    let (on, n) = judge(&blob, &wd, true);
-    let (off, _) = judge(&blob, &wd, false);
-    assert_eq!(on, off, "a Delegate: the check refuses nothing");
-    if on == "Valid" {
-        assert!(n.is_some_and(|n| n.contains("Delegate")), "a Delegate: the note says why");
-    }
+    t.row("B5 a delegate nobody named", &single(tx, &d), &wd, "Held terNO_DELEGATE_PERMISSION", false);
     t.finish();
-}
-
-/// `tx` from `sender` with its second signature object in `field`, by one key or by `signers`: `prefix` is the
-/// single form's, `multi_prefix` a signer list's (with fixCleanup3_4_0). The sender signs last.
-fn cosigned(mut tx: Value, sender: &Key, field: &str, prefixes: (&[u8; 4], &[u8; 4]), signers: &[([u8; 20], &Key)], list: bool) -> Vec<u8> {
-    tx["SigningPubKey"] = json!(h(sender.pk()));
-    let data = DEFS.encode_for_signing(&tx).expect("encodes for signing");
-    if list {
-        let start = [&prefixes.1[..], &data[4..]].concat();
-        let mut e: Vec<([u8; 20], Value)> = signers
-            .iter()
-            .map(|(a, k)| {
-                let sig = k.sign(&[&start[..], &a[..]].concat());
-                (*a, json!({"Signer": {"Account": addr(a), "SigningPubKey": h(k.pk()), "TxnSignature": h(&sig)}}))
-            })
-            .collect();
-        e.sort_by(|x, y| x.0.cmp(&y.0));
-        tx[field] = json!({"Signers": e.into_iter().map(|(_, v)| v).collect::<Vec<_>>()});
-    } else {
-        let k = signers[0].1;
-        let sig = k.sign(&[&prefixes.0[..], &data[4..]].concat());
-        tx[field] = json!({"SigningPubKey": h(k.pk()), "TxnSignature": h(&sig)});
-    }
-    single(tx, sender)
-}
-
-fn amendments(names: &[&str]) {
-    context::force_amendments(Some(names.iter().map(|n| context::amendment_id(n)).collect()));
 }
 
 /// A sponsor (`checkSponsor`, `T:529-564`, then its signature by the same rules as the sender's, `T:1254-1270`). The
@@ -611,27 +350,6 @@ const ALPHANET_TYPES: &[(&str, &[&str])] = &[
     ("Options", &["OptionPairCreate", "OptionCreate", "OptionSettle"]),
 ];
 
-const CPT: (&[u8; 4], &[u8; 4]) = (b"CPT\0", b"CPM\0");
-
-/// A transaction of type `kind` from `k`, sequence 5, with `extra` fields.
-fn typed(kind: &str, k: &Key, fee: u64, extra: Value) -> Value {
-    let mut t = json!({"TransactionType": kind, "Account": k.addr(), "Fee": fee.to_string(), "Sequence": 5, "Flags": 0});
-    for (n, v) in extra.as_object().unwrap() {
-        t[n] = v.clone();
-    }
-    t
-}
-
-/// The whole reason of a refusal, not its code alone.
-fn reason(blob: &[u8], w: &World) -> String {
-    set_signing_authority(true);
-    let (r, _, _, _) = validate_transaction_predicted(blob, &|k: &[u8; 32]| w.entries.get(k).cloned());
-    match r {
-        ValidationResult::Valid => "Valid".into(),
-        ValidationResult::Invalid(s) | ValidationResult::Held(s) => s,
-    }
-}
-
 /// Every type AlphaNet has is judged by its rules: `temDISABLED` while its amendment is off, and never refused for its
 /// number. On `xrplf/quantum`'s rules, which have none of them, the number is the refusal.
 #[test]
@@ -766,21 +484,6 @@ fn loan_transfer_signing_authority() {
     t.finish();
 }
 
-/// An account's firewall: its counterparty, its backup, and `extra` fields.
-fn firewall(mut w: World, owner: &Key, counterparty: &Key, extra: Value) -> World {
-    let mut e = json!({"LedgerEntryType": "Firewall", "Owner": owner.addr(), "Counterparty": counterparty.addr(),
-                       "Backup": addr(&[0x66; 20]), "Flags": 0, "OwnerNode": "0"});
-    for (k, v) in extra.as_object().unwrap() {
-        e[k] = v.clone();
-    }
-    w.entries.insert(firewall_key(owner), DEFS.encode(&e).unwrap());
-    w
-}
-
-fn firewall_key(owner: &Key) -> [u8; 32] {
-    sha512_half(&[&[0x00, 0x55][..], &owner.id()[..]].concat())
-}
-
 /// The Firewall's own types (`FirewallSet`, `FirewallDelete`, `WithdrawPreauth`, `FirewallLimitSet`, each in its preclaim):
 /// the second signature is the counterparty's the ledger's firewall names, not one the transaction names; a check that
 /// takes the fee (a `tec`) comes before it.
@@ -858,7 +561,7 @@ fn firewall_counterparty_signing_authority() {
     t.row("M1 the counterparty signs", &co(xrp(), &c), &w, "Valid", false);
     t.row("M2 another account signs", &co(xrp(), &x), &w, bad, false);
     t.row("M3 no firewall (tecNO_TARGET first)", &co(xrp(), &x), &plain, "Valid", false);
-    t.row("M4 nobody else signed: loosening or not is not decided", &single(xrp(), &a), &w, "Valid", true);
+    t.row("M4 nobody else signed: a first limit tightens", &single(xrp(), &a), &w, "Valid", false);
     let mut gone = limit(json!({"Asset": {"currency": "XRP"}}));
     gone["Flags"] = json!(1);
     t.row("M5 no limit to delete (tecNO_ENTRY first)", &co(gone.clone(), &x), &w, "Valid", false);
@@ -972,7 +675,7 @@ fn what_a_second_signature_costs() {
         ("FirewallDelete", 1, id.clone(), &w, 20),
         ("FirewallDelete", 2, id, &w, 30),
         ("WithdrawPreauth", 1, json!({"FirewallID": h(&[7; 32]), "Authorize": c.addr()}), &w, 20),
-        ("FirewallLimitSet", 1, json!({"Asset": {"currency": "XRP"}}), &w, 20),
+        ("FirewallLimitSet", 1, json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5", "Period": 3600}), &w, 20),
         ("LoanTransfer", 2, json!({"LoanID": h(&[1; 32]), "LoanBrokerID": h(&[2; 32])}), &w, 30),
         ("SignerListSet", 1, json!({"SignerQuorum": 0}), &w, 20),
         ("DelegateSet", 1, json!({"Authorize": c.addr(), "Permissions": []}), &w, 20),

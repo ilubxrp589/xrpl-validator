@@ -24,7 +24,7 @@ use xrpl_core::crypto::signing::{public_key_to_account_id, sha512_half};
 use xrpl_ledger::ledger::keylet;
 use xrpl_node::mempool::{
     context, in_flight_count, in_flight_note, note_in_flight, prune_in_flight, set_in_flight, set_in_flight_considered,
-    set_in_flight_overlay, set_signing_authority, validate_transaction_predicted, Prediction, ValidationResult,
+    set_in_flight_overlay, set_parent_close_time, set_signing_authority, validate_transaction_predicted, Prediction, ValidationResult,
 };
 use xrpl_node::pq::{self, Profile};
 
@@ -781,5 +781,74 @@ fn whose_second_signature_in_flight() {
         set_signing_authority(true);
         assert!(bad.is_empty(), "overlay {overlay}: {} rows differ:\n{}", bad.len(), bad.join("\n"));
     }
+    done();
+}
+
+/// What a firewall lets out is in flight too: its fee cap, a destination it allows, a limit, a line that no longer ripples,
+/// a new channel; and what a delegate may do. A refusal that reads what they change is held; one they cannot change is
+/// final.
+#[test]
+fn what_a_firewall_lets_out_in_flight() {
+    let _g = serial();
+    let on = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "SingleAssetVault", "fixCleanup3_4_0"];
+    context::force_amendments(Some(on.iter().map(|n| context::amendment_id(n)).collect()));
+    set_parent_close_time(Some(10_000));
+    let (a, c, n, d, i) = (key(71), key(72), key(73), key(74), key(75));
+    let fw = sha512_half(&[&[0x00, 0x55][..], &a.id()[..]].concat());
+    let allowed = sha512_half(&[&[0x00, 0x57][..], &a.id()[..], &d.id()[..], &0u32.to_be_bytes()].concat());
+    let limit = json!({"FirewallLimit": {"LimitAmount": "5000000", "Period": 3_600, "Spent": "0", "StartDate": 9_000}});
+    let w = [&c, &n, &d, &i].iter().fold(World::new(), |w, k| w.root(k, 0, json!({})));
+    let w = w
+        .root(&a, 0, limit)
+        .put(fw, json!({"LedgerEntryType": "Firewall", "Owner": a.addr(), "Counterparty": c.addr(), "Backup": i.addr(), "Flags": 0,
+                        "OwnerNode": "0", "MaxFee": "5000", "LimitCount": 1}))
+        .put(allowed, json!({"LedgerEntryType": "WithdrawPreauth", "Account": a.addr(), "Authorize": d.addr(), "Flags": 0,
+                             "OwnerNode": "0"}));
+    let id = h(&fw);
+    let by_c = |kind: &str, x: Value| cosigned(tx(kind, &a, 5, 100, x), &a, &c);
+    let pay = |to: &Key, fee: u64, drops: &str| single(tx("Payment", &a, 6, fee, json!({"Destination": to.addr(), "Amount": drops})), &a);
+    let cap = by_c("FirewallSet", json!({"FirewallID": id, "MaxFee": "9000"}));
+    let allow = by_c("WithdrawPreauth", json!({"FirewallID": id, "Authorize": n.addr()}));
+    let xrp = json!({"currency": "XRP"});
+    let raise = by_c("FirewallLimitSet", json!({"Asset": xrp, "LimitAmount": "9000000", "Period": 3_600}));
+    let trust = |seq: u32, flags: u32| {
+        let usd = json!({"currency": "USD", "issuer": i.addr(), "value": "10"});
+        single(tx("TrustSet", &a, seq, 100, json!({"LimitAmount": usd, "Flags": flags})), &a)
+    };
+    let channel = keylet::pay_channel_key(&a.id(), &d.id(), 5).0;
+    let opened = json!({"Destination": d.addr(), "Amount": "5", "SettleDelay": 60, "PublicKey": h(&a.pk)});
+    let opened = single(tx("PaymentChannelCreate", &a, 5, 100, opened), &a);
+    let fund = single(tx("PaymentChannelFund", &a, 6, 100, json!({"Channel": h(&channel), "Amount": "5"})), &a);
+    let grant = json!({"Authorize": n.addr(), "Permissions": [{"Permission": {"PermissionValue": 1}}]});
+    let grant = by_c("DelegateSet", grant);
+    let mut acts = tx("Payment", &a, 6, 100, json!({"Destination": d.addr(), "Amount": "5", "Delegate": n.addr()}));
+    acts["Flags"] = json!(0);
+    let acts = single(acts, &n);
+    let earlier = single(tx("Payment", &a, 5, 100, json!({"Destination": d.addr(), "Amount": "5"})), &a);
+    let (held, blocked, over) = ("Held tefFIREWALL_BLOCK", "Invalid tefFIREWALL_BLOCK", "Invalid tefFIREWALL_LIMIT");
+    let none = "Held terNO_DELEGATE_PERMISSION";
+    for overlay in [false, true] {
+        let mut t = Table { overlay, ..Table::default() };
+        t.row("F1 a higher fee cap, then a fee above the old one", &[&cap], &pay(&d, 6_000, "5"), &w,
+              (held, "None", Some("FirewallSet")), (blocked, "None"));
+        t.row("F2 a destination allowed, then paid", &[&allow], &pay(&n, 100, "5"), &w,
+              (held, "None", Some("WithdrawPreauth")), (blocked, "None"));
+        t.row("F3 a destination allowed, another paid", &[&allow], &pay(&i, 100, "5"), &w,
+              (blocked, "None", Some("WithdrawPreauth")), (blocked, "None"));
+        t.row("F4 a higher limit, then more than the old one", &[&raise], &pay(&d, 100, "6000000"), &w,
+              ("Held tefFIREWALL_LIMIT", "None", Some("FirewallLimitSet")), (over, "None"));
+        t.row("F5 a line that does not ripple, then its limit again", &[&trust(5, 0x0002_0000)], &trust(6, 0), &w,
+              (held, "None", Some("TrustSet")), (blocked, "None"));
+        t.row("F6 a channel opened, then funded", &[&opened], &fund, &w,
+              (held, "None", Some("PaymentChannelCreate")), (blocked, "None"));
+        t.row("F7 a delegate named, then it acts", &[&grant], &acts, &w,
+              (none, "None", Some("DelegateSet")), (none, "None"));
+        t.row("F8 a payment, then one to a destination not allowed", &[&earlier], &pay(&n, 100, "5"), &w,
+              (blocked, "None", Some("Payment")), (blocked, "None"));
+        let bad = t.bad.clone();
+        set_signing_authority(true);
+        assert!(bad.is_empty(), "overlay {overlay}: {} rows differ:\n{}", bad.len(), bad.join("\n"));
+    }
+    set_parent_close_time(None);
     done();
 }

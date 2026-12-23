@@ -9,6 +9,8 @@
 //!   `tefBAD_QUORUM`, `tefNOT_MULTI_SIGNING`, `tefBAD_SIGNATURE`) is `Held`, not final, while an in-flight transaction
 //!   changes who may sign for an entry the check read (SetRegularKey, SignerListSet, AccountSet setting or clearing
 //!   asfDisableMaster, PasskeyListSet, and AlphaNet c755b98's QuantumRecover for its Owner);
+//! - so is a refusal of an account's firewall (`authority/firewall.rs`: `tefFIREWALL_BLOCK`, `tefFIREWALL_LIMIT`) while one
+//!   changes what it lets out for an entry the check read (the Firewall's own types, a TrustSet, a PaymentChannelCreate);
 //! - a predicted result becomes `Unknown`, naming the in-flight transaction;
 //! - a `Valid` verdict stays `Valid`, with the note.
 //!
@@ -43,7 +45,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use xrpl_ledger::ledger::keylet;
 
 use super::alphanet_types as types;
-use super::authority::second;
+use super::amount::{amount, asset};
+use super::authority::{firewall, second};
 use super::ledger_overlay::{touched, Touched};
 use super::sign::State;
 use super::stobject::{account20, be_u32, fields, get, inner, Field};
@@ -98,9 +101,19 @@ pub(crate) enum Kind {
     Ballot,
     /// A payment channel: its key (PaymentChannelRotate) or its funds and balance.
     Channel,
+    /// What an account's firewall lets out: its fee cap, a destination it allows, a limit (`authority/firewall.rs`).
+    Firewall,
+    /// A trust line's limit and flags, which a firewall asks about.
+    Line,
+    /// A payment channel that does not exist yet.
+    NewChannel,
 }
 
 impl Kind {
+    /// Whether it may change what an account's firewall lets out (beside who may sign for the firewall).
+    fn of_a_firewall(self) -> bool {
+        matches!(self, Kind::Firewall | Kind::Line | Kind::NewChannel)
+    }
     fn words(self) -> &'static str {
         match self {
             Kind::Account => "the account's sequence and balance",
@@ -115,6 +128,9 @@ impl Kind {
             Kind::VoteLock => "the voter's sequence and balance, and its vote lock (VoteLockedAmount on its MPToken)",
             Kind::Ballot => "a ballot or a ballot vote",
             Kind::Channel => "a payment channel (its key, funds or balance)",
+            Kind::Firewall => "what the account's firewall lets out",
+            Kind::Line => "a trust line's limit and flags",
+            Kind::NewChannel => "whether a payment channel exists",
         }
     }
 }
@@ -243,6 +259,7 @@ const TT_PAYMENT: u16 = 0;
 const TT_ACCOUNT_SET: u16 = 3;
 const TT_SET_REGULAR_KEY: u16 = 5;
 const TT_SIGNER_LIST_SET: u16 = 12;
+const TT_PAYCHAN_CREATE: u16 = 13;
 const TT_DEPOSIT_PREAUTH: u16 = 19;
 const TT_CREDENTIAL_CREATE: u16 = 58;
 const TT_CREDENTIAL_ACCEPT: u16 = 59;
@@ -280,6 +297,10 @@ fn type_name(tt: u16) -> String {
         types::TT_FIREWALL_SET if types::applies() => "FirewallSet",
         types::TT_FIREWALL_DELETE if types::applies() => "FirewallDelete",
         types::TT_LOAN_TRANSFER if types::applies() => "LoanTransfer",
+        types::TT_WITHDRAW_PREAUTH if types::applies() => "WithdrawPreauth",
+        types::TT_FIREWALL_LIMIT_SET if types::applies() => "FirewallLimitSet",
+        firewall::TT_TRUST_SET => "TrustSet",
+        TT_PAYCHAN_CREATE => "PaymentChannelCreate",
         14 => "PaymentChannelFund",
         15 => "PaymentChannelClaim",
         t => return format!("transaction type {t}"),
@@ -352,6 +373,32 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
         // permissions a delegate has already, the broker a loan is with.
         types::TT_FIREWALL_SET if types::applies() && acct(top, 8, 26).is_some() => {
             w.push((second::firewall_key(account), Kind::Authority));
+        }
+        // What the firewall lets out (`authority/firewall.rs`): the entry's other fields, a destination, a limit; and a
+        // trust line that ripples or not, a channel's destination.
+        types::TT_FIREWALL_SET if types::applies() => w.push((second::firewall_key(account), Kind::Firewall)),
+        types::TT_WITHDRAW_PREAUTH if types::applies() => {
+            for to in [acct(top, 8, 5), acct(top, 8, 6)].into_iter().flatten() {
+                w.push((firewall::preauth_key(account, &to, u32_of(top, 2, 14).unwrap_or(0)), Kind::Firewall));
+            }
+        }
+        types::TT_FIREWALL_LIMIT_SET if types::applies() => {
+            let at = get(top, 24, 3).and_then(|x| asset(x.value)).and_then(|a| firewall::place(account, &a));
+            w.extend(at.map(|p| (p.key, Kind::Firewall)));
+            // One destination's limit (not on AlphaNet yet).
+            if let Some(to) = acct(top, 8, 3) {
+                w.push((firewall::preauth_key(account, &to, u32_of(top, 2, 14).unwrap_or(0)), Kind::Firewall));
+            }
+        }
+        firewall::TT_TRUST_SET if types::applies() => {
+            let at = get(top, 6, 3).and_then(|x| amount(x.value)).and_then(|a| firewall::place(account, &a.asset));
+            w.extend(at.map(|p| (p.key, Kind::Line)));
+        }
+        TT_PAYCHAN_CREATE if types::applies() => {
+            let number = u32_of(top, 2, 4).filter(|s| *s != 0).or_else(|| u32_of(top, 2, 41));
+            if let (Some(to), Some(number)) = (acct(top, 8, 3), number) {
+                w.push((keylet::pay_channel_key(account, &to, number).0, Kind::NewChannel));
+            }
         }
         types::TT_FIREWALL_DELETE if types::applies() => w.push((second::firewall_key(account), Kind::Authority)),
         types::TT_DELEGATE_SET if types::applies() => {
@@ -436,7 +483,8 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
     w
 }
 
-/// The entries of who may sign that a Batch's inner transactions may change, each for its own account. The Batch's
+/// The entries of who may sign, and of what a firewall lets out, that a Batch's inner transactions may change, each for its
+/// own account. The Batch's
 /// result does not say whether they apply: `applyBatchTransactions` (`apply.cpp:447-509`) runs them in order, each on
 /// what the ones before it left. AllOrNothing undoes all when one is not `tesSUCCESS`; UntilFailure stops there; OnlyOne
 /// stops at the first `tesSUCCESS`; Independent runs them all. And only a closed ledger's build runs it
@@ -447,7 +495,7 @@ fn authority_inside(top: &[Field<'_>]) -> Vec<([u8; 32], Kind)> {
     for m in get(top, 15, 30).and_then(inner).unwrap_or_default() {
         let one = inner(&m).unwrap_or_default();
         let (Some(who), Some(tt)) = (acct(&one, 8, 1), super::preflight::tx_type(&one)) else { continue };
-        out.extend(writes_of(&one, tt, &who).into_iter().filter(|(_, k)| *k == Kind::Authority));
+        out.extend(writes_of(&one, tt, &who).into_iter().filter(|(_, k)| *k == Kind::Authority || k.of_a_firewall()));
     }
     out
 }
@@ -656,6 +704,8 @@ pub(crate) struct Hit {
     /// The note of an in-flight transaction that changes who may sign for an entry the check read. With the overlay on,
     /// only one whose change the overlay does not hold (inside a Batch): the check itself has judged the others.
     pub authority: Option<String>,
+    /// The note of one that changes what an account's firewall lets out, in an entry the check read.
+    pub firewall: Option<String>,
 }
 
 /// A pending transaction as the notes name it.
@@ -688,11 +738,15 @@ pub(crate) fn hit(hash: &[u8; 32], reads: &[[u8; 32]]) -> Option<Hit> {
     let mut first = None;
     let mut authority = None;
     let mut not_held = None;
+    let mut firewall = None;
     let overlay = overlay_on();
     for e in f.iter().filter(|e| e.hash != *hash) {
         for (k, kind) in &e.writes {
             if reads.contains(k) {
                 first.get_or_insert_with(|| describe(e, *kind));
+                if kind.of_a_firewall() {
+                    firewall.get_or_insert_with(|| describe(e, *kind));
+                }
                 if *kind == Kind::Authority {
                     authority.get_or_insert_with(|| describe(e, *kind));
                     if !overlay || e.effect.is_none() {
@@ -704,5 +758,5 @@ pub(crate) fn hit(hash: &[u8; 32], reads: &[[u8; 32]]) -> Option<Hit> {
     }
     let note = first?;
     NOTE.with(|n| *n.borrow_mut() = Some(authority.unwrap_or_else(|| note.clone())));
-    Some(Hit { note, authority: not_held })
+    Some(Hit { note, authority: not_held, firewall })
 }
