@@ -162,12 +162,12 @@ pub(crate) fn reads_tokens(tx_blob: &[u8]) -> bool {
 }
 
 /// Every MPTokenIssuanceID an amount or an issue names, at any depth (`STAmount`: a 33-byte MPT amount ends with it;
-/// `STIssue`: issuer, `noAccount()`, sequence).
+/// `STIssue`: `stobject::mpt_of_issue`).
 fn tokens_named(f: &[Field<'_>], out: &mut Vec<[u8; 24]>) {
     for x in f {
         match (x.t, x.value.len()) {
             (6, 33) => out.extend(<[u8; 24]>::try_from(&x.value[9..])),
-            (24, 44) => out.extend(<[u8; 24]>::try_from([&x.value[40..], &x.value[..20]].concat())),
+            (24, 44) => out.extend(super::stobject::mpt_of_issue(x.value)),
             (21, 24) => out.extend(<[u8; 24]>::try_from(x.value)),
             (14 | 15, _) => tokens_named(&inner(x).unwrap_or_default(), out),
             _ => {}

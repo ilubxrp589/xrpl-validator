@@ -22,7 +22,7 @@
 //! found): these checks are then skipped, except that an unresolved reference still holds the transaction.
 
 use super::preflight::Refusal;
-use super::sign::{State, TT_BATCH, TT_LOAN_SET};
+use super::sign::{State, TT_BATCH};
 use super::stobject::{account20, be_u32, fields, get, inner, xrp_drops, Field};
 use super::ter;
 
@@ -129,7 +129,14 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
     if tt == super::key_moves::TT_QUANTUM_RECOVER && super::key_moves::applies() {
         return fees.increment;
     }
-    match tt {
+    // Each signer of a second party's signature adds a base fee, on every type that takes one (`LoanSet.cpp:190-215`;
+    // on AlphaNet `calculateCounterpartyFee`, `LoanTransfer::calculateBaseFee`).
+    let second = base.saturating_mul(get(top, 14, 37).and_then(inner).map_or(0, |o| signers_in(&o)));
+    #[cfg(feature = "pq")]
+    if let Some(fee) = super::alphanet_types::base_fee(top, tt, default, fees.increment) {
+        return fee.saturating_add(second);
+    }
+    let own = match tt {
         // AccountDelete, AMMCreate, LedgerStateFix: one owner reserve, in place of the base fee
         // (`calculateOwnerReserveFee`, `Transactor.cpp:492-510`).
         21 | 35 | 53 => fees.increment,
@@ -144,10 +151,6 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
                 _ => default,
             }
         }
-        // LoanSet: each counterparty signature too (`LoanSet.cpp:190-215`).
-        TT_LOAN_SET => default.saturating_add(
-            base.saturating_mul(get(top, 14, 37).and_then(inner).map_or(0, |o| signers_in(&o))),
-        ),
         // Batch: a base fee for the batch, its own, each inner transaction's, and one per batch signature
         // (`Batch.cpp:65-176`).
         TT_BATCH => {
@@ -166,7 +169,8 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, fees: Fees, account: Option<&
             total.saturating_add(base.saturating_mul(batch_sigs))
         }
         _ => default,
-    }
+    };
+    own.saturating_add(second)
 }
 
 /// What preclaim needs besides the fields.
@@ -265,12 +269,12 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     if !ctx.fee_pinned && fee < base_fee(top, ctx.tx_type, fees, Some(&root)) {
         return Err(Refusal::Held(ter::reason("telINSUF_FEE_P")));
     }
-    if fee == 0 {
-        return Ok(());
-    }
-    if fee_funds(top, &id, &root, ctx.state, fees)? < fee {
+    if fee != 0 && fee_funds(top, &id, &root, ctx.state, fees)? < fee {
         return Err(Refusal::Held(ter::reason("terINSUF_FEE_B")));
     }
+    // The type's own preclaim: a second signature the Firewall's types check there (`authority/second.rs`).
+    #[cfg(feature = "pq")]
+    super::authority::check_after_fee(top, ctx.tx_type, ctx.state)?;
     Ok(())
 }
 

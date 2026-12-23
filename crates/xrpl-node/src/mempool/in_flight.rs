@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use xrpl_ledger::ledger::keylet;
 
+use super::alphanet_types as types;
+use super::authority::second;
 use super::ledger_overlay::{touched, Touched};
 use super::sign::State;
 use super::stobject::{account20, be_u32, fields, get, inner, Field};
@@ -274,6 +276,10 @@ fn type_name(tt: u16) -> String {
         super::confidential::TT_MIGRATE => "ConfidentialMPTMigrate",
         super::key_moves::TT_QUANTUM_RECOVER => "QuantumRecover",
         super::key_moves::TT_PAYCHAN_ROTATE => "PaymentChannelRotate",
+        types::TT_DELEGATE_SET => "DelegateSet",
+        types::TT_FIREWALL_SET if types::applies() => "FirewallSet",
+        types::TT_FIREWALL_DELETE if types::applies() => "FirewallDelete",
+        types::TT_LOAN_TRANSFER if types::applies() => "LoanTransfer",
         14 => "PaymentChannelFund",
         15 => "PaymentChannelClaim",
         t => return format!("transaction type {t}"),
@@ -340,6 +346,22 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
         super::key_moves::TT_QUANTUM_RECOVER if super::key_moves::applies() => {
             if let Some(owner) = acct(top, 8, 2) {
                 w.push((root(&owner), Kind::Authority));
+            }
+        }
+        // Whose second signature a later transaction needs (`authority/second.rs`): the firewall's counterparty, the
+        // permissions a delegate has already, the broker a loan is with.
+        types::TT_FIREWALL_SET if types::applies() && acct(top, 8, 26).is_some() => {
+            w.push((second::firewall_key(account), Kind::Authority));
+        }
+        types::TT_FIREWALL_DELETE if types::applies() => w.push((second::firewall_key(account), Kind::Authority)),
+        types::TT_DELEGATE_SET if types::applies() => {
+            if let Some(to) = acct(top, 8, 5) {
+                w.push((second::delegate_key(account, &to), Kind::Authority));
+            }
+        }
+        types::TT_LOAN_TRANSFER if types::applies() => {
+            if let Some(loan) = get(top, 5, 38).and_then(|x| <[u8; 32]>::try_from(x.value).ok()) {
+                w.push((loan, Kind::Authority));
             }
         }
         // A PQKeySet publishes a key under its id, or deletes the one its PQKeyID names (`PQKeySet.cpp:160-204`).

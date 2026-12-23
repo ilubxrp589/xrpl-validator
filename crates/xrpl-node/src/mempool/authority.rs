@@ -22,11 +22,12 @@
 //!   Sponsorship between the two allows it without (else `terNO_PERMISSION`, held); its `SponsorSignature` passes the
 //!   same check for its account, before the sender's does;
 //! - a LoanSet's `CounterpartySignature` (`LoanSet::checkSign`): the same check for the `Counterparty`, or the loan
-//!   broker's owner when none is named (no such broker: `temBAD_SIGNER`), after the sender's.
+//!   broker's owner when none is named (no such broker: `temBAD_SIGNER`, held: it may be new), after the sender's;
+//! - the other eight types AlphaNet lets carry one: `authority/second.rs`.
 //!
 //! What the engine cannot decide it does not refuse: it says why ([`authority_note`]).
 //! - a `Delegate` (`checkPermission` runs first and is not ported);
-//! - a `CounterpartySignature` on any other type (LoanTransfer, the Firewall types: each has its own rule);
+//! - a FirewallLimitSet nobody else signed, when it might loosen a limit;
 //! - the account's beneficiary signs (`T:1687-1701`; since 2026-12-23) while the parent close time, or whether
 //!   Beneficiary is on, is unknown. Known: it may once the account has been silent for the TimeLock, else `tefBAD_AUTH`.
 //!
@@ -41,6 +42,8 @@ use super::preflight::Refusal;
 use super::sign::{State, TT_BATCH, TT_LOAN_SET};
 use super::stobject::{account20, be_u16, be_u32, fields, get, inner, Field};
 use super::ter;
+
+pub(crate) mod second;
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -343,12 +346,9 @@ fn check_counterparty(v: &View<'_>, top: &[Field<'_>]) -> Step {
         let id = get(top, 5, 37).and_then(|x| <[u8; 32]>::try_from(x.value).ok())?;
         acct(&fields(&read(v.state, &id, LT_LOAN_BROKER)?)?, 8, 2)
     };
-    let Some(party) = named.or_else(owner) else { return Err(refuse("temBAD_SIGNER")) };
-    let Some(signature) = get(top, 14, 37).and_then(inner) else { return Ok(()) };
-    if get(&signature, 15, 3).is_none() && root(v.state, &party).is_none() {
-        return Err(Stop::Hold("terNO_ACCOUNT"));
-    }
-    check_one(v, &party, &signature, false)
+    // Not final: the open ledger may hold the broker already.
+    let Some(party) = named.or_else(owner) else { return Err(Stop::Hold("temBAD_SIGNER")) };
+    second::signs(v, top, &party)
 }
 
 /// The check, where `preclaim` runs `checkSign` (`T:1295-1310`). `tt` is the transaction type.
@@ -357,8 +357,16 @@ fn check_counterparty(v: &View<'_>, top: &[Field<'_>]) -> Step {
 /// it read no in-flight change, or when the validated state alone refuses too (and no pending Batch may change what it
 /// read: `in_flight.rs`); otherwise it is `Held`, naming the in-flight transactions it read.
 pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), Refusal> {
-    set_note(None);
-    REFUSED.with(|r| r.set(false));
+    forget_note();
+    decide(state, |v| judge(top, tt, v))
+}
+
+/// The same where a type's own `preclaim` checks a signature, after the fee: the Firewall's types (`authority/second.rs`).
+pub(crate) fn check_after_fee(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), Refusal> {
+    decide(state, |v| second::own_types(v, top, tt))
+}
+
+fn decide(state: State<'_>, judge: impl Fn(&View<'_>) -> Step) -> Result<(), Refusal> {
     if !ON.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -367,7 +375,7 @@ pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), 
         Ok(())
     };
     let Some(ov) = super::in_flight::overlay() else {
-        return match judge(top, tt, &View { state, ov: None }) {
+        return match judge(&View { state, ov: None }) {
             Ok(()) => Ok(()),
             Err(Stop::Refuse(code)) => {
                 REFUSED.with(|r| r.set(true));
@@ -377,13 +385,13 @@ pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), 
             Err(Stop::Unknown(why)) => unknown(why),
         };
     };
-    match judge(top, tt, &View { state, ov: Some(&ov) }) {
+    match judge(&View { state, ov: Some(&ov) }) {
         Ok(()) => Ok(()),
         Err(Stop::Unknown(why)) => unknown(why),
         Err(Stop::Hold(code)) => Err(Refusal::Held(ter::reason(code))),
         Err(Stop::Refuse(code)) => {
             let used = ov.used();
-            if used.is_empty() || matches!(judge(top, tt, &View { state, ov: None }), Err(Stop::Refuse(_))) {
+            if used.is_empty() || matches!(judge(&View { state, ov: None }), Err(Stop::Refuse(_))) {
                 // Final, unless a change the overlay does not hold is pending (inside a Batch: `in_flight::hit`).
                 REFUSED.with(|r| r.set(true));
                 return Err(Refusal::Invalid(ter::reason(code)));
@@ -417,9 +425,8 @@ fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
     check_one(v, &account, top, false)?;
     if tt == TT_LOAN_SET {
         check_counterparty(v, top)?;
-    } else if get(top, 14, 37).is_some() {
-        return Err(Stop::Unknown("a CounterpartySignature on a type other than LoanSet: its rule is not ported".into()));
     }
+    second::loan_transfer(v, top, tt, &account)?;
     // Batch::checkBatchSign (`Batch.cpp:568-590`).
     if tt == TT_BATCH {
         for b in get(top, 15, 31).and_then(inner).unwrap_or_default() {
@@ -428,5 +435,5 @@ fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
             check_one(v, &a, &o, true)?;
         }
     }
-    Ok(())
+    second::key_change(v, top, tt, &account)
 }

@@ -100,6 +100,10 @@ fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
         if tt == super::confidential::TT_MIGRATE && super::confidential::applies() {
             return Ok(Some("ConfidentialMPTMigration"));
         }
+        // The rest of AlphaNet's own types (`alphanet_types.rs`), whose rules the engine does not have.
+        if let Some(feature) = super::alphanet_types::type_feature(tt) {
+            return Ok(Some(feature));
+        }
     }
     let post_quantum_branch = cfg!(feature = "pq");
     Ok(match tt {
@@ -130,6 +134,10 @@ fn type_feature(tt: u16) -> Result<Option<&'static str>, ()> {
 /// `xrplf/quantum` alike, the 26 that do are listed here by number). Of those 26, only Batch and PaymentChannelClaim
 /// are checked; the others are not checked at all.
 fn universal_mask(tt: u16) -> bool {
+    #[cfg(feature = "pq")]
+    if super::alphanet_types::own_flags(tt) {
+        return false;
+    }
     !matches!(
         tt,
         0 | 3 | 7 | 12 | 15 | 20 | 25 | 27 | 31 | 36 | 37 | 54 | 56 | 57 | 58 | 59 | 60 | 65 | 71 | 74 | 80 | 82 | 84 | 90 | 91 | 93
@@ -139,7 +147,7 @@ fn universal_mask(tt: u16) -> bool {
 // ---- deserialization and checkValidity ---------------------------------------------------------------------------
 
 /// The part of the transaction template xrpld enforces when it builds the transaction (`STObject::applyTemplate`,
-/// `STTx.cpp:71-94`) that the signature checks depend on: `CounterpartySignature` belongs to `LoanSet` only, and
+/// `STTx.cpp:71-94`) that the signature checks depend on: `CounterpartySignature` belongs to `LoanSet` only (3.5.0), and
 /// `RawTransactions` and `BatchSigners` to `Batch` only (`transactions.macro:773-774`, `:869`); a `Batch` has
 /// `RawTransactions`, at most 8 of them, none itself a `Batch` (`buildBatchTxns`, `STTx.cpp:839-877`). xrpld throws:
 /// "invalidTransaction" at submit. With `pq`, on AlphaNet's profile, also where a `PasskeySignature` may stand and
@@ -152,7 +160,14 @@ pub(crate) fn structure(top: &[Field<'_>], tt: u16) -> Result<(), String> {
     // templates (xrpld 5f17c29, `confidential::structure`).
     #[cfg(feature = "pq")]
     super::confidential::structure(top, tt)?;
-    if get(top, 14, 37).is_some() && tt != TT_LOAN_SET {
+    // On AlphaNet's profile eight types more take it, two of which require it (`alphanet_types.rs`).
+    #[cfg(feature = "pq")]
+    super::alphanet_types::structure(top, tt)?;
+    #[cfg(feature = "pq")]
+    let takes_one = super::alphanet_types::takes_counterparty(tt);
+    #[cfg(not(feature = "pq"))]
+    let takes_one = tt == TT_LOAN_SET;
+    if get(top, 14, 37).is_some() && !takes_one {
         return Err("invalidTransaction: CounterpartySignature is not a field of this transaction type".into());
     }
     if tt != TT_BATCH {
@@ -258,7 +273,11 @@ pub(crate) fn preflight(
     // With `pq`, on AlphaNet's profile: the confidential types' own (xrpld 5f17c29; `confidential::extra_features`).
     #[cfg(feature = "pq")]
     super::confidential::extra_features(top, tt)?;
+    #[cfg(feature = "pq")]
+    super::alphanet_types::extra_features(top, tt)?;
     preflight1(top, tt, inner)?;
+    #[cfg(feature = "pq")]
+    super::alphanet_types::preflight(top, tt)?;
     match tt {
         TT_PAYCHAN_CLAIM => paychan_claim(top)?,
         TT_BATCH => batch(top, type_preflight)?,

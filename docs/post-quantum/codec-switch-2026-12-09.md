@@ -130,6 +130,9 @@ and 3, and every other field the old codec did not know on AUF's types: `MPToken
 `CurveType`, the `ConfidentialMPT*` fields, …), **38 read and then refused for their type**; 93 as before. No vector is
 refused as an unknown field now.
 
+(Since 2026-12-23 the engine judges the 45 transactions of types the branch does not have as well, each as AlphaNet did:
+`second-signer-2026-12-23.md`.)
+
 ## 6. The SDK: two changes, pushed to its `pq/algorithms`
 
 - **`e2564dc`**: PR #62 (`5d40ef1`, on the SDK's `main`) cherry-picked: `ConfidentialOutstandingAmount` (UInt64 32) is

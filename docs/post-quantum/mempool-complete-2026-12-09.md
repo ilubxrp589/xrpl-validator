@@ -98,7 +98,7 @@ failed".
 | Check | xrpld | Result |
 |---|---|---|
 | The transaction type's amendment (`transactions.macro` `.amendment`; the table per branch: 3.5.0 still gates AMM on `featureAMM` and has XChainBridge, the post-quantum branches do not) | `Transactor.h:693-696` | `temDISABLED` |
-| A type the branch does not have | `STTx.cpp:57-69` | `Invalid` ("Invalid transaction type N") |
+| A type the branch does not have (since 2026-12-23 AlphaNet's other types are no longer among them: `second-signer-2026-12-23.md`) | `STTx.cpp:57-69` | `Invalid` ("Invalid transaction type N") |
 | `checkExtraFeatures`: `PQKeySet` needs QuantumUOV (AUF); a channel claim's CredentialIDs need Credentials | `PQKeySet.cpp:43-47`; `PaymentChannelClaim.cpp:30-34` | `temDISABLED` |
 | `Delegate`: PermissionDelegationV1_1; not the account itself | `Transactor.cpp:237-254` | `temDISABLED`, `temBAD_SIGNER` |
 | **`NetworkID`**: at or below 1024 none; above, present and equal | `:77-99` | `telNETWORK_ID_MAKES_TX_NON_CANONICAL`, `telREQUIRES_NETWORK_ID`, `telWRONG_NETWORK` (held) |

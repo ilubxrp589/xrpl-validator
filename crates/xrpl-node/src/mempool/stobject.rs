@@ -47,6 +47,20 @@ fn issue_len(b: &[u8], v: usize) -> Option<usize> {
     Some(if second == NO_ACCOUNT { 44 } else { 40 })
 }
 
+/// The MPTokenIssuanceID an `Issue` of an MPT names (None: XRP or an IOU). Its last four bytes are the ID's first four
+/// backwards (`STIssue::add` reads the sequence as a little-endian number and writes it big-endian).
+#[cfg(feature = "pq")]
+pub(crate) fn mpt_of_issue(value: &[u8]) -> Option<[u8; 24]> {
+    if value.len() != 44 || value[20..40] != NO_ACCOUNT {
+        return None;
+    }
+    let mut id = [0u8; 24];
+    id[..4].copy_from_slice(&value[40..]);
+    id[..4].reverse();
+    id[4..].copy_from_slice(&value[..20]);
+    Some(id)
+}
+
 /// The length of a `PathSet` (STI 18) at `v` (`STPathSet::STPathSet(SerialIter&)`, `STPathSet.cpp:108-165`): elements
 /// of a type byte (account 0x01: 20 bytes; currency 0x10: 20; issuer 0x20: 20; MPT 0x40: 24), paths split by `FF`,
 /// the set ended by `00`. An empty path, an unknown type bit, or currency and MPT together: malformed.
@@ -266,6 +280,17 @@ mod tests {
         // An object terminator at the top level, or an array member that is not an object, is malformed.
         assert!(fields(&[&blob[..], &[0xE1]].concat()).is_none());
         assert!(fields(&[0xF9, 0x24, 0, 0, 0, 7, 0xF1]).is_none());
+    }
+
+    /// The bytes xrpld writes for sequence 7 of issuer `AA…`: the issuer, account 1, `07000000`.
+    #[cfg(feature = "pq")]
+    #[test]
+    fn the_token_an_issue_names() {
+        let wire = [&[0xAA; 20][..], &NO_ACCOUNT, &[7, 0, 0, 0]].concat();
+        let id = [&[0, 0, 0, 7][..], &[0xAA; 20]].concat();
+        assert_eq!(mpt_of_issue(&wire).map(|x| x.to_vec()), Some(id));
+        assert_eq!(mpt_of_issue(&[0; 20]), None);
+        assert_eq!(mpt_of_issue(&[0xAA; 40]), None);
     }
 
     #[test]

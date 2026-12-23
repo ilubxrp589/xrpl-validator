@@ -476,7 +476,8 @@ fn loan_counterparty_signing_authority() {
     t.row("L2 another account's key", &by(true, &x), &w, "Invalid tefBAD_AUTH", false);
     t.row("L3 none named: the broker's owner", &by(false, &c), &wb, "Valid", false);
     t.row("L4 none named, another account's key", &by(false, &x), &wb, "Invalid tefBAD_AUTH", false);
-    t.row("L5 none named, no such broker", &by(false, &c), &w, "Invalid temBAD_SIGNER", false);
+    // The open ledger may hold the broker already.
+    t.row("L5 none named, no such broker", &by(false, &c), &w, "Held temBAD_SIGNER", false);
     t.row("L6 the counterparty has no account", &by(true, &c), &base, "Held terNO_ACCOUNT", false);
     let list = cosigned(tx(true), &a, "CounterpartySignature", p, &[(m.id(), &m)], true);
     let wl = w.clone().signer_list(&c.id(), 1, &[(m.id(), 1)]);
@@ -586,4 +587,445 @@ fn who_pays_a_sponsored_fee() {
     }
     done();
     assert!(bad.is_empty(), "{} of {} rows differ:\n{}", bad.len(), 2 * rows.len(), bad.join("\n"));
+}
+
+// ---- AlphaNet's own types, and the second party's signature on them -------------------------------------------------
+
+/// AlphaNet `c755b98`'s types that the engine has no rules of its own for, by the amendment that gates them (read from
+/// its `transactions.macro`). Until 2026-12-23 the engine answered "Invalid transaction type" to each.
+const ALPHANET_TYPES: &[(&str, &[&str])] = &[
+    ("SmartContract", &["ContractCreate", "ContractModify", "ContractDelete", "ContractClawback", "ContractUserDelete", "ContractCall"]),
+    ("Beneficiary", &["BeneficiarySet"]),
+    ("TokenIssuance", &["TokenIssuanceCreate", "TokenIssuanceSet", "TokenIssuanceDestroy", "TokenConvert"]),
+    ("Repo", &["RepoCreate", "RepoAccept", "RepoCancel", "RepoClose", "RepoDefault"]),
+    ("Firewall", &["FirewallSet", "FirewallDelete", "WithdrawPreauth"]),
+    ("CouponPayments", &["CouponScheduleCreate", "CouponScheduleSet", "CouponScheduleDelete", "CouponClaim", "CouponPay"]),
+    ("TokenPaychan", &["PaymentChannelClawback"]),
+    ("Subscription", &["SubscriptionSet", "SubscriptionCancel", "SubscriptionClaim"]),
+    ("AMMCurves", &["AMMCollectFees", "AMMPositionTransfer", "AMMBinCreate", "AMMBinDestroy"]),
+    ("PerpetualFutures", &["PerpExchangeSet", "PerpExchangeDelete", "PerpMarketSet", "PerpMarketDelete", "MarginDeposit",
+                           "MarginWithdraw", "PerpOrderCreate", "PerpOrderCancel", "PerpLiquidate", "PerpRefresh"]),
+    ("FirewallLimits", &["FirewallLimitSet"]),
+    ("StructuredCredit", &["LoanTransfer"]),
+    ("ManagedVault", &["VaultManagerSet", "VaultTrade", "VaultMark", "VaultManagerCover", "VaultManagerClaim", "VaultManagerDelete"]),
+    ("Options", &["OptionPairCreate", "OptionCreate", "OptionSettle"]),
+];
+
+const CPT: (&[u8; 4], &[u8; 4]) = (b"CPT\0", b"CPM\0");
+
+/// A transaction of type `kind` from `k`, sequence 5, with `extra` fields.
+fn typed(kind: &str, k: &Key, fee: u64, extra: Value) -> Value {
+    let mut t = json!({"TransactionType": kind, "Account": k.addr(), "Fee": fee.to_string(), "Sequence": 5, "Flags": 0});
+    for (n, v) in extra.as_object().unwrap() {
+        t[n] = v.clone();
+    }
+    t
+}
+
+/// The whole reason of a refusal, not its code alone.
+fn reason(blob: &[u8], w: &World) -> String {
+    set_signing_authority(true);
+    let (r, _, _, _) = validate_transaction_predicted(blob, &|k: &[u8; 32]| w.entries.get(k).cloned());
+    match r {
+        ValidationResult::Valid => "Valid".into(),
+        ValidationResult::Invalid(s) | ValidationResult::Held(s) => s,
+    }
+}
+
+/// Every type AlphaNet has is judged by its rules: `temDISABLED` while its amendment is off, and never refused for its
+/// number. On `xrplf/quantum`'s rules, which have none of them, the number is the refusal.
+#[test]
+fn alphanets_own_types_are_not_refused_for_their_number() {
+    let _g = serial();
+    let a = secp(81);
+    let w = World::new().root(&a.id(), 0, json!({}));
+    let all: Vec<&str> = ALPHANET_TYPES.iter().map(|(n, _)| *n).chain(["fixCleanup3_4_0"]).collect();
+    let mut bad = Vec::new();
+    let mut n = 0;
+    for (amendment, kinds) in ALPHANET_TYPES {
+        for kind in *kinds {
+            n += 1;
+            let t = typed(kind, &a, 1_000_000, json!({}));
+            // Two of them must carry the second signature.
+            let blob = if matches!(*kind, "FirewallDelete" | "WithdrawPreauth") {
+                cosigned(t, &a, "CounterpartySignature", CPT, &[(a.id(), &a)], false)
+            } else {
+                single(t, &a)
+            };
+            amendments(&all);
+            let on = reason(&blob, &w);
+            if on.contains("invalidTransaction") || on.starts_with("temDISABLED") {
+                bad.push(format!("{kind}, all on: {on}"));
+            }
+            let without: Vec<&str> = all.iter().filter(|x| *x != amendment).copied().collect();
+            amendments(&without);
+            let off = reason(&blob, &w);
+            if !off.starts_with("temDISABLED") {
+                bad.push(format!("{kind}, {amendment} off: {off}"));
+            }
+            pq::force_profile(Some(Profile::Quantum));
+            let elsewhere = reason(&blob, &w);
+            pq::force_profile(Some(Profile::AlphaNet));
+            if !elsewhere.starts_with("invalidTransaction") {
+                bad.push(format!("{kind}, xrplf/quantum's rules: {elsewhere}"));
+            }
+        }
+    }
+    done();
+    assert_eq!(n, 53);
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// Where a CounterpartySignature may stand (`transactions.macro`): nine types take one, two of them must have it; every
+/// other type refuses it as it is built. The three classic types take one only with the Firewall's amendments.
+#[test]
+fn where_a_counterparty_signature_may_stand() {
+    let _g = serial();
+    let (a, c) = (secp(82), secp(83));
+    let w = World::new().root(&a.id(), 0, json!({})).root(&c.id(), 0, json!({}));
+    let co = |t: Value| cosigned(t, &a, "CounterpartySignature", CPT, &[(c.id(), &c)], false);
+    let regkey = || typed("SetRegularKey", &a, 100, json!({"RegularKey": c.addr()}));
+    let delegate = || typed("DelegateSet", &a, 100, json!({"Authorize": c.addr(), "Permissions": []}));
+    let mut bad = Vec::new();
+    let mut row = |name: &str, blob: &[u8], want: &str| {
+        let got = reason(blob, &w);
+        if !got.starts_with(want) {
+            bad.push(format!("{name}: {got}, want {want}"));
+        }
+    };
+    let misplaced = "invalidTransaction: CounterpartySignature is not a field";
+    let on = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "fixCleanup3_4_0"];
+    amendments(&on);
+    row("a Payment", &co(payment(&a.addr(), 100)), misplaced);
+    row("an AccountSet", &co(typed("AccountSet", &a, 100, json!({}))), misplaced);
+    row("a SetRegularKey", &co(regkey()), "Valid");
+    row("a DelegateSet", &co(delegate()), "Valid");
+    for kind in ["FirewallDelete", "WithdrawPreauth"] {
+        let t = typed(kind, &a, 100, json!({"FirewallID": h(&[7; 32])}));
+        row(kind, &single(t, &a), "invalidTransaction: Field 'CounterpartySignature' is required but missing.");
+    }
+    let create = typed("FirewallSet", &a, 100, json!({"Counterparty": c.addr(), "Backup": addr(&[0x66; 20])}));
+    row("a new firewall", &single(create.clone(), &a), "Valid");
+    row("a new firewall, with a second signature", &co(create), "temMALFORMED");
+    amendments(&["PermissionDelegationV1_1", "fixCleanup3_4_0"]);
+    row("a SetRegularKey, Firewall off", &co(regkey()), "temDISABLED");
+    amendments(&["Firewall", "PermissionDelegationV1_1", "fixCleanup3_4_0"]);
+    row("a DelegateSet, FirewallLimits off", &co(delegate()), "temDISABLED");
+    amendments(&["FirewallLimits", "fixCleanup3_4_0"]);
+    let limit = typed("FirewallLimitSet", &a, 100, json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5", "Period": 3600}));
+    row("a FirewallLimitSet, Firewall off", &co(limit), "temDISABLED");
+    amendments(&on);
+    pq::force_profile(Some(Profile::Quantum));
+    row("a SetRegularKey, xrplf/quantum's rules", &co(regkey()), misplaced);
+    done();
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// `LoanTransfer::checkSign`: the second signature is the other broker owner's (the seller's when the buyer sends), or the
+/// Counterparty's when one is named; whether one is needed is a later rule, which takes the fee.
+#[test]
+fn loan_transfer_signing_authority() {
+    let _g = serial();
+    amendments(&["StructuredCredit", "LendingProtocol", "SingleAssetVault", "fixCleanup3_4_0"]);
+    let (s, b, x, m) = (secp(91), secp(92), secp(93), secp(94));
+    let (loan, selling, buying) = ([0xA1; 32], [0xA2; 32], [0xA3; 32]);
+    let tx = |from: &Key, named: Option<&Key>| {
+        let mut t = typed("LoanTransfer", from, 100, json!({"LoanID": h(&loan), "LoanBrokerID": h(&buying)}));
+        if let Some(c) = named {
+            t["Counterparty"] = json!(c.addr());
+        }
+        t
+    };
+    let by = |from: &Key, named: Option<&Key>, k: &Key| cosigned(tx(from, named), from, "CounterpartySignature", CPT, &[(k.id(), k)], false);
+    let mut none = World::new();
+    for k in [&s, &b, &x] {
+        none = none.root(&k.id(), 0, json!({}));
+    }
+    let mut w = none.clone();
+    for (id, owner) in [(selling, &s), (buying, &b)] {
+        let e = json!({"LedgerEntryType": "LoanBroker", "Owner": owner.addr(), "Account": addr(&[0x77; 20]), "Flags": 0,
+                       "Sequence": 3, "LoanSequence": 1, "OwnerNode": "0", "VaultNode": "0", "VaultID": h(&[0xCD; 32])});
+        w.entries.insert(id, DEFS.encode(&e).unwrap());
+    }
+    let e = json!({"LedgerEntryType": "Loan", "Borrower": x.addr(), "LoanBrokerID": h(&selling), "Flags": 0, "LoanSequence": 1});
+    w.entries.insert(loan, DEFS.encode(&e).unwrap());
+    let mut t = Table::default();
+    t.row("T1 the seller sends, the buyer signs", &by(&s, None, &b), &w, "Valid", false);
+    t.row("T2 the buyer sends, the seller signs", &by(&b, None, &s), &w, "Valid", false);
+    t.row("T3 the seller sends, another account signs", &by(&s, None, &x), &w, "Invalid tefBAD_AUTH", false);
+    t.row("T4 the buyer sends and signs twice", &by(&b, None, &b), &w, "Invalid tefBAD_AUTH", false);
+    t.row("T5 a named third account signs (tecNO_PERMISSION later)", &by(&s, Some(&x), &x), &w, "Valid", false);
+    t.row("T6 the buyer named, another account signs", &by(&s, Some(&b), &x), &w, "Invalid tefBAD_AUTH", false);
+    t.row("T7 no second signature (tecNO_PERMISSION later)", &single(tx(&s, None), &s), &w, "Valid", false);
+    t.row("T8 neither owner sends: the seller is the other", &by(&x, None, &s), &w, "Valid", false);
+    let list = cosigned(tx(&s, None), &s, "CounterpartySignature", CPT, &[(m.id(), &m)], true);
+    t.row("T9 the buyer's signer list", &list, &w.clone().signer_list(&b.id(), 1, &[(m.id(), 1)]), "Valid", false);
+    t.row("T10 signers, and the buyer has no list", &list, &w, "Invalid tefNOT_MULTI_SIGNING", false);
+    // A loan or broker this ledger does not hold may be in the open ledger already.
+    t.row("T11 no such loan", &by(&s, None, &b), &none, "Held temBAD_SIGNER", false);
+    t.finish();
+}
+
+/// An account's firewall: its counterparty, its backup, and `extra` fields.
+fn firewall(mut w: World, owner: &Key, counterparty: &Key, extra: Value) -> World {
+    let mut e = json!({"LedgerEntryType": "Firewall", "Owner": owner.addr(), "Counterparty": counterparty.addr(),
+                       "Backup": addr(&[0x66; 20]), "Flags": 0, "OwnerNode": "0"});
+    for (k, v) in extra.as_object().unwrap() {
+        e[k] = v.clone();
+    }
+    w.entries.insert(firewall_key(owner), DEFS.encode(&e).unwrap());
+    w
+}
+
+fn firewall_key(owner: &Key) -> [u8; 32] {
+    sha512_half(&[&[0x00, 0x55][..], &owner.id()[..]].concat())
+}
+
+/// The Firewall's own types (`FirewallSet`, `FirewallDelete`, `WithdrawPreauth`, `FirewallLimitSet`, each in its preclaim):
+/// the second signature is the counterparty's the ledger's firewall names, not one the transaction names; a check that
+/// takes the fee (a `tec`) comes before it.
+#[test]
+fn firewall_counterparty_signing_authority() {
+    let _g = serial();
+    amendments(&["Firewall", "FirewallLimits", "fixCleanup3_4_0"]);
+    let (a, c, x, n, m) = (secp(101), secp(102), secp(103), secp(104), secp(105));
+    let id = h(&firewall_key(&a));
+    let mut plain = World::new();
+    for k in [&a, &c, &x, &n] {
+        plain = plain.root(&k.id(), 0, json!({}));
+    }
+    let w = firewall(plain.clone(), &a, &c, json!({}));
+    let co = |t: Value, k: &Key| cosigned(t, &a, "CounterpartySignature", CPT, &[(k.id(), k)], false);
+    let set = |extra: Value| {
+        let mut t = typed("FirewallSet", &a, 100, extra);
+        t["FirewallID"] = json!(id);
+        t
+    };
+    let bad = "Invalid tefBAD_AUTH";
+    let mut t = Table::default();
+    let create = typed("FirewallSet", &a, 100, json!({"Counterparty": c.addr(), "Backup": x.addr()}));
+    t.row("U1 a new firewall needs no second signature", &single(create, &a), &plain, "Valid", false);
+    let max = || set(json!({"MaxFee": "5000"}));
+    t.row("U2 a change, the counterparty signs", &co(max(), &c), &w, "Valid", false);
+    t.row("U3 a change, another account signs", &co(max(), &x), &w, bad, false);
+    let hand = || set(json!({"Counterparty": n.addr()}));
+    t.row("U4 a new counterparty, the old one signs", &co(hand(), &c), &w, "Valid", false);
+    t.row("U5 a new counterparty signs for itself", &co(hand(), &n), &w, bad, false);
+    t.row("U6 a change nobody else signed", &single(max(), &a), &w, "Invalid temBAD_SIGNER", false);
+    t.row("U7 the owner alone may refuse unlisted assets", &single(set(json!({"UnlistedAssets": 1})), &a), &w, "Valid", false);
+    t.row("U8 the same with another change", &single(set(json!({"UnlistedAssets": 1, "MaxFee": "5000"})), &a), &w,
+          "Invalid temBAD_SIGNER", false);
+    t.row("U9 no such firewall (tecNO_TARGET first)", &co(max(), &x), &plain, "Valid", false);
+    let mut theirs = plain.clone();
+    let e = firewall(plain.clone(), &x, &c, json!({})).entries[&firewall_key(&x)].clone();
+    theirs.entries.insert(firewall_key(&a), e);
+    t.row("U10 another account's (tecNO_PERMISSION first)", &co(max(), &x), &theirs, "Valid", false);
+    t.row("U11 the counterparty it has (tecDUPLICATE first)", &co(set(json!({"Counterparty": c.addr()})), &x), &w, "Valid", false);
+    t.row("U12 one with no account (tecNO_DST first)", &co(set(json!({"Counterparty": m.addr()})), &x), &w, "Valid", false);
+    let list = cosigned(max(), &a, "CounterpartySignature", CPT, &[(m.id(), &m)], true);
+    t.row("U13 the counterparty's signer list", &list, &w.clone().signer_list(&c.id(), 1, &[(m.id(), 1)]), "Valid", false);
+    t.row("U14 signers, and it has no list", &list, &w, "Invalid tefNOT_MULTI_SIGNING", false);
+
+    let pq = slh(106);
+    let guarded = firewall(plain.clone().root(&pq.id(), 0, json!({})), &a, &pq, json!({}));
+    t.row("U15 a counterparty with an SLH-DSA key", &co(max(), &pq), &guarded, "Valid", false);
+
+    let del = || typed("FirewallDelete", &a, 100, json!({"FirewallID": id}));
+    t.row("D1 the counterparty signs", &co(del(), &c), &w, "Valid", false);
+    t.row("D2 another account signs", &co(del(), &x), &w, bad, false);
+    t.row("D3 no such firewall", &co(del(), &x), &plain, "Valid", false);
+
+    let pre = |f: &str, who: &Key| typed("WithdrawPreauth", &a, 100, json!({"FirewallID": id, f: who.addr()}));
+    let preauth = |mut w: World, who: &Key, tag: u32| {
+        let e = json!({"LedgerEntryType": "WithdrawPreauth", "Account": a.addr(), "Authorize": who.addr(), "Flags": 0, "OwnerNode": "0"});
+        w.entries.insert(sha512_half(&[&[0x00, 0x57][..], &a.id()[..], &who.id()[..], &tag.to_be_bytes()].concat()), DEFS.encode(&e).unwrap());
+        w
+    };
+    t.row("W1 the counterparty signs", &co(pre("Authorize", &n), &c), &w, "Valid", false);
+    t.row("W2 another account signs", &co(pre("Authorize", &n), &x), &w, bad, false);
+    t.row("W3 no such account (tecNO_TARGET first)", &co(pre("Authorize", &m), &x), &w, "Valid", false);
+    t.row("W4 allowed already (tecDUPLICATE first)", &co(pre("Authorize", &n), &x), &preauth(w.clone(), &n, 0), "Valid", false);
+    t.row("W5 allowed with another tag", &co(pre("Authorize", &n), &x), &preauth(w.clone(), &n, 9), bad, false);
+    t.row("W6 not allowed yet (tecNO_ENTRY first)", &co(pre("Unauthorize", &n), &x), &w, "Valid", false);
+    t.row("W7 taken back, another account signs", &co(pre("Unauthorize", &n), &x), &preauth(w.clone(), &n, 0), bad, false);
+    t.row("W8 no firewall (tecNO_TARGET first)", &co(pre("Authorize", &n), &x), &plain, "Valid", false);
+    let mut other = pre("Authorize", &n);
+    other["FirewallID"] = json!(h(&[9; 32]));
+    t.row("W9 another firewall's ID (tecNO_PERMISSION first)", &co(other, &x), &w, "Valid", false);
+
+    let limit = |extra: Value| typed("FirewallLimitSet", &a, 100, extra);
+    let xrp = || limit(json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5000000", "Period": 3600}));
+    t.row("M1 the counterparty signs", &co(xrp(), &c), &w, "Valid", false);
+    t.row("M2 another account signs", &co(xrp(), &x), &w, bad, false);
+    t.row("M3 no firewall (tecNO_TARGET first)", &co(xrp(), &x), &plain, "Valid", false);
+    t.row("M4 nobody else signed: loosening or not is not decided", &single(xrp(), &a), &w, "Valid", true);
+    let mut gone = limit(json!({"Asset": {"currency": "XRP"}}));
+    gone["Flags"] = json!(1);
+    t.row("M5 no limit to delete (tecNO_ENTRY first)", &co(gone.clone(), &x), &w, "Valid", false);
+    let held = json!({"FirewallLimit": {"LimitAmount": "9", "Period": 3600, "Spent": "0", "StartDate": 0}});
+    t.row("M6 one to delete", &co(gone, &x), &firewall(plain.clone().root(&a.id(), 0, held), &a, &c, json!({})), bad, false);
+    let usd = json!({"currency": "USD", "issuer": n.addr()});
+    let iou = || limit(json!({"Asset": usd, "LimitAmount": {"currency": "USD", "issuer": n.addr(), "value": "5"}, "Period": 3600}));
+    t.row("M7 no line of the asset (tecNO_LINE first)", &co(iou(), &x), &w, "Valid", false);
+    let line = |flags: u32| {
+        let (lo, hi) = if a.id() < n.id() { (&a, &n) } else { (&n, &a) };
+        let mut usd20 = [0u8; 20];
+        usd20[12..15].copy_from_slice(b"USD");
+        let e = json!({"LedgerEntryType": "RippleState", "Flags": flags,
+                       "Balance": {"currency": "USD", "issuer": "rrrrrrrrrrrrrrrrrrrrBZbvji", "value": "0"},
+                       "LowLimit": {"currency": "USD", "issuer": lo.addr(), "value": "0"},
+                       "HighLimit": {"currency": "USD", "issuer": hi.addr(), "value": "0"}});
+        let mut w = w.clone();
+        w.entries.insert(keylet::ripple_state_key(&a.id(), &n.id(), &usd20).0, DEFS.encode(&e).unwrap());
+        w
+    };
+    let (mine, peers) = if a.id() < n.id() { (0x0001_0000, 0x0002_0000) } else { (0x0002_0000, 0x0001_0000) };
+    t.row("M8 a line that is the peer's alone (tecNO_LINE first)", &co(iou(), &x), &line(peers), "Valid", false);
+    t.row("M9 the account's line, another account signs", &co(iou(), &x), &line(mine), bad, false);
+    t.row("M10 the account's line, the counterparty signs", &co(iou(), &c), &line(mine), "Valid", false);
+    let mut token = [0u8; 24];
+    token[..4].copy_from_slice(&7u32.to_be_bytes());
+    token[4..].copy_from_slice(&n.id());
+    let mpt = || {
+        let asset = json!({"mpt_issuance_id": h(&token)});
+        limit(json!({"Asset": asset, "LimitAmount": {"mpt_issuance_id": h(&token), "value": "5"}, "Period": 3600}))
+    };
+    t.row("M11 none of the token (tecOBJECT_NOT_FOUND first)", &co(mpt(), &x), &w, "Valid", false);
+    let mut holds = w.clone();
+    let e = json!({"LedgerEntryType": "MPToken", "Account": a.addr(), "MPTokenIssuanceID": h(&token), "Flags": 0, "OwnerNode": "0"});
+    holds.entries.insert(keylet::mptoken_key(&keylet::mpt_issuance_key(&token), &a.id()).0, DEFS.encode(&e).unwrap());
+    t.row("M12 it holds the token, another account signs", &co(mpt(), &x), &holds, bad, false);
+    t.finish();
+}
+
+/// `Transactor::checkFirewall`, for the three classic types that change who may sign: behind a firewall a new RegularKey, a
+/// SignerList and a permission the delegate does not have need the counterparty's signature.
+#[test]
+fn key_changes_behind_a_firewall() {
+    let _g = serial();
+    let on = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "fixCleanup3_4_0"];
+    amendments(&on);
+    let (a, c, x, d) = (secp(111), secp(112), secp(113), secp(114));
+    let mut plain = World::new();
+    for k in [&a, &c, &x, &d] {
+        plain = plain.root(&k.id(), 0, json!({}));
+    }
+    let w = firewall(plain.clone(), &a, &c, json!({}));
+    let co = |t: Value, k: &Key| cosigned(t, &a, "CounterpartySignature", CPT, &[(k.id(), k)], false);
+    let regkey = || typed("SetRegularKey", &a, 100, json!({"RegularKey": d.addr()}));
+    let list = || {
+        typed("SignerListSet", &a, 100,
+              json!({"SignerQuorum": 1, "SignerEntries": [{"SignerEntry": {"Account": d.addr(), "SignerWeight": 1}}]}))
+    };
+    let grants = |p: &[u32]| -> Value { p.iter().map(|v| json!({"Permission": {"PermissionValue": v}})).collect() };
+    let delegate = |p: &[u32]| typed("DelegateSet", &a, 100, json!({"Authorize": d.addr(), "Permissions": grants(p)}));
+    let holds = |p: &[u32]| {
+        let mut w = w.clone();
+        let e = json!({"LedgerEntryType": "Delegate", "Account": a.addr(), "Authorize": d.addr(), "Permissions": grants(p),
+                       "Flags": 0, "OwnerNode": "0"});
+        w.entries.insert(sha512_half(&[&[0x00, 0x45][..], &a.id()[..], &d.id()[..]].concat()), DEFS.encode(&e).unwrap());
+        w
+    };
+    let (bad, blocked) = ("Invalid tefBAD_AUTH", "Invalid tefFIREWALL_BLOCK");
+    let mut t = Table::default();
+    for (kind, tx) in [("a SetRegularKey", &regkey as &dyn Fn() -> Value), ("a SignerListSet", &list)] {
+        t.row(&format!("K1 {kind}, no firewall"), &single(tx(), &a), &plain, "Valid", false);
+        t.row(&format!("K2 {kind}, no firewall: whoever signed second"), &co(tx(), &x), &plain, "Valid", false);
+        t.row(&format!("K3 {kind}, nobody else signed"), &single(tx(), &a), &w, blocked, false);
+        t.row(&format!("K4 {kind}, the counterparty signs"), &co(tx(), &c), &w, "Valid", false);
+        t.row(&format!("K5 {kind}, another account signs"), &co(tx(), &x), &w, bad, false);
+    }
+    t.row("G1 a new permission, nobody else signed", &single(delegate(&[1]), &a), &w, blocked, false);
+    t.row("G2 a new permission, the counterparty signs", &co(delegate(&[1]), &c), &w, "Valid", false);
+    t.row("G3 a new permission, another account signs", &co(delegate(&[1]), &x), &w, bad, false);
+    t.row("G4 one of the two it has", &single(delegate(&[1]), &a), &holds(&[1, 2]), "Valid", false);
+    t.row("G5 one it has and a new one", &single(delegate(&[1, 3]), &a), &holds(&[1, 2]), blocked, false);
+    t.row("G6 all taken back", &single(delegate(&[]), &a), &holds(&[1, 2]), "Valid", false);
+    t.row("G7 all taken back, another account signs too", &co(delegate(&[]), &x), &holds(&[1, 2]), bad, false);
+    amendments(&["Firewall", "PermissionDelegationV1_1", "fixCleanup3_4_0"]);
+    t.row("G8 a new permission, FirewallLimits off", &single(delegate(&[1]), &a), &w, "Valid", false);
+    t.finish();
+}
+
+/// Each signer of the second signature adds a base fee (`calculateCounterpartyFee`, `LoanTransfer::calculateBaseFee`), for
+/// SetRegularKey's free key too; AMMBinCreate and OptionPairCreate cost an owner reserve, a contract at least that more.
+#[test]
+fn what_a_second_signature_costs() {
+    let _g = serial();
+    amendments(&["Firewall", "FirewallLimits", "StructuredCredit", "AMMCurves", "Options", "SmartContract", "Beneficiary",
+                 "PermissionDelegationV1_1", "fixCleanup3_4_0"]);
+    let (a, c, m1, m2) = (secp(121), secp(122), secp(123), secp(124));
+    let w = World::new().root(&a.id(), 0, json!({})).root(&c.id(), 0, json!({}));
+    let spent = World::new().root(&a.id(), 0x0001_0000, json!({})).root(&c.id(), 0, json!({}));
+    let signed = |kind: &str, seconds: usize, extra: &Value, fee: u64| {
+        let t = typed(kind, &a, fee, extra.clone());
+        match seconds {
+            0 => single(t, &a),
+            1 => cosigned(t, &a, "CounterpartySignature", CPT, &[(c.id(), &c)], false),
+            _ => cosigned(t, &a, "CounterpartySignature", CPT, &[(m1.id(), &m1), (m2.id(), &m2)], true),
+        }
+    };
+    let id = json!({"FirewallID": h(&[7; 32])});
+    // (the type, its second signers, its fields, the ledger, the fee due)
+    let rows: Vec<(&str, usize, Value, &World, u64)> = vec![
+        ("FirewallSet", 1, id.clone(), &w, 20),
+        ("FirewallDelete", 1, id.clone(), &w, 20),
+        ("FirewallDelete", 2, id, &w, 30),
+        ("WithdrawPreauth", 1, json!({"FirewallID": h(&[7; 32]), "Authorize": c.addr()}), &w, 20),
+        ("FirewallLimitSet", 1, json!({"Asset": {"currency": "XRP"}}), &w, 20),
+        ("LoanTransfer", 2, json!({"LoanID": h(&[1; 32]), "LoanBrokerID": h(&[2; 32])}), &w, 30),
+        ("SignerListSet", 1, json!({"SignerQuorum": 0}), &w, 20),
+        ("DelegateSet", 1, json!({"Authorize": c.addr(), "Permissions": []}), &w, 20),
+        // Its free key, then the free key spent.
+        ("SetRegularKey", 1, json!({}), &w, 10),
+        ("SetRegularKey", 1, json!({}), &spent, 20),
+        ("AMMBinCreate", 0, json!({}), &w, 200_000),
+        ("OptionPairCreate", 0, json!({}), &w, 200_000),
+        ("ContractCreate", 0, json!({}), &w, 200_010),
+        ("BeneficiarySet", 0, json!({}), &w, 10),
+    ];
+    let mut bad = Vec::new();
+    for (kind, seconds, extra, w, due) in &rows {
+        for (fee, want) in [(*due - 1, "Held telINSUF_FEE_P"), (*due, "Valid")] {
+            let (got, _) = judge(&signed(kind, *seconds, extra, fee), w, false);
+            if got != want {
+                bad.push(format!("{kind}, {seconds} second signers, {fee} drops: {got}, want {want}"));
+            }
+        }
+    }
+    done();
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The Firewall's own types are never inside a Batch (each `preflight`: the second signature cannot be carried there); others
+/// of AlphaNet's types may be.
+#[test]
+fn the_firewalls_types_inside_a_batch() {
+    let _g = serial();
+    amendments(&["BatchV1_1", "LendingProtocolV1_2", "Firewall", "FirewallLimits", "Beneficiary", "fixCleanup3_4_0"]);
+    let a = secp(131);
+    let w = World::new().root(&a.id(), 0, json!({}));
+    let inside = |kind: &str, extra: Value| {
+        let one = |kind: &str, seq: u32, extra: Value| {
+            let mut t = typed(kind, &a, 0, extra);
+            (t["Sequence"], t["Flags"], t["SigningPubKey"]) = (json!(seq), json!(0x4000_0000u32), json!(""));
+            json!({"RawTransaction": t})
+        };
+        let pay = json!({"Destination": addr(&[0x99; 20]), "Amount": "1000000"});
+        let raw = [one("Payment", 6, pay), one(kind, 7, extra)];
+        let mut t = typed("Batch", &a, 1_000, json!({"RawTransactions": raw}));
+        t["Flags"] = json!(0x0001_0000u32);
+        single(t, &a)
+    };
+    let id = h(&firewall_key(&a));
+    let got: Vec<String> = [
+        inside("BeneficiarySet", json!({"Beneficiary": addr(&[0x66; 20]), "TimeLock": 5})),
+        inside("FirewallSet", json!({"FirewallID": id, "MaxFee": "5000"})),
+        inside("FirewallLimitSet", json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5", "Period": 3600})),
+    ]
+    .iter()
+    .map(|b| judge(b, &w, false).0)
+    .collect();
+    done();
+    assert_eq!(got, ["Valid", "Invalid temINVALID_INNER_BATCH", "Invalid temINVALID_INNER_BATCH"]);
 }

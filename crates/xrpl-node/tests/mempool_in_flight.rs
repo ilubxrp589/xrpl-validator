@@ -715,3 +715,71 @@ fn a_used_ticket_settles_its_transaction() {
     assert_eq!(in_flight_count(), 0, "past its LastLedgerSequence");
     done();
 }
+
+/// `t` with `second`'s CounterpartySignature, signed by `k` last.
+fn cosigned(mut t: Value, k: &Key, second: &Key) -> Vec<u8> {
+    t["SigningPubKey"] = json!(h(&k.pk));
+    let data = DEFS.encode_for_signing(&t).expect("encodes for signing");
+    let sig = secp256k1::sign(&second.sk, &sha512_half(&[&b"CPT\0"[..], &data[4..]].concat())).unwrap();
+    t["CounterpartySignature"] = json!({"SigningPubKey": h(&second.pk), "TxnSignature": h(&sig)});
+    single(t, k)
+}
+
+/// Whose second signature a transaction needs is in flight too: a FirewallSet that names another counterparty, a
+/// FirewallDelete, a DelegateSet that grants what a later one grants again, a LoanTransfer that moves the loan. xrpld's
+/// open ledger has applied them; the last validated one has not, so a refusal that reads what they change is held. The
+/// same with the overlay, which holds none of these.
+#[test]
+fn whose_second_signature_in_flight() {
+    let _g = serial();
+    let on = ["Firewall", "FirewallLimits", "PermissionDelegationV1_1", "StructuredCredit", "LendingProtocol", "fixCleanup3_4_0"];
+    context::force_amendments(Some(on.iter().map(|n| context::amendment_id(n)).collect()));
+    let (a, c, n, d) = (key(61), key(62), key(63), key(64));
+    let fw = sha512_half(&[&[0x00, 0x55][..], &a.id()[..]].concat());
+    let mut w = World::new();
+    for k in [&a, &c, &n, &d] {
+        w = w.root(k, 0, json!({}));
+    }
+    let broker = |k: &Key| {
+        json!({"LedgerEntryType": "LoanBroker", "Owner": k.addr(), "Account": addr(&[0x77; 20]), "Flags": 0, "Sequence": 3,
+               "LoanSequence": 1, "OwnerNode": "0", "VaultNode": "0", "VaultID": h(&[0xCD; 32])})
+    };
+    let (loan, b1, b2, b3) = ([0xA1; 32], [0xA2; 32], [0xA3; 32], [0xA4; 32]);
+    let w = w
+        .put(b1, broker(&a))
+        .put(b2, broker(&c))
+        .put(b3, broker(&n))
+        .put(loan, json!({"LedgerEntryType": "Loan", "Borrower": d.addr(), "LoanBrokerID": h(&b1), "Flags": 0, "LoanSequence": 1}))
+        .put(fw, json!({"LedgerEntryType": "Firewall", "Owner": a.addr(), "Counterparty": c.addr(), "Backup": d.addr(), "Flags": 0,
+                        "OwnerNode": "0"}));
+    let id = h(&fw);
+    let to_n = cosigned(tx("FirewallSet", &a, 5, 100, json!({"FirewallID": id, "Counterparty": n.addr()})), &a, &c);
+    let fee = cosigned(tx("FirewallSet", &a, 5, 100, json!({"FirewallID": id, "MaxFee": "5000"})), &a, &c);
+    let gone = cosigned(tx("FirewallDelete", &a, 5, 100, json!({"FirewallID": id})), &a, &c);
+    let by_n = cosigned(tx("FirewallDelete", &a, 6, 100, json!({"FirewallID": id})), &a, &n);
+    let regkey = single(tx("SetRegularKey", &a, 6, 100, json!({"RegularKey": d.addr()})), &a);
+    let grant = json!({"Authorize": d.addr(), "Permissions": [{"Permission": {"PermissionValue": 1}}]});
+    let granted = cosigned(tx("DelegateSet", &a, 5, 100, grant.clone()), &a, &c);
+    let again = single(tx("DelegateSet", &a, 6, 100, grant), &a);
+    let moved = cosigned(tx("LoanTransfer", &a, 5, 100, json!({"LoanID": h(&loan), "LoanBrokerID": h(&b2)})), &a, &c);
+    // The next buyer sends: before `moved` its other party is a, after it c.
+    let next = cosigned(tx("LoanTransfer", &n, 5, 100, json!({"LoanID": h(&loan), "LoanBrokerID": h(&b3)})), &n, &c);
+    let (bad, blocked) = ("Invalid tefBAD_AUTH", "Invalid tefFIREWALL_BLOCK");
+    for overlay in [false, true] {
+        let mut t = Table { overlay, ..Table::default() };
+        t.row("S1 a new counterparty, then it signs", &[&to_n], &by_n, &w,
+              ("Held tefBAD_AUTH", "None", Some("FirewallSet")), (bad, "None"));
+        t.row("S2 another change of the firewall, then a stranger signs", &[&fee], &by_n, &w,
+              (bad, "None", Some("FirewallSet")), (bad, "None"));
+        t.row("S3 the firewall deleted, then a new RegularKey", &[&gone], &regkey, &w,
+              ("Held tefFIREWALL_BLOCK", "None", Some("FirewallDelete")), (blocked, "None"));
+        t.row("S4 a permission granted, then granted again", &[&granted], &again, &w,
+              ("Held tefFIREWALL_BLOCK", "None", Some("DelegateSet")), (blocked, "None"));
+        t.row("S5 the loan moved, then its new owner signs", &[&moved], &next, &w,
+              ("Held tefBAD_AUTH", "None", Some("LoanTransfer")), (bad, "None"));
+        let bad = t.bad.clone();
+        set_signing_authority(true);
+        assert!(bad.is_empty(), "overlay {overlay}: {} rows differ:\n{}", bad.len(), bad.join("\n"));
+    }
+    done();
+}

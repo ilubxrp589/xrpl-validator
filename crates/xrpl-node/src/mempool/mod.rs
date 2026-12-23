@@ -40,6 +40,10 @@ pub(crate) mod authority;
 /// `docs/post-quantum/open-ledger-2026-12-15.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod in_flight;
+/// Feature `pq`, AlphaNet's profile: the types of AlphaNet's build the engine has no rules of its own for
+/// (`docs/post-quantum/second-signer-2026-12-23.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod alphanet_types;
 /// Feature `pq`, AlphaNet's profile, with the in-flight overlay on: the entries the confidential predictions read, as
 /// the pending transactions leave them (the Lether half of option B; `docs/post-quantum/open-ledger-2026-12-15.md` §10).
 #[cfg(feature = "pq")]

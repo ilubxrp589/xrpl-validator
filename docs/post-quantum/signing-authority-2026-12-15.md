@@ -108,7 +108,7 @@ and words (`tef…` is final, as for every other `tef`).
 | Case | Why |
 |---|---|
 | a `Delegate` | `checkPermission` runs first and is not ported; the authority would be the delegate's |
-| a `CounterpartySignature` on a type other than LoanSet | LoanTransfer and the Firewall types each have their own rule, not ported |
+| a FirewallLimitSet nobody else signed | whether it loosens a limit is not ported (`second-signer-2026-12-23.md`) |
 | the account's beneficiary signs, and the parent close time (or whether Beneficiary is on) is unknown | the rule needs both |
 | a pseudo-account signs while the three gating amendments are unknown | the engine does not know whether xrpld refuses it |
 | a `SetManifest` without OnChainManifests | not a case xrpld's mempool sees on AlphaNet's rules |
@@ -122,7 +122,8 @@ and words (`tef…` is final, as for every other `tef`).
 | a `Sponsor` (no `Delegate`) | `checkSponsor`: its account exists (`terNO_ACCOUNT`, held); without a `SponsorSignature`, a Sponsorship between the two exists and does not want a signature for what is sponsored (`terNO_PERMISSION`, held) |
 | a `SponsorSignature` | the same check as the sender's, on the sponsor's account, before the sender's |
 | Beneficiary on | the beneficiary may sign once the account has been silent for the TimeLock (`LastInteraction`, the parent close time), else `tefBAD_AUTH`. Before, **no** foreign key was refused while the amendment was on, the sender's own included: it is `Supported::Yes` since `c755b98`, and this check still treated it as 5f17c29 did |
-| a LoanSet's `CounterpartySignature` | the same check, after the sender's, on the `Counterparty`, or on the LoanBroker's Owner when none is named (`temBAD_SIGNER` with no such broker; `terNO_ACCOUNT`, held, with no account) |
+| a LoanSet's `CounterpartySignature` | the same check, after the sender's, on the `Counterparty`, or on the LoanBroker's Owner when none is named (`temBAD_SIGNER` with no such broker, held: it may be in the open ledger; `terNO_ACCOUNT`, held, with no account) |
+| the `CounterpartySignature` of the eight other types AlphaNet lets carry one | `second-signer-2026-12-23.md` |
 
 Who pays a sponsored transaction's fee is judged in `preclaim.rs` (`fee_funds`: `getFeePayer`, `checkFee`), with this check
 on or off: a Sponsorship's FeeAmount, at most its MaxFee, even when the sponsor signed; without one the sponsor's XRP above

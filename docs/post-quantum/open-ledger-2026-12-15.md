@@ -144,6 +144,7 @@ the most telling first:
 | Written by | Entry | The note says it changes |
 |---|---|---|
 | SetRegularKey; AccountSet setting or clearing `asfDisableMaster` (4) | the account root | who may sign |
+| since 2026-12-23: FirewallSet with a `Counterparty`, FirewallDelete; DelegateSet; LoanTransfer | the Firewall; the Delegate; the Loan | who may sign: whose second signature a later transaction needs (`second-signer-2026-12-23.md`) |
 | SignerListSet | the SignerList | who may sign |
 | PasskeyListSet | the PasskeyList (`0x0047` ‖ account ‖ 0) | who may sign |
 | PQKeySet | the key entry it publishes, or the one its PQKeyID deletes (`PQKeySet.cpp:160-204`) | a PQ key that signatures reference |

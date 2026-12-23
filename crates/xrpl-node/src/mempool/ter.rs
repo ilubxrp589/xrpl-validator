@@ -39,6 +39,7 @@ const CODES: &[(&str, i32, &str)] = &[
     ("temINVALID_FLAG", -276, "The transaction has an invalid flag."),
     ("temREDUNDANT", -275, "The transaction is redundant."),
     ("temDISABLED", -273, "The transaction requires logic that is currently disabled."),
+    ("tefFIREWALL_BLOCK", -101, "Transaction was blocked by the account's firewall."),
     ("temBAD_SIGNER", -272, "Malformed: No signer may duplicate account or other signers."),
     // xrpld 5f17c29 (`TER.h:110`, `TER.cpp:235`): BallotCreate's OptionCount (feature `pq`'s rules).
     ("temINVALID_COUNT", -266, "Malformed: Count field outside valid range."),
