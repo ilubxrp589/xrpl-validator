@@ -40,6 +40,10 @@ pub(crate) mod authority;
 /// `docs/post-quantum/open-ledger-2026-12-15.md`).
 #[cfg(feature = "pq")]
 pub(crate) mod in_flight;
+/// Feature `pq`: escrow conditions, and escrows that a key releases (XRPLF's `xrplf/escrow-key-condition`;
+/// `docs/post-quantum/escrow-key-condition-2026-12-23.md`).
+#[cfg(feature = "pq")]
+pub(crate) mod escrow_key;
 /// Feature `pq`, AlphaNet's profile: the types of AlphaNet's build the engine has no rules of its own for
 /// (`docs/post-quantum/second-signer-2026-12-23.md`).
 #[cfg(feature = "pq")]

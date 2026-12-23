@@ -305,6 +305,9 @@ pub(crate) fn preflight(
             super::confidential::preflight(top, tt)?;
             #[cfg(feature = "pq")]
             super::key_moves::preflight(top, tt)?;
+            // With `pq`: an escrow's condition and fulfillment (`escrow_key.rs`).
+            #[cfg(feature = "pq")]
+            super::escrow_key::preflight(top, tt)?;
             type_preflight(top, tt)?
         }
     }
@@ -407,7 +410,7 @@ fn preflight1(top: &[Field<'_>], tt: u16, inner: bool) -> Result<(), Refusal> {
 /// with `pq`, an ML-DSA-44 key under Quantum and a Falcon-512 key under QuantumFalcon (never UOV), and on AlphaNet's
 /// profile P-256 under Passkey. Verified over the raw data (`verify`; secp256k1 over its SHA-512Half, P-256 over its
 /// SHA-256 as strict low-S DER).
-fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
+pub(crate) fn claim_key_verifies(key: &[u8], data: &[u8], sig: &[u8]) -> Option<bool> {
     if key.len() == 33 && matches!(key[0], 0x02 | 0x03 | 0xED) {
         return Some(super::sign::verify_classic(key, data, sig) == super::sign::KeyCheck::Good);
     }

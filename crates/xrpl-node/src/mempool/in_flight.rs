@@ -107,6 +107,8 @@ pub(crate) enum Kind {
     Line,
     /// A payment channel that does not exist yet.
     NewChannel,
+    /// An escrow: created, finished or cancelled.
+    Escrow,
 }
 
 impl Kind {
@@ -131,6 +133,7 @@ impl Kind {
             Kind::Firewall => "what the account's firewall lets out",
             Kind::Line => "a trust line's limit and flags",
             Kind::NewChannel => "whether a payment channel exists",
+            Kind::Escrow => "an escrow",
         }
     }
 }
@@ -301,6 +304,9 @@ fn type_name(tt: u16) -> String {
         types::TT_FIREWALL_LIMIT_SET if types::applies() => "FirewallLimitSet",
         firewall::TT_TRUST_SET => "TrustSet",
         TT_PAYCHAN_CREATE => "PaymentChannelCreate",
+        1 => "EscrowCreate",
+        2 => "EscrowFinish",
+        4 => "EscrowCancel",
         14 => "PaymentChannelFund",
         15 => "PaymentChannelClaim",
         t => return format!("transaction type {t}"),
@@ -470,6 +476,14 @@ pub(crate) fn writes_of(top: &[Field<'_>], tt: u16, account: &[u8; 20]) -> Vec<(
             }
         }
     }
+    // The escrow a transaction makes, by its own sequence or ticket, or names (`escrow_key.rs` reads it).
+    let own = || u32_of(top, 2, 4).filter(|s| *s != 0).or_else(|| u32_of(top, 2, 41));
+    let escrow = match tt {
+        1 => own().map(|n| (*account, n)),
+        2 | 4 => acct(top, 8, 2).zip(u32_of(top, 2, 25)),
+        _ => None,
+    };
+    w.extend(escrow.map(|(owner, n)| (keylet::escrow_key(&owner, n).0, Kind::Escrow)));
     // A payment channel a transaction names (Fund, Claim; AlphaNet `c755b98`'s Rotate replaces its key).
     if matches!(tt, 14 | 15 | super::key_moves::TT_PAYCHAN_ROTATE) {
         if let Some(c) = get(top, 5, 22).and_then(|x| <[u8; 32]>::try_from(x.value).ok()) {

@@ -92,6 +92,10 @@ pub fn validate_transaction_predicted(
             if predicted == super::Prediction::None {
                 predicted = super::key_moves::predict(&top, tt, &watched);
             }
+            // An escrow that a key releases (`escrow_key::predict`).
+            if predicted == super::Prediction::None {
+                predicted = super::escrow_key::predict(&top, tt, &watched);
+            }
             // Who may sign was not decided (`authority.rs`): xrpld may refuse before the type's own checks.
             if let (super::Prediction::Code(_), Some(why)) = (&predicted, super::authority_note()) {
                 predicted = super::Prediction::Unknown(format!("who may sign: {why}"));

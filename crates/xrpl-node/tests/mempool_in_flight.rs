@@ -626,7 +626,7 @@ fn tokens_named_in_amounts_and_types_that_name_nothing() {
     // What the fields do not name.
     let names_nothing = Some("do not name every entry");
     let finish = by(&p.c, "EscrowFinish", json!({"Owner": p.c.addr(), "OfferSequence": 3}));
-    t.row("T9 an EscrowFinish", &[&finish], &s, &w, ("Valid", "Unknown in flight: transaction type 2", names_nothing), bad);
+    t.row("T9 an EscrowFinish", &[&finish], &s, &w, ("Valid", "Unknown in flight: EscrowFinish", names_nothing), bad);
     let claim = by(&p.c, "PaymentChannelClaim", json!({"Channel": h(&[8; 32])}));
     t.row("T10 a PaymentChannelClaim", &[&claim], &s, &w, ("Valid", "Unknown in flight: PaymentChannelClaim", names_nothing), bad);
     let paths = by(&p.c, "Payment", json!({"Destination": far, "Amount": usd, "SendMax": "1000000",

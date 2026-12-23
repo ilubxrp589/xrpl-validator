@@ -495,7 +495,7 @@ fn what_stays_unknown() {
     t.row("U14 an offer of the token by C: it may cross anyone's", &[&token_offer], &s(5), &w, (u, &["transaction type 7"]), u, BAD);
     let finish = signed("EscrowFinish", &p.c, 5, json!({"Owner": p.b.addr(), "OfferSequence": 3}));
     t.row("U15 an EscrowFinish: its fields do not name the token", &[&finish], &s(5), &w,
-          (u, &["transaction type 2", "do not name"]), u, BAD);
+          (u, &["EscrowFinish", "do not name"]), u, BAD);
     let ballot = signed("BallotCastVote", &p.b, 5, json!({"BallotID": h(&[7; 32]), "BallotWeight": "1", "ZKProof": h(&[1; 64])}));
     t.row("U16 a vote by B, then a Send to B", &[&ballot], &s(5), &w, (u, &["BallotCastVote"]), u, BAD);
     let drain = signed("Payment", &p.a, 5, json!({"Destination": p.c.addr(), "Amount": "999999800"}));
@@ -529,7 +529,7 @@ fn what_stays_unknown() {
     // A ballot type's prediction is the record's, with the overlay on too.
     let no_ballot = signed("BallotDelete", &p.b, 5, json!({"BallotID": h(&[7; 32])}));
     t.row("U26 an EscrowFinish, then a ballot type", &[&finish], &no_ballot, &w,
-          (u, &["transaction type 2", "do not name"]), u, "Code tecNO_ENTRY");
+          (u, &["EscrowFinish", "do not name"]), u, "Code tecNO_ENTRY");
     t.finish();
 }
 
