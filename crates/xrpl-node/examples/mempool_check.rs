@@ -43,6 +43,7 @@ fn main() {
                 let (verdict, reason) = match result {
                     ValidationResult::Valid => ("Valid", None),
                     ValidationResult::Invalid(r) => ("Invalid", Some(r)),
+                    ValidationResult::Held(r) => ("Held", Some(r)),
                 };
                 let submit = handle_rpc("submit", &json!([{ "tx_blob": blob_hex }]), &state);
                 json!({
