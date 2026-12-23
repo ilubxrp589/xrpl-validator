@@ -16,10 +16,19 @@
 //!   `tefMASTER_DISABLED`), or a key of the account's PasskeyList; else `tefBAD_AUTH`.
 //!
 //! A Batch's `BatchSigners` pass the same check each (`Batch.cpp:568-627`), an account not yet created signing with
-//! its own key. What the engine cannot decide it does not refuse: it says why ([`authority_note`]).
-//! - a `Delegate` (`checkPermission` runs first and is not ported) or a `Sponsor` (`checkSponsor`, and the sponsor's
-//!   own signature check, are not ported);
-//! - the Beneficiary rule (`T:1687-1701`; Beneficiary is `Supported::No` in 5f17c29, so it is never on there).
+//! its own key. Since 2026-12-23 (the drill `places_drill.py`; read at AlphaNet `c755b98`'s code, where the line numbers
+//! are a little higher):
+//! - a `Sponsor` (`Transactor::checkSponsor`): its account exists (else `terNO_ACCOUNT`, held), and it signed, or a
+//!   Sponsorship between the two allows it without (else `terNO_PERMISSION`, held); its `SponsorSignature` passes the
+//!   same check for its account, before the sender's does;
+//! - a LoanSet's `CounterpartySignature` (`LoanSet::checkSign`): the same check for the `Counterparty`, or the loan
+//!   broker's owner when none is named (no such broker: `temBAD_SIGNER`), after the sender's.
+//!
+//! What the engine cannot decide it does not refuse: it says why ([`authority_note`]).
+//! - a `Delegate` (`checkPermission` runs first and is not ported);
+//! - a `CounterpartySignature` on any other type (LoanTransfer, the Firewall types: each has its own rule);
+//! - the account's beneficiary signs (`T:1687-1701`; since 2026-12-23) while the parent close time, or whether
+//!   Beneficiary is on, is unknown. Known: it may once the account has been silent for the TimeLock, else `tefBAD_AUTH`.
 //!
 //! xrpld's `tefBAD_AUTH_MASTER` is not a `checkSign` code at 5f17c29 (SetRegularKey and AccountSet give it); nothing
 //! here returns it.
@@ -29,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::context::amendment_enabled;
 use super::preflight::Refusal;
-use super::sign::{State, TT_BATCH};
+use super::sign::{State, TT_BATCH, TT_LOAN_SET};
 use super::stobject::{account20, be_u16, be_u32, fields, get, inner, Field};
 use super::ter;
 
@@ -80,7 +89,12 @@ pub(crate) fn refused() -> bool {
 const LT_ACCOUNT_ROOT: u16 = 0x0061;
 const LT_SIGNER_LIST: u16 = 0x0053;
 const LT_PASSKEY_LIST: u16 = 0x0201;
+const LT_BENEFICIARY: u16 = 0x0200;
+const LT_LOAN_BROKER: u16 = 0x0088;
+const LT_SPONSORSHIP: u16 = 0x0090;
 const LSF_DISABLE_MASTER: u32 = 0x0010_0000;
+/// `spfSponsorFee`, `spfSponsorReserve` (SponsorFlags), and a Sponsorship's flags that want a signature for each.
+const SPONSORED: [(u32, u32); 2] = [(1, 0x0001_0000), (2, 0x0002_0000)];
 /// The AccountRoot fields that make a pseudo-account (`kSmdPseudoAccount`, `sfields.macro`): AMMID, VaultID,
 /// LoanBrokerID, LoanID, PerpExchangeID, ContractID, VaultManagerID, OptionPairID (all UInt256).
 const PSEUDO: [(u8, u8); 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 244), (5, 44), (5, 243), (5, 240)];
@@ -88,6 +102,8 @@ const PSEUDO: [(u8, u8); 8] = [(5, 14), (5, 35), (5, 37), (5, 38), (5, 244), (5,
 /// Why the check stops without a verdict, or the refusal.
 enum Stop {
     Refuse(&'static str),
+    /// A `ter` code: not now, perhaps later.
+    Hold(&'static str),
     Unknown(String),
 }
 
@@ -195,6 +211,30 @@ impl View<'_> {
     }
 }
 
+/// `checkSingleSign`'s Beneficiary rule: None when the signer is not the account's beneficiary; else whether the account
+/// has been silent for the TimeLock at the parent close time.
+fn beneficiary(v: &View<'_>, signer: &[u8; 20], account: &[u8; 20], r: &[Field<'_>]) -> Result<Option<bool>, Stop> {
+    let on = amendment_enabled("Beneficiary");
+    if on == Some(false) {
+        return Ok(None);
+    }
+    let key = sha512_half(&[&[0x00, 0x46][..], &account[..]].concat());
+    let Some(sle) = read(v.state, &key, LT_BENEFICIARY) else { return Ok(None) };
+    let e = fields(&sle).unwrap_or_default();
+    if acct(&e, 8, 254).as_ref() != Some(signer) {
+        return Ok(None);
+    }
+    if on.is_none() {
+        return Err(Stop::Unknown("the account's beneficiary signs, and whether Beneficiary is on is unknown".into()));
+    }
+    let Some(now) = super::confidential::parent_close_time() else {
+        return Err(Stop::Unknown("the account's beneficiary signs, and the parent close time is unknown".into()));
+    };
+    let u32_of = |f: &[Field<'_>], n| get(f, 2, n).and_then(|x| be_u32(x.value));
+    let (last, lock) = (u32_of(r, 253), u32_of(&e, 254).unwrap_or(0));
+    Ok(Some(last.is_some_and(|l| now >= l && now - l >= lock)))
+}
+
 /// `checkSingleSign` (`T:1655-1722`).
 fn single(v: &View<'_>, signer: &[u8; 20], account: &[u8; 20], r: &[Field<'_>]) -> Step {
     if v.regular_key(account, r).as_ref() == Some(signer) {
@@ -203,9 +243,8 @@ fn single(v: &View<'_>, signer: &[u8; 20], account: &[u8; 20], r: &[Field<'_>]) 
     if signer == account {
         return if v.master_disabled(account, r) { Err(refuse("tefMASTER_DISABLED")) } else { Ok(()) };
     }
-    // Beneficiary is `Supported::No` at 5f17c29: a server whose ledger enabled it is amendment-blocked.
-    if amendment_enabled("Beneficiary") == Some(true) {
-        return Err(Stop::Unknown("Beneficiary is on, and its rule (checkSingleSign) is not ported".into()));
+    if let Some(may) = beneficiary(v, signer, account, r)? {
+        return if may { Ok(()) } else { Err(refuse("tefBAD_AUTH")) };
     }
     if v.passkeys(account).contains(signer) {
         return Ok(());
@@ -279,6 +318,39 @@ fn check_one(v: &View<'_>, account: &[u8; 20], obj: &[Field<'_>], permit_uncreat
     single(v, &signer, account, &rf)
 }
 
+/// `Transactor::checkSponsor`, for a transaction that has a `Sponsor` and no `Delegate`.
+fn check_sponsor(v: &View<'_>, sponsor: &[u8; 20], account: &[u8; 20], top: &[Field<'_>]) -> Step {
+    if root(v.state, sponsor).is_none() {
+        return Err(Stop::Hold("terNO_ACCOUNT"));
+    }
+    if get(top, 14, 38).is_some() {
+        return Ok(());
+    }
+    let key = sha512_half(&[&[0x00, 0x3E][..], &sponsor[..], &account[..]].concat());
+    let Some(sle) = read(v.state, &key, LT_SPONSORSHIP) else { return Err(Stop::Hold("terNO_PERMISSION")) };
+    let allowed = flags(&fields(&sle).unwrap_or_default());
+    let asked = get(top, 2, 74).and_then(|x| be_u32(x.value)).unwrap_or(0);
+    if SPONSORED.iter().any(|(what, wants)| asked & what != 0 && allowed & wants != 0) {
+        return Err(Stop::Hold("terNO_PERMISSION"));
+    }
+    Ok(())
+}
+
+/// `LoanSet::checkSign`'s second half: the loan's other party.
+fn check_counterparty(v: &View<'_>, top: &[Field<'_>]) -> Step {
+    let named = acct(top, 8, 26);
+    let owner = || {
+        let id = get(top, 5, 37).and_then(|x| <[u8; 32]>::try_from(x.value).ok())?;
+        acct(&fields(&read(v.state, &id, LT_LOAN_BROKER)?)?, 8, 2)
+    };
+    let Some(party) = named.or_else(owner) else { return Err(refuse("temBAD_SIGNER")) };
+    let Some(signature) = get(top, 14, 37).and_then(inner) else { return Ok(()) };
+    if get(&signature, 15, 3).is_none() && root(v.state, &party).is_none() {
+        return Err(Stop::Hold("terNO_ACCOUNT"));
+    }
+    check_one(v, &party, &signature, false)
+}
+
 /// The check, where `preclaim` runs `checkSign` (`T:1295-1310`). `tt` is the transaction type.
 ///
 /// L10b (the in-flight overlay on, `in_flight.rs`): judged on the overlay. A pass is a pass. A refusal is final when
@@ -301,12 +373,14 @@ pub(crate) fn check(top: &[Field<'_>], tt: u16, state: State<'_>) -> Result<(), 
                 REFUSED.with(|r| r.set(true));
                 Err(Refusal::Invalid(ter::reason(code)))
             }
+            Err(Stop::Hold(code)) => Err(Refusal::Held(ter::reason(code))),
             Err(Stop::Unknown(why)) => unknown(why),
         };
     };
     match judge(top, tt, &View { state, ov: Some(&ov) }) {
         Ok(()) => Ok(()),
         Err(Stop::Unknown(why)) => unknown(why),
+        Err(Stop::Hold(code)) => Err(Refusal::Held(ter::reason(code))),
         Err(Stop::Refuse(code)) => {
             let used = ov.used();
             if used.is_empty() || matches!(judge(top, tt, &View { state, ov: None }), Err(Stop::Refuse(_))) {
@@ -331,11 +405,21 @@ fn judge(top: &[Field<'_>], tt: u16, v: &View<'_>) -> Step {
     if get(top, 8, 12).is_some() {
         return Err(Stop::Unknown("a Delegate: checkPermission, which runs first, is not ported".into()));
     }
-    if get(top, 8, 27).is_some() || get(top, 14, 38).is_some() {
-        return Err(Stop::Unknown("a Sponsor: checkSponsor and the sponsor's signature check are not ported".into()));
-    }
     let Some(account) = acct(top, 8, 1) else { return Ok(()) };
+    if let Some(sponsor) = acct(top, 8, 27) {
+        check_sponsor(v, &sponsor, &account, top)?;
+        if let Some(signature) = get(top, 14, 38).and_then(inner) {
+            // `Transactor::checkSign` looks at the sender's root first, then at the sponsor's signature.
+            pseudo(&root(v.state, &account).as_deref().and_then(fields).unwrap_or_default())?;
+            check_one(v, &sponsor, &signature, false)?;
+        }
+    }
     check_one(v, &account, top, false)?;
+    if tt == TT_LOAN_SET {
+        check_counterparty(v, top)?;
+    } else if get(top, 14, 37).is_some() {
+        return Err(Stop::Unknown("a CounterpartySignature on a type other than LoanSet: its rule is not ported".into()));
+    }
     // Batch::checkBatchSign (`Batch.cpp:568-590`).
     if tt == TT_BATCH {
         for b in get(top, 15, 31).and_then(inner).unwrap_or_default() {

@@ -59,6 +59,7 @@ const CODES: &[(&str, i32, &str)] = &[
     ("tefKEY_RETIRED", -106, "A signing key is of a type that QuantumSunset retired."),
     ("terINSUF_FEE_B", -97, "Account balance can't pay fee."),
     ("terNO_ACCOUNT", -96, "The source account does not exist."),
+    ("terNO_PERMISSION", -83, "No permission to perform requested operation."),
 ];
 
 /// `"token: xrpld's message"`.

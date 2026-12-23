@@ -108,11 +108,24 @@ and words (`tef…` is final, as for every other `tef`).
 | Case | Why |
 |---|---|
 | a `Delegate` | `checkPermission` runs first and is not ported; the authority would be the delegate's |
-| a `Sponsor` or `SponsorSignature` | `checkSponsor` and the sponsor's own signature check are not ported |
-| Beneficiary on | its rule is not ported (it is `Supported::No` at 5f17c29, so a server whose ledger enables it is amendment-blocked) |
+| a `CounterpartySignature` on a type other than LoanSet | LoanTransfer and the Firewall types each have their own rule, not ported |
+| the account's beneficiary signs, and the parent close time (or whether Beneficiary is on) is unknown | the rule needs both |
 | a pseudo-account signs while the three gating amendments are unknown | the engine does not know whether xrpld refuses it |
 | a `SetManifest` without OnChainManifests | not a case xrpld's mempool sees on AlphaNet's rules |
 | a SignerList entry without its Account or weight, or with no entries | malformed in a way `SignerEntries::deserialize` would answer for |
+
+**Decided since 2026-12-23** (the drill of every place a signature goes, `places_drill.py`, found xrpld refusing with
+`tefBAD_AUTH` what the engine called `Valid`; ported from the code of our merge with AlphaNet `c755b98`):
+
+| Case | The rule |
+|---|---|
+| a `Sponsor` (no `Delegate`) | `checkSponsor`: its account exists (`terNO_ACCOUNT`, held); without a `SponsorSignature`, a Sponsorship between the two exists and does not want a signature for what is sponsored (`terNO_PERMISSION`, held) |
+| a `SponsorSignature` | the same check as the sender's, on the sponsor's account, before the sender's |
+| Beneficiary on | the beneficiary may sign once the account has been silent for the TimeLock (`LastInteraction`, the parent close time), else `tefBAD_AUTH`. Before, **no** foreign key was refused while the amendment was on, the sender's own included: it is `Supported::Yes` since `c755b98`, and this check still treated it as 5f17c29 did |
+| a LoanSet's `CounterpartySignature` | the same check, after the sender's, on the `Counterparty`, or on the LoanBroker's Owner when none is named (`temBAD_SIGNER` with no such broker; `terNO_ACCOUNT`, held, with no account) |
+
+The fee is not judged for a sponsored transaction: whose balance pays (`getFeePayer`), and the sponsor's reserve, are
+not ported.
 
 **Not applicable.** A batch's inner transaction (xrpld skips its signatures; the mempool refuses one alone at ingress)
 and a dry run (`simulate`).

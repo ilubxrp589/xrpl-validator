@@ -368,3 +368,155 @@ fn batch_signers_and_what_is_not_decided() {
     }
     t.finish();
 }
+
+/// `tx` from `sender` with its second signature object in `field`, by one key or by `signers`: `prefix` is the
+/// single form's, `multi_prefix` a signer list's (with fixCleanup3_4_0). The sender signs last.
+fn cosigned(mut tx: Value, sender: &Key, field: &str, prefixes: (&[u8; 4], &[u8; 4]), signers: &[([u8; 20], &Key)], list: bool) -> Vec<u8> {
+    tx["SigningPubKey"] = json!(h(sender.pk()));
+    let data = DEFS.encode_for_signing(&tx).expect("encodes for signing");
+    if list {
+        let start = [&prefixes.1[..], &data[4..]].concat();
+        let mut e: Vec<([u8; 20], Value)> = signers
+            .iter()
+            .map(|(a, k)| {
+                let sig = k.sign(&[&start[..], &a[..]].concat());
+                (*a, json!({"Signer": {"Account": addr(a), "SigningPubKey": h(k.pk()), "TxnSignature": h(&sig)}}))
+            })
+            .collect();
+        e.sort_by(|x, y| x.0.cmp(&y.0));
+        tx[field] = json!({"Signers": e.into_iter().map(|(_, v)| v).collect::<Vec<_>>()});
+    } else {
+        let k = signers[0].1;
+        let sig = k.sign(&[&prefixes.0[..], &data[4..]].concat());
+        tx[field] = json!({"SigningPubKey": h(k.pk()), "TxnSignature": h(&sig)});
+    }
+    single(tx, sender)
+}
+
+fn amendments(names: &[&str]) {
+    context::force_amendments(Some(names.iter().map(|n| context::amendment_id(n)).collect()));
+}
+
+/// A sponsor (`checkSponsor`, `T:529-564`, then its signature by the same rules as the sender's, `T:1254-1270`). The
+/// drill of 2026-12-23 (`places_drill.py`, rows SX): xrpld refuses another account's key, `tefBAD_AUTH`.
+#[test]
+fn sponsor_signing_authority() {
+    let _g = serial();
+    amendments(&["Sponsor", "fixCleanup3_4_0", "Beneficiary"]);
+    let (a, s, x, rk, m1, m2) = (secp(41), slh(42), secp(43), secp(44), secp(45), slh(46));
+    let tx = |flags: u32| {
+        let mut t = payment(&a.addr(), 100);
+        t["Sponsor"] = json!(s.addr());
+        t["SponsorFlags"] = json!(flags);
+        t
+    };
+    let by = |k: &Key| cosigned(tx(1), &a, "SponsorSignature", (b"SPN\0", b"SPM\0"), &[(s.id(), k)], false);
+    let list = |l: &[([u8; 20], &Key)]| cosigned(tx(1), &a, "SponsorSignature", (b"SPN\0", b"SPM\0"), l, true);
+    let base = World::new().root(&a.id(), 0, json!({}));
+    let w = base.clone().root(&s.id(), 0, json!({}));
+    let mut t = Table::default();
+    t.row("P1 the sponsor's own key", &by(&s), &w, "Valid", false);
+    t.row("P2 another account's key", &by(&x), &w, "Invalid tefBAD_AUTH", false);
+    let wr = base.clone().root(&s.id(), 0, json!({"RegularKey": rk.addr()}));
+    t.row("P3 the sponsor's regular key", &by(&rk), &wr, "Valid", false);
+    let wd = base.clone().root(&s.id(), DISABLE_MASTER, json!({}));
+    t.row("P4 the sponsor's disabled master key", &by(&s), &wd, "Invalid tefMASTER_DISABLED", false);
+    let wl = w.clone().signer_list(&s.id(), 2, &[(m1.id(), 1), (m2.id(), 1)]);
+    t.row("P5 the sponsor's signer list", &list(&[(m1.id(), &m1), (m2.id(), &m2)]), &wl, "Valid", false);
+    t.row("P6 the same below its quorum", &list(&[(m1.id(), &m1)]), &wl, "Invalid tefBAD_QUORUM", false);
+    t.row("P7 signers, and the sponsor has no list", &list(&[(m1.id(), &m1)]), &w, "Invalid tefNOT_MULTI_SIGNING", false);
+    t.row("P8 the sponsor has no account", &by(&s), &base, "Held terNO_ACCOUNT", false);
+    let stranger = cosigned(tx(1), &x, "SponsorSignature", (b"SPN\0", b"SPM\0"), &[(s.id(), &s)], false);
+    t.row("P9 a good sponsor, the sender's key is another's", &stranger, &w, "Invalid tefBAD_AUTH", false);
+
+    // Without the sponsor's signature, a Sponsorship between the two must allow it.
+    let sponsorship = |flags: u32| {
+        let mut w = w.clone();
+        let e = json!({"LedgerEntryType": "Sponsorship", "Owner": s.addr(), "Sponsee": a.addr(), "Flags": flags,
+                       "OwnerNode": "0"});
+        let key = sha512_half(&[&[0x00, 0x3E][..], &s.id()[..], &a.id()[..]].concat());
+        w.entries.insert(key, DEFS.encode(&e).unwrap());
+        w
+    };
+    let plain = |flags: u32| single(tx(flags), &a);
+    t.row("P10 no signature, no Sponsorship", &plain(1), &w, "Held terNO_PERMISSION", false);
+    t.row("P11 a Sponsorship", &plain(1), &sponsorship(0), "Valid", false);
+    t.row("P12 one that wants a signature for the fee", &plain(1), &sponsorship(0x0001_0000), "Held terNO_PERMISSION", false);
+    t.row("P13 the same, only the reserve is sponsored", &plain(2), &sponsorship(0x0001_0000), "Valid", false);
+    t.row("P14 one that wants a signature for the reserve", &plain(3), &sponsorship(0x0002_0000), "Held terNO_PERMISSION", false);
+    t.finish();
+}
+
+/// A loan's second party (`LoanSet::checkSign`, `LoanSet.cpp:227-253`): the Counterparty, or the broker's owner when none
+/// is named. (The same drill, rows CX.)
+#[test]
+fn loan_counterparty_signing_authority() {
+    let _g = serial();
+    amendments(&["LendingProtocol", "SingleAssetVault", "MPTokensV1", "fixCleanup3_4_0", "Beneficiary"]);
+    let (a, c, x, m) = (secp(51), slh(52), secp(53), secp(54));
+    let broker = [0xAB; 32];
+    let tx = |named: bool| {
+        let mut t = json!({"TransactionType": "LoanSet", "Account": a.addr(), "LoanBrokerID": h(&broker),
+                           "PrincipalRequested": "1000", "Fee": "100", "Sequence": 5, "Flags": 0});
+        if named {
+            t["Counterparty"] = json!(c.addr());
+        }
+        t
+    };
+    let p = (b"CPT\0", b"CPM\0");
+    let by = |named: bool, k: &Key| cosigned(tx(named), &a, "CounterpartySignature", p, &[(c.id(), k)], false);
+    let base = World::new().root(&a.id(), 0, json!({}));
+    let w = base.clone().root(&c.id(), 0, json!({}));
+    let mut wb = w.clone();
+    let entry = json!({"LedgerEntryType": "LoanBroker", "Owner": c.addr(), "Account": addr(&[0x77; 20]), "Flags": 0,
+                       "Sequence": 3, "LoanSequence": 1, "OwnerNode": "0", "VaultNode": "0", "VaultID": h(&[0xCD; 32])});
+    wb.entries.insert(broker, DEFS.encode(&entry).unwrap());
+    let mut t = Table::default();
+    t.row("L1 the counterparty's own key", &by(true, &c), &w, "Valid", false);
+    t.row("L2 another account's key", &by(true, &x), &w, "Invalid tefBAD_AUTH", false);
+    t.row("L3 none named: the broker's owner", &by(false, &c), &wb, "Valid", false);
+    t.row("L4 none named, another account's key", &by(false, &x), &wb, "Invalid tefBAD_AUTH", false);
+    t.row("L5 none named, no such broker", &by(false, &c), &w, "Invalid temBAD_SIGNER", false);
+    t.row("L6 the counterparty has no account", &by(true, &c), &base, "Held terNO_ACCOUNT", false);
+    let list = cosigned(tx(true), &a, "CounterpartySignature", p, &[(m.id(), &m)], true);
+    let wl = w.clone().signer_list(&c.id(), 1, &[(m.id(), 1)]);
+    t.row("L7 the counterparty's signer list", &list, &wl, "Valid", false);
+    t.row("L8 signers, and it has no list", &list, &w, "Invalid tefNOT_MULTI_SIGNING", false);
+    t.finish();
+}
+
+/// Beneficiary on (AlphaNet `c755b98`: `Supported::Yes`; `checkSingleSign`'s fourth rule): the account's beneficiary signs
+/// for it once the account has been silent for the TimeLock. Any other key stays refused: until 2026-12-23 the check
+/// decided nothing here while the amendment was on, for the sender's own key too (`places_drill.py`, net PF's first run).
+#[test]
+fn beneficiary_signing_authority() {
+    let _g = serial();
+    let (a, b, x, p) = (secp(61), secp(62), secp(63), secp(64));
+    let entry = |mut w: World| {
+        let e = json!({"LedgerEntryType": "Beneficiary", "Account": a.addr(), "Beneficiary": b.addr(), "TimeLock": 600,
+                       "Flags": 0, "OwnerNode": "0"});
+        w.entries.insert(sha512_half(&[&[0x00, 0x46][..], &a.id()[..]].concat()), DEFS.encode(&e).unwrap());
+        w
+    };
+    let last = |t: u32| entry(World::new().root(&a.id(), 0, json!({"LastInteraction": t})));
+    let by = |k: &Key| single(payment(&a.addr(), 100), k);
+    let mut t = Table::default();
+    amendments(&["Beneficiary"]);
+    xrpl_node::mempool::set_parent_close_time(Some(10_000));
+    t.row("H1 another key, no beneficiary", &by(&x), &World::new().root(&a.id(), 0, json!({})), "Invalid tefBAD_AUTH", false);
+    t.row("H2 another key, a beneficiary set", &by(&x), &last(1_000), "Invalid tefBAD_AUTH", false);
+    t.row("H3 the beneficiary, the account silent", &by(&b), &last(1_000), "Valid", false);
+    t.row("H4 the same, at the very second", &by(&b), &last(9_400), "Valid", false);
+    t.row("H5 the same, a second early", &by(&b), &last(9_401), "Invalid tefBAD_AUTH", false);
+    t.row("H6 no LastInteraction", &by(&b), &entry(World::new().root(&a.id(), 0, json!({}))), "Invalid tefBAD_AUTH", false);
+    t.row("H7 the account's own key", &by(&a), &last(9_999), "Valid", false);
+    t.row("H8 a passkey of the account", &by(&p), &last(9_999).passkeys(&a.id(), &[p.pk()]), "Valid", false);
+    xrpl_node::mempool::set_parent_close_time(None);
+    t.row("H9 the beneficiary, the time not known", &by(&b), &last(1_000), "Valid", true);
+    t.row("H10 another key, the time not known", &by(&x), &last(1_000), "Invalid tefBAD_AUTH", false);
+    context::force_amendments(None);
+    t.row("H11 the beneficiary, the amendments not known", &by(&b), &last(1_000), "Valid", true);
+    amendments(&["Quantum"]);
+    t.row("H12 the beneficiary, the amendment off", &by(&b), &last(1_000), "Invalid tefBAD_AUTH", false);
+    t.finish();
+}
