@@ -207,7 +207,10 @@ note; xrpld refuses it (`tefPAST_SEQ`). Option A does not add that refusal.
 
 **Clean-up** (`prune_in_flight`, at each check against a validated ledger): a transaction leaves the record once its
 account's sequence in that ledger has passed its own (applied, or the sequence used by another), or once the ledger is
-past its LastLedgerSequence. A ticketed one (Sequence 0) leaves only by its LastLedgerSequence.
+past its LastLedgerSequence. A ticketed one (Sequence 0) leaves once that ledger has used its ticket: the account's
+sequence is past the ticket's number and the ledger does not hold the ticket (xrpld's `tefNO_TICKET`). (Corrected
+2026-12-23: before, it left only by its LastLedgerSequence, so a QuantumRecover on a ticket that a ledger already held
+made the next predictions on that account `Unknown` for about 20 ledgers: the GPU seed-proof drill, rows R2 and R4.)
 
 **`pq_mempool_check`.** With `--in-flight on`, a request judged `Valid` or `Held` against the validated ledger is noted
 (`"in_flight_noted"`). Checks against a closed ledger consult the record. Checks against xrpld's open ledger
@@ -215,7 +218,7 @@ past its LastLedgerSequence. A ticketed one (Sequence 0) leaves only by its Last
 `"in_flight_note"`.
 
 **Tests** (`tests/mempool_in_flight.rs`: two tables of 11 and 7 rows, each row judged with the record on and off, off
-being exactly what it was before L9; and a third test):
+being exactly what it was before L9; and two more tests):
 - who may sign (11 rows): SetRegularKey then the new key (`Held tefBAD_AUTH`); the master key disabled then
   master-signed (`Valid`, the note); enabled again then master-signed (`Held tefMASTER_DISABLED`); SignerListSet then
   multi-signed with no list yet, below the old quorum, or by a signer the new list adds (`Held tefNOT_MULTI_SIGNING`,
@@ -228,7 +231,9 @@ being exactly what it was before L9; and a third test):
   `Unknown`, naming the in-flight transaction. An unrelated Payment changes nothing; a Payment to the destination
   makes the Send's prediction `Unknown` (coarse: the root, not its flags);
 - the open ledger and the clean-up: a check against the open ledger does not consult the record; a validated ledger
-  whose account has used the sequence, or that is past the LastLedgerSequence, settles a transaction.
+  whose account has used the sequence, or that is past the LastLedgerSequence, settles a transaction;
+- a used ticket (2026-12-23): it settles its transaction; a ticket still there, one not created yet and a state that
+  cannot be read do not.
 
 ## 6. The back-to-back drill: expected verdicts (written before its first submission)
 

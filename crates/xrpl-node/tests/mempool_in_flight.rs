@@ -681,3 +681,37 @@ fn the_open_ledger_and_what_a_validated_ledger_settles() {
     assert_eq!(in_flight_count(), 0, "past its LastLedgerSequence");
     done();
 }
+
+/// A transaction that uses a ticket leaves the record when a validated ledger has used the ticket, as a sequence does:
+/// xrpld's own rule (`Transactor.cpp`, `checkSeqProxy`): with the account's sequence past the ticket's number, a ticket
+/// that is not in the ledger is used (`tefNO_TICKET`); before that it is not created yet (`terPRE_TICKET`).
+/// (The drill of 2026-12-23: a QuantumRecover on a ticket, in a ledger already, made the next one's answer `Unknown`.)
+#[test]
+fn a_used_ticket_settles_its_transaction() {
+    let _g = serial();
+    let c = key(54);
+    let mut t = payment(&c, 0);
+    t["TicketSequence"] = json!(7);
+    t["LastLedgerSequence"] = json!(30);
+    let blob = single(t, &c);
+    let ticket = json!({"LedgerEntryType": "Ticket", "Account": c.addr(), "Flags": 0, "OwnerNode": "0", "TicketSequence": 7});
+    let gone = World::new().root(&c, 0, json!({"Sequence": 10}));
+    let there = gone.clone().put(keylet::ticket_key(&c.id(), 7).0, ticket);
+    let not_created = World::new().root(&c, 0, json!({"Sequence": 7}));
+    set_in_flight(true);
+    assert!(note_in_flight(&blob));
+    for (why, w) in [("the ticket is there", &there), ("the ticket is not created yet", &not_created),
+                     ("nothing can be read", &World::default())] {
+        prune_in_flight(9, &w.state());
+        assert_eq!(in_flight_count(), 1, "{why}");
+    }
+    prune_in_flight(9, &gone.state());
+    assert_eq!(in_flight_count(), 0, "a validated ledger used the ticket");
+    // Its LastLedgerSequence settles it too, used or not.
+    assert!(note_in_flight(&blob));
+    prune_in_flight(30, &there.state());
+    assert_eq!(in_flight_count(), 1, "ledger 30 may still hold it");
+    prune_in_flight(31, &there.state());
+    assert_eq!(in_flight_count(), 0, "past its LastLedgerSequence");
+    done();
+}

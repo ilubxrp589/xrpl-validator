@@ -138,6 +138,8 @@ pub(crate) struct Pending {
     pub(crate) hash: [u8; 32],
     pub(crate) account: [u8; 20],
     pub(crate) sequence: Option<u32>,
+    /// Its TicketSequence, when it uses a ticket instead of a sequence.
+    ticket: Option<u32>,
     pub(crate) last_ledger: Option<u32>,
     pub(crate) tt: u16,
     writes: Vec<([u8; 32], Kind)>,
@@ -446,8 +448,8 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
     if f.iter().any(|e| e.hash == hash) {
         return false;
     }
-    // A ticketed transaction (Sequence 0) is settled only by its LastLedgerSequence here.
     let sequence = u32_of(&top, 2, 4).filter(|s| *s != 0);
+    let ticket = if sequence.is_none() { u32_of(&top, 2, 41) } else { None };
     let mut writes = writes_of(&top, tt, &account);
     let touched = touched(&top, tt, &account, &writes);
     // The entries `writes_of` does not name (a token in an amount, an inner transaction's), before the account's root.
@@ -468,7 +470,7 @@ pub fn note_in_flight(tx_blob: &[u8]) -> bool {
         NOT_TAKEN.fetch_max(last_ledger.unwrap_or(u32::MAX).max(1), Ordering::Relaxed);
         return false;
     }
-    f.push(Arc::new(Pending { hash, account, sequence, last_ledger, tt, writes, effect, touched, kept }));
+    f.push(Arc::new(Pending { hash, account, sequence, ticket, last_ledger, tt, writes, effect, touched, kept }));
     true
 }
 
@@ -600,7 +602,10 @@ pub(crate) fn overlay() -> Option<Overlay> {
 }
 
 /// Forget what a validated ledger settled: a transaction whose account's sequence has passed it (applied, or its
-/// sequence used by another), or whose LastLedgerSequence is behind `validated`.
+/// sequence used by another), one whose ticket is used (applied, or the ticket used by another or deleted), or one
+/// whose LastLedgerSequence is behind `validated`. A ticket is used when the account's sequence is past its number
+/// and the ledger does not hold it (`checkSeqProxy`'s `tefNO_TICKET`); before that it may still be created
+/// (`terPRE_TICKET`). The account's root is read after the ticket: a state that cannot be read settles nothing.
 pub fn prune_in_flight(validated: u32, state: State<'_>) {
     let mut f = flight();
     let before = f.len();
@@ -608,8 +613,9 @@ pub fn prune_in_flight(validated: u32, state: State<'_>) {
         if e.last_ledger.is_some_and(|l| validated > l) {
             return false;
         }
-        match (e.sequence, super::preclaim::read_account(state, &e.account)) {
-            (Some(s), Some(root)) => root.sequence <= s,
+        let ticket_held = e.ticket.is_some_and(|t| state(&keylet::ticket_key(&e.account, t).0).is_some());
+        match (e.sequence.or(e.ticket), super::preclaim::read_account(state, &e.account)) {
+            (Some(s), Some(root)) => ticket_held || root.sequence <= s,
             _ => true,
         }
     });
