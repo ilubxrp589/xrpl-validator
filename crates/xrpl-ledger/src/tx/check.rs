@@ -450,7 +450,9 @@ impl Transactor for CheckCashTransactor {
         // the apply code and answered with the wrong tec. Both are real; this
         // one fires first.
         {
-            let mut available = ox::available(sandbox, &creator, &leg);
+            // Finding 446: before the fee, which the writer has paid when it is the one that sends this for the casher.
+            let fee = if tx.delegate() == Some(creator) { tx.fee } else { 0 };
+            let mut available = ox::available_before(sandbox, &creator, &leg, fee);
             if leg.xrp && check.get("Sponsor").is_none() {
                 available = (available.0.saturating_add(crate::ledger::fees::reserve_inc(sandbox) as u128), available.1);
             }

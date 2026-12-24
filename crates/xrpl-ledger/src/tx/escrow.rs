@@ -259,11 +259,11 @@ impl Transactor for EscrowCreateTransactor {
             if leg.issuer == tx.account {
                 return TxResult::NoPermission;
             }
-            // The issuer must have opted into trust-line locking (:203-208).
-            // Its AccountRoot is hydrated for every tx (collect_issuers), so
-            // a readable issuer gates the rest; absence skips the helper
-            // rather than inventing tecNO_ISSUER out of a fixture gap.
-            if let Some(iss) = ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer)) {
+            // The issuer must be there (finding 442) and have opted into trust-line locking (:203-208).
+            {
+                let Some(iss) = ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer)) else {
+                    return TxResult::NoIssuer;
+                };
                 let iss_flags = iss["Flags"].as_u64().unwrap_or(0);
                 if iss_flags & 0x4000_0000 == 0 {
                     // lsfAllowTrustLineLocking
@@ -274,6 +274,12 @@ impl Transactor for EscrowCreateTransactor {
                 let Some(line) = ox::json_at(sandbox, &lkey) else {
                     return TxResult::NoLine;
                 };
+                // Finding 442: a line on which the issuer holds the sender's money (:85-90), asked before the authorization.
+                let (neg, bal) = ox::signed_value(&line["Balance"]);
+                let party_holds = if tx.account < leg.issuer { !neg } else { neg };
+                if bal.0 > 0 && !party_holds {
+                    return TxResult::NoPermission;
+                }
                 // Frozen sender or destination is tecFROZEN (:233-238):
                 // the issuer's global freeze, or the ISSUER's side of that
                 // party's line. The destination needs no line — only a
@@ -311,8 +317,6 @@ impl Transactor for EscrowCreateTransactor {
                 // (and answered wrongly even for FUNDED senders whenever the
                 // line was missing from the sandbox; the probe hydrates it
                 // now).
-                let (neg, bal) = ox::signed_value(&line["Balance"]);
-                let party_holds = if tx.account < leg.issuer { !neg } else { neg };
                 if !(party_holds && bal.0 > 0)
                     || ox::me_cmp(bal, want) == std::cmp::Ordering::Less
                 {
@@ -682,9 +686,11 @@ fn mpt_unlock_plan(
     Ok((ikey, net, want))
 }
 
+/// Finding 444: the owner's and the destination's directories, which both Finish and Cancel leave BEFORE what the escrow held arrives: a line or a
+/// token that begins with it is filed after. The issuer's comes last (`escrow_leave_issuer`).
 /// `mark_destination`: EscrowFinish's `view().update(sled)` (EscrowFinish.cpp, after the credit) marks the
 /// destination's root as modified whatever the credit did to it; EscrowCancel never touches it.
-fn escrow_dir_teardown(
+fn escrow_leave_parties(
     sandbox: &mut Sandbox,
     escrow: &serde_json::Value,
     escrow_key: &xrpl_core::types::Hash256,
@@ -711,11 +717,28 @@ fn escrow_dir_teardown(
             }
         }
     }
-    if let Some((leg, _)) = escrow_iou(escrow) {
-        if leg.issuer != *owner_id && Some(leg.issuer) != dest_id {
-            owner_dir_remove(sandbox, &leg.issuer, escrow_key, dirnum("IssuerNode"), true);
-        }
+}
+
+/// The issuer's directory, of a token escrow, after the credit.
+fn escrow_leave_issuer(sandbox: &mut Sandbox, escrow: &serde_json::Value, escrow_key: &xrpl_core::types::Hash256, owner_id: &[u8; 20]) {
+    let Some((leg, _)) = escrow_iou(escrow) else { return };
+    if leg.issuer != *owner_id && Some(leg.issuer) != escrow.get("Destination").and_then(parse_account_id) {
+        let node = escrow.get("IssuerNode").map(crate::tx::offer::dirnum);
+        crate::ledger::directory::owner_dir_remove(sandbox, &leg.issuer, escrow_key, node, true);
     }
+}
+
+/// Whether a line, as the receiver's, would hold more than its limit with so much more on it (`escrowUnlockApplyHelper`).
+fn line_over_limit(line: &serde_json::Value, receiver: &[u8; 20], issuer: &[u8; 20], more: (u128, i32)) -> bool {
+    use crate::tx::offer::{me_cmp, signed_value, stamount_signed_add_checked};
+    let low = receiver < issuer;
+    let limit = signed_value(&line[if low { "LowLimit" } else { "HighLimit" }]).1;
+    let (neg, held) = signed_value(&line["Balance"]);
+    let Some((neg, held)) = stamount_signed_add_checked(if low { neg } else { !neg }, held, false, more) else {
+        crate::flow::exception::throw_overflow(); // `lineBalance += finalAmt` (finding 482)
+        return true;
+    };
+    !neg && me_cmp(held, limit).is_gt()
 }
 
 /// rippled's crypto-conditions, PREIMAGE-SHA-256 only (`Condition::deserialize`,
@@ -1082,6 +1105,8 @@ impl Transactor for EscrowFinishTransactor {
             }
         }
 
+        escrow_leave_parties(sandbox, &escrow, &esc_key, &owner_id, true);
+
         // Finding 164: a token escrow's delivery, `escrowUnlockApplyHelper`
         // (EscrowHelpers.h). The receiver must hold a line unless it is the
         // sender (tecNO_LINE), the locked rate is the lesser of the escrow's
@@ -1092,7 +1117,7 @@ impl Transactor for EscrowFinishTransactor {
         let iou_credit: Option<(crate::tx::offer::Leg, (u128, i32))> = match escrow_iou(&escrow) {
             None => None,
             Some((leg, want)) => {
-                use crate::tx::offer::{div_round16_up, me_cmp, norm16, stamount_signed_add};
+                use crate::tx::offer::{div_round16_up, norm16, stamount_signed_add};
                 let dest_is_issuer = dest_id == leg.issuer;
                 let owner_is_issuer = owner_id == leg.issuer;
                 let line_key = keylet::ripple_state_key(&dest_id, &leg.issuer, &leg.cur);
@@ -1148,15 +1173,9 @@ impl Transactor for EscrowFinishTransactor {
                     }
                     // `line_adjust` below creates the line as `trustCreate` does.
                 }
-                let mut locked = escrow
-                    .get("TransferRate")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(1_000_000_000);
-                if let Some(now) = crate::tx::offer::transfer_rate(sandbox, &leg) {
-                    if now < locked {
-                        locked = now;
-                    }
-                }
+                // The lower one of the rate at the time and the rate now, which is parity where the issuer has none any more (finding 492).
+                let then = escrow.get("TransferRate").and_then(|v| v.as_u64()).unwrap_or(1_000_000_000);
+                let locked = then.min(crate::tx::offer::transfer_rate(sandbox, &leg).unwrap_or(1_000_000_000));
                 let final_amt = if !owner_is_issuer && !dest_is_issuer && locked != 1_000_000_000 {
                     let net = div_round16_up(want, (locked as u128, -9));
                     let fee = stamount_signed_add(false, want, true, net).1;
@@ -1166,29 +1185,8 @@ impl Transactor for EscrowFinishTransactor {
                 };
                 // The limit test runs only when the finisher is NOT the receiver
                 // (`if (!createAsset)`, Escrow.cpp:921).
-                if let Some(line) = line.as_ref().filter(|_| dest_id != tx.account) {
-                    let dest_low = dest_id < leg.issuer;
-                    let limit = line[if dest_low { "LowLimit" } else { "HighLimit" }]
-                        .get("value")
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| keylet::amount_mant_exp(&serde_json::json!({"value": s})))
-                        .unwrap_or((0, 0));
-                    let bal = line["Balance"]["value"]
-                        .as_str()
-                        .and_then(|s| {
-                            let neg = s.starts_with('-');
-                            keylet::amount_mant_exp(&serde_json::json!({"value": s.trim_start_matches('-')}))
-                                .map(|m| (neg, m))
-                        })
-                        .unwrap_or((false, (0, 0)));
-                    // The balance is filed from the low side; the receiver's
-                    // holding is that value for the low account and its negation
-                    // for the high one.
-                    let held_neg = if dest_low { bal.0 } else { !bal.0 };
-                    let (nneg, nbal) = stamount_signed_add(held_neg, bal.1, false, final_amt);
-                    if !nneg && me_cmp(nbal, limit).is_gt() {
-                        return TxResult::LimitExceeded;
-                    }
+                if line.as_ref().is_some_and(|l| dest_id != tx.account && line_over_limit(l, &dest_id, &leg.issuer, final_amt)) {
+                    return TxResult::LimitExceeded;
                 }
                 Some((leg, final_amt))
             }
@@ -1254,7 +1252,7 @@ impl Transactor for EscrowFinishTransactor {
         owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(1).into());
         sandbox.write(owner_key, serde_json::to_vec(&owner_acct).expect("serializing valid JSON Value"));
 
-        escrow_dir_teardown(sandbox, &escrow, &esc_key, &owner_id, true);
+        escrow_leave_issuer(sandbox, &escrow, &esc_key, &owner_id);
 
         TxResult::Success
     }
@@ -1328,6 +1326,12 @@ impl Transactor for EscrowCancelTransactor {
                     return t;
                 }
             }
+            // Finding 443: `escrowUnlockPreclaimHelper<Issue>` without the freeze test: the issuer's authorization, which a missing line lacks.
+            if let Some((leg, _)) = escrow_iou(&escrow) {
+                if let Some(t) = crate::tx::offer::require_auth_ter(sandbox, &leg, &owner_id, false).filter(|t| *t != TxResult::Success) {
+                    return t;
+                }
+            }
         }
 
         TxResult::Success
@@ -1366,6 +1370,8 @@ impl Transactor for EscrowCancelTransactor {
             Some(cancel_after) if close_time <= cancel_after => return TxResult::NoPermission,
             Some(_) => {}
         }
+
+        escrow_leave_parties(sandbox, &escrow, &esc_key, &owner_id, false);
 
         // Parse Amount from escrow
         let amount = escrow["Amount"]
@@ -1410,10 +1416,16 @@ impl Transactor for EscrowCancelTransactor {
             // the reserve at OwnerCount + 1 on the pre-fee balance
             // (tecNO_LINE_INSUF_RESERVE) — under fixCleanup3_4_0 the escrow's
             // own count is recycled first, so the bar is OwnerCount.
-            if owner_id == tx.account
-                && owner_id != leg.issuer
-                && !sandbox.exists(&keylet::ripple_state_key(&owner_id, &leg.issuer, &leg.cur))
-            {
+            // Finding 443: anybody else who cancels it makes no line for the owner (tecNO_LINE) and does not exceed the limit of the one there is.
+            let line = crate::tx::offer::json_at(sandbox, &keylet::ripple_state_key(&owner_id, &leg.issuer, &leg.cur));
+            if owner_id != tx.account && owner_id != leg.issuer {
+                match &line {
+                    None => return TxResult::NoLine,
+                    Some(l) if line_over_limit(l, &owner_id, &leg.issuer, want) => return TxResult::LimitExceeded,
+                    Some(_) => {}
+                }
+            }
+            if owner_id == tx.account && owner_id != leg.issuer && line.is_none() {
                 let need = if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) { oc } else { oc + 1 };
                 if owner_balance.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, need) {
                     return TxResult::NoLineInsufReserve;
@@ -1443,7 +1455,7 @@ impl Transactor for EscrowCancelTransactor {
 
         // --- Delete the Escrow object and unlink it everywhere ---
         sandbox.delete(esc_key);
-        escrow_dir_teardown(sandbox, &escrow, &esc_key, &owner_id, false);
+        escrow_leave_issuer(sandbox, &escrow, &esc_key, &owner_id);
 
         TxResult::Success
     }

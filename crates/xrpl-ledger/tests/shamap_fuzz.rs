@@ -103,7 +103,7 @@ fn prefix_scan_matches_oracle_under_churn() {
     let mut rng = Rng(0x74E2_46E5_7A64_18FC);
     for trial in 0..24u32 {
         let mut map = SHAMap::new(TreeType::State);
-        let mut oracle: std::collections::HashMap<[u8; 32], Vec<u8>> = std::collections::HashMap::new();
+        let mut oracle: std::collections::BTreeMap<[u8; 32], Vec<u8>> = std::collections::BTreeMap::new();
         let bases: Vec<[u8; 32]> = (0..3u8)
             .map(|b| {
                 let mut k = [0u8; 32];
@@ -129,6 +129,12 @@ fn prefix_scan_matches_oracle_under_churn() {
             }
             if op % 97 == 0 {
                 for base in &bases {
+                    // The next key, from one that is there, from one that is not, and from the last there can be.
+                    for from in [*base, key, [0u8; 32], [0xFF; 32]] {
+                        use std::ops::Bound::{Excluded, Unbounded};
+                        let want = oracle.range((Excluded(from), Unbounded)).next().map(|(k, _)| *k);
+                        assert_eq!(map.succ(&Hash256(from)).map(|h| h.0), want, "trial {trial} op {op}: succ");
+                    }
                     for plen in [24usize, 26, 30, 31, 32] {
                         let prefix = &base[..plen];
                         // The 32-byte prefix only matches when key[30..] is 0,

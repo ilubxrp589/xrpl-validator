@@ -248,6 +248,12 @@ impl Transactor for SignerListSetTransactor {
             // = account order). #106703005 F62BBA1C filed its entries in tx
             // order; mainnet's list is ascending by AccountID.
             if let Some(arr) = signers.as_array_mut() {
+                // Finding 453: each entry is written from what was read of it (`obj[sfAccount] = entry.account`): an empty account is all zeros.
+                for account in arr.iter_mut().filter_map(|e| e.get_mut("SignerEntry")?.get_mut("Account")) {
+                    if account.as_str() == Some("") {
+                        *account = serde_json::json!("0".repeat(40));
+                    }
+                }
                 arr.sort_by_key(|e| {
                     e.get("SignerEntry")
                         .and_then(|se| se.get("Account"))
@@ -776,21 +782,7 @@ impl Transactor for ClawbackTransactor {
         }
 
         // Build the currency code (20 bytes)
-        let currency = {
-            let mut code = [0u8; 20];
-            if currency_str.len() == 3 {
-                code[12] = currency_str.as_bytes()[0];
-                code[13] = currency_str.as_bytes()[1];
-                code[14] = currency_str.as_bytes()[2];
-            } else if currency_str.len() == 40 {
-                if let Ok(bytes) = hex::decode(currency_str) {
-                    if bytes.len() == 20 {
-                        code.copy_from_slice(&bytes);
-                    }
-                }
-            }
-            code
-        };
+        let currency = crate::tx::offer::currency20(currency_str).unwrap_or_default();
 
         // Finding 351 (devnet #5489422 953947B4, a fuzzer's Clawback from an issuer that never
         // enabled clawback). The order is Clawback::preclaim's:

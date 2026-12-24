@@ -126,6 +126,12 @@ pub fn oversize_claim(tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot) -> TxRe
         sb.restore_snapshot(entry.clone());
         return TxResult::TefInternal;
     }
+    erase_offers(sb, offers);
+    TxResult::Oversize
+}
+
+/// `removeUnfundedOffers`: each of these offers that is still there is erased again, [`UNFUNDED_OFFER_REMOVE_LIMIT`] of them at most.
+fn erase_offers(sb: &mut Sandbox, offers: Vec<Hash256>) {
     let mut removed = 0;
     for k in offers {
         let Some(offer) = sb.read(&k).and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
@@ -141,7 +147,26 @@ pub fn oversize_claim(tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot) -> TxRe
             break;
         }
     }
-    TxResult::Oversize
+}
+
+/// tecKILLED (`processPersistentChanges`): of the dead offers that the transaction met, and that its `do_apply` left erased over `snapshot`, the
+/// thousand with the lowest keys go. [`over_cap`] has counted them all before (finding 488).
+pub fn settle_killed(sb: &mut Sandbox, snapshot: Snapshot) {
+    let offers = unfunded_offer_removals(sb, &snapshot);
+    if offers.len() > UNFUNDED_OFFER_REMOVE_LIMIT {
+        sb.restore_snapshot(snapshot);
+        erase_offers(sb, offers);
+    }
+}
+
+/// What stays of a transaction that only claims a fee: `snapshot`, which is what `apply_common` left, and what its result keeps besides.
+pub fn settle_claimed(result: TxResult, sb: &mut Sandbox, snapshot: Snapshot) {
+    match result {
+        TxResult::Expired => super::apply::settle_expired(sb, snapshot),
+        TxResult::Killed => settle_killed(sb, snapshot),
+        TxResult::Incomplete => {} // AMMDelete has kept only what goes
+        _ => sb.restore_snapshot(snapshot),
+    }
 }
 
 /// What one transaction burned, for the checks' `fee`: the Fee capped at what its payer held when it started

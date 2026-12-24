@@ -25,6 +25,8 @@ pub mod lptoken_auth;
 mod fix350_lptoken_tests;
 #[cfg(test)]
 mod lpfrozen_tests;
+#[cfg(test)]
+mod rules350_tests;
 pub mod misc;
 pub mod mpt;
 pub mod nftoken;

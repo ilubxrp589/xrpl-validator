@@ -49,6 +49,20 @@ fn parse_amount(val: &serde_json::Value) -> Option<Amount> {
     }
 }
 
+/// A currency's 20 bytes from the way JSON spells it (`to_string(Currency)`): "XRP" is all zeros, "1" is 0x00…01 (`noCurrency`, findings 369 and
+/// 455), three characters stand at bytes 12 to 14, and anything else is in hex.
+pub(crate) fn currency20(code: &str) -> Option<[u8; 20]> {
+    let mut b = [0u8; 20];
+    match code.len() {
+        _ if code == "XRP" => {}
+        1 if code == "1" => b[19] = 1,
+        3 => b[12..15].copy_from_slice(code.as_bytes()),
+        40 => hex::decode_to_slice(code, &mut b).ok()?,
+        _ => return None,
+    }
+    Some(b)
+}
+
 /// 20-byte currency code of an amount (XRP = zeros; 3-char ASCII at bytes
 /// 12..15; 40-hex verbatim).
 pub(crate) fn amount_currency20(v: &serde_json::Value) -> Option<[u8; 20]> {
@@ -56,18 +70,8 @@ pub(crate) fn amount_currency20(v: &serde_json::Value) -> Option<[u8; 20]> {
         serde_json::Value::String(_) => Some([0u8; 20]), // XRP
         serde_json::Value::Object(o) => {
             let c = o.get("currency")?.as_str()?;
-            if c == "XRP" {
-                return Some([0u8; 20]);
-            }
-            // Finding 369: rippled spells noCurrency (0x00…01) "1" in JSON.
-            if c == "1" {
-                let mut b = [0u8; 20];
-                b[19] = 1;
+            if let Some(b) = currency20(c) {
                 return Some(b);
-            }
-            if c.len() == 40 {
-                let b = hex::decode(c).ok()?;
-                return <[u8; 20]>::try_from(b.as_slice()).ok();
             }
             let cb = c.as_bytes();
             if cb.is_empty() || cb.len() > 8 {
@@ -948,10 +952,15 @@ pub(crate) type Drained = std::collections::HashSet<([u8; 20], [u8; 20])>;
 
 /// How much of `leg` the account can actually deliver.
 pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
+    available_before(sandbox, id, leg, 0)
+}
+
+/// [`available`] before the account paid this fee: what preclaim sees.
+pub(crate) fn available_before(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg, fee: u64) -> Me {
     if leg.xrp {
         let key = keylet::account_root_key(id);
         let Some(a) = json_at(sandbox, &key) else { return (0, 0) };
-        let bal: u128 = a["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let bal: u128 = a["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0) + u128::from(fee);
         let oc_now = a["OwnerCount"].as_u64().unwrap_or(0);
         // Finding 134: `ownerCountHook` — the larger of the current and the
         // count remembered at the flow's first adjustment.
@@ -977,7 +986,7 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         let basis = me_rescale(basis, 0, false);
         (basis.saturating_sub(reserve), 0)
     } else if id == &leg.issuer {
-        (u128::MAX / 4, 20) // issuers deliver their own IOU without limit
+        (9_999_999_999_999_999, 80) // issuers deliver their own IOU without limit: as much as an amount can be (finding 502)
     } else {
         // rippled reads spendable IOU through `accountHolds` with
         // `fhZERO_IF_FROZEN`, so a FROZEN holder has no funds at all, however
@@ -1427,12 +1436,10 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
         // `saBalance -= saAmount` (3.4.1 TokenHelpers.cpp:728) — an offer owner
         // already holding ~6e95 that is paid 6e95 more; offers are not capped
         // by the owner's limit. Inside the ported flow that throw ends the flow
-        // tecINTERNAL; elsewhere (the model engine, other transactors) the old
-        // zero stands.
+        // tecINTERNAL; elsewhere it ends the transaction (`Transactor::run`,
+        // finding 482).
         let (nneg, nmag) = stamount_signed_add_checked(pneg && pmag.0 > 0, pmag, !receiving, amt).unwrap_or_else(|| {
-            if crate::flow::exception::in_flow() {
-                crate::flow::exception::throw_overflow();
-            }
+            crate::flow::exception::throw_overflow();
             (false, (0, 0))
         });
         // DX_LINEADJ=<key prefix|1>: print every balance adjustment landing on
@@ -1723,6 +1730,10 @@ pub(crate) fn mul_ratio(a: Me, num: u128, den: u128, round_up: bool) -> Me {
         // The ctor's own rounding loss does NOT feed the roundUp bump —
         // rippled computes hasRem BEFORE `IOUAmount result(...)` and never
         // folds the normalize remainder in.
+    }
+    // `IOUAmount(low, exp)` below the smallest amount is nothing, and rounded away from nothing it is that one (`minPositiveAmount`; finding 496).
+    if nm != 0 && norm16((nm, ne)).1 < -96 {
+        return if has_rem && round_up { (1_000_000_000_000_000, -96) } else { (0, 0) };
     }
     if has_rem && round_up {
         nm += 1;
@@ -2205,8 +2216,9 @@ pub(crate) fn st_multiply(a: Me, b: Me, xrp: bool) -> Me {
         use crate::tx::amm_swap::{n_mul, to_amount, Rnd};
         return to_amount(n_mul(a, b, Rnd::Near), xrp, Rnd::Near);
     }
-    let (am, ae) = norm16(a);
-    let (bm, be) = norm16(b);
+    // `Number{STAmount}`: more XRP than sixteen digits hold is rounded to them, not cut (finding 493).
+    let number = |x: Me| norm16(crate::tx::amm_swap::round16(x.0, x.1, false, crate::tx::amm_swap::Rnd::Near));
+    let ((am, ae), (bm, be)) = (number(a), number(b));
     if xrp {
         let (m, e) = fold16(am * bm, ae + be);
         (me_rescale_nearest((m, e)), 0)
@@ -2308,17 +2320,35 @@ fn me_rescale_nearest(x: Me) -> u128 {
     }
 }
 
+/// `STAmount::canonicalize`: a value that is too small for a token's amount is zero, and one that is too large (or more than 1e17 drops) throws.
+pub(crate) fn as_stamount(m: Me, native: bool) -> Result<Me, ()> {
+    if m.0 == 0 {
+        return Ok((0, 0));
+    }
+    if native {
+        let (max, drops) = (100_000_000_000_000_000u128, m.0.checked_mul(10u128.checked_pow(m.1.max(0) as u32).ok_or(())?).ok_or(())?);
+        return if m.1 >= 0 && drops > max || m.1 < 0 && me_cmp(m, (max, 0)).is_gt() { Err(()) } else { Ok(m) };
+    }
+    match norm16(m).1 {
+        ..-96 => Ok((0, 0)),
+        -96..=80 => Ok(m),
+        _ => Err(()),
+    }
+}
+
 /// Apply issuer tick-size rounding to a requested offer, exactly as
 /// rippled's CreateOffer does BEFORE crossing: round the rate up to the
 /// tick, then re-derive the side that isn't held exact — TakerPays for a
 /// tfSell offer, TakerGets otherwise.
-pub(crate) fn apply_tick_size(pays: Me, gets: Me, sell: bool, tick: u32, pays_xrp: bool, gets_xrp: bool) -> (Me, Me) {
+///
+/// The last of the three: whether TakerGets is less than nothing (finding 494, [`stamount_divide`]).
+pub(crate) fn apply_tick_size(pays: Me, gets: Me, sell: bool, tick: u32, pays_xrp: bool, gets_xrp: bool) -> (Me, Me, bool) {
     if tick >= 16 {
-        return (pays, gets);
+        return (pays, gets, false);
     }
     // `Quality{saTakerGets, saTakerPays}`: getRate on the amounts as they are, a native one whole.
     let Some(rate) = rate_of_me_native(pays, pays_xrp, gets, gets_xrp) else {
-        return (pays, gets);
+        return (pays, gets, false);
     };
     let rounded = quality_round_up(rate, tick);
     let rate_me = ((rounded & 0x00FF_FFFF_FFFF_FFFF) as u128, ((rounded >> 56) as i32) - 100);
@@ -2340,12 +2370,11 @@ pub(crate) fn apply_tick_size(pays: Me, gets: Me, sell: bool, tick: u32, pays_xr
     // directions and each choice breaks the other side's mainnet cases.
     if sell {
         // Hold TakerGets, re-derive TakerPays = TakerGets × rate.
-        let p = st_multiply(gets, rate_me, pays_xrp);
-        if p.0 == 0 { (pays, gets) } else { (p, gets) }
+        (st_multiply(gets, rate_me, pays_xrp), gets, false)
     } else {
         // Hold TakerPays, re-derive TakerGets = TakerPays ÷ rate.
-        let g = stamount_divide(pays, pays_xrp, rate_me, gets_xrp);
-        if g.0 == 0 { (pays, gets) } else { (pays, g) }
+        let (negative, gets) = stamount_divide(pays, pays_xrp, rate_me, gets_xrp);
+        (pays, gets, negative)
     }
 }
 
@@ -2386,10 +2415,11 @@ fn fold16(v: u128, e0: i32) -> Me {
 ///
 /// `num_native`: the numerator is XRP. rippled takes the mantissas as they stand and only scales an integral one
 /// UP toward kMinValue (STAmount.cpp:1235-1247), so a native numerator of seventeen digits (1e16 drops and more)
-/// reaches the muldiv whole; an IOU's is already sixteen.
-fn stamount_divide(num: Me, num_native: bool, den: Me, xrp: bool) -> Me {
+/// reaches the muldiv whole; an IOU's is already sixteen. The quotient of such a one can pass 63 bits, and `STAmount::iou()` reads that as less
+/// than nothing (before MPTokensV2): the sign comes back beside the value (finding 494).
+fn stamount_divide(num: Me, num_native: bool, den: Me, xrp: bool) -> (bool, Me) {
     if num.0 == 0 || den.0 == 0 {
-        return (0, 0);
+        return (false, (0, 0));
     }
     let (nm, ne) = if num_native && num.1 == 0 && num.0 >= 10_000_000_000_000_000 && num.0 < 1_000_000_000_000_000_000 {
         num
@@ -2400,10 +2430,10 @@ fn stamount_divide(num: Me, num_native: bool, den: Me, xrp: bool) -> Me {
     let v = nm * 100_000_000_000_000_000u128 / dm + 5;
     let e = ne - de - 17;
     if xrp {
-        (me_rescale_nearest((v, e)), 0)
-    } else {
-        fold16(v, e)
+        return (false, (me_rescale_nearest((v, e)), 0));
     }
+    let signed = v as u64 as i64;
+    (signed < 0, fold16(signed.unsigned_abs() as u128, e))
 }
 
 /// The directory pages of a book that HOLD something — rippled's `BookTip::step`
@@ -9643,6 +9673,15 @@ impl Transactor for OfferCreateTransactor {
             }
         }
 
+        // Finding 456: the offer to cancel must come before this transaction. Alone temBAD_SEQUENCE is in no ledger, but in a Batch it keeps its
+        // inner out.
+        if let Some(cancel) = tx.fields.get("OfferSequence").and_then(|v| v.as_u64()) {
+            let next = json_at(sandbox, &keylet::account_root_key(&tx.account)).and_then(|a| a["Sequence"].as_u64());
+            if next.is_some_and(|n| n <= cancel) {
+                return TxResult::BadSequence;
+            }
+        }
+
         // Expiry is checked AFTER funding. rippled's OfferCreate::preclaim
         // (:171) runs terNO_ACCOUNT -> checkGlobalFrozen x2 -> accountFunds ->
         // tecUNFUNDED_OFFER -> temBAD_SEQUENCE -> hasExpired -> tecEXPIRED ->
@@ -9756,6 +9795,9 @@ impl Transactor for OfferCreateTransactor {
         // rippled's AMMContext lives for the whole flow of ONE transaction.
         let _amm_ctx = crate::tx::amm_swap::AmmCtxGuard::new();
         soft_stale_clear();
+        // What a kill goes back to: before the expired credentials go (finding 459: tecKILLED keeps only the deletions of offers) and before the
+        // cancel-and-replace below.
+        let snap = sandbox.snapshot();
         // fixCleanup3_4_0 (OfferCreate.cpp:1032-1045): re-verify the domain on
         // the mutable view and delete the creator's expired credentials —
         // tecEXPIRED when only expired ones were found (the deletions stand),
@@ -9810,8 +9852,7 @@ impl Transactor for OfferCreateTransactor {
         // walk's stale-offer reap survives a kill (OfferCreate.cpp:460), not
         // the cancel. With the snapshot after the cancel, the Killed arm's
         // restore preserved the deletion and we reaped two resting offers,
-        // their book pages, and the maker's OwnerCount.
-        let snap = sandbox.snapshot();
+        // their book pages, and the maker's OwnerCount. (`snap`, taken above.)
 
         // Cancel-and-replace: an OfferSequence names a prior offer to cancel
         // before crossing/placing (rippled does this first, unconditionally —
@@ -9845,7 +9886,11 @@ impl Transactor for OfferCreateTransactor {
         if tick < 16 && rate_of_me_native(tp0, pays_leg.xrp, tg0, gets_leg.xrp).is_none() {
             return if sell { TxResult::Success } else { TxResult::TefException };
         }
-        let (tp0, tg0) = apply_tick_size(tp0, tg0, sell, tick, pays_leg.xrp, gets_leg.xrp);
+        let (tp0, tg0, below_nothing) = apply_tick_size(tp0, tg0, sell, tick, pays_leg.xrp, gets_leg.xrp);
+        // Finding 466: the side that is derived again may be beyond what an STAmount holds, and its constructor throws; or below, and it is zero.
+        let (Ok(tp0), Ok(tg0)) = (as_stamount(tp0, pays_leg.xrp), as_stamount(tg0, gets_leg.xrp)) else {
+            return TxResult::TefException;
+        };
         if tp0.0 == 0 || tg0.0 == 0 {
             return TxResult::Success; // rounded to nothing: fee-only
         }
@@ -9855,7 +9900,8 @@ impl Transactor for OfferCreateTransactor {
         // minus reserve; IOU is the trust-line holding). Holding none is an
         // unfunded offer — fee-only, nothing crossed or placed — no matter
         // how willing a counterparty is (rippled CreateOffer accountFunds).
-        if me_is_zero(available(sandbox, &tx.account, &gets_leg)) {
+        // Of less than nothing (finding 494) an issuer has as much as they offer (`accountFunds`).
+        if me_is_zero(available(sandbox, &tx.account, &gets_leg)) || below_nothing && tx.account == gets_leg.issuer {
             return TxResult::UnfundedOffer;
         }
 
@@ -10072,6 +10118,12 @@ impl Transactor for OfferCreateTransactor {
         let mut port_after_in: Option<Me> = None;
         let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) }, mpt: None };
         let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
+        // The taker who offers less than nothing (finding 494): a SendMax below zero is none (StrandFlow.h:686-688), so the crossing has no limit but
+        // the price, which takes no notice of the sign. Where nothing is crossed the offer is still below nothing: tefINTERNAL.
+        let taker_gets = match amt_of(&gets_leg, tg0) {
+            crate::flow::amounts::EitherAmount::Iou(a) if below_nothing => crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount { negative: true, ..a }),
+            a => a,
+        };
         // flowCross's first test (3.4.1 OfferCreate.cpp:388-409): a taker
         // whose `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive is
         // {tecUNFUNDED_OFFER, takerAmount} — before the gross-up and before any
@@ -10083,7 +10135,7 @@ impl Transactor for OfferCreateTransactor {
         // on `OwnerCounts::count()` (owner − sponsored + sponsoring, Sponsor
         // fields; not live on mainnet). The port used to ignore flow_cross's
         // tecUNFUNDED_OFFER and go on to kill or rest the offer.
-        if crate::flow::payment_flow::port_enabled() && crate::flow::offer_cross::taker_unfunded(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0)) {
+        if crate::flow::payment_flow::port_enabled() && crate::flow::offer_cross::taker_unfunded(sandbox, &tx.account, asset_of(&gets_leg), taker_gets) {
             return TxResult::UnfundedOffer;
         }
         // G1: flowCross grosses TakerGets up by the issuer's transfer rate —
@@ -10092,12 +10144,12 @@ impl Transactor for OfferCreateTransactor {
         // the strand refusals below do not spare it.
         if crate::flow::payment_flow::port_enabled()
             && (book_refused || freeze_refused)
-            && crate::flow::offer_cross::throws_before_flow(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), amt_of(&pays_leg, tp0), flags)
+            && crate::flow::offer_cross::throws_before_flow(sandbox, &tx.account, asset_of(&gets_leg), taker_gets, amt_of(&pays_leg, tp0), flags)
         {
             return TxResult::TecInternal;
         }
         let (rem_pays, rem_gets_cross, crossed) = if crate::flow::payment_flow::port_enabled() && !(book_refused || freeze_refused) {
-            let r = crate::flow::offer_cross::flow_cross(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), asset_of(&pays_leg), amt_of(&pays_leg, tp0), flags, domain);
+            let r = crate::flow::offer_cross::flow_cross(sandbox, &tx.account, asset_of(&gets_leg), taker_gets, asset_of(&pays_leg), amt_of(&pays_leg, tp0), flags, domain);
             // The crossing threw: applyGuts returns flowCross's tecINTERNAL
             // (3.4.1 OfferCreate.cpp:773, :794-798) — no offer placed, only
             // the fee kept.
@@ -10123,13 +10175,21 @@ impl Transactor for OfferCreateTransactor {
             // taker under reserve mainnet claimed tecINSUF_RESERVE_OFFER; we
             // read `actual_out > 0`, called it crossed, and answered tesSUCCESS
             // with the identical fee-only mutation set.
-            let crossed = if r.after_in != amt_of(&gets_leg, tg0) || r.after_out != amt_of(&pays_leg, tp0) { 1 } else { 0 };
+            // "Cross left offer negative!" (OfferCreate.cpp:890-898; finding 494).
+            if r.after_in.signum() < 0 || r.after_out.signum() < 0 {
+                return TxResult::TefInternal;
+            }
+            let crossed = if r.after_in != taker_gets || r.after_out != amt_of(&pays_leg, tp0) { 1 } else { 0 };
             port_after_in = Some(r.after_in.mantissa_exp());
             (r.after_out.mantissa_exp(), r.after_in.mantissa_exp(), crossed)
         } else if book_refused || freeze_refused {
             if std::env::var("DX_FOK").is_ok() {
                 eprintln!("DX_FOK strand refused: book_refused={book_refused} (issuer-side NoRipple on the TakerGets line) freeze_refused={freeze_refused} (taker GlobalFreeze / own freeze on the TakerPays line)");
             }
+            if below_nothing {
+                return TxResult::TefInternal;
+            }
+            port_after_in = Some(tg0); // nothing was crossed: it rests as it is (finding 505)
             (tp0, tg_cross, 0)
         } else {
             let (rp, rg, c, _gross) = cross_engine_to_net(
@@ -10151,8 +10211,11 @@ impl Transactor for OfferCreateTransactor {
             rem_gets_cross
         };
         // Re-run the stale removals after a rollback restores them.
+        // Every one of them: how many a claim keeps is `post_apply::settle_killed`'s (findings 465, 488).
         let reap = |sandbox: &mut Sandbox, stale: &[Hash256]| {
-            for okey in stale {
+            let mut stale = stale.to_vec();
+            stale.sort_unstable_by_key(|k| k.0);
+            for okey in &stale {
                 let Some(off) = json_at(sandbox, okey) else { continue };
                 let Some(maker) = off.get("Account").and_then(|v| v.as_str()).and_then(decode20)
                 else { continue };
@@ -10375,7 +10438,9 @@ impl Transactor for OfferCreateTransactor {
         // pool's 0.0439975579446888 net rests 28.68509544205531 (16-digit
         // truncation of the exact 28.6850954420553112), repriced pays
         // 1058491178 drops.
-        let (rem_pays, rem_gets) = if sell {
+        // The ported crossing has done all of this, with more XRP than sixteen digits hold to the drop (finding 493): only the walk's result is priced.
+        let ported = port_after_in.is_some();
+        let (rem_pays, rem_gets) = if sell && !ported {
             if me_cmp(rem_gets, tg0).is_lt() && !me_is_zero(rem_gets) {
                 // HALF-EVEN, not truncation: rippled's afterCross.in is an
                 // STAmount SUBTRACTION (takerGets − the crossed in), and
@@ -10403,7 +10468,7 @@ impl Transactor for OfferCreateTransactor {
         } else {
             (rem_pays, rem_gets)
         };
-        let rem_gets = if sell {
+        let rem_gets = if sell || ported {
             rem_gets
         } else {
             // Priced at the offer's ENCODED ratio, not its raw one. rippled
@@ -10500,7 +10565,7 @@ impl Transactor for OfferCreateTransactor {
         // #106701372 8BFFFACE (passive RLUSD→BTC, 176.449 RLUSD crossed):
         // mainnet rests 1728.598227693783 RLUSD, the walk's net remainder was
         // …782 — one ULP, the class-B line-ULP costume on the offer itself.
-        let (rem_pays, rem_gets) = if crossed > 0 && !me_is_zero(rem_pays) && !me_is_zero(rem_gets) {
+        let (rem_pays, rem_gets) = if !ported && crossed > 0 && !me_is_zero(rem_pays) && !me_is_zero(rem_gets) {
             // `rate_of_me(a, b)` is a/b: in/out = TakerGets/TakerPays.
             match rate_of_me_native(tg0, gets_leg.xrp, tp0, pays_leg.xrp) {
                 Some(q) => {
@@ -12502,7 +12567,7 @@ mod tests {
     #[test]
     fn tick_rounding_divides_the_full_seventeen_digit_drops() {
         for tick in [3, 5, 8] {
-            let (pays, gets) = apply_tick_size((10_027_343_714_655_998, 0), (1_253_417_964_332_000, -9), false, tick, true, false);
+            let (pays, gets, _) = apply_tick_size((10_027_343_714_655_998, 0), (1_253_417_964_332_000, -9), false, tick, true, false);
             assert_eq!(pays, (10_027_343_714_655_998, 0));
             assert_eq!(norm16(gets), (1_253_417_964_332_000, -9), "TickSize {tick}");
         }

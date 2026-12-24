@@ -333,7 +333,9 @@ impl BookStep {
             }
             // Owner authorisation to hold the IN asset from its issuer.
             if !offer.asset_in.is_xrp() && Some(offer.owner) != offer.asset_in.issuer {
-                if !is_authorized(sb.base_view(), &offer.asset_in, &offer.owner) {
+                // As it stood when the pass began (`requireAuth(afView, …)`; finding 463): an owner who sold all in a book before this one has no
+                // line now, and gets one again. No pass authorizes anybody, so the view of before is asked only where the live one refuses.
+                if !is_authorized(sb.sandbox(), &offer.asset_in, &offer.owner) && !is_authorized(sb.af_sandbox(), &offer.asset_in, &offer.owner) {
                     if let Some(key) = offer.key {
                         offers.perm_rm_offer_pub(key);
                     }

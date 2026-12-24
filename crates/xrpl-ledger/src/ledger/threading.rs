@@ -61,8 +61,7 @@ fn canon_material(v: &mut serde_json::Value) {
     // called an untouched bridge offer changed and threaded it. Compare
     // every amount by its canonical (mantissa, exponent).
     for (k, f) in obj.iter_mut() {
-        canon_uint64(k, f);
-        canon_amount(f);
+        canon_value(k, f);
         canon_nested(f);
     }
 }
@@ -72,14 +71,23 @@ fn canon_material(v: &mut serde_json::Value) {
 /// LastUpdateTime then listed an unchanged PriceDataSeries in PreviousFields (mainnet #107645365 AF7743811680 and 84 more, soak
 /// #47). The base-ten fields (MPT amounts) are spelled in decimal and left to `canon_amount`. Runs before it: an
 /// all-digit hex spelling would otherwise read as a decimal amount.
-fn canon_uint64(name: &str, f: &mut serde_json::Value) {
+///
+/// Finding 451: only a field that holds a number is read as one, by its type. Bytes, hashes and accounts are spelled in hex, and bytes that happen
+/// to be made of digits are no amount: a DID's Data "31" and "0031" are two things, and a DIDSet from the one to the other changes the ledger.
+fn canon_value(name: &str, f: &mut serde_json::Value) {
     use super::field_meta::{self, SMD_BASE_TEN};
-    let Some(s) = f.as_str() else { return };
-    if !field_meta::by_name(name).is_some_and(|m| m.type_code == 3 && m.meta & SMD_BASE_TEN == 0) {
-        return;
-    }
-    if let Ok(n) = u64::from_str_radix(s, 16) {
-        *f = serde_json::Value::from(n);
+    const UINT64: u16 = 3;
+    const AMOUNT: u16 = 6;
+    const NUMBER: u16 = 9;
+    let Some(s) = f.as_str() else { return canon_amount(f) };
+    match field_meta::by_name(name).map(|m| (m.type_code, m.meta & SMD_BASE_TEN != 0)) {
+        Some((UINT64, false)) => {
+            if let Ok(n) = u64::from_str_radix(s, 16) {
+                *f = serde_json::Value::from(n);
+            }
+        }
+        Some((UINT64 | AMOUNT | NUMBER, _)) => canon_amount(f),
+        _ => {}
     }
 }
 
@@ -118,8 +126,7 @@ fn canon_nested(v: &mut serde_json::Value) {
                         *f = serde_json::Value::from(c);
                     }
                 }
-                canon_uint64(k, f);
-                canon_amount(f);
+                canon_value(k, f);
                 canon_nested(f);
             }
         }
@@ -168,9 +175,11 @@ fn canon_amount(f: &mut serde_json::Value) {
             // (mainnet #108404174 CECC0874D5F7). Only an amount or an issue is read this way: it has no other keys.
             let issue_keys = o.keys().all(|k| matches!(k.as_str(), "currency" | "issuer" | "value"));
             if let (true, Some(serde_json::Value::String(c))) = (issue_keys, o.get("currency")) {
-                if c.len() == 3 && c.is_ascii() {
+                if c == "1" || (c.len() == 3 && c.is_ascii()) {
                     let code = if c == "XRP" {
                         "0".repeat(40)
+                    } else if c == "1" {
+                        format!("{c:0>40}")
                     } else {
                         format!("{}{}{}", "0".repeat(24), hex::encode_upper(c.as_bytes()), "0".repeat(10))
                     };

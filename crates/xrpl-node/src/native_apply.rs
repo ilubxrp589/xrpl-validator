@@ -584,7 +584,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
             return (pf.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
         }
         let mut sb = Sandbox::new(state);
-        let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
+        let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.run(tx, &mut sb) };
         // A pseudo-transaction runs Transactor::operator() too (Change.cpp): the cap and the checks apply.
         if xrpl_ledger::ledger::post_apply::over_cap(&sb, &HashMap::new()) {
             let r = xrpl_ledger::ledger::post_apply::oversize_claim(tx, &mut sb, &HashMap::new());
@@ -667,7 +667,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     if early {
         xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
     }
-    let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
+    let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.run(tx, &mut sb) };
     // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0; ungated): counted on the
     // sandbox as doApply left it, whatever it returned, and a fee claim in every pass (post_apply). A Batch's
     // own table is its fee and sequence: its inners are capped one by one inside it.
@@ -695,11 +695,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     } else if applied.is_claimed() {
         // tecEXPIRED keeps its NFTokenOffer / Credential erasures (finding 245,
         // rippled's processPersistentChanges) — same settlement as apply.rs.
-        if applied == TxResult::Expired {
-            xrpl_ledger::ledger::apply::settle_expired(&mut sb, snap);
-        } else if applied != TxResult::Killed {
-            sb.restore_snapshot(snap);
-        }
+        xrpl_ledger::ledger::post_apply::settle_claimed(applied, &mut sb, snap);
         filed(tx, applied, sb)
     } else {
         (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default())

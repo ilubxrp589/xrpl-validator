@@ -662,6 +662,9 @@ impl Transactor for BatchTransactor {
             // could not spend that credit in inner 2. Ledger keys are
             // untouched — only the reserved AUX slot is dropped.
             sandbox.aux_clear();
+            // Finding 445: nor what the offer code keeps beside it, such as the owner counts of before.
+            crate::tx::offer::thread_state_reset();
+            crate::tx::amm_swap::thread_state_reset();
             let Some(mut f) = TxFields::from_json(inner) else {
                 results.push(TxResult::Malformed.code_str().to_string());
                 touched.push(Vec::new()); // never applied

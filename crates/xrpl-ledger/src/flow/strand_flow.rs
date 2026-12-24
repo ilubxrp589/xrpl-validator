@@ -259,7 +259,14 @@ pub fn limit_out(sb: &PaymentSandbox, strand: &Strand, remaining_out: EitherAmou
         eprintln!("FLOW limitOut: outFromAvgQ={:?}", (out.negative, out.mantissa, out.exponent));
     }
     let out = match remaining_out {
-        EitherAmount::Xrp(_) => EitherAmount::Xrp(out.to_drops(crate::tx::number::Rounding::ToNearest).unwrap_or(0) as i128),
+        // `XRPAmount{*out}`, which throws for what no int64 holds (finding 464).
+        EitherAmount::Xrp(_) => match out.to_drops(crate::tx::number::Rounding::ToNearest) {
+            Ok(drops) => EitherAmount::Xrp(drops as i128),
+            Err(_) => {
+                super::exception::throw_overflow();
+                return remaining_out;
+            }
+        },
         EitherAmount::Iou(_) => EitherAmount::Iou(super::amounts::IouAmount::from_number(out)),
     };
     // A tiny difference could be round-off.

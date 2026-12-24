@@ -273,10 +273,6 @@ impl Transactor for PaymentChannelCreateTransactor {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
 
-        if sender_balance < amount {
-            return TxResult::Unfunded;
-        }
-
         // fixPayChanCancelAfter: a CancelAfter already past at create time is
         // refused outright (tecEXPIRED) — checked before any state moves.
         // It used to sit AFTER the debit below, which only the pipeline's
@@ -288,8 +284,12 @@ impl Transactor for PaymentChannelCreateTransactor {
             }
         }
 
-        sender_acct["Balance"] =
-            serde_json::Value::String((sender_balance - amount).to_string());
+        // Preclaim has seen that there was enough before the fee. Finding 447: when a fee above the reserve has taken it, the balance goes below
+        // zero and the invariants say so (XRPBalanceChecks): tecINVARIANT_FAILED, the fee and nothing else.
+        let Some(left) = sender_balance.checked_sub(amount) else {
+            return TxResult::InvariantFailed;
+        };
+        sender_acct["Balance"] = serde_json::Value::String(left.to_string());
 
         // Increment OwnerCount
         let owner_count = sender_acct["OwnerCount"].as_u64().unwrap_or(0);

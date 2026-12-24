@@ -2115,11 +2115,11 @@ impl Transactor for PaymentTransactor {
             if !tx.fields.get("Amount").map(|a| a.is_string()).unwrap_or(false) {
                 return TxResult::NoDst;
             }
-            // ⚠ NOT modelled: `telNO_DST_PARTIAL` for a tfPartialPayment to a
-            // nonexistent account (:340-349). That is a `tel` code — NOT
-            // claimed, so the transaction would not appear in the ledger at
-            // all — and no failing ledger pins it. Adding it is a different
-            // class of change from this one.
+            // A partial payment does not make an account. While the ledger is open that is telNO_DST_PARTIAL, and in a closed one only a Batch's
+            // inner is still refused for it (finding 456).
+            if tx.inner_batch && tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0) & 0x0002_0000 != 0 {
+                return TxResult::TefNoDstPartial;
+            }
             let reserve = Self::reserve_base(sandbox);
             let amount = Self::amount_drops(tx).unwrap_or(0);
             if amount < reserve {
@@ -2137,6 +2137,13 @@ impl Transactor for PaymentTransactor {
                 return TxResult::DstTagNeeded;
             }
         }
+        // Finding 456: `kMaxPathSize` and `kMaxPathLength`, which in a closed ledger are asked of a Batch's inner alone.
+        if tx.inner_batch {
+            let paths = tx.fields.get("Paths").and_then(|p| p.as_array());
+            if paths.is_some_and(|p| p.len() > 6 || p.iter().any(|path| path.as_array().is_some_and(|steps| steps.len() > 8))) {
+                return TxResult::TefBadPathCount;
+            }
+        }
         // `credentials::valid` comes AFTER every destination test in rippled's
         // Payment::preclaim (Payment.cpp:474-476, behind tecNO_DST :400,
         // tecNO_DST_INSUF_XRP :433 and tecDST_TAG_NEEDED :453): a payment to a
@@ -2147,40 +2154,8 @@ impl Transactor for PaymentTransactor {
             return cv;
         }
 
-        // Funding LAST. rippled decides every DESTINATION question in
-        // `Payment::preclaim` — tecNO_DST (337), tecNO_DST_INSUF_XRP (360),
-        // tecDST_TAG_NEEDED (372) — and only reaches the funding guard in
-        // `doApply` (627). Running funding first inverts that, and a ledger
-        // where BOTH hold then gets the wrong code: #106136429 `6FF692D40C4F`
-        // pays an lsfRequireDestTag destination with no tag while short by
-        // exactly 20 drops. Mainnet says tecDST_TAG_NEEDED; we said
-        // tecUNFUNDED_PAYMENT.
-        //
-        // Applies only to a DIRECT full-delivery XRP payment. Cross-currency
-        // (SendMax) buys the XRP via paths, and tfPartial delivers what
-        // liquidity affords — both resolved in do_apply.
-        let partial = tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0) & 0x0002_0000 != 0;
-        let pure_xrp = tx.fields.get("SendMax").is_none()
-            && tx.fields.get("Paths").is_none()
-            && tx.fields.get("Amount").map(|a| a.is_string()).unwrap_or(false);
-        if pure_xrp && !partial {
-            let balance = acct["Balance"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
-            let amount = Self::amount_drops(tx).unwrap_or(0);
-            // rippled: mPriorBalance < amount + accountReserve(OwnerCount) —
-            // the sender's reserve is untouchable (#105035381 D21350B6).
-            // Finding 404 — mainnet #107266300 F31123B49AFE: rippled makes that check in doApply, after
-            // `Transactor::apply` has deleted the ticket being spent (`consumeSeqProxy`); this preclaim
-            // runs before, so a ticket-funded payment must not count the ticket it spends.
-            let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(u64::from(tx.uses_ticket()));
-            let reserve = Self::reserve_base(sandbox)
-                .saturating_add(Self::reserve_inc(sandbox).saturating_mul(oc));
-            if balance < amount.saturating_add(reserve) {
-                return TxResult::UnfundedPayment;
-            }
-        }
+        // Whether the sender has the money is doApply's question (finding 460), asked there after all of these: #106136429 `6FF692D40C4F` pays an
+        // lsfRequireDestTag destination with no tag while short by exactly 20 drops, and mainnet says tecDST_TAG_NEEDED.
 
         // Finding 333 (Payment.cpp:397-405): a DomainID payment needs BOTH the
         // sender and the destination in the domain (`accountInDomain`) —
@@ -2255,21 +2230,26 @@ impl Transactor for PaymentTransactor {
         if let Some(d) = sandbox.read(&dest_root_key) {
             sandbox.write(dest_root_key, d);
         }
-        // A pseudo-account (AMM, Vault, LoanBroker) cannot receive an ordinary
-        // Payment — value enters it only through its own transaction type.
-        // rippled: `isPseudoAccount(sleDst) => tecNO_PERMISSION` (Payment.cpp
-        // :635), where a pseudo-account is any AccountRoot carrying a
-        // designator field (sfAMMID / sfVaultID / sfLoanBrokerID). Applies to
-        // every payment variant, so it is checked once here before branching.
-        // #105741244 BF560571 pays XPM straight to an AMM account (AMMID set)
-        // — mainnet tecNO_PERMISSION, we delivered.
-        if let Some(dst) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
-            if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(f).is_some()) {
-                return TxResult::NoPermission;
-            }
-        }
         let amt_json = tx.fields.get("Amount").cloned().unwrap_or_default();
         let sendmax = tx.fields.get("SendMax").cloned();
+        // A payment of XRP for XRP (Payment.cpp:795-833), in this order.
+        if amt_json.is_string() && sendmax.is_none() && tx.fields.get("Paths").is_none() {
+            let sender = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&tx.account)).unwrap_or_default();
+            // `preFeeBalance_ < amount + max(reserve, fee)`: the reserve stays (#105035381 D21350B6) unless the fee takes some of it, and where the
+            // sender pays a fee above it, the fee does (finding 467). The ticket that this spends is gone by now (finding 404).
+            let before = sender["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).saturating_add(tx.account_fee());
+            let reserve = crate::ledger::fees::account_reserve(sandbox, sender["OwnerCount"].as_u64().unwrap_or(0));
+            if before < Self::amount_drops(tx).unwrap_or(0).saturating_add(reserve.max(tx.account_fee())) {
+                return TxResult::UnfundedPayment;
+            }
+            // A pseudo-account (AMM, Vault, LoanBroker), which any of these fields makes, takes none; tokens it refuses by its lsfDepositAuth, after
+            // the credentials that came along (finding 461; #105741244 BF560571 pays XPM straight to an AMM account, tecNO_PERMISSION).
+            if let Some(dst) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
+                if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(f).is_some()) {
+                    return TxResult::NoPermission;
+                }
+            }
+        }
         let partial = tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0) & 0x0002_0000 != 0;
         // MPT delivery: V1 never reaches the flow engine — Payment.cpp:449
         // requires `!isDstMPT || mpTokensV2` for the ripple route, so the
@@ -4272,16 +4252,17 @@ mod tests {
     }
 
     #[test]
-    fn preclaim_insufficient_balance() {
+    fn insufficient_balance() {
         let sender = [0x01u8; 20];
         let dest = [0x02u8; 20];
         let mut state = make_state();
         add_account(&mut state, &sender, 500_000, 1); // only 0.5 XRP
         add_account(&mut state, &dest, 50_000_000, 1);
 
-        let sandbox = Sandbox::new(&state);
+        let mut sandbox = Sandbox::new(&state);
         let tx = payment_tx(sender, dest, 1_000_000, 12, 1); // needs 1M + 12
-        assert_eq!(PaymentTransactor.preclaim(&tx, &sandbox), TxResult::UnfundedPayment);
+        assert_eq!(PaymentTransactor.preclaim(&tx, &sandbox), TxResult::Success, "doApply's question (Payment.cpp:817)");
+        assert_eq!(PaymentTransactor.do_apply(&tx, &mut sandbox), TxResult::UnfundedPayment);
     }
 
     #[test]

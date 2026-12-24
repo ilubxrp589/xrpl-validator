@@ -142,23 +142,8 @@ impl TrustSetTransactor {
         (reserve_set, currently_reserved)
     }
 
-    /// Build the 20-byte currency code from a 3-char ISO code.
-    fn currency_code(iso: &str) -> [u8; 20] {
-        let mut code = [0u8; 20];
-        if iso.len() == 3 {
-            // Standard currency: 12 zero bytes + 3 ASCII bytes + 5 zero bytes
-            code[12] = iso.as_bytes()[0];
-            code[13] = iso.as_bytes()[1];
-            code[14] = iso.as_bytes()[2];
-        } else if iso.len() == 40 {
-            // Hex currency code
-            if let Ok(bytes) = hex::decode(iso) {
-                if bytes.len() == 20 {
-                    code.copy_from_slice(&bytes);
-                }
-            }
-        }
-        code
+    fn currency_code(spelled: &str) -> [u8; 20] {
+        crate::tx::offer::currency20(spelled).unwrap_or_default()
     }
 }
 

@@ -405,8 +405,8 @@ fn load_domain_offer_owner_credentials(state: &mut LedgerState, url: &str, offer
 }
 
 /// Load an account's full NFTokenPage chain at `ledger_index` via
-/// account_objects — the native page-walk (max page → PreviousPageMin) needs
-/// every page present, and mainnet meta only carries the pages a tx touched.
+/// account_objects — a token's page is the next key after its own, so every
+/// page must be present, and mainnet meta only carries the pages a tx touched.
 fn load_nft_pages(state: &mut LedgerState, url: &str, addr: &str, ledger_index: u32) {
     let mut marker: Option<Value> = None;
     // Mint farms run to hundreds of pages (752 seen on an xrp.cafe claim
@@ -2629,7 +2629,7 @@ fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash
             return (pf.code_str().to_string(), HashMap::new());
         }
         let mut sb = Sandbox::new(state);
-        let applied = transactor.do_apply(tx, &mut sb);
+        let applied = transactor.run(tx, &mut sb);
         if applied.is_success() {
             return (TxResult::Success.code_str().to_string(), sb.into_modifications());
         }
@@ -2682,7 +2682,7 @@ fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash
     if early {
         xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
     }
-    let applied = transactor.do_apply(tx, &mut sb);
+    let applied = transactor.run(tx, &mut sb);
     if applied.is_success() {
         // Success-only (Transactor.cpp:660; tec rolls the stamp back).
         if !early {
@@ -2697,11 +2697,7 @@ fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash
         // snapshot instead, so a Payment naming an expired credential
         // (campaign 23, devnet #5533675 7E7F5D06640B) kept the credential
         // the network deleted.
-        if applied == TxResult::Expired {
-            xrpl_ledger::ledger::apply::settle_expired(&mut sb, snap);
-        } else if applied != TxResult::Killed {
-            sb.restore_snapshot(snap);
-        }
+        xrpl_ledger::ledger::post_apply::settle_claimed(applied, &mut sb, snap);
         (applied.code_str().to_string(), sb.into_modifications())
     } else {
         (applied.code_str().to_string(), HashMap::new())

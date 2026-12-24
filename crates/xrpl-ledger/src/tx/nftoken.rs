@@ -92,6 +92,12 @@ fn node_hint(v: Option<&serde_json::Value>) -> Option<u64> {
         .or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
 }
 
+/// Whether the buyer has this many drops, all of which `accountSend` takes (tecFAILED_PROCESSING without). Preclaim saw them, but a fee above the
+/// reserve may have come out of them since (finding 448).
+fn has_drops(sandbox: &Sandbox, id: &[u8; 20], drops: u64) -> bool {
+    json_at(sandbox, &keylet::account_root_key(id)).and_then(|a| a["Balance"].as_str()?.parse::<u64>().ok()).is_none_or(|has| has >= drops)
+}
+
 /// Adjust an account's XRP Balance by `delta` drops (negative = debit).
 fn adjust_xrp(sandbox: &mut Sandbox, account: &[u8; 20], delta: i128) {
     if delta == 0 {
@@ -370,11 +376,13 @@ impl Transactor for NFTokenMintTransactor {
         // #106058568 CD70A6A6 and #106100514 6250D5ED, the same
         // reserve-starved bot family as the AcceptOffer cluster.
         let owner_count_before = owner_count_of(sandbox, &tx.account);
-        let created = nftpage::page_insert(
+        let Some(created) = nftpage::page_insert(
             sandbox,
             &tx.account,
             serde_json::json!({ "NFToken": token }),
-        );
+        ) else {
+            return TxResult::NoSuitableNftPage;
+        };
         if created {
             increment_owner_count(&tx.account, sandbox);
         }
@@ -881,7 +889,8 @@ fn nft_amount_sub(a: &serde_json::Value, b: &serde_json::Value) -> Option<serde_
                 crate::ledger::keylet::amount_mant_exp(a)?,
                 crate::ledger::keylet::amount_mant_exp(b)?,
             );
-            let (m, e) = ox::me_sub(ox::me_norm(x), ox::me_norm(y));
+            // `STAmount::operator-` (finding 479), whose last digit at a power of ten is not the exact difference's.
+            let (_, (m, e)) = ox::stamount_signed_add(false, x, true, y);
             let mut v = a.clone();
             v["value"] = serde_json::Value::String(format!("{m}e{e}"));
             Some(v)
@@ -1019,7 +1028,8 @@ fn burn_token_offers(sandbox: &mut Sandbox, id: &Hash256) {
                 .read(&page_key)
                 .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
             else { break };
-            for e in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten() {
+            // Each page from its end (`removeTokenOffersWithLimit`): where the 500 run out, its first ones stay (finding 450).
+            for e in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten().rev() {
                 if let Some(k) = e
                     .as_str()
                     .and_then(|s| hex::decode(s).ok())
@@ -1105,7 +1115,8 @@ fn nft_royalty_drops(drops: u64, fee_units: u128) -> u128 {
 /// arithmetic; #106047462 HADA, 950000 × 2500), the product at nineteen digits and then the amount's sixteen at
 /// Large330.
 fn nft_royalty_iou(seller_side: crate::tx::offer::Me, fee_units: u128) -> crate::tx::offer::Me {
-    crate::tx::offer::st_multiply(seller_side, (fee_units, -5), false)
+    // Below the smallest amount it is nothing (finding 483).
+    crate::tx::offer::as_stamount(crate::tx::offer::st_multiply(seller_side, (fee_units, -5), false), false).unwrap_or((0, 0))
 }
 
 #[cfg(test)]
@@ -1177,7 +1188,10 @@ fn transfer_token(
     for _ in 0..(u32::from(removal.page_deleted) + removal.pages_merged) {
         decrement_owner_count(seller, sandbox);
     }
-    if nftpage::page_insert(sandbox, buyer, removal.entry) {
+    let Some(created) = nftpage::page_insert(sandbox, buyer, removal.entry) else {
+        return TxResult::NoSuitableNftPage;
+    };
+    if created {
         increment_owner_count(buyer, sandbox);
         // fixNFTokenReserve (NFTokenAcceptOffer.cpp:378-399, transferNFToken):
         // when the insert had to CREATE a page, the buyer must hold the
@@ -1568,6 +1582,9 @@ impl Transactor for NFTokenAcceptOfferTransactor {
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
                 let to_seller = drops.saturating_sub(broker_fee);
+                if !has_drops(sandbox, &buyer, drops) {
+                    return TxResult::TecFailedProcessing;
+                }
                 adjust_xrp(sandbox, &buyer, -(drops as i128));
                 if broker_fee > 0 {
                     adjust_xrp(sandbox, &tx.account, broker_fee as i128);
@@ -1578,7 +1595,7 @@ impl Transactor for NFTokenAcceptOfferTransactor {
                 let bf = tx.fields.get("NFTokenBrokerFee");
                 let paid = pay_iou_with_transfer_fee(
                     sandbox, &buyer, &seller, &sell.nft_id, &buy.amount,
-                    bf.map(|f| (&tx.account, f)),
+                    Some((&tx.account, bf)),
                 );
                 if !paid.is_success() {
                     return paid;
@@ -1606,6 +1623,9 @@ impl Transactor for NFTokenAcceptOfferTransactor {
         // buyer's own offer toward the reserve judged in transfer_token.
         delete_offer(sandbox, &offer);
         if let Some(drops) = offer.amount.as_str().and_then(|s| s.parse::<u64>().ok()) {
+            if !has_drops(sandbox, &buyer, drops) {
+                return TxResult::TecFailedProcessing;
+            }
             if drops > 0 {
                 pay_xrp_with_transfer_fee(sandbox, &buyer, &seller, &offer.nft_id, drops);
             }
@@ -1634,7 +1654,7 @@ fn pay_iou_with_transfer_fee(
     seller: &[u8; 20],
     nft_id: &Hash256,
     amount_json: &serde_json::Value,
-    broker: Option<(&[u8; 20], &serde_json::Value)>,
+    broker: Option<(&[u8; 20], Option<&serde_json::Value>)>,
 ) -> TxResult {
     use crate::tx::offer as ox;
     let (Some(leg), Some(value)) = (
@@ -1647,21 +1667,20 @@ fn pay_iou_with_transfer_fee(
         return TxResult::Success;
     }
     let broker_cut = broker
-        .and_then(|(_, fee)| crate::ledger::keylet::amount_mant_exp(fee))
+        .and_then(|(_, fee)| crate::ledger::keylet::amount_mant_exp(fee?))
         .unwrap_or((0, 0));
     // Seller's side is what remains after the broker's cut; the NFT
     // transfer fee is carved from THAT (rippled brokered mode pays the
     // broker first and `pay()`s the remainder, which carves the cut).
-    let seller_side = ox::me_sub(value, broker_cut);
+    // Both are `amount -= cut` (finding 479).
+    let less = |a, b| ox::stamount_signed_add(false, a, true, b).1;
+    let seller_side = less(value, broker_cut);
     let fee_units = u16::from_be_bytes([nft_id.0[2], nft_id.0[3]]) as u128;
     let nft_issuer = nftpage::issuer_of(nft_id);
     // Same issuer gate as the XRP flavor: no royalty when the buyer or the
     // seller IS the issuer (NFTokenAcceptOffer.cpp:542, finding 94).
-    let nft_cut = if fee_units > 0 && nft_issuer != *seller && nft_issuer != *buyer {
-        nft_royalty_iou(seller_side, fee_units)
-    } else {
-        (0, 0)
-    };
+    let has_cut = fee_units > 0 && seller_side.0 > 0 && nft_issuer != *seller && nft_issuer != *buyer;
+    let nft_cut = if has_cut { nft_royalty_iou(seller_side, fee_units) } else { (0, 0) };
     if std::env::var("DX_NFT").is_ok() {
         eprintln!(
             "DX_NFT pay_iou value={value:?} seller_side={seller_side:?} nft_cut={nft_cut:?} buyer={} seller={} nft_issuer={}",
@@ -1680,23 +1699,40 @@ fn pay_iou_with_transfer_fee(
     // buyer-to-self send (buyer == NFT issuer collecting their own
     // royalty) is a no-op, though the seller still parts with the cut.
     let rate = ox::transfer_rate(sandbox, &leg);
-    let send = |sandbox: &mut Sandbox, to: &[u8; 20], net: crate::tx::offer::Me| {
-        if net.0 == 0 || to == buyer {
+    let mut pay = |to: &[u8; 20], net: crate::tx::offer::Me| {
+        if to == buyer {
             return true;
         }
+        // The credit goes first and the debit makes a line where none is left: one on which the buyer owes (finding 481).
+        let has_line = net.0 == 0 || *buyer == leg.issuer || sandbox.exists(&keylet::ripple_state_key(buyer, &leg.issuer, &leg.cur));
         // Finding 400: accountSend grosses with `multiply(saAmount, transferRate)` (TokenHelpers.cpp:869) —
         // STAmount multiply, `Number{v1} * Number{v2}`, NEAREST at 16 digits — not the payment engine's
         // round-up `mulRatio` that `gross_in` models. #107211701 AFDE9336FA6F: 211299.047746283 SOLO at the
         // issuer's 1.0001 is …0576|283; mainnet debits …0576, the round-up debited …0577 (buyer line 1 ulp low).
         let gross = match (*buyer == leg.issuer || *to == leg.issuer, rate) {
-            (false, Some(r)) => ox::st_multiply(net, (r as u128, -9), false),
+            (false, Some(r)) => ox::as_stamount(ox::st_multiply(net, (r as u128, -9), false), false).unwrap_or_else(|()| {
+                crate::flow::exception::throw_overflow(); // finding 482
+                net
+            }),
             _ => net,
         };
         ox::move_leg_gross(sandbox, buyer, to, &leg, net, gross);
-        !owes_issuer(sandbox, buyer, &leg) && !owes_issuer(sandbox, to, &leg)
+        has_line && !owes_issuer(sandbox, buyer, &leg) && !owes_issuer(sandbox, to, &leg)
     };
-    let legs = [broker.map(|(br, _)| (*br, broker_cut)), Some((nft_issuer, nft_cut)), Some((*seller, ox::me_sub(seller_side, nft_cut)))];
-    if legs.into_iter().flatten().all(|(to, net)| send(sandbox, &to, net)) { TxResult::Success } else { TxResult::InsufficientFunds }
+    if let Some((to, _)) = broker {
+        if broker_cut.0 > 0 && !pay(to, broker_cut) {
+            return TxResult::InsufficientFunds;
+        }
+    }
+    // Finding 483: a royalty of nothing is not paid, but with a broker both sides are looked at all the same.
+    if has_cut && (nft_cut.0 > 0 || broker.is_some()) && !pay(&nft_issuer, nft_cut) {
+        return TxResult::InsufficientFunds;
+    }
+    let rest = less(seller_side, nft_cut);
+    if (rest.0 > 0 || broker.is_none()) && !pay(seller, rest) {
+        return TxResult::InsufficientFunds;
+    }
+    TxResult::Success
 }
 
 /// Finding 434: `NFTokenAcceptOffer::pay` looks at both sides after each payment (`accountFunds(...).signum() < 0`): one whose line is below zero, a

@@ -78,9 +78,13 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
         let before_type = before.as_deref().and_then(entry_type);
         let keep = match (&entry, before_type.as_deref()) {
             (SandboxEntry::Deleted, Some("NFTokenOffer" | "Credential" | "DirectoryNode")) => true,
-            (SandboxEntry::Modified(_), Some("DirectoryNode")) => true,
+            // Also one that an earlier transaction of the same Batch created (finding 484).
+            (SandboxEntry::Modified(_) | SandboxEntry::Created(_), Some("DirectoryNode")) => true,
             (SandboxEntry::Modified(after), Some("AccountRoot")) => {
-                only_owner_count_moved(before.as_deref().unwrap_or(&[]), after)
+                if let Some(root) = owner_count_moved(before.as_deref().unwrap_or(&[]), after) {
+                    snapshot.insert(key, SandboxEntry::Modified(root));
+                }
+                false
             }
             _ => false,
         };
@@ -91,19 +95,24 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
     sandbox.restore_snapshot(snapshot);
 }
 
-/// True when the two AccountRoot images differ in OwnerCount alone.
-fn only_owner_count_moved(before: &[u8], after: &[u8]) -> bool {
-    let (Ok(mut a), Ok(mut b)) = (
-        serde_json::from_slice::<serde_json::Value>(before),
-        serde_json::from_slice::<serde_json::Value>(after),
-    ) else {
-        return false;
-    };
-    if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object_mut()) {
-        a.remove("OwnerCount");
-        b.remove("OwnerCount");
+/// The AccountRoot as it was, with the OwnerCount it has now, when nothing else of it moved but the id that a transaction stamps ahead of its
+/// doApply (AccountTxnID; finding 452): that goes with the rest.
+fn owner_count_moved(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    let mut was: serde_json::Value = serde_json::from_slice(before).ok()?;
+    let mut now: serde_json::Value = serde_json::from_slice(after).ok()?;
+    let (was, now) = (was.as_object_mut()?, now.as_object_mut()?);
+    let (count, id) = (now.remove("OwnerCount")?, was.get("AccountTxnID").cloned());
+    if was.remove("OwnerCount")? == count {
+        return None;
     }
-    a == b
+    if let (Some(id), Some(stamped)) = (id, now.get_mut("AccountTxnID")) {
+        *stamped = id;
+    }
+    if was != now {
+        return None;
+    }
+    was.insert("OwnerCount".into(), count);
+    serde_json::to_vec(was).ok()
 }
 
 /// Apply a transaction set to produce a new ledger state.
@@ -242,7 +251,7 @@ pub fn apply_transaction_set(
                         super::transactor::stamp_account_txn_id(tx, &mut sandbox, txn_id_armed);
                     }
 
-                    let apply_result = transactor.do_apply(tx, &mut sandbox);
+                    let apply_result = transactor.run(tx, &mut sandbox);
                     if apply_result.is_success() {
                         // Success-only (Transactor.cpp:660; a tec rolls the
                         // stamp back with the rest of doApply's writes).
@@ -267,11 +276,7 @@ pub fn apply_transaction_set(
                         // reset re-applies the NFTokenOffer / Credential
                         // deletions it harvested from the discarded view —
                         // `settle_expired` rolls back everything else.
-                        if apply_result == TxResult::Expired {
-                            settle_expired(&mut sandbox, common_snapshot);
-                        } else if apply_result != TxResult::Killed {
-                            sandbox.restore_snapshot(common_snapshot);
-                        }
+                        super::post_apply::settle_claimed(apply_result, &mut sandbox, common_snapshot);
                         let mods = sandbox.into_modifications();
                         apply_modifications(&mut new_state, mods)?;
                         (apply_result, tx.fee)

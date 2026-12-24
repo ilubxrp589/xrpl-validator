@@ -367,6 +367,11 @@ impl AmmOffer {
         // `balances_.in + consumed.in`, `balances_.out - consumed.out`: amount
         // arithmetic (AMMOffer.cpp checkInvariant), an IOUAmount again each.
         let nbi = amm_swap::st_amount(n_add(bi, me(consumed_in), Rnd::Near), self.asset_in.is_xrp(), Rnd::Near);
+        // Beyond all amounts `IOUAmount` throws, at any time, as XRP does under the fix (finding 504).
+        if !self.asset_in.is_xrp() && crate::tx::offer::as_stamount(nbi, false).is_err() {
+            super::exception::throw_overflow();
+            return false;
+        }
         let nbo = amm_swap::st_amount(n_sub(bo, me(consumed_out), Rnd::Near), self.asset_out.is_xrp(), Rnd::Near);
         let new_product = n_mul(nbi, nbo, Rnd::Near);
         if n_cmp(new_product, product).is_ge() {

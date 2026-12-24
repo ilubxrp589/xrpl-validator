@@ -215,7 +215,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         if !pf.is_success() {
             return (pf, false);
         }
-        let applied = transactor.do_apply(tx, sb);
+        let applied = transactor.run(tx, sb);
         if crate::ledger::post_apply::over_cap(sb, entry) {
             let r = crate::ledger::post_apply::oversize_claim(tx, sb, entry);
             return (r, r.is_claimed());
@@ -282,7 +282,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
     if early {
         stamp_account_txn_id(tx, sb, txn_id_armed);
     }
-    let applied = transactor.do_apply(tx, sb);
+    let applied = transactor.run(tx, sb);
     // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0), on the sandbox as doApply
     // left it, whatever it returned (ledger::post_apply).
     if crate::ledger::post_apply::over_cap(sb, entry) {
@@ -295,11 +295,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         }
         (TxResult::Success, true)
     } else if applied.is_claimed() {
-        if applied == TxResult::Expired {
-            crate::ledger::apply::settle_expired(sb, post_common);
-        } else if applied != TxResult::Killed {
-            sb.restore_snapshot(post_common);
-        }
+        crate::ledger::post_apply::settle_claimed(applied, sb, post_common);
         (applied, true)
     } else {
         sb.restore_snapshot(entry.clone());

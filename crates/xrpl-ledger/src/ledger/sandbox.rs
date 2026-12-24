@@ -135,6 +135,21 @@ impl<'a> Sandbox<'a> {
         keys
     }
 
+    /// `ReadView::succ(after, before)`: the first key as visible through this sandbox that is above `after` and below `before`.
+    pub fn succ(&self, after: &Hash256, before: &Hash256) -> Option<Hash256> {
+        let gone = |k: &Hash256| matches!(self.modifications.get(k), Some(SandboxEntry::Deleted));
+        let mut below = self.base.state_map.succ(after).filter(|k| k.0 < before.0);
+        while let Some(k) = below.filter(gone) {
+            below = self.base.state_map.succ(&k).filter(|k| k.0 < before.0);
+        }
+        let own = self.modifications.iter().filter(|(k, e)| **k != AUX_KEY && k.0 > after.0 && k.0 < before.0 && !matches!(e, SandboxEntry::Deleted));
+        let found = own.map(|(k, _)| *k).chain(below).min_by_key(|k| k.0);
+        if let Some(k) = &found {
+            read_log_note(k);
+        }
+        found
+    }
+
     /// Read an object by key. Checks modifications first, then falls through to base.
     /// Returns `None` if the object doesn't exist or was deleted.
     pub fn read(&self, key: &Hash256) -> Option<Vec<u8>> {

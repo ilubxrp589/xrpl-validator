@@ -53,18 +53,7 @@ fn encode_asset_to_buf(buf: &mut Vec<u8>, asset: &serde_json::Value) {
             return;
         }
 
-        // Currency code: 3-char ISO -> 20 bytes (zeros + 3 chars at offset 12)
-        let mut currency = [0u8; 20];
-        if currency_str.len() == 3 {
-            currency[12] = currency_str.as_bytes()[0];
-            currency[13] = currency_str.as_bytes()[1];
-            currency[14] = currency_str.as_bytes()[2];
-        } else if currency_str.len() == 40 {
-            if let Ok(bytes) = hex::decode(currency_str) {
-                if bytes.len() == 20 { currency.copy_from_slice(&bytes); }
-            }
-        }
-        buf.extend_from_slice(&currency);
+        buf.extend_from_slice(&crate::tx::offer::currency20(currency_str).unwrap_or_default());
 
         // Issuer: hex (internal) OR base58 classic address (mainnet JSON).
         let mut issuer = [0u8; 20];
@@ -96,6 +85,11 @@ fn asset_leg(v: &serde_json::Value) -> Option<crate::tx::offer::Leg> {
     let issuer_s = v.get("issuer").and_then(|i| i.as_str())?;
     let issuer = crate::tx::offer::decode20(issuer_s)?;
     Some(crate::tx::offer::Leg { xrp: false, cur: asset_currency20(v), issuer })
+}
+
+/// Whether an amount is of these tokens (`STAmount::asset()`).
+fn same_asset(amount: &serde_json::Value, leg: &crate::tx::offer::Leg) -> bool {
+    crate::tx::offer::leg_of(amount).is_some_and(|l| !l.xrp && l.cur == leg.cur && l.issuer == leg.issuer)
 }
 
 fn amm_key_from_asset_fields(tx: &TxFields) -> Option<xrpl_core::types::Hash256> {
@@ -367,6 +361,13 @@ impl Transactor for AMMCreateTransactor {
         for v in [amount1, amount2] {
             if let (Some(leg), Some(amt)) = (ox::leg_of(v), keylet::amount_mant_exp(v)) {
                 if amt.0 > 0 {
+                    // Finding 475: `accountSend` of more XRP than there is; preclaim saw it before the fee.
+                    if leg.xrp && !ox::json_at(sandbox, &keylet::account_root_key(&tx.account))
+                        .and_then(|a| a["Balance"].as_str()?.parse::<u128>().ok())
+                        .is_some_and(|has| ox::me_cmp((has, 0), amt).is_ge())
+                    {
+                        return TxResult::TecFailedProcessing;
+                    }
                     ox::move_leg(sandbox, &tx.account, &amm_acct, &leg, amt);
                     // rippled AMMCreate sendAndTrustSet: every non-XRP asset
                     // line of the pool is stamped lsfAMMNode (AMMCreate.cpp:
@@ -391,19 +392,7 @@ impl Transactor for AMMCreateTransactor {
 
 /// 20-byte currency from an Asset spec (`{"currency": "XRP" | ISO | hex40}`).
 fn asset_currency20(v: &serde_json::Value) -> [u8; 20] {
-    let mut c = [0u8; 20];
-    let Some(s) = v.get("currency").and_then(|x| x.as_str()) else { return c };
-    if s == "XRP" {
-        return c;
-    }
-    if s.len() == 40 {
-        if let Ok(b) = hex::decode(s) {
-            c.copy_from_slice(&b);
-        }
-    } else if s.len() == 3 {
-        c[12..15].copy_from_slice(s.as_bytes());
-    }
-    c
+    v.get("currency").and_then(|x| x.as_str()).and_then(crate::tx::offer::currency20).unwrap_or_default()
 }
 
 /// rippled answers a missing AMM pool with terNO_AMM, a retry (AMMDeposit.cpp:186, AMMWithdraw.cpp:192,
@@ -437,35 +426,6 @@ fn amm_ctx(
     Some((key, acct, crate::tx::offer::Leg { xrp: false, cur: lpt, issuer: acct }))
 }
 
-/// Reduce a mantissa to 16 significant digits rounding HALF-EVEN on the full
-/// shed remainder — Number's plain addition semantics (finding 36: the LP
-/// sum's shed .6 rounds up where truncation and the old exact-string path
-/// both landed one ULP low).
-fn round16_nearest(m: crate::tx::offer::Me) -> crate::tx::offer::Me {
-    let mut t = m.0;
-    let mut k = 0u32;
-    while t >= 10_000_000_000_000_000 {
-        t /= 10;
-        k += 1;
-    }
-    if k == 0 {
-        return m;
-    }
-    let d = 10u128.pow(k);
-    let (q, r) = (m.0 / d, m.0 % d);
-    let mut q = match (r * 2).cmp(&d) {
-        std::cmp::Ordering::Greater => q + 1,
-        std::cmp::Ordering::Less => q,
-        std::cmp::Ordering::Equal => q + (q & 1),
-    };
-    let mut e = m.1 + k as i32;
-    if q >= 10_000_000_000_000_000 {
-        q /= 10;
-        e += 1;
-    }
-    (q, e)
-}
-
 /// fixAMMv1_1 `verifyAndAdjustLPTokenBalance` (AMMUtils.cpp), run by
 /// AMMWithdraw before anything is sized: the last LP's trust line and the
 /// AMM's LPTokenBalance drift apart by rounding dust over the pool's life,
@@ -495,7 +455,7 @@ fn verify_and_adjust_lp_token_balance(
     let dir_root = keylet::owner_dir_key(amm_acct);
     let mut page_key = dir_root;
     let lp_cur = hex::encode_upper(lp_leg.cur);
-    for _ in 0..1000 {
+    loop {
         let Some(page) = ox::json_at(sandbox, &page_key) else { break };
         for idx in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten() {
             let Some(k) = idx
@@ -567,7 +527,8 @@ fn bump_lp_balance(
         .and_then(|v| v.as_str())
         .and_then(|s| keylet::amount_mant_exp(&serde_json::Value::String(s.to_string())))
         .unwrap_or((0, 0));
-    let (neg, mag) = ox::signed_add(false, cur, !add, delta);
+    // Finding 478: and it is `STAmount`'s own operator, whose last digit at a power of ten is not the exact difference's.
+    let (neg, mag) = ox::stamount_signed_add(false, cur, !add, delta);
     // Finding 36 (#106644320 749D3E45, tfTwoAsset deposit): the minted LP
     // amount was already byte-exact (receipts: minted 251769204.3826585 ==
     // truth to all 16 digits) — the divergence is THE ADD: the exact sum
@@ -577,7 +538,6 @@ fn bump_lp_balance(
     // F84 — the burn is the same Number subtraction: nearest on BOTH sides.
     // #106702692 6F7C52C0 (tfWithdrawAll): 29320.99190061032 − 993.427226328693
     // = 28327.564674281627 → mainnet 28327.56467428163, ours truncated …62.
-    let mag = round16_nearest(mag);
     let sign = if neg && mag.0 > 0 { "-" } else { "" };
     obj["LPTokenBalance"]["value"] =
         serde_json::Value::String(format!("{}{}", sign, ox::me_to_value_string(mag)));
@@ -613,7 +573,13 @@ const FIX_AMM_V1_3: &str = "7CA70A7674A26FA517412858659EBC7EDEEF7D2D608824464E6F
 const FIX_AMM_CLAWBACK_ROUNDING: &str = "5E9586DB3D765B4C5794658FB6BB385071E9838DF4016027E6E26820C8526724";
 
 
+/// `multiply(amount, frac, rm)`: an amount, so below the smallest one it is nothing (finding 487). One beyond the largest is the caller's to refuse.
 fn mul_directed(a: ox::Me, b: ox::Me, up: bool, xrp: bool) -> ox::Me {
+    let product = mul_directed_any(a, b, up, xrp);
+    if !xrp && ox::norm16(product).1 < -96 { (0, 0) } else { product }
+}
+
+fn mul_directed_any(a: ox::Me, b: ox::Me, up: bool, xrp: bool) -> ox::Me {
     if a.0 == 0 || b.0 == 0 {
         return (0, 0);
     }
@@ -624,7 +590,12 @@ fn mul_directed(a: ox::Me, b: ox::Me, up: bool, xrp: bool) -> ox::Me {
         // digits to sixteen).
         use crate::tx::amm_swap::{n_mul, to_amount, Rnd};
         let rm = if up { Rnd::Up } else { Rnd::Down };
-        return to_amount(n_mul(a, b, rm), xrp, rm);
+        let product = n_mul(a, b, rm);
+        // More drops than an int64 holds stay too many, for the caller to refuse (finding 469), and do not become none.
+        if xrp && crate::tx::amm_swap::n_cmp(product, (i64::MAX as u128, 0)).is_gt() {
+            return (i64::MAX as u128, 0);
+        }
+        return to_amount(product, xrp, rm);
     }
     let (am, ae) = ox::norm16(a);
     let (bm, be) = ox::norm16(b);
@@ -703,25 +674,24 @@ fn equal_deposit_limit(
     if amount_balance.0 == 0 || amount2_balance.0 == 0 || lpt_balance.0 == 0 {
         return Err(TxResult::AmmFailed);
     }
+    // Finding 469: tokens or an amount beyond all that there can be are thrown at once, before the other side is tried (tecAMM_FAILED).
     let led = |num: ox::Me, den: ox::Me, out_balance: ox::Me, out_xrp: bool|
-     -> Option<(ox::Me, ox::Me)> {
+     -> Result<(ox::Me, ox::Me), TxResult> {
         let frac = ox::st_divide(num, den, false);
-        let tokens = adjust_lp_tokens(lpt_balance, mul_directed(lpt_balance, frac, false, false));
+        let tokens = mul_directed(lpt_balance, frac, false, false);
+        let tokens = adjust_lp_tokens(lpt_balance, ox::as_stamount(tokens, false).map_err(|()| TxResult::AmmFailed)?);
         if tokens.0 == 0 {
-            return None;
+            return Err(TxResult::AmmInvalidTokens);
         }
         let frac = ox::st_divide(tokens, lpt_balance, false);
-        Some((mul_directed(out_balance, frac, true, out_xrp), tokens))
+        let out = ox::as_stamount(mul_directed(out_balance, frac, true, out_xrp), out_xrp).map_err(|()| TxResult::AmmFailed)?;
+        Ok((out, tokens))
     };
-    let Some((a2, t)) = led(amount, amount_balance, amount2_balance, amount2_xrp) else {
-        return Err(TxResult::AmmInvalidTokens);
-    };
+    let (a2, t) = led(amount, amount_balance, amount2_balance, amount2_xrp)?;
     if ox::me_cmp(a2, amount2).is_le() {
         return Ok((amount, a2, t));
     }
-    let Some((a1, t)) = led(amount2, amount2_balance, amount_balance, amount_xrp) else {
-        return Err(TxResult::AmmInvalidTokens);
-    };
+    let (a1, t) = led(amount2, amount2_balance, amount_balance, amount_xrp)?;
     if ox::me_cmp(a1, amount).is_le() {
         return Ok((a1, amount2, t));
     }
@@ -751,12 +721,13 @@ fn equal_withdraw_limit(
     amount2: ox::Me,
     amount_xrp: bool,
     amount2_xrp: bool,
-) -> Option<(ox::Me, ox::Me, ox::Me)> {
+) -> Result<(ox::Me, ox::Me, ox::Me), TxResult> {
     if amount_balance.0 == 0 || amount2_balance.0 == 0 || lpt_balance.0 == 0 {
-        return None;
+        return Err(TxResult::AmmFailed);
     }
+    // Finding 473: tokens that round to none end it at once (tecAMM_INVALID_TOKENS); the other side is not tried.
     let led = |num: ox::Me, den: ox::Me, out_balance: ox::Me, out_xrp: bool|
-     -> Option<(ox::Me, ox::Me)> {
+     -> Result<(ox::Me, ox::Me), TxResult> {
         let frac = ox::st_divide(num, den, false);
         let tokens = crate::tx::amm_swap::adjust_lp_tokens(
             lpt_balance,
@@ -764,32 +735,24 @@ fn equal_withdraw_limit(
             false,
         );
         if tokens.0 == 0 {
-            return None;
+            return Err(TxResult::AmmInvalidTokens);
         }
         let frac = ox::st_divide(tokens, lpt_balance, false);
         let out = mul_directed(out_balance, frac, false, out_xrp);
         if std::env::var("DX_AMMWD").is_ok() {
             eprintln!("DX_AMMWD led num={num:?} den={den:?} tokens={tokens:?} frac={frac:?} out={out:?} (out_balance={out_balance:?})");
         }
-        Some((out, tokens))
+        Ok((out, tokens))
     };
-    if let Some((a2, t)) = led(amount, amount_balance, amount2_balance, amount2_xrp) {
-        if std::env::var("DX_AMMWD").is_ok() {
-            eprintln!("DX_AMMWD way1 a2={a2:?} <= amount2={amount2:?} ? {}", ox::me_cmp(a2, amount2).is_le());
-        }
-        if ox::me_cmp(a2, amount2).is_le() {
-            return Some((amount, a2, t));
-        }
+    let (a2, t) = led(amount, amount_balance, amount2_balance, amount2_xrp)?;
+    if ox::me_cmp(a2, amount2).is_le() {
+        return Ok((amount, a2, t));
     }
-    if let Some((a1, t)) = led(amount2, amount2_balance, amount_balance, amount_xrp) {
-        if std::env::var("DX_AMMWD").is_ok() {
-            eprintln!("DX_AMMWD way2 a1={a1:?} <= amount={amount:?} ? {}", ox::me_cmp(a1, amount).is_le());
-        }
-        if ox::me_cmp(a1, amount).is_le() {
-            return Some((a1, amount2, t));
-        }
+    let (a1, t) = led(amount2, amount2_balance, amount_balance, amount_xrp)?;
+    if ox::me_cmp(a1, amount).is_le() {
+        return Ok((a1, amount2, t));
     }
-    None
+    Err(TxResult::AmmFailed)
 }
 
 // ─── Campaign 16 (testnet, rippled 3.4.0): structural ports ───
@@ -895,9 +858,19 @@ fn solve_quadratic_eq(a: Number, b: Number, c: Number) -> Result<Number, NumberE
 /// Downward guard of `getRoundedAsset`), so `rm` it is.
 fn to_st_amount(n: Number, rm: Rounding, xrp: bool) -> Result<Number, NumberError> {
     if xrp {
-        Number::new(n.to_drops(rm)?, 0, rm)
+        // Finding 470: past 1e17 drops STAmount's constructor throws, as an int64 does past its own end.
+        let drops = n.to_drops(rm)?;
+        if drops > 100_000_000_000_000_000 {
+            return Err(NumberError::Overflow);
+        }
+        Number::new(drops, 0, rm)
     } else {
-        n.iou_rounded(rm)
+        // `IOUAmount::fromNumber`: too large throws and too small is nothing (finding 485).
+        match n.iou_parts(rm)? {
+            (_, _, e) if n.is_zero() || e < -96 => Ok(Number::ZERO),
+            (_, _, e) if e > 80 => Err(NumberError::Overflow),
+            (negative, m, e) => Ok(Number::from_iou(negative, m, e)),
+        }
     }
 }
 
@@ -911,14 +884,118 @@ fn multiply_n(amount: Number, frac: Number, rm: Rounding, xrp: bool) -> Result<N
 /// 181-190), signed: `(lpt + t) - lpt` on a deposit, `(t - lpt) + lpt` on a
 /// withdrawal, both under Downward.
 fn adjust_lp_tokens_n(lpt: Number, tokens: Number, deposit: bool) -> Result<Number, NumberError> {
-    // STAmount arithmetic: each sum and difference is an IOUAmount again
-    // (`iou_rounded`: sixteen digits under the guard's mode; the identity at
-    // the Small scale).
+    // STAmount arithmetic: each sum and difference is an IOUAmount again, sixteen digits under the guard's mode.
     let d = Rounding::Downward;
+    let iou = |n: Number| to_st_amount(n, d, false);
     if deposit {
-        lpt.add(tokens, d)?.iou_rounded(d)?.sub(lpt, d)?.iou_rounded(d)
+        iou(iou(lpt.add(tokens, d)?)?.sub(lpt, d)?)
     } else {
-        tokens.sub(lpt, d)?.iou_rounded(d)?.add(lpt, d)?.iou_rounded(d)
+        iou(iou(tokens.sub(lpt, d)?)?.add(lpt, d)?)
+    }
+}
+
+/// `lpTokensOut` (AMMHelpers.cpp:58-81), equation 3: the tokens that so much of one asset buys. It may come to less than nothing.
+fn lp_tokens_out_n(balance: Number, deposit: Number, lpt: Number, tfee: u16) -> Result<Number, NumberError> {
+    let r = Rounding::ToNearest;
+    let f1 = fee_mult(tfee)?;
+    let f2 = fee_mult_half(tfee)?.div(f1, r)?;
+    let part = deposit.div(balance, r)?;
+    let c = f2.mul(f2, r)?.add(part.div(f1, r)?, r)?.root2(r)?.sub(f2, r)?;
+    let frac = part.sub(c, r)?.div(num_i(1).add(c, r)?, r)?;
+    multiply_n(lpt, frac, Rounding::Downward, false)
+}
+
+/// `ammAssetIn` (AMMHelpers.cpp:94-120), equation 4: what one has to deposit for so many tokens. It may come to less than nothing.
+fn amm_asset_in_n(balance: Number, lpt: Number, tokens: Number, tfee: u16, xrp: bool) -> Result<Number, NumberError> {
+    let r = Rounding::ToNearest;
+    let f1 = fee_mult(tfee)?;
+    let f2 = fee_mult_half(tfee)?.div(f1, r)?;
+    let t1 = tokens.div(lpt, r)?;
+    let t2 = num_i(1).add(t1, r)?;
+    let d = f2.sub(t1.div(t2, r)?, r)?;
+    let a = num_i(1).div(t2.mul(t2, r)?, r)?;
+    let b = num_i(2).mul(d, r)?.div(t2, r)?.sub(num_i(1).div(f1, r)?, r)?;
+    let c = d.mul(d, r)?.sub(f2.mul(f2, r)?, r)?;
+    multiply_n(balance, solve_quadratic_eq(a, b, c)?, Rounding::Upward, xrp)
+}
+
+/// `adjustAssetInByTokens` (AMMHelpers.cpp:327-349): the tokens and the deposit that goes with them. Rounded up, a deposit can come out above what
+/// was offered; then so much less is priced again (#105813899 2C8C37F9, #106724081 8DC704493796). Near nothing both can come out below nothing, and
+/// the callers go on with that (finding 486).
+fn adjust_asset_in_n(balance: Number, amount: Number, lpt: Number, tokens: Number, tfee: u16, xrp: bool) -> Result<(Number, Number), NumberError> {
+    let r = Rounding::ToNearest;
+    let less = |a: Number, b: Number| to_st_amount(a.sub(b, r)?, r, xrp);
+    let mut asset = amm_asset_in_n(balance, lpt, tokens, tfee, xrp)?;
+    let mut tokens = tokens;
+    if ncmp(asset, amount).is_gt() {
+        let offered = less(amount, less(asset, amount)?)?;
+        tokens = adjust_lp_tokens_n(lpt, lp_tokens_out_n(balance, offered, lpt, tfee)?, true)?;
+        asset = amm_asset_in_n(balance, lpt, tokens, tfee, xrp)?;
+    }
+    Ok((tokens, if ncmp(asset, amount).is_lt() { asset } else { amount }))
+}
+
+/// What a deposit of one asset is sized by.
+enum OneAsset {
+    /// tfSingleAsset: the Amount, for no fewer tokens than this.
+    Amount(Option<ox::Me>),
+    /// tfOneAssetLPToken: so many tokens, for no more than the Amount.
+    Tokens(ox::Me),
+    /// tfLimitLPToken: the Amount if a token then costs no more than this, and else what makes it cost this.
+    Price(ox::Me),
+}
+
+/// `singleDeposit`, `singleDepositTokens` and `singleDepositEPrice` (AMMDeposit.cpp:864-1068) up to the first payment: (deposit, tokens).
+fn one_asset_deposit(balance: ox::Me, amount: ox::Me, lpt: ox::Me, by: OneAsset, tfee: u16, xrp: bool) -> Result<(ox::Me, ox::Me), TxResult> {
+    use std::cmp::Ordering::{Greater, Less};
+    let n = |m: ox::Me| num(m).map_err(nerr);
+    let (balance, amount, lpt) = (n(balance)?, n(amount)?, n(lpt)?);
+    let positive = |v: Number| ncmp(v, Number::ZERO) == Greater;
+    let some = |v: Number| if v.is_zero() { Err(TxResult::AmmInvalidTokens) } else { Ok(v) };
+    // `deposit()`: the tokens, the fewest asked for, and then the amount (`checkBalance`; temBAD_AMOUNT, finding 489).
+    let sized = |asset: Number, tokens: Number, fewest: Option<ox::Me>| {
+        if !positive(tokens) {
+            return Err(TxResult::AmmInvalidTokens);
+        }
+        if let Some(fewest) = fewest {
+            if ncmp(tokens, n(fewest)?) == Less {
+                return Err(TxResult::AmmFailed);
+            }
+        }
+        if positive(asset) { Ok((me_amount(asset, xrp), me_of(tokens))) } else { Err(TxResult::BadAmount) }
+    };
+    let bought = || lp_tokens_out_n(balance, amount, lpt, tfee).and_then(|t| adjust_lp_tokens_n(lpt, t, true)).map_err(nerr);
+    let adjusted = |asset: Number, tokens: Number| {
+        let (tokens, asset) = adjust_asset_in_n(balance, asset, lpt, tokens, tfee, xrp).map_err(nerr)?;
+        Ok((some(tokens)?, asset))
+    };
+    match by {
+        OneAsset::Tokens(want) => {
+            let tokens = some(adjust_lp_tokens_n(lpt, n(want)?, true).map_err(nerr)?)?;
+            let asset = amm_asset_in_n(balance, lpt, tokens, tfee, xrp).map_err(nerr)?;
+            if ncmp(asset, amount) == Greater { Err(TxResult::AmmFailed) } else { sized(asset, tokens, None) }
+        }
+        OneAsset::Amount(fewest) => {
+            let (tokens, asset) = adjusted(amount, some(bought()?)?)?;
+            sized(asset, tokens, fewest)
+        }
+        OneAsset::Price(wished) => {
+            let wished = n(wished)?;
+            // The Amount may be left at zero; then only the price counts.
+            if !amount.is_zero() {
+                let tokens = bought()?;
+                if !positive(tokens) {
+                    return Err(TxResult::AmmInvalidTokens);
+                }
+                let (tokens, asset) = adjusted(amount, tokens)?;
+                if ncmp(asset.div(tokens, Rounding::ToNearest).map_err(nerr)?, wished) != Greater {
+                    return sized(asset, tokens, None);
+                }
+            }
+            let (asset, tokens) = single_deposit_eprice_solve(balance, lpt, wished, tfee, xrp)?;
+            let (tokens, asset) = adjusted(asset, tokens)?;
+            sized(asset, tokens, None)
+        }
     }
 }
 
@@ -942,14 +1019,18 @@ fn equal_deposit_tokens(
     xrp: bool,
     xrp2: bool,
 ) -> Result<(ox::Me, ox::Me, ox::Me), TxResult> {
+    // `adjustLPTokens` adds the tokens to the pool's, which throws beyond all amounts (finding 501).
+    if ox::as_stamount(crate::tx::amm_swap::n_add(lpt, lp_tokens, crate::tx::amm_swap::Rnd::Down), false).is_err() {
+        return Err(TxResult::TecInternal);
+    }
     let tokens_adj = crate::tx::amm_swap::adjust_lp_tokens_out(lpt, lp_tokens);
     if tokens_adj.0 == 0 {
         return Err(TxResult::AmmInvalidTokens);
     }
-    let frac = ox::st_divide_legacy(tokens_adj, lpt);
-    let amount = mul_directed(amount_balance, frac, true, xrp);
-    let amount2 = mul_directed(amount2_balance, frac, true, xrp2);
-    Ok((amount, amount2, tokens_adj))
+    let frac = ox::as_stamount(ox::st_divide_legacy(tokens_adj, lpt), false).map_err(|()| TxResult::TecInternal)?; // finding 503
+    // Finding 470: `equalDepositTokens` catches what its own arithmetic throws: tecINTERNAL.
+    let side = |balance: ox::Me, xrp: bool| ox::as_stamount(mul_directed(balance, frac, true, xrp), xrp).map_err(|()| TxResult::TecInternal);
+    Ok((side(amount_balance, xrp)?, side(amount2_balance, xrp2)?, tokens_adj))
 }
 
 /// Finding 384 — the solving half of rippled `AMMDeposit::singleDepositEPrice`
@@ -968,16 +1049,9 @@ fn equal_deposit_tokens(
 /// 39255C5387B6); the old unsigned `n_sub` clamped it — and the
 /// discriminant with it — to zero, found no root and refused
 /// tecAMM_INVALID_TOKENS where the network deposited 811628 drops.
-/// Returns (amountDepositAdj, tokensAdj) for `deposit()`, or the verdict.
-fn single_deposit_eprice_solve(
-    amount_balance: ox::Me,
-    lpt: ox::Me,
-    eprice: ox::Me,
-    tfee: u16,
-    xrp: bool,
-) -> Result<(ox::Me, ox::Me), TxResult> {
+/// Returns (amountDeposit, tokens) as they are before `adjustAssetInByTokens`, or the verdict.
+fn single_deposit_eprice_solve(b: Number, t: Number, e: Number, tfee: u16, xrp: bool) -> Result<(Number, Number), TxResult> {
     let r = Rounding::ToNearest;
-    let (b, t, e) = (num(amount_balance).map_err(nerr)?, num(lpt).map_err(nerr)?, num(eprice).map_err(nerr)?);
     let solved = (|| -> Result<Number, NumberError> {
         let f1 = fee_mult(tfee)?;
         let f2 = fee_mult_half(tfee)?.div(f1, r)?;
@@ -1000,25 +1074,13 @@ fn single_deposit_eprice_solve(
     if ncmp(solved, Number::ZERO) != std::cmp::Ordering::Greater {
         return Err(TxResult::AmmFailed);
     }
-    let amount_deposit = me_amount(solved, xrp);
     // getRoundedLPTokens(IsDeposit::Yes): tokProdCb = amountDeposit / ePrice
-    // under the Downward guard, toSTAmount (an IOU keeps the Number), then
-    // adjustLPTokens. (Zero tokens come back from adjustAssetInByTokens as
-    // zero, the tecAMM_INVALID_TOKENS below.)
-    let tokens = solved.div(e, Rounding::Downward).and_then(|n| n.iou_rounded(Rounding::Downward)).map_err(nerr)?;
-    let tokens = adjust_lp_tokens_n(t, tokens, true).map_err(nerr)?;
-    let (tokens_adj, amount_deposit_adj) = crate::tx::amm_swap::adjust_asset_in_by_tokens(
-        amount_balance,
-        amount_deposit,
-        lpt,
-        me_of(tokens),
-        tfee,
-        xrp,
-    );
-    if tokens_adj.0 == 0 {
-        return Err(TxResult::AmmInvalidTokens);
-    }
-    Ok((amount_deposit_adj, tokens_adj))
+    // under the Downward guard, toSTAmount, then adjustLPTokens.
+    let tokens = (solved.div(e, Rounding::Downward))
+        .and_then(|n| to_st_amount(n, Rounding::Downward, false))
+        .and_then(|n| adjust_lp_tokens_n(t, n, true))
+        .map_err(nerr)?;
+    Ok((solved, tokens))
 }
 
 /// Finding 388 — rippled `AMMWithdraw::singleWithdrawEPrice` (AMMWithdraw.cpp:
@@ -1228,7 +1290,25 @@ fn deposit_leg_funded(
 
 pub struct AMMDepositTransactor;
 
+/// A deposit's or withdrawal's own exception (finding 482): tecINTERNAL in the modes that are sized by the pool's tokens (`by_tokens`), and else
+/// tecAMM_FAILED since fixCleanup3_4_0.
+fn pool_thrown_as(tx: &TxFields, sandbox: &Sandbox, by_tokens: u64) -> TxResult {
+    let flags = tx.fields.get("Flags").and_then(|v| v.as_u64()).unwrap_or(0);
+    if flags & by_tokens != 0 {
+        TxResult::TecInternal
+    } else if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) {
+        TxResult::AmmFailed
+    } else {
+        TxResult::TefException
+    }
+}
+
 impl Transactor for AMMDepositTransactor {
+    /// `applyGuts` and `equalDepositTokens` catch what the amounts throw.
+    fn thrown_as(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        pool_thrown_as(tx, sandbox, 0x0001_0000)
+    }
+
     fn preflight(&self, tx: &TxFields) -> TxResult {
         if tx.tx_type != "AMMDeposit" { return TxResult::Malformed; }
         if tx.fee_missing() { return TxResult::BadFee; }
@@ -1394,7 +1474,13 @@ impl Transactor for AMMDepositTransactor {
                 return TxResult::Success;
             };
             if amt.0 == 0 {
-                return TxResult::Success;
+                // Less than nothing does not cover nothing (`accountFunds(…) >= deposit`, finding 491).
+                let line = (!leg.xrp && leg.issuer != tx.account).then(|| ox::json_at(sandbox, &keylet::ripple_state_key(&tx.account, &leg.issuer, &leg.cur))).flatten();
+                let owes = line.is_some_and(|l| {
+                    let (negative, held) = ox::signed_value(&l["Balance"]);
+                    held.0 > 0 && negative == (tx.account < leg.issuer)
+                });
+                return if owes { TxResult::UnfundedAmm } else { TxResult::Success };
             }
             let lp_line_exists =
                 sandbox.exists(&keylet::ripple_state_key(&tx.account, amm_acct, &lp_leg.cur));
@@ -1460,6 +1546,9 @@ impl Transactor for AMMDepositTransactor {
         // testnet campaign 26 2-3/2-4/2-6/2-7 (R(2)+1 .. R(2)+fee: tes on the
         // network, tecINSUF_RESERVE_LINE here; R(2) exact is tec on both).
         let Some((_, amm_acct, lp_leg)) = amm_parts.as_ref() else { return TxResult::Success };
+        if tx.fields.get("LPTokenOut").is_some_and(|v| !same_asset(v, lp_leg)) {
+            return TxResult::BadAmmTokens;
+        }
         let lp_line = keylet::ripple_state_key(&tx.account, amm_acct, &lp_leg.cur);
         let lp_balance_zero = match sandbox.read(&lp_line) {
             None => true,
@@ -1546,7 +1635,7 @@ impl Transactor for AMMDepositTransactor {
             }
             ox::move_leg(sandbox, &amm_acct, &tx.account, &lp_leg, tokens);
             bump_lp_balance(sandbox, &amm_key, tokens, true);
-            return TxResult::Success;
+            return if pool_covers_tokens(sandbox, tx, &amm_key, &amm_acct) { TxResult::Success } else { TxResult::PrecisionLoss };
         }
 
         // tfTwoAsset: Amount and Amount2 are MAXIMA, not the amounts deposited.
@@ -1646,17 +1735,10 @@ impl Transactor for AMMDepositTransactor {
         };
         // A single-asset deposit pays what the ADJUSTED tokens are worth, not
         // what was asked for — so this must be derived BEFORE anything moves.
-        //
-        // Finding 39 (#106668165 3691EF47, 1-drop XRP into XRP/SPY): tokens
-        // that ADJUST TO ZERO are a refusal, not an absence. rippled's
-        // singleDeposit fails tecAMM_INVALID_TOKENS the moment
-        // adjustLPTokensOut rounds the dust away (AMMDeposit.cpp — fixAMMv1_3
-        // arm; adjustAssetInByTokens zero is the same verdict, and deposit()'s
-        // epilogue re-checks `lpTokensDepositActual <= 0`). Our old shape
-        // returned None here, and the mover's fallback then deposited the RAW
-        // stated amount with tesSUCCESS — the exact live shadow catch (3 extra
-        // keys, PRE-OK byte diff, ter flip). Err carries the refusal past the
-        // "not a single-asset deposit" meaning of None.
+        // Tokens that adjust to zero are a refusal, not an absence (finding 39,
+        // #106668165 3691EF47: one drop into XRP/SPY), and in tfSingleAsset mode
+        // `LPTokenOut` is an optional MINIMUM (finding 408, #107314214
+        // 5FC90948A0CD): the tokens minted are what the Amount buys.
         let single_adj: Option<Result<(ox::Me, ox::Me), TxResult>> =
             single_pre.and_then(|(pool_pre, amt)| {
                 let obj = ox::json_at(sandbox, &amm_key)?;
@@ -1666,74 +1748,17 @@ impl Transactor for AMMDepositTransactor {
                 // F66: the slot holder deposits at the DISCOUNTED fee (getTradingFee).
                 let tfee = crate::tx::amm_swap::effective_trading_fee(sandbox, &obj, &tx.account);
                 let xrp = tx.fields.get("Amount").and_then(ox::leg_of).map(|l| l.xrp)?;
-                if let Some(want_tokens) = lp_token_out {
-                    let tokens_adj = crate::tx::amm_swap::adjust_lp_tokens_out(lpt, want_tokens);
-                    if tokens_adj.0 == 0 {
-                        return Some(Err(TxResult::AmmInvalidTokens));
-                    }
-                    let Some(amount_dep) = crate::tx::amm_swap::amm_asset_in(pool_pre, lpt, tokens_adj, tfee, xrp) else {
-                        return Some(Err(TxResult::AmmInvalidTokens));
-                    };
-                    if crate::tx::amm_swap::n_cmp(amount_dep, amt) == std::cmp::Ordering::Greater {
-                        return Some(Err(TxResult::AmmFailed));
-                    }
-                    return Some(Ok((amount_dep, tokens_adj)));
-                }
-                // singleDepositEPrice (AMMDeposit.cpp:971-1068) prices the
-                // full Amount first only when there IS one: `amount != 0`
-                // (an EPrice deposit may leave Amount zero, preflight's
-                // validZero); otherwise it goes straight to the solve.
-                if eprice.is_none() || amt.0 != 0 {
-                    let t0 = crate::tx::amm_swap::adjust_lp_tokens(
-                        lpt,
-                        crate::tx::amm_swap::lp_tokens_out(pool_pre, amt, lpt, tfee),
-                        true,
-                    );
-                    if t0.0 == 0 {
-                        return Some(Err(TxResult::AmmInvalidTokens));
-                    }
-                    let (tokens, deposited) = crate::tx::amm_swap::adjust_asset_in_by_tokens(
-                        pool_pre, amt, lpt, t0, tfee, xrp,
-                    );
-                    if tokens.0 == 0 || deposited.0 == 0 {
-                        return Some(Err(TxResult::AmmInvalidTokens));
-                    }
-                    let Some(ep_max) = eprice else {
-                        return Some(Ok((deposited, tokens)));
-                    };
-                    // `ep = Number{amountDepositAdj} / tokensAdj; if (ep <= ePrice)`.
-                    let ep = crate::tx::amm_swap::n_div(deposited, tokens, crate::tx::amm_swap::Rnd::Near);
-                    if crate::tx::amm_swap::n_cmp(ep, ep_max) != std::cmp::Ordering::Greater {
-                        return Some(Ok((deposited, tokens)));
-                    }
-                }
-                // Past the ceiling: the amount whose price is exactly EPrice —
-                // finding 384's signed-Number port (`single_deposit_eprice_solve`).
-                let ep_max = eprice?;
-                Some(single_deposit_eprice_solve(pool_pre, lpt, ep_max, tfee, xrp))
+                let by = match (lp_token_out, eprice) {
+                    (Some(tokens), _) => OneAsset::Tokens(tokens),
+                    (None, Some(price)) => OneAsset::Price(price),
+                    (None, None) => OneAsset::Amount(tx.fields.get("LPTokenOut").and_then(keylet::amount_mant_exp).filter(|m| m.0 > 0)),
+                };
+                Some(one_asset_deposit(pool_pre, amt, lpt, by, tfee, xrp))
             });
         if let Some(Err(verdict)) = single_adj {
             return verdict;
         }
         let single_adj: Option<(ox::Me, ox::Me)> = single_adj.and_then(|r| r.ok());
-        // Finding 408: in tfSingleAsset mode `LPTokenOut` is an optional
-        // MINIMUM ("tfSingleAsset: Amount, [LPTokenOut]"; singleDeposit hands
-        // it to deposit() as lpTokensDepositMin, and `lpTokensDepositActual <
-        // lpTokensDepositMin` → tecAMM_FAILED, before anything moves). The
-        // tokens minted are what the Amount buys, never the field.
-        // #107314214 5FC90948A0CD: 1,021,192 drops into XRP/FUZZY with
-        // LPTokenOut 56,639.2869999 — mainnet mints 57,211.40098; we minted
-        // the minimum.
-        if flags_dep & TF_SINGLE_ASSET != 0 {
-            if let (Some((_, t)), Some(min)) = (
-                single_adj,
-                tx.fields.get("LPTokenOut").and_then(keylet::amount_mant_exp).filter(|m| m.0 > 0),
-            ) {
-                if ox::me_cmp(t, min).is_lt() {
-                    return TxResult::AmmFailed;
-                }
-            }
-        }
         // tfTwoAssetIfEmpty (reachable now that preclaim refuses a live pool,
         // finding 385) is `equalDepositInEmptyState` (AMMDeposit.cpp:
         // 1070-1088): both amounts verbatim, minting `ammLPTokens(amount,
@@ -1768,7 +1793,9 @@ impl Transactor for AMMDepositTransactor {
                         (None, Some((a, _))) if i == 0 => a,
                         _ => amt0,
                     };
-                    if amt.0 > 0 {
+                    if amt.0 == 0 {
+                        return TxResult::BadAmount; // `checkBalance` (finding 489)
+                    } else {
                         // rippled re-checks each ACTUAL amount right before
                         // sending it (`checkBalance`, AMMDeposit.cpp:514-538
                         // — check, send, check, send; both branches verdict
@@ -1834,6 +1861,10 @@ impl Transactor for AMMDepositTransactor {
         }
         ox::move_leg(sandbox, &amm_acct, &tx.account, &lp_leg, minted);
         bump_lp_balance(sandbox, &amm_key, minted, true);
+        // Finding 490: `checkAMMPrecisionLoss` (AMMDeposit.cpp:528-537).
+        if !pool_covers_tokens(sandbox, tx, &amm_key, &amm_acct) {
+            return TxResult::PrecisionLoss;
+        }
         if std::env::var("DX_AMMDEP").is_ok() {
             let post = ox::json_at(sandbox, &amm_key)
                 .and_then(|o| o["LPTokenBalance"]["value"].as_str().map(str::to_string));
@@ -1964,14 +1995,18 @@ fn tear_down_lp_line(
 /// remove; the pool's XRP disposition on deletion is unmodeled (no specimen —
 /// 419A5D2C is IOU/IOU). Finding 409 (#107330165 01DF0E1D0AE0): walking only
 /// the two asset lines left a holder's LP-token line, its OwnerCount and the
-/// pool's root page standing. rippled's 512-line cap (tecINCOMPLETE beyond,
-/// Finding 347's sibling) is not modeled.
-fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20]) {
+/// pool's root page standing.
+///
+/// Whether all of it went. Finding 476: at most 512 entries are looked at, the pool's own among them; beyond that the lines before stay deleted and
+/// the pool stays, empty (tecINCOMPLETE). Finding 471: a line that still holds something is tecINTERNAL.
+fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20]) -> Result<bool, TxResult> {
     use crate::tx::offer as ox;
+    const MAX_ENTRIES: usize = 512;
     let dir_root = keylet::owner_dir_key(amm_acct);
     let mut lines = Vec::new();
     let mut page_key = dir_root;
-    for _ in 0..1000 {
+    let mut seen = 0;
+    'pages: loop {
         let Some(page) = ox::json_at(sandbox, &page_key) else { break };
         for idx in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten() {
             let Some(k) = idx
@@ -1982,6 +2017,10 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
                 continue;
             };
             let k = xrpl_core::types::Hash256(k);
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                break 'pages;
+            }
             if ox::json_at(sandbox, &k).is_some_and(|o| o["LedgerEntryType"].as_str() == Some("RippleState")) {
                 lines.push(k);
             }
@@ -1994,6 +2033,9 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
     }
     for lkey in lines {
         let Some(line) = ox::json_at(sandbox, &lkey) else { continue };
+        if ox::signed_value(&line["Balance"]).1 .0 != 0 {
+            return Err(TxResult::TecInternal);
+        }
         let flags = line["Flags"].as_u64().unwrap_or(0);
         let node = |field: &str| {
             line.get(field).and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s, 16).ok())
@@ -2010,6 +2052,9 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
             crate::tx::offer::owner_count_add(sandbox, &high, -1); // lsfHighReserve
         }
     }
+    if seen > MAX_ENTRIES {
+        return Ok(false);
+    }
     let amm_hint = ox::json_at(sandbox, amm_key)
         .and_then(|o| o.get("OwnerNode").and_then(|v| v.as_str()).map(str::to_string))
         .and_then(|s| u64::from_str_radix(&s, 16).ok());
@@ -2018,6 +2063,35 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
     // deleteAMMAccount (AMMHelpers.cpp:787): `if (sb.exists(ownerDirKeylet) && !sb.emptyDirDelete(ownerDirKeylet))`.
     crate::ledger::directory::empty_dir_delete(sandbox, &dir_root);
     sandbox.delete(keylet::account_root_key(amm_acct));
+    Ok(true)
+}
+
+/// `deleteAMMAccountIfEmpty`, once the last token is burnt: the pool goes, with the LPTokenBalance it had before (it is written only where the pool
+/// stays; mainnet #107662483 88C9F7289CD1: FinalFields.LPTokenBalance 135137.78…, no PreviousFields).
+fn delete_emptied_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20], before: Option<&serde_json::Value>) -> Result<(), TxResult> {
+    use crate::tx::offer as ox;
+    let emptied = ox::json_at(sandbox, amm_key);
+    if let Some(b) = before {
+        ox::put_json(sandbox, *amm_key, b);
+    }
+    if !delete_amm(sandbox, amm_key, amm_acct)? {
+        if let Some(e) = emptied {
+            ox::put_json(sandbox, *amm_key, &e);
+        }
+    }
+    Ok(())
+}
+
+/// `checkAMMPrecisionLoss` after a deposit or a withdrawal under fixCleanup3_3_0: whether what the pool still has covers the tokens that are out.
+fn pool_covers_tokens(sandbox: &Sandbox, tx: &TxFields, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20]) -> bool {
+    use crate::tx::amm_swap::{holds, n_mul, n_sqrt, Rnd};
+    let left = crate::tx::offer::json_at(sandbox, amm_key)
+        .and_then(|o| keylet::amount_mant_exp(&serde_json::Value::String(o["LPTokenBalance"]["value"].as_str()?.to_string())));
+    let sides: Vec<_> = ["Asset", "Asset2"].iter().filter_map(|f| tx.fields.get(*f).and_then(asset_leg)).map(|l| holds(sandbox, amm_acct, &l)).collect();
+    match (left, sides.as_slice()) {
+        (Some(left), [p1, p2]) if crate::ledger::amendments::fix_cleanup_3_3_0(sandbox) => !amm_precision_lost(n_sqrt(n_mul(*p1, *p2, Rnd::Near)), left),
+        _ => true,
+    }
 }
 
 /// rippled `initializeFeeAuctionVote` (AMMHelpers.cpp:791-845), run when a
@@ -2259,6 +2333,16 @@ fn payout_proportional_to(
     if shares.iter().any(|(_, sh)| sh.0 == 0) {
         return Err(TxResult::AmmFailed);
     }
+    // Finding 471: withdraw()'s own guards (AMMWithdraw.cpp:591-640), more tokens than the pool has given out first.
+    if ox::me_cmp(tokens, total_lp).is_gt() {
+        return Err(TxResult::TecInternal);
+    }
+    if let [(l1, s1), (l2, s2)] = shares.as_slice() {
+        let has = |l: &ox::Leg| crate::tx::amm_swap::holds(sandbox, amm_acct, l);
+        if let Some(refused) = withdraw_pool_guards(*s1, has(l1), Some(*s2), has(l2), tokens, total_lp) {
+            return Err(refused);
+        }
+    }
     // Finding 399: rippled's `withdraw()` runs `sufficientReserve` for EACH asset right before its
     // send, in every mode (AMMWithdraw.cpp:765/785) — these two-asset equal withdrawals included.
     // #107210679 D214A6C8C464: a tfWithdrawAll at OwnerCount 9 with 2.799986 XRP and no line for
@@ -2312,6 +2396,11 @@ fn withdraw_reserve_ok(sandbox: &Sandbox, account: &[u8; 20], leg: &crate::tx::o
 }
 
 impl Transactor for AMMWithdrawTransactor {
+    /// `applyGuts` and `equalWithdrawTokens` catch what the amounts throw.
+    fn thrown_as(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        pool_thrown_as(tx, sandbox, 0x0003_0000)
+    }
+
     fn preflight(&self, tx: &TxFields) -> TxResult {
         if tx.tx_type != "AMMWithdraw" { return TxResult::Malformed; }
         if tx.fee_missing() { return TxResult::BadFee; }
@@ -2395,6 +2484,10 @@ impl Transactor for AMMWithdrawTransactor {
         const TF_WITHDRAW_ALL: u64 = 0x0002_0000;
         const TF_ONE_ASSET_WITHDRAW_ALL: u64 = 0x0004_0000;
         let flags = tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0);
+        // Finding 456: tokens that are not this pool's, asked of LPTokenIn before how many they are and of EPrice after.
+        if tx.fields.get("LPTokenIn").is_some_and(|v| !same_asset(v, &lp_leg)) {
+            return TxResult::BadAmmTokens;
+        }
         // tokensWithdraw(): the whole position under either WithdrawAll flag.
         if flags & (TF_WITHDRAW_ALL | TF_ONE_ASSET_WITHDRAW_ALL) == 0 {
             if let Some(want) = tx.fields.get("LPTokenIn").and_then(keylet::amount_mant_exp) {
@@ -2402,6 +2495,9 @@ impl Transactor for AMMWithdrawTransactor {
                     return TxResult::AmmInvalidTokens;
                 }
             }
+        }
+        if tx.fields.get("EPrice").is_some_and(|v| !same_asset(v, &lp_leg)) {
+            return TxResult::BadAmmTokens;
         }
         // Finding 387 — tfLPToken and tfWithdrawAll pay out BOTH pool assets
         // without naming either, so `checkAmount` runs on the two pool
@@ -2509,17 +2605,20 @@ impl Transactor for AMMWithdrawTransactor {
                                 .find(|l| l.cur != leg.cur || l.issuer != leg.issuer)
                                 .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
                                 .unwrap_or((0, 0));
+                            if ox::me_cmp(lp_bal, total_lp).is_gt() {
+                                sandbox.restore_snapshot(snap);
+                                return TxResult::TecInternal; // finding 471
+                            }
                             if let Some(t) = withdraw_pool_guards(out, bal, None, other_bal, lp_bal, total_lp) {
                                 sandbox.restore_snapshot(snap);
                                 return t;
                             }
-                            if out.0 > 0 {
-                                if !withdraw_reserve_ok(sandbox, &tx.account, &leg, pre_fee_xrp) {
-                                    sandbox.restore_snapshot(snap);
-                                    return TxResult::InsufficientReserve; // finding 156
-                                }
-                                ox::move_leg(sandbox, &amm_acct, &tx.account, &leg, out);
+                            // Whatever the amount is, also nothing (findings 156, 506).
+                            if !withdraw_reserve_ok(sandbox, &tx.account, &leg, pre_fee_xrp) {
+                                sandbox.restore_snapshot(snap);
+                                return TxResult::InsufficientReserve;
                             }
+                            ox::move_leg(sandbox, &amm_acct, &tx.account, &leg, out);
                         }
                     }
                 }
@@ -2541,18 +2640,19 @@ impl Transactor for AMMWithdrawTransactor {
             // 419A5D2C (tfWithdrawAll by the only LP): mainnet deletes the two
             // pool asset lines and the AMM object where we left them
             // zeroed-Modified — 12v12 with three ops flipped 1→2.
+            // Finding 472: the precision test is asked of these two modes as of every other.
+            if !pool_covers_tokens(sandbox, tx, &amm_key, &amm_acct) {
+                sandbox.restore_snapshot(snap);
+                return TxResult::PrecisionLoss;
+            }
             let lpt_zero = ox::json_at(sandbox, &amm_key)
                 .and_then(|o| o["LPTokenBalance"]["value"].as_str().map(|v| v == "0"))
                 .unwrap_or(false);
             if lpt_zero {
-                // deleteAMMAccountIfEmpty (AMMWithdraw.cpp:871-896) writes the new LPTokenBalance only when the AMM survives: a
-            // withdrawal that empties the pool deletes the AMM with the balance it had (mainnet #107662483
-            // 88C9F7289CD1: FinalFields.LPTokenBalance 135137.78…, no PreviousFields). So the AMM goes back to its
-            // content before the burn, then delete_amm erases it.
-                if let Some(b) = &amm_before {
-                    ox::put_json(sandbox, amm_key, b);
+                if let Err(refused) = delete_emptied_amm(sandbox, &amm_key, &amm_acct, amm_before.as_ref()) {
+                    sandbox.restore_snapshot(snap);
+                    return refused;
                 }
-                delete_amm(sandbox, &amm_key, &amm_acct);
             }
             return TxResult::Success;
         }
@@ -2600,7 +2700,8 @@ impl Transactor for AMMWithdrawTransactor {
         const TF_LIMIT_LP_TOKEN_W: u64 = 0x0040_0000;
         let v13 = crate::ledger::amendments::enabled(sandbox, FIX_AMM_V1_3);
         let mut single_zero_tokens: Option<TxResult> = None;
-        let single_asset_burn = if tx.fields.get("LPTokenIn").is_none() && wd_flags & TF_LIMIT_LP_TOKEN_W == 0 {
+        const TF_TWO_ASSET_W: u64 = 0x0010_0000;
+        let single_asset_burn = if tx.fields.get("LPTokenIn").is_none() && wd_flags & (TF_LIMIT_LP_TOKEN_W | TF_TWO_ASSET_W) == 0 {
             (|| {
                 let v = tx.fields.get("Amount")?;
                 let leg = ox::leg_of(v)?;
@@ -2706,13 +2807,12 @@ impl Transactor for AMMWithdrawTransactor {
         };
         // tfTwoAsset: Amount/Amount2 are MAXIMA and the pool ratio picks the
         // pair — moving them verbatim withdraws whatever was asked for.
-        const TF_TWO_ASSET_W: u64 = 0x0010_0000;
-        let wd_sized: Option<(ox::Me, ox::Me, ox::Me)> = if wd_flags & TF_TWO_ASSET_W != 0 {
+        let wd_sized: Option<Result<(ox::Me, ox::Me, ox::Me), TxResult>> = if wd_flags & TF_TWO_ASSET_W != 0 {
             (|| {
                 let (av, bv) = (tx.fields.get("Amount")?, tx.fields.get("Amount2")?);
                 let (aleg, amt) = (ox::leg_of(av)?, keylet::amount_mant_exp(av)?);
                 let (bleg, amt2) = (ox::leg_of(bv)?, keylet::amount_mant_exp(bv)?);
-                equal_withdraw_limit(
+                Some(equal_withdraw_limit(
                     crate::tx::amm_swap::holds(sandbox, &amm_acct, &aleg),
                     crate::tx::amm_swap::holds(sandbox, &amm_acct, &bleg),
                     pool_lpt(sandbox)?,
@@ -2720,7 +2820,7 @@ impl Transactor for AMMWithdrawTransactor {
                     amt2,
                     aleg.xrp,
                     bleg.xrp,
-                )
+                ))
             })()
         } else {
             None
@@ -2731,9 +2831,18 @@ impl Transactor for AMMWithdrawTransactor {
         // exactly 98 % of both sides and each derived side overshot its cap
         // by a rounding hair. We fell through to the verbatim move and paid
         // the full amounts.
-        if wd_flags & TF_TWO_ASSET_W != 0 && wd_sized.is_none() {
-            return TxResult::AmmFailed;
-        }
+        let wd_sized = match wd_sized {
+            Some(Ok(sized)) => Some(sized),
+            Some(Err(refused)) => {
+                sandbox.restore_snapshot(snap);
+                return refused;
+            }
+            None if wd_flags & TF_TWO_ASSET_W != 0 => {
+                sandbox.restore_snapshot(snap);
+                return TxResult::AmmFailed;
+            }
+            None => None,
+        };
         // tfOneAssetLPToken: LPTokenIn is what is burned and the AMOUNT is
         // DERIVED from it via `ammAssetOut` (`Amount` is only a minimum) —
         // rippled `singleWithdrawTokens` (AMMWithdraw.cpp:1020).
@@ -2856,6 +2965,10 @@ impl Transactor for AMMWithdrawTransactor {
                     .and_then(|o| o["LPTokenBalance"]["value"].as_str().map(str::to_string))
                     .and_then(|s| keylet::amount_mant_exp(&serde_json::Value::String(s)));
                 if let (Some(burn), Some(lpt_total)) = (burn, lpt_total) {
+                    if ox::me_cmp(burn, lpt_total).is_gt() {
+                        sandbox.restore_snapshot(snap);
+                        return TxResult::TecInternal; // finding 471
+                    }
                     if let Some(t) = withdraw_pool_guards(amt1, cur1, second.map(|(_, a)| a), cur2, burn, lpt_total) {
                         sandbox.restore_snapshot(snap);
                         return t;
@@ -2933,19 +3046,9 @@ impl Transactor for AMMWithdrawTransactor {
         // are settled, sqrt(pool1·pool2) must still cover the LPToken balance
         // of record; a shortfall past the invariant's 1e-11 relative tolerance
         // is tecPRECISION_LOSS and nothing moves.
-        if crate::ledger::amendments::fix_cleanup_3_3_0(sandbox) {
-            use crate::tx::amm_swap::{n_mul, n_sqrt, Rnd};
-            let pools: Vec<ox::Me> = ["Asset", "Asset2"]
-                .iter()
-                .filter_map(|f| tx.fields.get(*f).and_then(asset_leg))
-                .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
-                .collect();
-            if let (Some(new_lpt), [p1, p2]) = (pool_lpt(sandbox), pools.as_slice()) {
-                if amm_precision_lost(n_sqrt(n_mul(*p1, *p2, Rnd::Near)), new_lpt) {
-                    sandbox.restore_snapshot(snap);
-                    return TxResult::PrecisionLoss;
-                }
-            }
+        if !pool_covers_tokens(sandbox, tx, &amm_key, &amm_acct) {
+            sandbox.restore_snapshot(snap);
+            return TxResult::PrecisionLoss;
         }
         // Finding 256: LAST LP OUT by tfLPToken. `LPTokenIn == lptAMMBalance`
         // is rippled's full withdrawal (AMMWithdraw.cpp:852, both balances
@@ -2961,11 +3064,10 @@ impl Transactor for AMMWithdrawTransactor {
             .and_then(|o| o["LPTokenBalance"]["value"].as_str().map(|v| v == "0"))
             .unwrap_or(false);
         if lpt_zero {
-            // As the tfWithdrawAll arm: the emptied AMM is erased with the balance it had.
-            if let Some(b) = &amm_before {
-                ox::put_json(sandbox, amm_key, b);
+            if let Err(refused) = delete_emptied_amm(sandbox, &amm_key, &amm_acct, amm_before.as_ref()) {
+                sandbox.restore_snapshot(snap);
+                return refused;
             }
-            delete_amm(sandbox, &amm_key, &amm_acct);
         }
         TxResult::Success
     }
@@ -3237,11 +3339,8 @@ fn amm_precision_lost(mean: crate::tx::offer::Me, new_lpt: crate::tx::offer::Me)
 /// `lptAMMBalance - saBurn` as AMMBid stores it (AMMBid.cpp:295): the same subtraction [`bump_lp_balance`] writes,
 /// so the floor is judged on the balance of record.
 fn lp_balance_after_burn(lpt_amm: crate::tx::offer::Me, sa_burn: crate::tx::offer::Me) -> crate::tx::offer::Me {
-    let (neg, mag) = crate::tx::offer::signed_add(false, lpt_amm, true, sa_burn);
-    if neg {
-        return (0, 0);
-    }
-    round16_nearest(mag)
+    let (neg, mag) = crate::tx::offer::stamount_signed_add(false, lpt_amm, true, sa_burn);
+    if neg { (0, 0) } else { mag }
 }
 
 /// `STAmount == beast::kZero` for an LPToken amount made from a Number (AMMBid.cpp:238): zero, or below the IOU
@@ -3426,7 +3525,11 @@ impl Transactor for AMMBidTransactor {
             tx.fields.get(f).map(|v| ox::signed_value(v).1)
         };
         let (bid_min, bid_max) = (bid_of("BidMin"), bid_of("BidMax"));
-        for b in [bid_min, bid_max].into_iter().flatten() {
+        for (f, b) in [("BidMin", bid_min), ("BidMax", bid_max)] {
+            let Some(b) = b else { continue };
+            if !same_asset(&tx.fields[f], &lp_leg) {
+                return TxResult::BadAmmTokens; // finding 456
+            }
             if ox::me_cmp(b, lp_tokens).is_gt() || !ox::me_cmp(b, lpt_amm).is_lt() {
                 return TxResult::AmmInvalidTokens;
             }
@@ -3689,8 +3792,8 @@ impl Transactor for AMMDeleteTransactor {
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         // `deleteAMMAccount`, the same tear-down the last LP's withdrawal runs
         // (delete_amm): every pool line, the AMM object, the pool account.
-        // rippled caps the lines removed per transaction at 512 and answers
-        // tecINCOMPLETE beyond that — unmodelled, no pool of that size seen.
+        // Beyond 512 entries it is tecINCOMPLETE, which keeps the deletions of
+        // lines (`processPersistentChanges`), all that this has done by then.
         let Some(key) = amm_key_from_asset_fields(tx) else { return TxResult::Malformed };
         let Some(amm) = crate::tx::offer::json_at(sandbox, &key) else { return TxResult::NoAmm };
         let Some(amm_acct) = amm
@@ -3701,8 +3804,15 @@ impl Transactor for AMMDeleteTransactor {
         else {
             return TxResult::Malformed;
         };
-        delete_amm(sandbox, &key, &amm_acct);
-        TxResult::Success
+        let before = sandbox.snapshot();
+        match delete_amm(sandbox, &key, &amm_acct) {
+            Ok(true) => TxResult::Success,
+            Ok(false) => TxResult::Incomplete,
+            Err(refused) => {
+                sandbox.restore_snapshot(before);
+                refused
+            }
+        }
     }
 }
 
@@ -4817,7 +4927,12 @@ impl Transactor for AMMClawbackTransactor {
                 }
                 let frac = ox::st_divide(amount, bal1, false);
                 // `toSTAmount(lptAMMBalance.asset(), lptAMMBalance * frac)` (AMMClawback.cpp:327), ambient ToNearest.
+                // Beyond what an amount can be it throws, and nobody catches it: tefEXCEPTION (finding 477).
                 let lp_w = crate::tx::amm_swap::st_iou(n_mul(total_lp, frac, Rnd::Near), Rnd::Near);
+                if ox::as_stamount(lp_w, false).is_err() {
+                    sandbox.restore_snapshot(snap);
+                    return TxResult::TefException;
+                }
                 let all = if fix340 { ox::me_cmp(lp_w, hold).is_ge() } else { ox::me_cmp(lp_w, hold).is_gt() };
                 if all {
                     Plan::All
@@ -4841,6 +4956,7 @@ impl Transactor for AMMClawbackTransactor {
                 }
             }
         };
+        let all = matches!(plan, Plan::All);
         let (w1, w2, tokens) = match plan {
             Plan::All => {
                 if eq(hold, total_lp) {
@@ -4862,6 +4978,10 @@ impl Transactor for AMMClawbackTransactor {
         if tokens.0 == 0 || ox::me_cmp(tokens, hold).is_gt() {
             sandbox.restore_snapshot(snap);
             return TxResult::AmmInvalidTokens;
+        }
+        if ox::me_cmp(tokens, total_lp).is_gt() {
+            sandbox.restore_snapshot(snap);
+            return TxResult::TecInternal; // finding 471
         }
         if (eq(w1, bal1) && !eq(w2, bal2))
             || (eq(w2, bal2) && !eq(w1, bal1))
@@ -4889,14 +5009,21 @@ impl Transactor for AMMClawbackTransactor {
                 sandbox.restore_snapshot(snap);
                 return TxResult::InsufficientReserve;
             }
-            ox::move_leg(sandbox, &amm_acct, &holder, leg, amt);
+            let ((), thrown) = crate::flow::exception::catching(|| ox::move_leg(sandbox, &amm_acct, &holder, leg, amt));
+            if let Some(kind) = thrown {
+                if all {
+                    sandbox.restore_snapshot(snap);
+                    return TxResult::TecInternal; // `equalWithdrawTokens` catches it (finding 482)
+                }
+                crate::flow::exception::rethrow(kind);
+            }
         }
         // Burn the LP tokens.
         if eq(tokens, hold) {
             tear_down_lp_line(sandbox, &holder, &amm_acct, lp_key, &lp_line);
         } else {
             let mut line = lp_line.clone();
-            let rest = ox::me_sub(hold, tokens);
+            let rest = ox::stamount_signed_add(false, hold, true, tokens).1; // `redeemIOU`: the line's own operator
             let neg = holder >= amm_acct;
             line["Balance"]["value"] = serde_json::Value::String(if neg {
                 format!("-{}", ox::me_to_value_string(rest))
@@ -4909,11 +5036,10 @@ impl Transactor for AMMClawbackTransactor {
         bump_lp_balance(sandbox, &amm_key, tokens, false);
         let new_lpt = read_lpt(sandbox).unwrap_or((0, 0));
         if new_lpt.0 == 0 {
-            // AMMClawback empties the pool through AMMWithdraw::deleteAMMAccountIfEmpty too: no balance write.
-            if let Some(b) = &amm_before {
-                ox::put_json(sandbox, amm_key, b);
+            if let Err(refused) = delete_emptied_amm(sandbox, &amm_key, &amm_acct, amm_before.as_ref()) {
+                sandbox.restore_snapshot(snap);
+                return refused;
             }
-            delete_amm(sandbox, &amm_key, &amm_acct);
         } else if crate::ledger::amendments::fix_cleanup_3_3_0(sandbox) && v13 {
             // Finding 259's precision test, as AMMWithdraw runs it.
             let p1 = crate::tx::amm_swap::holds(sandbox, &amm_acct, &a1);
@@ -5504,6 +5630,39 @@ mod vault_pseudo_address_tests {
             }
             let mut sb = Sandbox::new(&st);
             assert_eq!(AMMCreateTransactor.do_apply(&create(), &mut sb), TxResult::Duplicate);
+        }
+    }
+}
+
+#[cfg(test)]
+mod one_asset_tests {
+    use super::*;
+
+    fn n(s: &str) -> Number {
+        num(keylet::amount_mant_exp(&serde_json::json!(s)).unwrap()).unwrap()
+    }
+
+    /// Equation 3 against #105719563 `98A6B1C4`'s pool: 4435 PLX into 1793413.846406219 at fee 250, against 152935.7034799657 LPT. With a
+    /// tolerance: `c` takes one number near 1.0012 from another, so three digits go, and what the last ones are depends on `Number`'s scale; the
+    /// ledger's own digits are the replays' to judge.
+    #[test]
+    fn a_deposit_buys_the_main_networks_tokens() {
+        let bought = |balance: &str, deposit: &str, lpt: &str, fee: u16| {
+            let tokens = me_of(lp_tokens_out_n(n(balance), n(deposit), n(lpt), fee).unwrap());
+            ox::me_to_value_string(tokens).parse::<f64>().unwrap()
+        };
+        let (got, exact) = (bought("1793413.846406219", "4435", "152935.7034799657", 250), 188.746_914_348_168_72_f64);
+        assert!(((got - exact) / exact).abs() < 1e-11, "{got}");
+        assert!(bought("1000", "100", "500", 1000) < bought("1000", "100", "500", 0), "a fee leaves fewer");
+    }
+
+    /// Equation 4 is equation 3 the other way round.
+    #[test]
+    fn the_tokens_cost_what_they_were_bought_for() {
+        for fee in [0, 250, 1000] {
+            let tokens = lp_tokens_out_n(n("1000"), n("100"), n("500"), fee).unwrap();
+            let cost = ox::me_to_value_string(me_of(amm_asset_in_n(n("1000"), n("500"), tokens, fee, false).unwrap())).parse::<f64>().unwrap();
+            assert!((cost - 100.0).abs() < 1e-9, "{fee}: {cost}");
         }
     }
 }

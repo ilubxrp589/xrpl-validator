@@ -82,20 +82,7 @@ impl PathElement {
     pub fn from_json(v: &serde_json::Value) -> Option<PathElement> {
         let mut t = v.get("type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let account = v.get("account").and_then(|x| x.as_str()).and_then(decode20);
-        let currency = v.get("currency").and_then(|x| x.as_str()).and_then(|s| {
-            if s == "XRP" {
-                Some([0u8; 20])
-            } else if s.len() == 40 {
-                hex::decode(s).ok().and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
-            } else if s.len() == 3 {
-                // A standard currency code: bytes 12..15 of the 20-byte form.
-                let mut c = [0u8; 20];
-                c[12..15].copy_from_slice(s.as_bytes());
-                Some(c)
-            } else {
-                None
-            }
-        });
+        let currency = v.get("currency").and_then(|x| x.as_str()).and_then(crate::tx::offer::currency20);
         let issuer = v.get("issuer").and_then(|x| x.as_str()).and_then(decode20);
         let token = v.get("mpt_issuance_id").and_then(|x| x.as_str()).and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok());
         if t == 0 {

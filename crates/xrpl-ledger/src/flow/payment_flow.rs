@@ -36,8 +36,26 @@ use xrpl_core::types::Hash256;
 /// while the model engine in `tx::offer` / `tx::payment` is calibrated at
 /// sixteen digits and has not been audited for nineteen.
 pub fn port_enabled() -> bool {
+    #[cfg(test)]
+    if PORT.with(std::cell::Cell::get) {
+        return true;
+    }
     crate::tx::number::mantissa_scale() != crate::tx::number::MantissaScale::Small
         || std::env::var("XRPL_FLOW_ENGINE").map(|v| v == "port").unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with this engine at sixteen digits, as the live validator runs it.
+#[cfg(test)]
+pub(crate) fn with_port<R>(f: impl FnOnce() -> R) -> R {
+    PORT.with(|p| p.set(true));
+    let r = f();
+    PORT.with(|p| p.set(false));
+    r
 }
 
 /// An amount from a transaction field: XRP drops or an IOU with its asset.
@@ -53,20 +71,7 @@ pub fn amount_from_json(v: &serde_json::Value) -> Option<StAmountJson> {
         return Some(StAmountJson { asset: Asset::XRP, amount: EitherAmount::Xrp(d) });
     }
     let cur = v.get("currency").and_then(|c| c.as_str())?;
-    let currency: [u8; 20] = if cur == "XRP" {
-        [0; 20]
-    } else if cur.len() == 40 {
-        hex::decode(cur).ok().and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())?
-    } else {
-        // A 3-letter code: rippled's standard currency layout.
-        let mut c = [0u8; 20];
-        let b = cur.as_bytes();
-        if b.len() != 3 {
-            return None;
-        }
-        c[12..15].copy_from_slice(b);
-        c
-    };
+    let currency = crate::tx::offer::currency20(cur)?;
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
     let (neg, me): (bool, Me) = crate::tx::offer::signed_value(v);
     Some(StAmountJson { asset: Asset::iou(currency, issuer), amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })

@@ -52,6 +52,10 @@ pub enum TxResult {
     NoIssuer,
     /// Object not found.
     NoEntry,
+    /// tecINCOMPLETE: more of a pool's lines than one transaction deletes; those it did delete stay deleted.
+    Incomplete,
+    /// tecNO_SUITABLE_NFTOKEN_PAGE: 32 tokens alike in their last 96 bits fill the only page that could take one more.
+    NoSuitableNftPage,
     /// The named target object does not exist (PaymentChannelClaim's missing
     /// channel is tecNO_TARGET where PaymentChannelFund's is tecNO_ENTRY —
     /// rippled keeps the two codes distinct per transactor).
@@ -233,6 +237,8 @@ pub enum TxResult {
     BadAmount,
     /// Invalid sequence.
     BadSequence,
+    /// temBAD_AMM_TOKENS: an amount of LPTokens that are not this pool's; seen in a Batch alone.
+    BadAmmTokens,
     /// temINVALID_FLAG — Batch: not exactly one mode flag, or tfInnerBatchTxn on the outer.
     InvalidFlag,
     /// temREDUNDANT — Batch: duplicate inner, or duplicate (account, sequence) under AllOrNothing/UntilFailure;
@@ -307,6 +313,10 @@ pub enum TxResult {
     /// tefINTERNAL — a ledger object rippled expects is missing (a vault share's issuer
     /// root or its vault, MPTokenHelpers.cpp:420, :426).
     TefInternal,
+    /// tefNO_DST_PARTIAL — a partial payment to an account that is not there, in a Batch (alone in a closed ledger it is judged further).
+    TefNoDstPartial,
+    /// tefBAD_PATH_COUNT — more than six paths, or one longer than eight, in a Batch.
+    TefBadPathCount,
     /// tefBAD_LEDGER — the ledger is not in the state a transactor's own bookkeeping left it
     /// (VaultDelete.cpp:117, :155, :169, :203, :212).
     TefBadLedger,
@@ -373,6 +383,8 @@ impl TxResult {
             | TxResult::BadCredentials
             | TxResult::NoIssuer
             | TxResult::NoEntry
+            | TxResult::NoSuitableNftPage
+            | TxResult::Incomplete
             | TxResult::NoTarget
             | TxResult::Killed
             | TxResult::InsufReserveOffer
@@ -473,6 +485,8 @@ impl TxResult {
             TxResult::Expired => "tecEXPIRED",
             TxResult::CryptoConditionError => "tecCRYPTOCONDITION_ERROR",
             TxResult::TecFailedProcessing => "tecFAILED_PROCESSING",
+            TxResult::NoSuitableNftPage => "tecNO_SUITABLE_NFTOKEN_PAGE",
+            TxResult::Incomplete => "tecINCOMPLETE",
             TxResult::TecPseudoAccount => "tecPSEUDO_ACCOUNT",
             TxResult::TecAmmAccount => "tecAMM_ACCOUNT",
             TxResult::WrongAsset => "tecWRONG_ASSET",
@@ -480,6 +494,8 @@ impl TxResult {
             TxResult::Disabled => "temDISABLED",
             TxResult::TefInternal => "tefINTERNAL",
             TxResult::TefBadLedger => "tefBAD_LEDGER",
+            TxResult::TefNoDstPartial => "tefNO_DST_PARTIAL",
+            TxResult::TefBadPathCount => "tefBAD_PATH_COUNT",
             TxResult::TefException => "tefEXCEPTION",
             TxResult::TefInvariantFailed => "tefINVARIANT_FAILED",
             TxResult::TefTooBig => "tefTOO_BIG",
@@ -534,6 +550,7 @@ impl TxResult {
             TxResult::BadFee => "temBAD_FEE",
             TxResult::BadAmount => "temBAD_AMOUNT",
             TxResult::BadSequence => "temBAD_SEQUENCE",
+            TxResult::BadAmmTokens => "temBAD_AMM_TOKENS",
             TxResult::BadTransferRate => "temBAD_TRANSFER_RATE",
             TxResult::BadExpiration => "temBAD_EXPIRATION",
             TxResult::BadQuorum => "temBAD_QUORUM",
@@ -705,6 +722,19 @@ pub trait Transactor {
 
     /// Apply state modifications to the sandbox.
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult;
+
+    /// What the transaction comes to when its `do_apply` throws (`flow::exception::throw`, outside a flow): nothing of it stands
+    /// (applySteps.cpp, `doApply`'s catch). A transactor of rippled's that catches for itself says so here.
+    fn thrown_as(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        let _ = (tx, sandbox);
+        TxResult::TefException
+    }
+
+    /// `do_apply` as every apply pipeline runs it: with what it throws (finding 482).
+    fn run(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        let (result, thrown) = crate::flow::exception::catching(|| self.do_apply(tx, sandbox));
+        if thrown.is_some() { self.thrown_as(tx, sandbox) } else { result }
+    }
 }
 
 /// Deduct fee from sender and increment sequence.
