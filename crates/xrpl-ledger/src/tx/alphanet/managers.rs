@@ -27,7 +27,7 @@ pub(crate) fn manager_key(vault: &Hash256) -> Hash256 {
     index(b'9', &[&vault.0])
 }
 
-fn position_key(vault: &Hash256, a: &HeldAsset) -> Hash256 {
+pub(super) fn position_key(vault: &Hash256, a: &HeldAsset) -> Hash256 {
     match a {
         HeldAsset::Xrp => index(b'!', &[&vault.0, &[0; 40]]),
         HeldAsset::Iou { currency, issuer } => index(b'!', &[&vault.0, issuer, currency]),
@@ -44,7 +44,7 @@ fn asset_in(v: &Value, f: &str) -> Said<HeldAsset> {
 }
 
 /// The entries of a mandate: which asset, and its terms.
-fn mandate(e: &Value) -> Vec<(HeldAsset, Value)> {
+pub(super) fn mandate(e: &Value) -> Vec<(HeldAsset, Value)> {
     let all = e["Mandate"].as_array().into_iter().flatten().map(|m| &m["MandateEntry"]);
     all.filter_map(|m| Some((asset_in(m, "Asset").ok()?, m.clone()))).collect()
 }
@@ -55,7 +55,7 @@ fn due(sb: &Sandbox, m: &Value) -> bool {
     has(m, "PendingUpdate") && now(sb) >= u32_of(m, "PendingUntil").unwrap_or(0)
 }
 
-const ROLES: [&str; 3] = ["Manager", "Valuer", "Guardian"];
+pub(super) const ROLES: [&str; 3] = ["Manager", "Valuer", "Guardian"];
 
 /// `effectiveVaultRoles`: manager, valuer, guardian.
 fn roles(sb: &Sandbox, m: &Value) -> [Option<Id>; 3] {
@@ -68,7 +68,7 @@ pub(super) fn has_role(sb: &Sandbox, vault: &Hash256, who: &Id) -> bool {
     manager(sb, vault).is_some_and(|m| roles(sb, &m).contains(&Some(*who)))
 }
 
-const TERMS: [&str; 9] = [
+pub(super) const TERMS: [&str; 9] = [
     "DeployedMaximum", "CoverRateMinimum", "CoverRateLiquidation", "ManagementFeeRate", "PerformanceFeeRate", "MarkMoveLimit", "MarkHaltPeriod",
     "MarkStaleAfter", "Timelock",
 ];
@@ -111,12 +111,12 @@ fn may_be(sb: &Sandbox, v: &Value, r: &[Option<Id>; 3]) -> Step {
 
 // ---- what it holds --------------------------------------------------------------------------------------------------
 
-fn held(sb: &Sandbox, v: &Value, a: &HeldAsset) -> Said<Number> {
+pub(super) fn held(sb: &Sandbox, v: &Value, a: &HeldAsset) -> Said<Number> {
     Ok(holding::account_holds(sb, &pool(v)?, a, false, false).number())
 }
 
 /// `positionValue`: at its mark.
-fn value(sb: &Sandbox, v: &Value, a: &HeldAsset, p: &Value) -> Said<Number> {
+pub(super) fn value(sb: &Sandbox, v: &Value, a: &HeldAsset, p: &Value) -> Said<Number> {
     Ok(sum(asset(v)?, DOWN.mul(held(sb, v, a)?, number_field(p, "MarkPrice"))?, DOWN)?.number())
 }
 
@@ -141,7 +141,7 @@ pub(super) fn marks(sb: &Sandbox, vault: &Hash256, v: &Value) -> Step {
 }
 
 /// `minimumManagerCover`.
-fn least_cover(n: Number, m: &Value) -> Said<Number> {
+pub(super) fn least_cover(n: Number, m: &Value) -> Said<Number> {
     part(n, u32_of(m, "CoverRateMinimum").unwrap_or(0), UP)
 }
 
@@ -200,7 +200,7 @@ pub(super) fn set_preclaim(tx: &TxFields, sb: &Sandbox) -> Step {
 }
 
 /// `isLooseningField`: what gives the manager more room waits for the timelock.
-fn looser(f: &str, was: &Value, new: &Value) -> bool {
+pub(super) fn looser(f: &str, was: &Value, new: &Value) -> bool {
     if f == "DeployedMaximum" {
         return new.get(f).and_then(number_from_json) > Some(number_field(was, f));
     }
@@ -212,7 +212,7 @@ fn looser(f: &str, was: &Value, new: &Value) -> bool {
 }
 
 /// `isLooseningMandate`.
-fn wider(was: &[(HeldAsset, Value)], new: &[(HeldAsset, Value)]) -> bool {
+pub(super) fn wider(was: &[(HeldAsset, Value)], new: &[(HeldAsset, Value)]) -> bool {
     new.iter().any(|(a, n)| {
         let Some((_, o)) = was.iter().find(|(b, _)| a == b) else { return true };
         let (old, max) = (number_field(o, "PositionMaximum"), number_field(n, "PositionMaximum"));

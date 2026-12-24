@@ -124,8 +124,7 @@ fn created(tx: &TxFields, sb: &mut Sandbox) -> Step {
     let (a, to) = amount(f, "Amount").zip(account(f, "Destination")).ok_or(TxResult::Malformed)?;
     no(is_channel_expired(sb, f["CancelAfter"].as_u64()), TxResult::Expired)?;
     if super::enabled(sb, "Sponsor") {
-        let prior = balance(sb, &me).saturating_add(tx.account_fee());
-        no(prior < reserve(sb, &me, 1), TxResult::InsufficientReserve)?;
+        sponsor::affords(sb, tx, 1, TxResult::InsufficientReserve)?;
     }
     let n = sequence(tx);
     let key = keylet::pay_channel_key(&me, &to, n);
@@ -146,9 +145,11 @@ fn created(tx: &TxFields, sb: &mut Sandbox) -> Step {
     if by != me && by != to && matches!(a.asset, HeldAsset::Iou { .. }) {
         ch["IssuerNode"] = listed(sb, &by, &key);
     }
+    let payer = sponsor::payer(tx, &me);
+    sponsor::mark(&mut ch, "Sponsor", payer);
     put_json(sb, key, &ch);
     lock(sb, &me, &a)?;
-    owner_count_add(sb, &me, 1);
+    sponsor::owner_count(sb, &me, payer, 1);
     Ok(())
 }
 

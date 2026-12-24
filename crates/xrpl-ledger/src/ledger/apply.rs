@@ -123,7 +123,7 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
     sandbox.restore_snapshot(snapshot);
 }
 
-/// True when the two AccountRoot images differ in OwnerCount alone.
+/// True when the two AccountRoot images differ in OwnerCount alone, and in the counts of who pays for what (AlphaNet, `Sponsor`).
 fn only_owner_count_moved(before: &[u8], after: &[u8]) -> bool {
     let (Ok(mut a), Ok(mut b)) = (
         serde_json::from_slice::<serde_json::Value>(before),
@@ -132,8 +132,10 @@ fn only_owner_count_moved(before: &[u8], after: &[u8]) -> bool {
         return false;
     };
     if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object_mut()) {
-        a.remove("OwnerCount");
-        b.remove("OwnerCount");
+        for count in ["OwnerCount", "SponsoredOwnerCount", "SponsoringOwnerCount"] {
+            a.remove(count);
+            b.remove(count);
+        }
     }
     a == b
 }
@@ -274,7 +276,7 @@ pub fn apply_transaction_set(
                         super::transactor::stamp_account_txn_id(tx, &mut sandbox, txn_id_armed);
                     }
 
-                    let apply_result = transactor.do_apply(tx, &mut sandbox);
+                    let apply_result = super::post_apply::do_apply(&*transactor, tx, &mut sandbox, &HashMap::new());
                     if apply_result.is_success() {
                         // Success-only (Transactor.cpp:660; a tec rolls the
                         // stamp back with the rest of doApply's writes).

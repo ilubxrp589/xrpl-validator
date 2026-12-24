@@ -17,7 +17,13 @@
 #[cfg(feature = "pq")]
 pub mod alphanet_code;
 #[cfg(feature = "pq")]
+pub mod alphanet_curve;
+#[cfg(feature = "pq")]
 pub mod alphanet_exam;
+#[cfg(feature = "pq")]
+pub mod alphanet_lattice;
+#[cfg(feature = "pq")]
+pub mod alphanet_receipts;
 pub mod native_apply;
 pub mod meta_check;
 pub mod invariant_watch;

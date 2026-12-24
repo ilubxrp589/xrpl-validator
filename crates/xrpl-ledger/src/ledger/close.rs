@@ -139,7 +139,8 @@ pub fn apply_in_passes<T>(set: Vec<T>, mut apply: impl FnMut(&T, bool) -> ApplyO
 /// (Transactor.cpp: tecOVERSIZE, tecKILLED, tecINCOMPLETE and tecEXPIRED go to processPersistentChanges
 /// whatever the flags). The same code from preclaim waits like any tec: preclaim's `likelyToClaimFee` is
 /// false under tapRETRY (applySteps.h), so the transaction is not applied and is retried.
-pub const ALWAYS_CLAIMED: [&str; 4] = ["tecOVERSIZE", "tecKILLED", "tecINCOMPLETE", "tecEXPIRED"];
+/// The last is AlphaNet's: what an escrow's or a contract's code refused. No other network has that result.
+pub const ALWAYS_CLAIMED: [&str; 5] = ["tecOVERSIZE", "tecKILLED", "tecINCOMPLETE", "tecEXPIRED", "tecBYTECODE_REJECTED"];
 
 #[cfg(test)]
 mod tests {

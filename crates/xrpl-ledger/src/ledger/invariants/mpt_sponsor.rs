@@ -176,7 +176,9 @@ fn is_confidential_tx(tx_type: &str, view: &View<'_>) -> bool {
         | "ConfidentialMPTConvert"
         | "ConfidentialMPTConvertBack"
         | "ConfidentialMPTMergeInbox"
-        | "ConfidentialMPTClawback" => true,
+        | "ConfidentialMPTClawback"
+        // AlphaNet's.
+        | "ConfidentialMPTMigrate" => true,
         "ConfidentialMPTMirrorUpdate" | "ConfidentialMPTHolderKeyUpdate" => view.enabled("ConfidentialMPTKeyRotation"),
         _ => false,
     }
@@ -210,6 +212,8 @@ pub struct ValidMPTIssuance {
     reference_holding_mutated: Option<Hash256>,
     /// Deleted MPTokens and RippleStates (key, content at deletion).
     deleted_holdings: Vec<(Hash256, Value)>,
+    /// AlphaNet's issuances with a schema (`MPTStructuredData`) that are new, or whose schema or data changed.
+    described: Vec<Value>,
     /// rippled 3.5.0 `issuanceFlagsCleared_` (MPTInvariant.cpp:94-96): the flags other than lsfMPTLocked some
     /// modified issuance lost. Collected whatever the rules; read under fixCleanup3_5_0.
     issuance_flags_cleared: u32,
@@ -235,8 +239,15 @@ impl Invariant for ValidMPTIssuance {
                 if bp != ap || (ap && b != a) {
                     self.reference_holding_mutated = Some(*c.key);
                 }
+                let says = |f: &str| after.get("MPTokenSchema").is_some() && before.get(f) != after.get(f);
+                if says("MPTokenSchema") || says("MPTokenMetadata") {
+                    self.described.push(after.clone());
+                }
             } else {
                 self.issuances_created += 1;
+                if after.get("MPTokenSchema").is_some() {
+                    self.described.push(after.clone());
+                }
                 if after.get("ReferenceHolding").is_some() {
                     self.reference_holding_set_on_create = Some(*c.key);
                 }
@@ -277,20 +288,28 @@ impl Invariant for ValidMPTIssuance {
                     h(&k.0)
                 ));
             }
-            // AlphaNet: a vault's manager may sell all of what it bought.
-            let sold = txn == "VaultTrade" && cx.view.enabled("ManagedVault");
-            if !self.deleted_holdings.is_empty() && txn != "VaultDelete" && !sold {
+            // AlphaNet: a vault's manager may sell all of what it bought, though not the last of the vault's own asset.
+            let trade = txn == "VaultTrade" && cx.view.enabled("ManagedVault");
+            if !self.deleted_holdings.is_empty() && txn != "VaultDelete" {
+                let sold = |a: Option<AccountId>, of: Option<HeldAsset>| {
+                    let vault = a.filter(|_| trade).and_then(|a| cx.view.read(&keylet::account_root_key(&a)));
+                    let vault = vault.and_then(|r| mptx::key_field(&r, "VaultID")).and_then(|k| cx.view.read(&k));
+                    vault.is_some_and(|v| mptx::parse_asset(&v["Asset"]) != of)
+                };
                 let is_vault_pseudo = |a: Option<AccountId>| {
                     a.and_then(|a| cx.view.read(&keylet::account_root_key(&a))).is_some_and(|r| r.get("VaultID").is_some())
                 };
                 for (k, holding) in &self.deleted_holdings {
                     let offending = if is(holding, "MPToken") {
-                        is_vault_pseudo(account(holding, "Account"))
+                        let who = account(holding, "Account");
+                        is_vault_pseudo(who) && !sold(who, mpt_id_field(holding, "MPTokenIssuanceID").map(HeldAsset::Mpt))
                     } else {
                         // Each limit's issuer is the other side's account.
                         let low = holding.get("LowLimit").and_then(crate::tx::offer::amount_issuer20);
                         let high = holding.get("HighLimit").and_then(crate::tx::offer::amount_issuer20);
-                        is_vault_pseudo(low) || is_vault_pseudo(high)
+                        let currency = holding.get("Balance").and_then(crate::tx::offer::amount_currency20);
+                        let of = |issuer: Option<AccountId>| currency.zip(issuer).map(|(currency, issuer)| HeldAsset::Iou { currency, issuer });
+                        is_vault_pseudo(low) && !sold(low, of(high)) || is_vault_pseudo(high) && !sold(high, of(low))
                     };
                     if offending {
                         errs.push(format!(
@@ -312,6 +331,9 @@ impl Invariant for ValidMPTIssuance {
         let may = if cx.tx.tx_type == "CouponScheduleDelete" { 0x0100 } else { 0 };
         if fix350 && self.issuance_flags_cleared & !may != 0 {
             return Err(format!("immutable MPTokenIssuance flag cleared: {:#x}", self.issuance_flags_cleared));
+        }
+        if !self.described.is_empty() && cx.view.enabled("MPTStructuredData") && !self.described.iter().all(crate::tx::alphanet::confidential::describes_itself) {
+            return Err("a MPTokenIssuance's data is not what its schema describes".to_string());
         }
         if fix350 {
             for (k, holding) in &self.deleted_holdings {
@@ -639,6 +661,7 @@ struct ConfChanges {
     bad_coa: bool,
     changes_confidential_fields: bool,
     bad_version: bool,
+    bad_adds: bool,
 }
 
 /// `toSignedMPTAmount` (MPTInvariant.cpp:48-52): clamped to the cap.
@@ -696,6 +719,8 @@ impl Invariant for ValidConfidentialMPToken {
                 let inbox = a.get("ConfidentialBalanceInbox").is_some();
                 let spending = a.get("ConfidentialBalanceSpending").is_some();
                 let auditor = a.get("AuditorEncryptedBalance").is_some();
+                // `kLatticeMaxAdds` (AlphaNet).
+                ch.bad_adds |= u32_of(a, "ConfidentialAdds").unwrap_or(0) > 23;
                 if inbox != spending || inbox != issuer_bal || (auditor && !issuer_bal) {
                     ch.bad_consistency = true;
                 }
@@ -805,6 +830,9 @@ impl Invariant for ValidConfidentialMPToken {
                         ch.outstanding_delta
                     ));
                 }
+            }
+            if ch.bad_adds {
+                return Err(format!("more was added to an encrypted balance of MPT {mpt} than its noise allows"));
             }
             if ch.bad_version {
                 return Err(format!(
@@ -1166,7 +1194,7 @@ fn root_u32(sle: Option<&Value>, field: &str) -> i64 {
 }
 
 /// `getLedgerEntryOwnerCount(sle)` (SponsorHelpers.cpp:287-313).
-fn ledger_entry_owner_count(sle: &Value) -> i64 {
+pub(crate) fn ledger_entry_owner_count(sle: &Value) -> i64 {
     match entry_type(sle) {
         // calculateOracleReserve (OracleHelpers.h:12-23): 2 over five price pairs, else 1.
         Some("Oracle") => {
@@ -1186,6 +1214,9 @@ fn ledger_entry_owner_count(sle: &Value) -> i64 {
         }
         // rippled's UNREACHABLE: an AccountRoot is never object-sponsored.
         Some("AccountRoot") => 0,
+        // calculateAdditionalReserve: an escrow with code (AlphaNet).
+        Some("Escrow") => crate::tx::escrow::items(sle.get("Bytecode")) as i64,
+        Some("TransactionProposal") => crate::tx::alphanet::proposals::counts(sle),
         _ => 1,
     }
 }
@@ -1697,6 +1728,31 @@ mod tests {
         assert_eq!(vi(MAINNET, &[delete(lk, line)], &[], &ts, "tesSUCCESS"), Ok(()));
     }
 
+    /// AlphaNet: a vault's manager sells all of what it bought, but not the last of the vault's own asset.
+    #[test]
+    fn a_managers_trade_may_end_a_position() {
+        let (own, bought) = (mptid(5, GW), mptid(6, GW));
+        let vault = (Hash256([0xAB; 32]), json!({"LedgerEntryType": "Vault", "Asset": {"mpt_issuance_id": hx(&own)}}));
+        let extra = [(rk(&PSEUDO), root(&PSEUDO, json!({"VaultID": "AB".repeat(32), "Sequence": 0}))), vault];
+        let on: Vec<&str> = MAINNET.iter().copied().chain(["ManagedVault"]).collect();
+        let sale = txn("VaultTrade", json!({}));
+        let gone = |id: &MptId| [delete(tk(id, &PSEUDO), token(id, &PSEUDO, 0, 0, json!({})))];
+        assert_eq!(vi(&on, &gone(&bought), &extra, &sale, "tesSUCCESS"), Ok(()));
+        fails_with(vi(&on, &gone(&own), &extra, &sale, "tesSUCCESS"), "vault pseudo-account holding");
+        fails_with(vi(MAINNET, &gone(&bought), &extra, &sale, "tesSUCCESS"), "vault pseudo-account holding");
+        // The same on trust lines, from the line's low side and from its high side.
+        let vault_usd = |currency: &str| (Hash256([0xAB; 32]), json!({"LedgerEntryType": "Vault", "Asset": {"currency": currency, "issuer": hx(&GW)}}));
+        let line = |low: &AccountId, high: &AccountId| {
+            let side = |a: &AccountId| json!({"currency": "USD", "issuer": hx(a), "value": "0"});
+            [delete(Hash256([0x77; 32]), json!({"LedgerEntryType": "RippleState", "Flags": 0, "Balance": side(&[0; 20]), "LowLimit": side(low), "HighLimit": side(high)}))]
+        };
+        for touched in [line(&PSEUDO, &GW), line(&GW, &PSEUDO)] {
+            let with_vault = |currency: &str| [extra[0].clone(), vault_usd(currency)];
+            assert_eq!(vi(&on, &touched, &with_vault("EUR"), &sale, "tesSUCCESS"), Ok(()));
+            fails_with(vi(&on, &touched, &with_vault("USD"), &sale, "tesSUCCESS"), "vault pseudo-account holding");
+        }
+    }
+
     // -----------------------------------------------------------------------------------------------------------
     // ValidMPTBalanceChanges
     // -----------------------------------------------------------------------------------------------------------
@@ -1817,6 +1873,16 @@ mod tests {
     }
 
     const PRIV: u32 = LSF_MPT_CAN_HOLD_CONFIDENTIAL_BALANCE;
+
+    /// `kLatticeMaxAdds` (AlphaNet).
+    #[test]
+    fn an_encrypted_balance_takes_twenty_three_additions() {
+        let id = mptid(5, GW);
+        let held = |adds: u32| token(&id, &A1, 100, 0, json!({"ConfidentialAdds": adds}));
+        let to = |adds: u32| vc(&[modify(tk(&id, &A1), held(0), held(adds))], &[(ik(&id), issuance(&id, 100, 0, json!({})))], &pay(), "tesSUCCESS");
+        assert_eq!(to(23), Ok(()));
+        fails_with(to(24), "than its noise allows");
+    }
 
     fn enc(spending: &str, version: u32) -> Value {
         json!({"ConfidentialBalanceInbox": "AA", "ConfidentialBalanceSpending": spending,

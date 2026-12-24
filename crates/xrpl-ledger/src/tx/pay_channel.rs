@@ -22,6 +22,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -114,7 +115,7 @@ pub(crate) fn close_channel(
             serde_json::Value::String((bal + amount.saturating_sub(balance)).to_string());
         sandbox.write(src_key, serde_json::to_vec(&acct).unwrap_or_default());
     }
-    crate::tx::offer::owner_count_add(sandbox, &src, -1);
+    sponsor::gone(sandbox, &src, channel, 1);
     sandbox.delete(*channel_key);
     TxResult::Success
 }
@@ -185,13 +186,15 @@ impl Transactor for PaymentChannelCreateTransactor {
                 // reserve + amount is tecUNFUNDED. #106703535 F44C919F: 1000
                 // drops from an account below its next reserve — mainnet
                 // refuses, we created the channel.
-                let oc = acct["OwnerCount"].as_u64().unwrap_or(0);
-                let reserve = crate::ledger::fees::account_reserve(sandbox, oc + 1);
-                if balance < reserve {
-                    return TxResult::InsufficientReserve;
-                }
-                if balance < reserve.checked_add(amount).unwrap_or(u64::MAX) {
-                    return TxResult::Unfunded;
+                // With Sponsor both are asked in doApply, after the destination's rules.
+                if !sponsor::on(sandbox) {
+                    let reserve = sponsor::reserve(sandbox, &acct, 1, 0);
+                    if balance < reserve {
+                        return TxResult::InsufficientReserve;
+                    }
+                    if balance < reserve.checked_add(amount).unwrap_or(u64::MAX) {
+                        return TxResult::Unfunded;
+                    }
                 }
             }
         }
@@ -280,10 +283,6 @@ impl Transactor for PaymentChannelCreateTransactor {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
 
-        if sender_balance < amount {
-            return TxResult::Unfunded;
-        }
-
         // fixPayChanCancelAfter: a CancelAfter already past at create time is
         // refused outright (tecEXPIRED) — checked before any state moves.
         // It used to sit AFTER the debit below, which only the pipeline's
@@ -295,13 +294,25 @@ impl Transactor for PaymentChannelCreateTransactor {
             }
         }
 
+        let by = sponsor::payer(tx, &tx.account);
+        if sponsor::on(sandbox) {
+            // Who pays for the channel must hold the reserve; its XRP is the sender's own, who keeps their own reserve.
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
+            }
+            let own = sponsor::reserve(sandbox, &sender_acct, i64::from(by.is_none()), 0);
+            if sender_balance.saturating_add(tx.account_fee()) < own.saturating_add(amount) {
+                return TxResult::Unfunded;
+            }
+        }
+        if sender_balance < amount {
+            return TxResult::Unfunded;
+        }
+
         sender_acct["Balance"] =
             serde_json::Value::String((sender_balance - amount).to_string());
-
-        // Increment OwnerCount
-        let owner_count = sender_acct["OwnerCount"].as_u64().unwrap_or(0);
-        sender_acct["OwnerCount"] = serde_json::Value::Number((owner_count + 1).into());
         sandbox.write(sender_key, serde_json::to_vec(&sender_acct).unwrap());
+        sponsor::owner_count(sandbox, &tx.account, by, 1);
 
         // Create PayChannel object. keylet::payChan hashes src || DST || seq.
         let seq = if tx.uses_ticket() {
@@ -342,6 +353,7 @@ impl Transactor for PaymentChannelCreateTransactor {
                 channel_obj[f] = v.clone();
             }
         }
+        sponsor::mark(&mut channel_obj, "Sponsor", by);
         sandbox.write(channel_key, serde_json::to_vec(&channel_obj).unwrap());
 
         TxResult::Success
@@ -753,11 +765,10 @@ impl Transactor for PaymentChannelFundTransactor {
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
-        let oc = sender_acct["OwnerCount"].as_u64().unwrap_or(0);
-        let reserve = crate::ledger::fees::account_reserve(sandbox, oc);
-        if sender_balance < reserve {
-            return TxResult::InsufficientReserve;
+        if let Err(short) = sponsor::check(sandbox, tx, &tx.account, sender_balance, sponsor::payer(tx, &tx.account), 0, 0, TxResult::InsufficientReserve) {
+            return short;
         }
+        let reserve = sponsor::reserve(sandbox, &sender_acct, 0, 0);
         if sender_balance < reserve.saturating_add(add_amount) {
             return TxResult::Unfunded;
         }

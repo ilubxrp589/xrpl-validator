@@ -15,6 +15,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -143,19 +144,8 @@ impl Transactor for CredentialCreateTransactor {
         // tecINSUFFICIENT_RESERVE; we wrote the credential and three
         // directory pages every time.
         {
-            let ak = keylet::account_root_key(&tx.account);
-            let (bal, oc) = match sandbox
-                .read(&ak)
-                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-            {
-                Some(a) => (
-                    a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                    a["OwnerCount"].as_u64().unwrap_or(0),
-                ),
-                None => return TxResult::NoAccount,
-            };
-            if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-                return TxResult::InsufficientReserve;
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
         }
 
@@ -208,17 +198,11 @@ impl Transactor for CredentialCreateTransactor {
             let subject_page = crate::ledger::directory::owner_dir_insert(sandbox, &subject, &cred_key);
             cred_obj["SubjectNode"] = serde_json::Value::String(format!("{subject_page:x}"));
         }
+        // The issuer owns it, and pays its reserve unless a sponsor does.
+        let by = sponsor::payer(tx, &tx.account);
+        sponsor::mark(&mut cred_obj, "Sponsor", by);
         sandbox.write(cred_key, serde_json::to_vec(&cred_obj).unwrap());
-
-        // Increment OwnerCount for the issuer
-        let acct_key = keylet::account_root_key(&tx.account);
-        if let Some(data) = sandbox.read(&acct_key) {
-            if let Ok(mut acct) = serde_json::from_slice::<serde_json::Value>(&data) {
-                let count = acct["OwnerCount"].as_u64().unwrap_or(0);
-                acct["OwnerCount"] = serde_json::Value::Number((count + 1).into());
-                sandbox.write(acct_key, serde_json::to_vec(&acct).unwrap());
-            }
-        }
+        sponsor::owner_count(sandbox, &tx.account, by, 1);
 
         TxResult::Success
     }
@@ -384,24 +368,8 @@ impl Transactor for CredentialDeleteTransactor {
 
         // The reserve follows acceptance: the issuer carries an UNACCEPTED
         // credential (and a self-issued one), the subject carries an accepted one.
-        let mut charge = |who: &[u8; 20]| {
-            let k = keylet::account_root_key(who);
-            if let Some(data) = sandbox.read(&k) {
-                if let Ok(mut acct) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    let count = acct["OwnerCount"].as_u64().unwrap_or(0);
-                    if count > 0 {
-                        acct["OwnerCount"] = serde_json::Value::Number((count - 1).into());
-                    }
-                    sandbox.write(k, serde_json::to_vec(&acct).unwrap_or_default());
-                }
-            }
-        };
-        if !accepted || subject == issuer {
-            charge(&issuer);
-        }
-        if accepted && subject != issuer {
-            charge(&subject);
-        }
+        let charged = if !accepted || subject == issuer { issuer } else { subject };
+        sponsor::gone(sandbox, &charged, &cred.unwrap_or_default(), 1);
 
         TxResult::Success
     }
@@ -482,7 +450,7 @@ pub(crate) fn delete_credential_object(sandbox: &mut Sandbox, cred_key: &xrpl_co
         crate::ledger::directory::owner_dir_remove(sandbox, &subject, cred_key, hint("SubjectNode"), false);
     }
     let charged = if !accepted || subject == issuer { issuer } else { subject };
-    crate::tx::offer::owner_count_add(sandbox, &charged, -1);
+    sponsor::gone(sandbox, &charged, &cred, 1);
     true
 }
 
@@ -717,19 +685,8 @@ impl Transactor for CredentialAcceptTransactor {
         // 2.99999 XRP with 11 objects (reserve 3.4) is tecINSUFFICIENT_RESERVE;
         // we accepted and moved the owner count.
         {
-            let sk = keylet::account_root_key(&subject);
-            let (bal, oc) = match sandbox
-                .read(&sk)
-                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-            {
-                Some(a) => (
-                    a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                    a["OwnerCount"].as_u64().unwrap_or(0),
-                ),
-                None => return TxResult::NoAccount,
-            };
-            if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-                return TxResult::InsufficientReserve;
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
         }
 
@@ -749,7 +706,7 @@ impl Transactor for CredentialAcceptTransactor {
                     crate::ledger::directory::owner_dir_remove(sandbox, &subject, &cred_key, subject_hint, false);
                 }
                 // Unaccepted: the ISSUER still owns the reserve.
-                crate::tx::offer::owner_count_add(sandbox, &issuer, -1);
+                sponsor::gone(sandbox, &issuer, &cred, 1);
                 return TxResult::Expired;
             }
         }
@@ -759,6 +716,10 @@ impl Transactor for CredentialAcceptTransactor {
         // codec skipped it, its 0.9 refuses it as an unknown field, as rippled does.)
         let flags = cred["Flags"].as_u64().unwrap_or(0);
         cred["Flags"] = serde_json::Value::Number((flags | 0x00010000).into());
+        let by = sponsor::payer(tx, &subject);
+        let was_by = sponsor::of_entry(&cred, "Sponsor");
+        cred.as_object_mut().map(|o| o.remove("Sponsor"));
+        sponsor::mark(&mut cred, "Sponsor", by);
 
         sandbox.write(cred_key, serde_json::to_vec(&cred).unwrap());
 
@@ -768,8 +729,8 @@ impl Transactor for CredentialAcceptTransactor {
         // mainnet Modifies the issuer r9avT7NU's root (OwnerCount -1); we
         // left it untouched (2v3).
         if issuer != subject {
-            crate::tx::offer::owner_count_add(sandbox, &issuer, -1);
-            crate::tx::offer::owner_count_add(sandbox, &subject, 1);
+            sponsor::owner_count(sandbox, &issuer, was_by, -1);
+            sponsor::owner_count(sandbox, &subject, by, 1);
         }
 
         TxResult::Success

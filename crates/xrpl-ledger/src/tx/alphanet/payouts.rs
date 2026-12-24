@@ -27,7 +27,7 @@ fn issuance(sb: &Sandbox, share: &Token) -> Option<Value> {
     json_at(sb, &keylet::mpt_issuance_key(share))
 }
 
-fn outstanding(sb: &Sandbox, share: &Token) -> u64 {
+pub(super) fn outstanding(sb: &Sandbox, share: &Token) -> u64 {
     issuance(sb, share).map_or(0, |i| dec_field(&i, "OutstandingAmount"))
 }
 

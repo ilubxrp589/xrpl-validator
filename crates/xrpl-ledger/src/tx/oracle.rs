@@ -216,8 +216,7 @@ impl Transactor for OracleSetTransactor {
         // growth.
         if let Some(a) = sandbox.read(&k).and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok()) {
             let bal = a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let oc = a["OwnerCount"].as_u64().unwrap_or(0) as i64;
-            if bal < crate::ledger::fees::account_reserve(sandbox, (oc + adjust).max(0) as u64) {
+            if bal < crate::tx::sponsor::reserve(sandbox, &a, adjust, 0) {
                 return TxResult::InsufficientReserve;
             }
         }

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::curves::{marked, signed, tick_key, BINS, RANGES};
 use super::*;
+use crate::tx::st_number::number_field;
 
 /// Where a pool's price is, and the liquidity there.
 type State = (i32, u64);
@@ -16,6 +17,10 @@ pub(crate) struct Touched {
     /// What a tick adds, before and after.
     ticks: BTreeMap<[u8; 32], BTreeMap<i32, (i64, i64)>>,
     last: Option<(Hash256, Value)>,
+    /// The ticks that are new.
+    new: Vec<(Hash256, i32)>,
+    /// What a unit of liquidity has earned in all, before and after, of each side of a pool.
+    earned: Vec<(Number, Number)>,
 }
 
 fn long(v: &Value, f: &str) -> u64 {
@@ -38,10 +43,17 @@ impl Touched {
                 let Some((pool, tick)) = hash(any, "AMMID").zip(signed(any, "TickIndex")) else { return };
                 let now = if gone { 0 } else { after.map_or(0, net) };
                 self.ticks.entry(pool.0).or_default().insert(tick, (before.map_or(0, net), now));
+                if before.is_none() && !gone {
+                    self.new.push((pool, tick));
+                }
             }
             Some("AMM") if !gone => {
                 if let Some(pool) = after {
                     self.last = Some((*key, pool.clone()));
+                }
+                if let (Some(was), Some(now)) = (before, after) {
+                    let both = ["FeeGrowthGlobal0", "FeeGrowthGlobal1"].into_iter().filter(|f| has(was, f) && has(now, f));
+                    self.earned.extend(both.map(|f| (number_field(was, f), number_field(now, f))));
                 }
                 let states = (before.and_then(state), after.and_then(state));
                 if states != (None, None) {
@@ -53,6 +65,12 @@ impl Touched {
     }
 
     pub(crate) fn fault(&self, read: &dyn Fn(&Hash256) -> Option<Value>) -> Option<String> {
+        if self.earned.iter().any(|(was, now)| now < was) {
+            return Some("what an AMM's liquidity has earned fell".into());
+        }
+        if let Some((_, tick)) = self.new.iter().find(|(pool, tick)| marked(read, pool, *tick, *tick).is_empty()) {
+            return Some(format!("AMM tick {tick} is not in the map of ticks"));
+        }
         let ranges = self.pools.iter().find_map(|(key, (was, now))| self.ranges(&Hash256(*key), *was, (*now)?, read));
         ranges.or_else(|| self.bins(read).err())
     }
@@ -150,4 +168,45 @@ fn near(a: Number, b: Number) -> Said<bool> {
     let off = NEAR.sub(high, low)?;
     let small = |e| Number::new(1, e, Rounding::ToNearest).map_err(|_| TxResult::TefException);
     if high.is_zero() { Ok(off <= small(-9)?) } else { Ok(NEAR.div(off, high)? < small(-6)?) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::invariants::testkit::state_with;
+
+    const POOL: Hash256 = Hash256([7; 32]);
+
+    fn pool(earned: &str) -> Value {
+        json!({"LedgerEntryType": "AMM", "CurveType": 1, "CurrentTick": 0, "ActiveLiquidity": "0", "FeeGrowthGlobal0": earned})
+    }
+
+    #[test]
+    fn what_liquidity_earned_never_falls() {
+        let said = |was: &str, now: &str| {
+            let mut t = Touched::default();
+            t.visit(&POOL, Some(&pool(was)), Some(&pool(now)), false);
+            t.fault(&|_| None)
+        };
+        assert_eq!(said("1.5", "1.5"), None);
+        assert_eq!(said("1.5", "2"), None);
+        assert!(said("1.5", "1.4").is_some_and(|w| w.contains("earned fell")));
+    }
+
+    #[test]
+    fn a_new_tick_is_in_the_map() {
+        let st = state_with(&[]);
+        let mut sb = Sandbox::new(&st);
+        let tick = json!({"LedgerEntryType": "AMMTick", "AMMID": hex::encode_upper(POOL.0), "TickIndex": 60, "LiquidityNet": "5"});
+        let said = |sb: &Sandbox, was: Option<&Value>, gone: bool| {
+            let mut t = Touched::default();
+            t.visit(&tick_key(&POOL, 60), was, Some(&tick), gone);
+            t.fault(&|k| json_at(sb, k))
+        };
+        assert!(said(&sb, None, false).is_some_and(|w| w.contains("map of ticks")));
+        assert_eq!(said(&sb, Some(&tick), false), None);
+        assert_eq!(said(&sb, Some(&tick), true), None);
+        super::super::curves::mark(&mut sb, &POOL, 60, true);
+        assert_eq!(said(&sb, None, false), None);
+    }
 }

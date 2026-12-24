@@ -1,34 +1,26 @@
 //! What AlphaNet adds to lending: a loan sold to another vault's broker (amendment `StructuredCredit`), `LoanTransfer.cpp`,
 //! `LendingHelpers.cpp`. Loans on vaults counted by their parts are in `tx/loan.rs`.
 
+use super::accrual::{accrues, exposure};
 use super::vaults::{asset, base, change, grid, keep, on_grid_now, pool, put, put_u, scheduled, sum, too_large, version, Change};
 use super::*;
 use crate::tx::lending_helpers::{base_scale, minimum_broker_cover};
 use crate::tx::loan::debt_after;
 use crate::tx::loan_math::{is_payment_late, LoanRules};
-use crate::tx::st_number::{number_field, round_to_asset};
+use crate::tx::st_number::number_field;
 use crate::tx::protocol::VaultPhase;
 use crate::tx::vault_helpers::vault_phase;
 
 const LOAN: &str = "Loan";
 const BROKER: &str = "LoanBroker";
-/// `kVaultAccountingAccrual`: interest counts as it is earned.
-const ACCRUAL: u32 = 2;
 /// `lsfLoanDefault`, `lsfLoanImpaired`.
 const TROUBLED: u32 = 0x0001_0000 | 0x0002_0000;
-
-/// `getAccountingMethod(vault) == kVaultAccountingAccrual`.
-fn accrues(vault: &Value) -> bool {
-    u32_of(vault, "AccountingMethod") == Some(ACCRUAL)
-}
 
 /// `loanVaultExposure`: what a loan is worth in its vault's books.
 pub(super) fn carried(vault: &Value, loan: &Value) -> Said<Number> {
     let n = |f| number_field(loan, f);
     if accrues(vault) {
-        let scale = loan["LoanScale"].as_i64().unwrap_or(0) as i32;
-        let earned = round_to_asset(asset(vault)?, n("AccruedInterest"), scale, Rounding::Downward).map_err(|_| TxResult::TefException)?;
-        return NEAR.add(n("PrincipalOutstanding"), earned);
+        return exposure(vault, loan);
     }
     if version(vault) >= 1 { Ok(n("PrincipalOutstanding")) } else { NEAR.sub(n("TotalValueOutstanding"), n("ManagementFeeOutstanding")) }
 }

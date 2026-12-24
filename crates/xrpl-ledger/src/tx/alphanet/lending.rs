@@ -3,10 +3,11 @@
 //! `LoanPay.cpp`, `LoanManage.cpp`, `LoanDelete.cpp`. What the main network has of these is in `tx/loan_broker.rs` and `tx/loan.rs`,
 //! which ask here where vaults are as AlphaNet's ([`vaults::here`]).
 
+use super::accrual::{self, accrues};
 use super::collateral::{self as col, above, book_loss, can_post, can_return, cover_by, cured, debt, digit, give_back, held, math, move_line, on_line, price, secured_by, shares_line, transfer, would_move, Id, DEFAULTED};
 use super::loans::carried;
 use super::managers::manager_key;
-use super::vaults::{asset, base, change, credit, fits_grid, grid, grid_after, on_grid_now, part, pool, put, put_u, scheduled, sum, Change};
+use super::vaults::{asset, base, change, credit, fits_grid, grid, grid_after, on_grid_now, part, pool, put, put_u, scheduled, strike_again, sum, Change};
 use super::*;
 use crate::tx::loan::{conservation_arithmetic, conservation_balances, debt_after, minimum_cover, store, ConservationModel};
 use crate::tx::loan_math::{self as lm, LoanPaymentParts, LoanPaymentType, LoanRules};
@@ -438,6 +439,8 @@ struct Deal {
     scale: i32,
     /// The last digit of the line it is paid from, if that is the broker's own.
     digit: Option<i32>,
+    /// Of a vault that earns by the second: what the loan brought before, and what it still owed.
+    earning: Option<(Number, Number)>,
 }
 
 /// `PaymentCredits`.
@@ -462,7 +465,9 @@ fn prepared(sb: &Sandbox, l: &mut Lent) -> Said<Deal> {
     if flags(&l.loan) & IMPAIRED != 0 {
         unimpaired(sb, l)?;
     }
-    Ok(Deal { payee, to_owner, income: scheduled(&l.loan)?, scale, digit: None })
+    let income = scheduled(&l.loan)?;
+    let earning = accrues(&l.vault).then(|| accrual::before_payment(sb, &mut l.loan, &l.broker, &mut l.vault, l.asset)).transpose()?;
+    Ok(Deal { payee, to_owner, income, scale, digit: None, earning })
 }
 
 impl Deal {
@@ -490,8 +495,12 @@ fn settled(sb: &mut Sandbox, l: &mut Lent, deal: &Deal, credits: &Credits, payer
     cured(sb, &mut l.loan, &l.broker, asset)?;
     no([parts.principal_paid, parts.interest_paid, parts.fee_paid].iter().any(|n| *n < ZERO), TxResult::LimitExceeded)?;
     let on_grid = on_grid_now(&l.vault);
+    let known = deal.earning.map(|b| accrual::after_payment(sb, &mut l.loan, &l.broker, &mut l.vault, b)).transpose()?;
     let (free, all) = (number_field(&l.vault, "AssetsAvailable"), number_field(&l.vault, "AssetsTotal"));
-    let deltas = math(lm::loan_payment_deltas(&l.vault, parts))?;
+    let mut deltas = math(lm::loan_payment_deltas(&l.vault, parts))?;
+    if let Some(known) = known {
+        deltas.assets_total_delta = NEAR.sub(deltas.assets_total_delta, known)?;
+    }
     let owed = math(debt_after(on_grid, number_field(&l.broker, "DebtTotal"), deltas.debt_total_delta.negated(), asset, deal.scale))?;
     put(&mut l.broker, "DebtTotal", owed);
     let (to_vault, to_broker) = (credits.to_vault, credits.to_broker);
@@ -515,7 +524,7 @@ fn settled(sb: &mut Sandbox, l: &mut Lent, deal: &Deal, credits: &Credits, payer
         // Too little for the vault to notice; of a loan's last payment the rest is forgiven.
         no(!on_grid || l.payments_left() != 0, TxResult::PrecisionLoss)?;
         if to_vault.is_zero() && (to_broker.is_zero() || deal.payee == *payer) {
-            return Ok(());
+            return lease::paid(sb, &l.loan);
         }
     }
     no(!on_grid && !deltas.assets_total_delta.is_zero() && all_now == all, TxResult::PrecisionLoss)?;
@@ -544,7 +553,7 @@ fn settled(sb: &mut Sandbox, l: &mut Lent, deal: &Deal, credits: &Credits, payer
             math(conservation_arithmetic(&before, &after))?;
         }
     }
-    Ok(())
+    lease::paid(sb, &l.loan)
 }
 
 /// `sendPaymentCredits`.
@@ -577,8 +586,9 @@ fn may_manage(tx: &TxFields, sb: &Sandbox) -> Step {
     let denied = TxResult::NoPermission;
     let said = flags(&tx.fields);
     let l = lent(sb, hash(&tx.fields, "LoanID"))?;
-    // No loan leases an account here.
-    no(said & RECOVER_LEASE != 0, denied)?;
+    if said & RECOVER_LEASE != 0 {
+        return lease::may_recover(sb, &l.loan);
+    }
     let is = flags(&l.loan);
     no(is & DEFAULTED != 0 || (is & IMPAIRED != 0 && said & IMPAIR != 0) || (is & IMPAIRED == 0 && said & UNIMPAIR != 0), denied)?;
     no(l.payments_left() == 0, denied)?;
@@ -627,6 +637,12 @@ fn managed(tx: &TxFields, sb: &mut Sandbox) -> Step {
     let mut l = lent(sb, hash(&tx.fields, "LoanID"))?;
     if said & DEFAULT != 0 {
         defaulted(sb, &mut l)?;
+        lease::recover(sb, &mut l.loan, &mut l.broker, &mut l.vault)?;
+        strike_again(sb, &l.vault_id, &mut l.vault)?;
+        return l.keep(sb);
+    }
+    if said & RECOVER_LEASE != 0 {
+        lease::recover(sb, &mut l.loan, &mut l.broker, &mut l.vault)?;
         return l.keep(sb);
     }
     if said & CALL != 0 {
@@ -640,13 +656,17 @@ fn managed(tx: &TxFields, sb: &mut Sandbox) -> Step {
     } else {
         return Ok(());
     }
-    // A vault that deals in windows would be priced anew here (`refreshStruckPrice`); none has a broker, unless it counts interest as earned.
+    strike_again(sb, &l.vault_id, &mut l.vault)?;
     write(sb, l.vault_id, &mut l.vault, &VAULT, l.asset)?;
     l.keep_loan(sb)
 }
 
 /// `LoanManage::impairLoan`.
 fn impaired(sb: &Sandbox, l: &mut Lent) -> Step {
+    if accrues(&l.vault) {
+        // Whether it is late at all is asked below; if not, none of this is kept.
+        accrual::stop(sb, &mut l.loan, &l.broker, &mut l.vault, l.asset)?;
+    }
     if !on_grid_now(&l.vault) {
         return step(math(crate::tx::loan::LoanManageTransactor::impair_loan(sb, &mut l.loan, &mut l.vault, l.asset))?);
     }
@@ -660,7 +680,12 @@ fn impaired(sb: &Sandbox, l: &mut Lent) -> Step {
 /// `LoanManage::unimpairLoan`.
 fn unimpaired(sb: &Sandbox, l: &mut Lent) -> Step {
     if !on_grid_now(&l.vault) {
-        return step(math(crate::tx::loan::unimpair_loan(sb, &mut l.loan, &mut l.vault, l.asset))?);
+        step(math(crate::tx::loan::unimpair_loan(sb, &mut l.loan, &mut l.vault, l.asset))?)?;
+        if accrues(&l.vault) {
+            // The time in trouble earned nothing.
+            return accrual::begin(sb, &mut l.loan, &l.broker, &mut l.vault, ZERO);
+        }
+        return Ok(());
     }
     let loss = carried(&l.vault, &l.loan)?;
     book_loss(&mut l.vault, loss.negated())?;
@@ -699,9 +724,19 @@ fn written_off(sb: &mut Sandbox, l: &mut Lent) -> Step {
     let asset = l.asset;
     let (me, pool) = (pool(&l.broker)?, pool(&l.vault)?);
     let on_grid = on_grid_now(&l.vault);
+    let earns = accrues(&l.vault);
+    if earns && flags(&l.loan) & IMPAIRED == 0 {
+        accrual::stop(sb, &mut l.loan, &l.broker, &mut l.vault, asset)?;
+    }
     let rate = |f| u32_of(&l.broker, f).unwrap_or(0);
     let owed = number_field(&l.broker, "DebtTotal");
     let lost = carried(&l.vault, &l.loan)?;
+    if earns {
+        let never = NEAR.sub(scheduled(&l.loan)?, number_field(&l.loan, "AccruedInterest"))?;
+        if never > ZERO {
+            accrual::expect_less(&mut l.vault, never)?;
+        }
+    }
     let has = number_field(&l.broker, "CoverAvailable");
     let liable = least(part(part(owed, rate("CoverRateMinimum"), UP)?, rate("CoverRateLiquidation"), UP)?, lost);
     let shared = shares_line(&l.broker, asset);
@@ -731,8 +766,9 @@ fn written_off(sb: &mut Sandbox, l: &mut Lent) -> Step {
     put(&mut l.broker, "DebtTotal", owed);
     cover_by(&mut l.broker, asset, cover.number().negated())?;
     col::set_claims(&mut l.loan, missing, cover.number());
+    lease::claims(&mut l.loan, missing, cover.number());
     l.loan["Flags"] = json!(flags(&l.loan) | DEFAULTED);
-    for f in ["TotalValueOutstanding", "PrincipalOutstanding", "ManagementFeeOutstanding"] {
+    for f in ["TotalValueOutstanding", "PrincipalOutstanding", "ManagementFeeOutstanding", "AccruedInterest"] {
         put(&mut l.loan, f, ZERO);
     }
     for f in ["PaymentRemaining", "NextPaymentDueDate"] {
@@ -778,6 +814,7 @@ fn off_the_books(l: &mut Lent, lost: Number, missing: Number, cover: Number, sca
 /// `LoanDelete::preclaim`, of its collateral.
 pub(crate) fn may_delete_loan(tx: &TxFields, sb: &Sandbox) -> Step {
     let l = lent(sb, hash(&tx.fields, "LoanID"))?;
+    lease::may_end(sb, &l.loan)?;
     let Some(all) = held(&l.loan) else { return Ok(()) };
     let me = pool(&l.broker)?;
     if flags(&l.loan) & DEFAULTED != 0 && col::claims(&l.loan)? > ZERO {

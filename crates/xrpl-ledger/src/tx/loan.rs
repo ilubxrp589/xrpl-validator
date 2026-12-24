@@ -118,7 +118,7 @@
 //!   balance. LoanPay adds the fee to the cover and to the pseudo-account
 //!   together, LoanManage's default takes both down together.
 
-use crate::tx::alphanet::{lending, vaults};
+use crate::tx::alphanet::{lease, lending, vaults};
 use crate::flow::st_amount::StError;
 use crate::ledger::amendments::{self as am, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
@@ -641,10 +641,12 @@ impl LoanSetTransactor {
         }
 
         // The borrower's reserve for the Loan.
-        crate::tx::offer::owner_count_add(sandbox, &borrower, 1);
+        // A lease's money has an account of its own, which the borrower carries too (AlphaNet).
+        let leases = lease::asked(tx, sandbox);
+        crate::tx::offer::owner_count_add(sandbox, &borrower, if leases { 2 } else { 1 });
         let Some(borrower_root) = root_of(sandbox, &borrower) else { return Ok(TxResult::TefBadLedger) };
         let balance = if tx.account == borrower { prior_balance(sandbox, tx) } else { xrp_balance(&borrower_root) };
-        let mut needed = crate::ledger::fees::account_reserve(sandbox, uint(&borrower_root, "OwnerCount"));
+        let mut needed = crate::tx::sponsor::reserve(sandbox, &borrower_root, 0, 0);
         if alphanet {
             let fee = if tx.account == borrower { tx.account_fee() } else { 0 };
             needed = needed.max(fee).saturating_add(lending::xrp_given(tx));
@@ -675,11 +677,17 @@ impl LoanSetTransactor {
             return Ok(authorized);
         }
 
+        let loan_sequence = uint(&broker, "LoanSequence") as u32;
+        let loan_key = keylet::loan_key(&broker_id, loan_sequence);
+        let purse = match leases.then(|| lease::begin(sandbox, &loan_key)).transpose() {
+            Ok(purse) => purse,
+            Err(refused) => return Ok(refused),
+        };
         let sent = holding::account_send_multi(
             sandbox,
             &vault_pseudo,
             &asset,
-            &[(borrower, to_borrower), (broker_owner, origination_fee)],
+            &[(purse.unwrap_or(borrower), to_borrower), (broker_owner, origination_fee)],
             true,
             AMBIENT,
         )?;
@@ -688,8 +696,6 @@ impl LoanSetTransactor {
         }
 
         let start_date = ledger_close_time(sandbox);
-        let loan_sequence = uint(&broker, "LoanSequence") as u32;
-        let loan_key = keylet::loan_key(&broker_id, loan_sequence);
         let mut loan = serde_json::json!({
             "LedgerEntryType": "Loan",
             "Flags": if tx_flags(tx) & TF_LOAN_OVERPAYMENT != 0 { LSF_LOAN_OVERPAYMENT } else { 0 },
@@ -704,6 +710,10 @@ impl LoanSetTransactor {
             "NextPaymentDueDate": start_date.wrapping_add(payment_interval),
             "PaymentRemaining": payment_total,
         });
+        if let Some(purse) = purse {
+            loan["Flags"] = Value::from(obj_flags(&loan) | u64::from(lease::LEASE));
+            loan["Account"] = Value::from(hex::encode(purse));
+        }
         for field in ["LoanOriginationFee", "LoanServiceFee", "LatePaymentFee", "ClosePaymentFee"] {
             set_number_field(&mut loan, field, tx_number(tx, field).unwrap_or(Number::ZERO), Soe::Default);
         }
@@ -714,6 +724,12 @@ impl LoanSetTransactor {
         set_number_field(&mut loan, "PeriodicPayment", properties.periodic_payment, Soe::Required);
         set_number_field(&mut loan, "TotalValueOutstanding", properties.loan_state.value_outstanding, Soe::Default);
         set_number_field(&mut loan, "ManagementFeeOutstanding", properties.loan_state.management_fee_due, Soe::Default);
+
+        if crate::tx::alphanet::accrual::accrues(&vault) {
+            if let Err(refused) = crate::tx::alphanet::accrual::begin(sandbox, &mut loan, &broker, &mut vault, state.interest_due) {
+                return Ok(refused);
+            }
+        }
 
         if alphanet {
             if let Err(refused) = lending::secure(tx, sandbox, &mut loan, &broker, &borrower, asset) {
@@ -891,6 +907,9 @@ impl Transactor for LoanSetTransactor {
             if refused != TxResult::Success {
                 return refused;
             }
+        }
+        if let Err(refused) = lease::may_begin(tx, sandbox, asset) {
+            return refused;
         }
         TxResult::Success
     }
@@ -1576,6 +1595,10 @@ impl LoanDeleteTransactor {
         }
         owner_dir_remove(sandbox, &broker_pseudo, &loan_key, node_hint(&loan, "LoanBrokerNode"), false);
         owner_dir_remove(sandbox, &borrower, &loan_key, node_hint(&loan, "OwnerNode"), false);
+        let entries = match lease::end(sandbox, &loan) {
+            Ok(n) => n,
+            Err(refused) => return Ok(refused),
+        };
         sandbox.delete(loan_key);
 
         // `adjustLoanBrokerOwnerCount(view, brokerSle, -1)`.
@@ -1591,7 +1614,7 @@ impl LoanDeleteTransactor {
         if stored != TxResult::Success {
             return Ok(stored);
         }
-        holding::decrease_owner_count_for_object(sandbox, &borrower, &loan, 1);
+        holding::decrease_owner_count_for_object(sandbox, &borrower, &loan, entries as _);
         Ok(TxResult::Success)
     }
 }

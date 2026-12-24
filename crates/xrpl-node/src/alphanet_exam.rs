@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 use xrpl_core::codec::definitions::Definitions;
 use xrpl_core::types::Hash256;
+use xrpl_ledger::ledger::close::{apply_in_passes, ApplyOutcome, TransactionEntry};
 use xrpl_ledger::ledger::header::LedgerHeader;
 use xrpl_ledger::ledger::invariants::{take_enforced, with_mode, Mode};
 use xrpl_ledger::ledger::sandbox::SandboxEntry;
@@ -19,7 +20,8 @@ use xrpl_ledger::ledger::state::LedgerState;
 use xrpl_ledger::ledger::threading::stamp_batch_threading;
 use xrpl_ledger::tx::alphanet::code::take_fuel;
 use xrpl_ledger::tx::batch::{take_inner_results, take_inner_touched};
-use crate::native_apply::{build_txfields, canon_for_encode, hexify_addresses, native_apply_one, update_skip_list};
+use crate::native_order::{canonical_set, classify};
+use crate::native_apply::{build_txfields, canon_for_encode, hexify_addresses, native_apply_one, native_apply_one_staged, update_skip_list};
 use crate::numbering;
 
 static DEFS: LazyLock<Definitions> = LazyLock::new(|| numbering::alphanet().clone());
@@ -80,12 +82,13 @@ fn transactions(ledger: &Value) -> Vec<Tx> {
             let blob = hex::decode(t["blob"].as_str()?).ok()?;
             // What cannot be read would be a transaction that nobody sat for: never silently.
             let read = |bytes: &[u8]| DEFS.decode(bytes).unwrap_or_else(|e| panic!("ledger {}: {e}: {}", ledger["seq"], hex::encode_upper(bytes)));
-            let json = read(&blob);
+            let mut json = read(&blob);
             let meta = read(&hex::decode(t["meta"].as_str()?).ok()?);
             let nodes = meta["AffectedNodes"].as_array().cloned().unwrap_or_default();
             let touched = nodes.iter().filter_map(|n| Some(n.as_object()?.values().next()?["LedgerIndex"].as_str()?.to_uppercase())).collect();
             // The hash of its bytes, unless the ledger holds it under another id (`tx::batch::FILED_AS`).
             let hash = t["hash"].as_str().map_or_else(|| hex::encode_upper(crate::mempool::validate::transaction_hash(&blob).0), str::to_string);
+            json["hash"] = Value::String(hash.clone());
             let tx = Tx {
                 kind: json["TransactionType"].as_str()?.into(),
                 want: meta["TransactionResult"].as_str()?.into(),
@@ -135,30 +138,91 @@ pub struct Report {
     pub said: Vec<String>,
     /// How often each type came with these flags to this result: what the ledgers try, and what they do not.
     pub seen: BTreeMap<String, usize>,
+    /// Of [`sit_from_sets`]: the ledgers that have transactions, and those whose order and results the engine found from the set alone.
+    pub sets: usize,
+    pub ordered: usize,
+}
+
+fn chain(path: &std::path::Path) -> Value {
+    let mut text = String::new();
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    flate2::read::GzDecoder::new(file).read_to_string(&mut text).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// One ledger's transactions as a line each: its place, its result, and what it says.
+pub fn read_ledger(path: &std::path::Path, seq: u64) -> Vec<String> {
+    let chain = chain(path);
+    let ledger = chain["ledgers"].as_array().into_iter().flatten().find(|l| l["seq"] == seq);
+    let told = |t: &Tx| format!("{} {} {} {}", &t.hash[..12], t.want, t.parent.as_deref().map_or("", |p| &p[..12]), t.json);
+    ledger.map_or(Vec::new(), |l| transactions(l).iter().map(told).collect())
 }
 
 /// Apply every ledger of these files; tell up to `show` differences, of one type if `only` names it.
 pub fn sit(paths: &[std::path::PathBuf], only: Option<String>, show: usize) -> Report {
     // As a node on AlphaNet reads and writes, everywhere in the engine.
-    DEFS.scope(|| sit_with(paths, only, show))
+    DEFS.scope(|| sit_with(paths, only, show, false))
 }
 
-fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize) -> Report {
+/// [`sit`], and before each ledger the harder question: only its set of transactions is given, and the engine finds their order, in up to three
+/// passes, as a validator has to ([`in_our_order`]).
+pub fn sit_from_sets(paths: &[std::path::PathBuf], show: usize) -> Report {
+    DEFS.scope(|| sit_with(paths, None, show, true))
+}
+
+/// The order in which our engine applies this ledger's set, with each result; the state is left as it was. Not in it: what a Batch or a
+/// contract sent, which comes with its sender. `set`: the hash of the agreed set, which salts the order, where the recording has it. The
+/// ledger's own transactions make the same hash, unless one of the set came to nothing and is in no ledger.
+fn in_our_order(state: &mut LedgerState, txs: &[Tx], set: Option<[u8; 32]>) -> Vec<(String, String)> {
+    let own: Vec<&Value> = txs.iter().filter(|t| t.parent.is_none()).map(|t| &t.json).collect();
+    let by_hash: BTreeMap<&str, &Value> = own.iter().filter_map(|t| Some((t["hash"].as_str()?, *t))).collect();
+    let mut undo: BTreeMap<[u8; 32], Option<Vec<u8>>> = BTreeMap::new();
+    let mut codes = BTreeMap::new();
+    let passes = apply_in_passes(canonical_set(&own, &HashSet::new(), set), |entry, certain_retry| {
+        let hash = hex::encode_upper(entry.hash.0);
+        let Some(fields) = by_hash.get(hash.as_str()).and_then(|t| build_txfields(t)) else { return ApplyOutcome::Fail };
+        let (code, mods, reached) = with_mode(Mode::Enforce, || native_apply_one_staged(state, &fields));
+        let outcome = classify(&code, certain_retry, reached);
+        if outcome == ApplyOutcome::Success {
+            for (k, e) in mods {
+                undo.entry(k.0).or_insert_with(|| state.state_map.lookup(&k).map(|b| b.to_vec()));
+                put(state, k, e);
+            }
+            codes.insert(hash, code);
+        }
+        outcome
+    });
+    for (k, was) in undo {
+        put(state, Hash256(k), was.map_or(SandboxEntry::Deleted, SandboxEntry::Modified));
+    }
+    let hash = |(_, e): (usize, TransactionEntry)| hex::encode_upper(e.hash.0);
+    passes.applied.into_iter().map(hash).map(|h| (h.clone(), codes.remove(&h).unwrap_or_default())).collect()
+}
+
+fn put(state: &mut LedgerState, k: Hash256, e: SandboxEntry) {
+    let _ = match e {
+        SandboxEntry::Created(b) | SandboxEntry::Modified(b) => state.state_map.insert(k, b).map(|_| ()),
+        SandboxEntry::Deleted => state.state_map.delete(&k).map(|_| ()),
+    };
+}
+
+fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize, from_sets: bool) -> Report {
+    let (mut sets, mut ordered) = (0, 0);
     let mut said = Vec::new();
     let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
     let (mut ledgers, mut same) = (0, 0);
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for path in paths {
-        let mut text = String::new();
-        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        flate2::read::GzDecoder::new(file).read_to_string(&mut text).unwrap();
-        let chain: Value = serde_json::from_str(&text).unwrap();
+        let chain = chain(path);
+        // A proof of recovery names the network.
+        crate::mempool::context::set_network_id(chain["network_id"].as_u64().unwrap_or(0) as u32);
         let zero = Hash256([0; 32]);
         let mut state = LedgerState::new_unverified(LedgerHeader {
             sequence: 0, total_coins: 0, parent_hash: zero, transaction_hash: zero, account_hash: zero, parent_close_time: 0, close_time: 0,
             close_time_resolution: 10, close_flags: 0,
         });
         state.leaf_decoder = Some(decode_leaf);
+        state.complete = true; // a pool that is not in it is no pool
         for e in chain["state"].as_array().unwrap() {
             let _ = state.state_map.insert(key(e[0].as_str().unwrap()), hex::decode(e[1].as_str().unwrap()).unwrap());
         }
@@ -180,6 +244,17 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
             let mut dirty: HashSet<Hash256> = HashSet::new();
             let mut undo: BTreeMap<[u8; 32], Option<Vec<u8>>> = BTreeMap::new();
             let txs = transactions(l);
+            if from_sets && !txs.is_empty() {
+                sets += 1;
+                let theirs = txs.iter().filter(|t| t.parent.is_none()).map(|t| (t.hash.clone(), t.want.clone()));
+                let (ours, theirs): (Vec<_>, Vec<_>) = (in_our_order(&mut state, &txs, l["set"].as_str().map(|h| key(h).0)), theirs.collect());
+                ordered += usize::from(ours == theirs);
+                if ours != theirs && show > 0 {
+                    let line = |all: &[(String, String)]| all.iter().map(|(h, c)| format!("{} {c}", &h[..8])).collect::<Vec<_>>().join(", ");
+                    said.push(format!("{net} #{seq}: from the set alone: ours [{}], theirs [{}]", line(&ours), line(&theirs)));
+                    show -= 1;
+                }
+            }
             let mut blamed: HashSet<usize> = HashSet::new();
             let mut inner: VecDeque<String> = VecDeque::new();
             for (i, tx) in txs.iter().enumerate() {
@@ -211,8 +286,10 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
                 if tx.want == "tecINVARIANT_FAILED" && code == tx.want && std::env::var("EXAM_BROKEN").is_ok() {
                     said.push(format!("{net} #{seq} {} {}: refused by both: {}", tx.kind, &tx.hash[..12], broken.join("; ")));
                 }
-                let mut touched = take_inner_touched();
-                inner = take_inner_results().into();
+                // Those of its transactions that came to nothing are in no ledger.
+                let applied = |(code, _): &(String, _)| code.starts_with("tes") || code.starts_with("tec");
+                let (codes, mut touched): (Vec<_>, Vec<_>) = take_inner_results().into_iter().zip(take_inner_touched().into_iter().chain(std::iter::repeat_with(Vec::new))).filter(applied).unzip();
+                inner = codes.into();
                 let ids: Vec<String> = txs.iter().filter(|t| t.parent.as_ref() == Some(&tx.hash)).map(|t| t.hash.clone()).collect();
                 touched.resize(ids.len(), Vec::new());
                 stamp_batch_threading(&mut mods, &|k| state.read_json(k), &tx.hash, seq, &ids, &touched);
@@ -230,10 +307,7 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
                 }
                 for (k, e) in mods {
                     undo.entry(k.0).or_insert_with(|| state.state_map.lookup(&k).map(|b| b.to_vec()));
-                    let _ = match e {
-                        SandboxEntry::Created(b) | SandboxEntry::Modified(b) => state.state_map.insert(k, b).map(|_| ()),
-                        SandboxEntry::Deleted => state.state_map.delete(&k).map(|_| ()),
-                    };
+                    put(&mut state, k, e);
                     dirty.insert(k);
                 }
             }
@@ -309,5 +383,5 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
             same += usize::from(!wrong);
         }
     }
-    Report { marks, ledgers, same, said, seen }
+    Report { marks, ledgers, same, said, seen, sets, ordered }
 }

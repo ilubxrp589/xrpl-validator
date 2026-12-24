@@ -187,6 +187,23 @@ fn apply(state: &LedgerState, tx: &TxFields) -> ((TxResult, bool), LedgerState) 
     (r, after)
 }
 
+/// A path that comes to the destination twice is malformed (`temBAD_PATH_LOOP`), unless the step that closes the loop is refused for another
+/// reason, which xrpld asks first: then the payment is claimed. Here the second gateway does not let its lines ripple.
+#[test]
+fn a_loop_is_asked_after_no_ripple() {
+    const HIGH_NO_RIPPLE: u64 = 0x0020_0000;
+    for (flags, want) in [(HIGH_NO_RIPPLE, TxResult::PathDry), (0, TxResult::BadPath)] {
+        let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+        [ALICE, BOB, GW, EGW].iter().for_each(|id| account(&mut state, id));
+        line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+        line(&mut state, &BOB, &GW, b"USD", "5", 0);
+        line(&mut state, &BOB, &EGW, b"USD", "5", flags);
+        let theirs = json!({"currency": "USD", "issuer": hex::encode(EGW), "value": "1"});
+        let pay = payment(theirs, usd("9"), json!([[{"account": hex::encode(BOB)}]]));
+        assert_eq!(apply(&state, &pay).0 .0, want, "{flags:#x}");
+    }
+}
+
 // ---- P6: a stale ranked tip -------------------------------------------------
 
 /// Two strands: USD→EUR (the direct book) and USD→XRP→EUR. The direct book's

@@ -215,13 +215,13 @@ fn proof_length_ok(n: usize) -> bool {
 /// A compressed secp256k1 point (`isValidCompressedECPoint`, `CT:216-228`): 33 bytes, 02 or 03, on the curve. The
 /// curve check is k256's, through the SDK: `secp256k1::verify` parses the key before anything else and errs on a point
 /// off the curve (a valid point gives `Ok(false)` for this dummy signature, r = s = 1).
-fn ec_point(b: &[u8]) -> bool {
+pub(crate) fn ec_point(b: &[u8]) -> bool {
     const DUMMY_DER: [u8; 8] = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
     b.len() == 33 && matches!(b[0], 2 | 3) && xrpl_core::crypto::secp256k1::verify(b, &[0u8; 32], &DUMMY_DER).is_ok()
 }
 
 /// An ElGamal ciphertext (`isValidCiphertext`, `makeEcPair`, `CT:164-214`): two points.
-fn ec_ciphertext(b: &[u8]) -> bool {
+pub(crate) fn ec_ciphertext(b: &[u8]) -> bool {
     b.len() == EC_CIPHERTEXT && ec_point(&b[..33]) && ec_point(&b[33..])
 }
 

@@ -35,14 +35,14 @@ const POSITION_LIMIT: TxResult = TxResult::Own("tecPERP_POSITION_LIMIT");
 const SHORT_OF_MARGIN: TxResult = TxResult::Own("tecPERP_INSUFFICIENT_MARGIN");
 const SHORT_OF_COVER: TxResult = TxResult::Own("tecPERP_INSUFFICIENT_COVER");
 
-const ISOLATED: u32 = 0x0001_0000;
+pub(super) const ISOLATED: u32 = 0x0001_0000;
 const SELL: u32 = 0x0001_0000;
 const REDUCE_ONLY: u32 = 0x0002_0000;
 
 type Id = [u8; 20];
 
 /// `isMultiple`.
-fn multiple(n: Number, step: Number) -> Said<bool> {
+pub(super) fn multiple(n: Number, step: Number) -> Said<bool> {
     let steps = NEAR.div(n, step)?;
     Ok(steps == steps.truncate() && NEAR.mul(steps, step)? == n)
 }
@@ -192,7 +192,7 @@ impl<'a, 's> Desk<'a, 's> {
     }
 }
 
-fn markets(margin: &Value) -> Vec<Hash256> {
+pub(super) fn markets(margin: &Value) -> Vec<Hash256> {
     let all = margin["Markets"].as_array().into_iter().flatten();
     all.filter_map(|m| hex::decode(m.as_str()?).ok()?.try_into().ok().map(Hash256)).collect()
 }
@@ -205,7 +205,7 @@ fn put_u(e: &mut Value, f: &str, n: u32) {
     }
 }
 
-fn asset_of(exchange: &Value) -> Said<HeldAsset> {
+pub(super) fn asset_of(exchange: &Value) -> Said<HeldAsset> {
     crate::tx::mpt::parse_asset(&exchange["Asset"]).ok_or(TxResult::TefBadLedger)
 }
 

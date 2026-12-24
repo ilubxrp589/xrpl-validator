@@ -433,7 +433,7 @@ impl Transactor for NFTokenMintTransactor {
             if let Some(d) = sandbox.read(&acct_key) {
                 if let Ok(a) = serde_json::from_slice::<serde_json::Value>(&d) {
                     let bal: u64 = a["Balance"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    if bal + tx.account_fee() < crate::ledger::fees::account_reserve(sandbox, owner_count_after) {
+                    if bal + tx.account_fee() < crate::tx::sponsor::reserve(sandbox, &a, 0, 0) {
                         return TxResult::InsufficientReserve;
                     }
                 }
@@ -803,7 +803,7 @@ impl Transactor for NFTokenCreateOfferTransactor {
             if let Some(d) = sandbox.read(&acct_key) {
                 if let Ok(a) = serde_json::from_slice::<serde_json::Value>(&d) {
                     let bal: u64 = a["Balance"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    if bal + tx.account_fee() < crate::ledger::fees::account_reserve(sandbox, owner_count_after) {
+                    if bal + tx.account_fee() < crate::tx::sponsor::reserve(sandbox, &a, 0, 0) {
                         return TxResult::InsufficientReserve;
                     }
                 }
@@ -921,7 +921,7 @@ fn nft_funds_short(sandbox: &Sandbox, payer: &[u8; 20], amount: &serde_json::Val
         return false;
     };
     let bal: u64 = a["Balance"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let reserve = crate::ledger::fees::account_reserve(sandbox, owner_count_of(sandbox, payer));
+    let reserve = crate::tx::sponsor::reserve(sandbox, &a, 0, 0);
     bal.saturating_sub(reserve) < needed
 }
 
@@ -1204,13 +1204,12 @@ pub(crate) fn transfer_token(
         // hydration trap): only a parsed Balance is judged. rippled reads
         // the same SLE it just inserted into, so absence there is
         // tecINTERNAL, unreachable with sound hydration.
-        let count_after = owner_count_of(sandbox, buyer);
         let bal = sandbox
             .read(&keylet::account_root_key(buyer))
             .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-            .and_then(|a| a["Balance"].as_str().and_then(|v| v.parse::<u64>().ok()));
-        if let Some(bal) = bal {
-            if bal < crate::ledger::fees::account_reserve(sandbox, count_after) {
+            .and_then(|a| Some((a["Balance"].as_str()?.parse::<u64>().ok()?, crate::tx::sponsor::reserve(sandbox, &a, 0, 0))));
+        if let Some((bal, needs)) = bal {
+            if bal < needs {
                 return TxResult::InsufficientReserve;
             }
         }

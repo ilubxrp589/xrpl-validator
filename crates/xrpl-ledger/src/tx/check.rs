@@ -21,6 +21,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -232,20 +233,8 @@ impl Transactor for CheckCreateTransactor {
         // mainnet claims the fee alone with tecINSUFFICIENT_RESERVE; we
         // wrote the check and both dir pages.
         {
-            let ak = keylet::account_root_key(&tx.account);
-            let (bal, oc) = match sandbox
-                .read(&ak)
-                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-            {
-                Some(a) => (
-                    a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                    a["OwnerCount"].as_u64().unwrap_or(0),
-                ),
-                None => return TxResult::NoAccount,
-            };
-            let reserve = crate::ledger::fees::account_reserve(sandbox, oc + 1);
-            if bal.saturating_add(tx.account_fee()) < reserve {
-                return TxResult::InsufficientReserve;
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
         }
 
@@ -272,8 +261,10 @@ impl Transactor for CheckCreateTransactor {
         let dest_node = crate::ledger::directory::owner_dir_insert(sandbox, &dest, &check_key);
         check_obj["OwnerNode"] = serde_json::Value::String(format!("{owner_node:x}"));
         check_obj["DestinationNode"] = serde_json::Value::String(format!("{dest_node:x}"));
+        let by = sponsor::payer(tx, &tx.account);
+        sponsor::mark(&mut check_obj, "Sponsor", by);
         sandbox.write(check_key, serde_json::to_vec(&check_obj).unwrap());
-        crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+        sponsor::owner_count(sandbox, &tx.account, by, 1);
 
         TxResult::Success
     }
@@ -291,7 +282,7 @@ fn take_away(sandbox: &mut Sandbox, creator: &[u8; 20], dest: &[u8; 20], key: &x
     crate::ledger::directory::owner_dir_remove(sandbox, creator, key, owner_hint, true);
     crate::ledger::directory::owner_dir_remove(sandbox, dest, key, dest_hint, true);
     // Only the check WRITER ever paid the reserve.
-    crate::tx::offer::owner_count_add(sandbox, creator, -1);
+    sponsor::gone(sandbox, creator, check, 1);
 }
 
 /// CheckCash transactor — cash a Check, transferring funds from the Check
@@ -562,9 +553,8 @@ impl Transactor for CheckCashTransactor {
                 let liquid = {
                     let w = ox::json_at(sandbox, &keylet::account_root_key(&creator)).unwrap_or_default();
                     let bal: u128 = w["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-                    let oc = w["OwnerCount"].as_u64().unwrap_or(0);
-                    let adj = if check.get("Sponsor").is_some() { 0 } else { 1 };
-                    let reserve = crate::ledger::fees::account_reserve(sandbox, oc.saturating_sub(adj)) as u128;
+                    let adj = if check.get("Sponsor").is_some() { 0 } else { -1 };
+                    let reserve = sponsor::reserve(sandbox, &w, adj, 0) as u128;
                     (bal.saturating_sub(reserve), 0)
                 };
                 let deliver = if deliver_min.is_some() {
@@ -588,21 +578,13 @@ impl Transactor for CheckCashTransactor {
                 let truster = if leg.issuer == casher { creator } else { casher };
                 let line_key = crate::ledger::keylet::ripple_state_key(&truster, &leg.issuer, &leg.cur);
                 if leg.issuer != casher && !sandbox.exists(&line_key) {
-                    let acct_key = crate::ledger::keylet::account_root_key(&casher);
-                    if let Some(a) = sandbox
-                        .read(&acct_key)
-                        .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-                    {
-                        let oc = a["OwnerCount"].as_u64().unwrap_or(0);
-                        let bal = a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                        // CheckCash.cpp:403-421 `checkReserve(preFeeBalance_, ownerCountDelta 1)`.
-                        let pre_fee = bal.saturating_add(tx.account_fee());
-                        if pre_fee < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-                            return TxResult::NoLineInsufReserve;
-                        }
+                    // CheckCash.cpp:403-421 `checkReserve(preFeeBalance_, ownerCountDelta 1)`.
+                    if sponsor::affords(sandbox, tx, 1, TxResult::NoLineInsufReserve).is_err() {
+                        return TxResult::NoLineInsufReserve;
                     }
                     // trustCreate: zero balance, limit 0, NoRipple per the casher's DefaultRipple.
                     ox::line_adjust(sandbox, &casher, &leg, (0, 0), true);
+                    sponsor::pays_line(sandbox, &line_key, &casher, sponsor::payer(tx, &casher));
                 }
                 // The casher's limit is lifted to the maximum while the flow runs.
                 let limit_field = if casher < leg.issuer { "LowLimit" } else { "HighLimit" };
@@ -830,17 +812,7 @@ impl Transactor for CheckCancelTransactor {
 
         // Decrement OwnerCount on the creator
         if let Some(creator_id) = creator {
-            let creator_key = keylet::account_root_key(&creator_id);
-            if let Some(data) = sandbox.read(&creator_key) {
-                if let Ok(mut acct) = serde_json::from_slice::<serde_json::Value>(&data) {
-                    let count = acct["OwnerCount"].as_u64().unwrap_or(0);
-                    if count > 0 {
-                        acct["OwnerCount"] =
-                            serde_json::Value::Number((count - 1).into());
-                    }
-                    sandbox.write(creator_key, serde_json::to_vec(&acct).unwrap());
-                }
-            }
+            sponsor::gone(sandbox, &creator_id, &check, 1);
         }
 
         // A Check is linked into TWO owner directories — the writer's (via

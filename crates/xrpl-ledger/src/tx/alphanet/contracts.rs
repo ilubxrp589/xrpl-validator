@@ -786,7 +786,7 @@ pub(super) fn delete_preclaim(tx: &TxFields, sb: &Sandbox) -> Step {
     no(account(&e, "Owner") != Some(tx.account) || flags(&e) & UNDELETABLE != 0, TxResult::NoPermission)?;
     let to = root(sb, &tx.account).ok_or(TxResult::NoDst)?;
     no(flags(&to) & REQUIRE_TAG != 0 && !has(&tx.fields, "DestinationTag"), TxResult::DstTagNeeded)?;
-    step(crate::tx::account::nothing_owed(sb, &account_of, &r, 0))
+    step(crate::tx::account::nothing_owed(sb, &account_of, &r, 0, None))
 }
 
 pub(super) fn delete(tx: &TxFields, sb: &mut Sandbox) -> Step {

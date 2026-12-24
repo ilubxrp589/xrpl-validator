@@ -42,6 +42,8 @@ pub mod core_a;
 pub mod core_b;
 pub mod freeze_dex;
 pub mod mpt_sponsor;
+pub(crate) use mpt_sponsor::ledger_entry_owner_count as entry_owner_count;
+use crate::tx::alphanet::firewall;
 pub mod vault_loan;
 #[cfg(test)]
 pub mod testkit;
@@ -224,6 +226,18 @@ impl<'a> View<'a> {
         super::amendments::enabled(&Sandbox::new(self.base), &feature_id(name))
     }
 
+    /// The state after the transaction, for what asks a [`Sandbox`].
+    pub(crate) fn sandbox(&self) -> Sandbox<'a> {
+        let mut sb = Sandbox::new(self.base);
+        for (k, v) in self.overlay {
+            match v {
+                Some(v) => sb.write(*k, serde_json::to_vec(v).unwrap_or_default()),
+                None => sb.delete(*k),
+            }
+        }
+        sb
+    }
+
     /// The state the transaction applied on.
     pub fn base(&self) -> &LedgerState {
         self.base
@@ -294,7 +308,7 @@ pub struct Entry {
     pub ported: bool,
 }
 
-fn run_one<I: Invariant>(changes: &[Change<'_>], cx: &Ctx<'_>, out: &mut Vec<Failure>) {
+pub(crate) fn run_one<I: Invariant>(changes: &[Change<'_>], cx: &Ctx<'_>, out: &mut Vec<Failure>) {
     let verdict = catch_unwind(AssertUnwindSafe(|| {
         let mut check = I::default();
         for c in changes {
@@ -327,6 +341,13 @@ macro_rules! all_checks {
         pub fn run_all(changes: &[Change<'_>], cx: &Ctx<'_>) -> Vec<Failure> {
             let mut out = Vec::new();
             $(run_one::<$m::$t>(changes, cx, &mut out);)*
+            // AlphaNet's own, which no other network's server runs.
+            if cx.view.enabled("Firewall") {
+                run_one::<firewall::ValidFirewall>(changes, cx, &mut out);
+                run_one::<firewall::ValidFirewallOutflow>(changes, cx, &mut out);
+            }
+            #[cfg(feature = "code")]
+            crate::tx::alphanet::checks::run(changes, cx, &mut out);
             out
         }
     };

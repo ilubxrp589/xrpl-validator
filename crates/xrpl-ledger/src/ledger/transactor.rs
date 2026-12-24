@@ -618,12 +618,12 @@ impl TxFields {
     }
 
     /// The part of the fee drawn from `account` itself: all of it, or none
-    /// when a delegate pays. Finding 360: rippled's `preFeeBalance_` is the
+    /// when a delegate or a sponsor pays. Finding 360: rippled's `preFeeBalance_` is the
     /// ACCOUNT's balance before the fee; every site that rebuilds it as
     /// "post-fee balance + fee" must add this, not `fee` — a delegated
     /// transaction leaves the account's balance untouched.
     pub fn account_fee(&self) -> u64 {
-        if self.delegate().is_some() {
+        if self.delegate().is_some() || crate::tx::sponsor::of(self, crate::tx::sponsor::PAYS_FEE).is_some() {
             0
         } else {
             self.fee
@@ -797,7 +797,9 @@ pub fn preclaim_common(tx: &TxFields, sandbox: &Sandbox, ledger_seq: u32) -> TxR
         return TxResult::Malformed;
     };
     let acct_seq = acct["Sequence"].as_u64().unwrap_or(0) as u32;
-    if !tx.uses_ticket() {
+    if tx.tx_type == "SetManifest" {
+        // Its Sequence is 0 and not the account's (AlphaNet).
+    } else if !tx.uses_ticket() {
         if tx.sequence != acct_seq {
             return if acct_seq < tx.sequence { TxResult::PreSeq } else { TxResult::PastSeq };
         }
@@ -826,16 +828,6 @@ pub fn preclaim_common(tx: &TxFields, sandbox: &Sandbox, ledger_seq: u32) -> TxR
     TxResult::Success
 }
 
-/// The fee payer's XRP balance: the Delegate's when the transaction names one, the account's
-/// otherwise (rippled `getFeePayer` → `getInitiator`, Transactor.cpp:1413). `None` when the payer
-/// has no AccountRoot.
-fn fee_payer_balance(tx: &TxFields, sandbox: &Sandbox) -> Option<u64> {
-    let payer = tx.delegate().unwrap_or(tx.account);
-    let root = sandbox.read(&keylet::account_root_key(&payer))?;
-    let root: serde_json::Value = serde_json::from_slice(&root).ok()?;
-    Some(root["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
-}
-
 /// rippled `Transactor::checkFee` for a closed ledger (Transactor.cpp:549-619 in 3.4.1).
 /// `invokePreclaim` runs it after the sequence, prior-transaction and permission checks and
 /// before the transactor's own preclaim (applySteps.cpp:179-208).
@@ -848,9 +840,9 @@ pub fn check_fee(tx: &TxFields, sandbox: &Sandbox) -> TxResult {
     if tx.fee == 0 {
         return TxResult::Success;
     }
-    match fee_payer_balance(tx, sandbox) {
+    match crate::tx::sponsor::fee_payer(sandbox, tx).map(|p| p.may_take) {
         None => TxResult::NoAccount,
-        Some(balance) if balance >= tx.fee => TxResult::Success,
+        Some(most) if most >= tx.fee => TxResult::Success,
         Some(0) => TxResult::InsufficientFeeBalance,
         Some(_) => TxResult::InsufficientFee,
     }
@@ -859,7 +851,7 @@ pub fn check_fee(tx: &TxFields, sandbox: &Sandbox) -> TxResult {
 /// What claiming `tx`'s fee takes from its payer now: the Fee, capped at what the payer holds,
 /// as `Transactor::reset` caps it (Transactor.cpp:1347). The ledger's total XRP falls by this.
 pub fn fee_charged(tx: &TxFields, sandbox: &Sandbox) -> u64 {
-    fee_payer_balance(tx, sandbox).map_or(0, |balance| balance.min(tx.fee))
+    crate::tx::sponsor::fee_payer(sandbox, tx).map_or(0, |p| p.may_take.min(tx.fee))
 }
 
 /// Charges the fee and consumes the sequence or ticket: rippled's `payFee`, and on a claimed tec
@@ -886,20 +878,19 @@ pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
     // `Transactor::apply` consumes the ACCOUNT's sequence or ticket, but
     // `payFee` charges the fee payer — the delegate when `sfDelegate` is
     // present (`getFeePayer` → `getInitiator`, Transactor.cpp:1414).
-    let fee_bal = |v: &serde_json::Value| v["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    if let Some(d) = tx.delegate() {
-        let dk = keylet::account_root_key(&d);
-        let Some(mut payer) = sandbox.read(&dk).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        else {
-            return TxResult::NoAccount;
-        };
-        // Capped at the balance: Transactor::reset (Transactor.cpp:1347).
-        let balance = fee_bal(&payer);
-        payer["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
-        sandbox.write(dk, serde_json::to_vec(&payer).unwrap_or_default());
-    } else {
-        let balance = fee_bal(&acct);
-        acct["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
+    // With the Sponsor amendment it may be a sponsor's account, or XRP a sponsor has set aside (`tx::sponsor`).
+    // Capped at what may be taken: Transactor::reset (Transactor.cpp:1347).
+    let Some(payer) = crate::tx::sponsor::fee_payer(sandbox, tx) else { return TxResult::NoAccount };
+    let left = payer.holds - payer.may_take.min(tx.fee);
+    if payer.key == acct_key {
+        acct["Balance"] = serde_json::Value::String(left.to_string());
+    } else if let Some(mut e) = crate::tx::offer::json_at(sandbox, &payer.key) {
+        if left == 0 && payer.field == "FeeAmount" {
+            e.as_object_mut().map(|o| o.remove("FeeAmount"));
+        } else {
+            e[payer.field] = serde_json::Value::String(left.to_string());
+        }
+        crate::tx::offer::put_json(sandbox, payer.key, &e);
     }
 
     // An account with a beneficiary keeps the time of its last word (AlphaNet's Beneficiary; no such field elsewhere).
@@ -907,7 +898,9 @@ pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
 
     // Increment sequence only for non-ticket transactions.
     // Ticket-based txs (Sequence=0, TicketSequence present) don't touch the account sequence.
-    if !tx.uses_ticket() {
+    if tx.tx_type == "SetManifest" {
+        // Signed by a manifest's keys, not by the account, whose sequence stays (AlphaNet).
+    } else if !tx.uses_ticket() {
         let seq = acct["Sequence"].as_u64().unwrap_or(0) as u32;
         let next_seq = match seq.checked_add(1) {
             Some(n) => n,
@@ -950,6 +943,10 @@ pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
     // Write back
     let serialized = serde_json::to_vec(&acct).unwrap_or_default();
     sandbox.write(acct_key, serialized);
+    // What was proposed for this ticket goes with it (AlphaNet, `Cosign`).
+    if tx.uses_ticket() {
+        crate::tx::alphanet::proposals::ticket_used(sandbox, &tx.account, tx.ticket_seq.unwrap_or(0));
+    }
 
     TxResult::Success
 }

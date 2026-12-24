@@ -228,32 +228,37 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let ctx = self.ctx(is_last);
         let src_issue = Asset::iou(currency, src);
         let dst_issue = Asset::iou(currency, dst);
-        if self.seen_book_outs.contains(&src_issue) {
-            let Some(prev) = self.prev() else { return Err(TxResult::BadPath) };
-            match prev.book_step_book() {
-                Some(book) if book.output != src_issue => return Err(TxResult::BadPath),
-                _ => {}
+        let (outs, direct) = (&self.seen_book_outs, &mut self.seen_direct_issues);
+        let prev = self.result.last().map(|b| b.as_ref());
+        let mut loops = || {
+            if outs.contains(&src_issue) {
+                match prev.map(|p| p.book_step_book()) {
+                    None => return true,
+                    Some(Some(book)) if book.output != src_issue => return true,
+                    _ => {}
+                }
             }
-        }
-        if self.seen_direct_issues[0].iter().any(|(a,)| *a == src_issue) || self.seen_direct_issues[1].iter().any(|(a,)| *a == dst_issue) {
-            return Err(TxResult::BadPath);
-        }
-        self.seen_direct_issues[0].push((src_issue,));
-        self.seen_direct_issues[1].push((dst_issue,));
-        let step = DirectStep::make(&ctx, self.sb, self.prev(), src, dst, currency).map_err(ter)?;
+            if direct[0].contains(&(src_issue,)) || direct[1].contains(&(dst_issue,)) {
+                return true;
+            }
+            direct[0].push((src_issue,));
+            direct[1].push((dst_issue,));
+            false
+        };
+        let step = DirectStep::make(&ctx, self.sb, prev, src, dst, currency, &mut loops).map_err(ter)?;
         self.result.push(Box::new(step));
         Ok(())
     }
 
     fn make_xrp_endpoint(&mut self, is_last: bool, acc: [u8; 20]) -> Result<(), TxResult> {
         let ctx = self.ctx(is_last);
-        // fix1781: the XRP issue is seen on the side the endpoint sits.
+        let step = XrpEndpointStep::make(&ctx, self.sb, acc).map_err(ter)?;
+        // fix1781: the XRP issue is seen on the side the endpoint sits. Asked last, as xrpld does.
         let idx = if is_last { 0 } else { 1 };
         if self.seen_direct_issues[idx].iter().any(|(a,)| *a == Asset::XRP) {
             return Err(TxResult::BadPath);
         }
         self.seen_direct_issues[idx].push((Asset::XRP,));
-        let step = XrpEndpointStep::make(&ctx, self.sb, acc).map_err(ter)?;
         self.result.push(Box::new(step));
         Ok(())
     }

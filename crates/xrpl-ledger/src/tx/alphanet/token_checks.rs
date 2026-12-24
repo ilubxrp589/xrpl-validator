@@ -68,10 +68,9 @@ fn paid(tx: &TxFields, sb: &mut Sandbox, from: &Id, check: &Value) -> Step {
         }
     }
     if to != issuer && !sb.exists(&keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &to)) {
-        let had = json_at(sb, &keylet::account_root_key(&to)).and_then(|a| a["Balance"].as_str()?.parse::<u64>().ok()).unwrap_or(0) + tx.account_fee();
-        let count = crate::flow::view::owner_counts(sb, &to).count();
-        no(had < fees::account_reserve(sb, u64::from(count) + 1), TxResult::InsufficientReserve)?;
+        no(sponsor::affords(sb, tx, 1, TxResult::InsufficientReserve).is_err(), TxResult::InsufficientReserve)?;
         ok(mpt::make_place_in(sb, &id, &to))?;
+        sponsor::pays(sb, &keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &to), &to, sponsor::payer(tx, &to), 1);
     }
     let mut amount = asked.clone();
     amount["value"] = json!(goes.to_string());

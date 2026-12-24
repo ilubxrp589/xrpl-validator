@@ -2146,6 +2146,9 @@ impl Transactor for PaymentTransactor {
             None => return TxResult::Malformed,
         };
         let dest_key = keylet::account_root_key(&dest);
+        if let Err(refused) = crate::tx::alphanet::lease::may_make(tx, sandbox) {
+            return refused;
+        }
         if !sandbox.exists(&dest_key) {
             // rippled tests the AMOUNT TYPE first: a non-XRP payment cannot
             // create an account at all, so it is tecNO_DST whatever its size
@@ -2163,9 +2166,11 @@ impl Transactor for PaymentTransactor {
             // class of change from this one.
             let reserve = Self::reserve_base(sandbox);
             let amount = Self::amount_drops(tx).unwrap_or(0);
-            if amount < reserve {
+            if amount < reserve && !Self::sponsors_the_account(tx) {
                 return TxResult::NoDstInsufXrp;
             }
+        } else if Self::sponsors_the_account(tx) {
+            return TxResult::Own("tecNO_SPONSOR_PERMISSION");
         } else if tx.fields.get("DestinationTag").is_none() {
             // lsfRequireDestTag on the destination rejects untagged payments.
             let requires_tag = sandbox
@@ -2215,9 +2220,9 @@ impl Transactor for PaymentTransactor {
             // Finding 404 — mainnet #107266300 F31123B49AFE: rippled makes that check in doApply, after
             // `Transactor::apply` has deleted the ticket being spent (`consumeSeqProxy`); this preclaim
             // runs before, so a ticket-funded payment must not count the ticket it spends.
-            let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(u64::from(tx.uses_ticket()));
-            let reserve = Self::reserve_base(sandbox)
-                .saturating_add(Self::reserve_inc(sandbox).saturating_mul(oc));
+            // An account the sender makes and pays for counts for its reserve already, and a reserve below the fee is the fee.
+            let made = i64::from(Self::sponsors_the_account(tx) && tx.fields.get("LoanID").is_none());
+            let reserve = crate::tx::sponsor::reserve(sandbox, &acct, -crate::tx::alphanet::proposals::spent(tx, sandbox), made).max(tx.account_fee());
             if balance < amount.saturating_add(reserve) {
                 return TxResult::UnfundedPayment;
             }
@@ -2423,6 +2428,7 @@ impl Transactor for PaymentTransactor {
                 "Flags": 0,
             });
             sandbox.write(dest_root_key, serde_json::to_vec(&new_account).expect("serializing valid JSON Value"));
+            Self::pay_for_the_account(tx, sandbox, &dest_id);
         }
 
         // Track 2: the structural port of rippled's flow engine takes every
@@ -2502,7 +2508,7 @@ impl Transactor for PaymentTransactor {
         } else {
             // Destination doesn't exist — create new AccountRoot
             let reserve = Self::reserve_base(sandbox);
-            if amount < reserve {
+            if amount < reserve && !Self::sponsors_the_account(tx) {
                 return TxResult::NoDstInsufXrp;
             }
 
@@ -2518,6 +2524,7 @@ impl Transactor for PaymentTransactor {
                 "Flags": 0,
             });
             sandbox.write(dest_key, serde_json::to_vec(&new_account).expect("serializing valid JSON Value"));
+            Self::pay_for_the_account(tx, sandbox, &dest_id);
         }
 
         TxResult::Success
@@ -2525,6 +2532,25 @@ impl Transactor for PaymentTransactor {
 }
 
 impl PaymentTransactor {
+    /// `tfSponsorCreatedAccount` (AlphaNet, `Sponsor`): the sender pays the base reserve of the account it makes.
+    fn sponsors_the_account(tx: &TxFields) -> bool {
+        const SPONSORS: u64 = 0x0008_0000;
+        tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0) & SPONSORS != 0
+    }
+
+    fn pay_for_the_account(tx: &TxFields, sandbox: &mut Sandbox, made: &[u8; 20]) {
+        if !Self::sponsors_the_account(tx) {
+            return;
+        }
+        let key = keylet::account_root_key(made);
+        if let Some(mut root) = crate::tx::offer::json_at(sandbox, &key) {
+            let by = crate::tx::alphanet::lease::payer(tx, sandbox);
+            crate::tx::sponsor::mark(&mut root, "Sponsor", Some(by));
+            crate::tx::offer::put_json(sandbox, key, &root);
+            crate::tx::sponsor::add(sandbox, keylet::account_root_key(&by), "SponsoringAccountCount", 1);
+        }
+    }
+
     /// Direct same-currency IOU transfer over trust lines. Key-set faithful:
     /// sender/receiver lines adjust (receiver line created when absent),
     /// issuer-side legs settle implicitly. Insufficient holdings fail the

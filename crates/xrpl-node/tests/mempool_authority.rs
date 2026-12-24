@@ -714,12 +714,15 @@ fn what_a_second_signature_costs() {
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
 }
 
-/// The Firewall's own types are never inside a Batch (each `preflight`: the second signature cannot be carried there); others
-/// of AlphaNet's types may be.
+/// The Firewall's own types are never inside a Batch (each `preflight`: the second signature cannot be carried there), nor are a vault
+/// manager's (`kManagedVaultTxTypes`); others of AlphaNet's types may be.
 #[test]
 fn the_firewalls_types_inside_a_batch() {
     let _g = serial();
-    amendments(&["BatchV1_1", "LendingProtocolV1_2", "Firewall", "FirewallLimits", "Beneficiary", "fixCleanup3_4_0"]);
+    amendments(&[
+        "BatchV1_1", "LendingProtocolV1_2", "Firewall", "FirewallLimits", "Beneficiary", "fixCleanup3_4_0", "SingleAssetVault", "LendingProtocol",
+        "LendingProtocolV1_1", "ManagedVault",
+    ]);
     let a = secp(131);
     let w = World::new().root(&a.id(), 0, json!({}));
     let inside = |kind: &str, extra: Value| {
@@ -739,10 +742,11 @@ fn the_firewalls_types_inside_a_batch() {
         inside("BeneficiarySet", json!({"Beneficiary": addr(&[0x66; 20]), "TimeLock": 5})),
         inside("FirewallSet", json!({"FirewallID": id, "MaxFee": "5000"})),
         inside("FirewallLimitSet", json!({"Asset": {"currency": "XRP"}, "LimitAmount": "5", "Period": 3600})),
+        inside("VaultManagerDelete", json!({"VaultID": id})),
     ]
     .iter()
     .map(|b| judge(b, &w, false).0)
     .collect();
     done();
-    assert_eq!(got, ["Valid", "Invalid temINVALID_INNER_BATCH", "Invalid temINVALID_INNER_BATCH"]);
+    assert_eq!(got, ["Valid", "Invalid temINVALID_INNER_BATCH", "Invalid temINVALID_INNER_BATCH", "Invalid temINVALID_INNER_BATCH"]);
 }

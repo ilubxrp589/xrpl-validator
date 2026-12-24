@@ -15,6 +15,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -79,7 +80,8 @@ impl Transactor for SetRegularKeyTransactor {
         // with the sender's master key and the flag is still clear.
         // #106696325 5B7E148E (finding 60) paid 12 drops and mainnet set it
         // all the same; we never set it (Flags 0 vs 65536, PRE-OK).
-        if flags & LSF_PASSWORD_SPENT == 0 && Self::master_signed(tx) {
+        // A counterparty's signature (AlphaNet, a firewall's) costs a fee of its own: such a change is never the free one.
+        if flags & LSF_PASSWORD_SPENT == 0 && Self::master_signed(tx) && tx.fields.get("CounterpartySignature").is_none() {
             acct["Flags"] = serde_json::Value::Number((flags | LSF_PASSWORD_SPENT).into());
         }
 
@@ -237,7 +239,7 @@ impl Transactor for SignerListSetTransactor {
                 crate::ledger::directory::owner_dir_remove(
                     sandbox, &tx.account, &signer_list_key, node_hint, false,
                 );
-                crate::tx::offer::owner_count_add(sandbox, &tx.account, -dec);
+                sponsor::gone(sandbox, &tx.account, &old.unwrap_or_default(), dec);
             }
         } else {
             let mut signers = tx.fields.get("SignerEntries")
@@ -284,18 +286,15 @@ impl Transactor for SignerListSetTransactor {
                 crate::ledger::directory::owner_dir_remove(
                     sandbox, &tx.account, &signer_list_key, hint, false,
                 );
-                crate::tx::offer::owner_count_add(sandbox, &tx.account, -dec);
+                sponsor::gone(sandbox, &tx.account, &old.unwrap_or_default(), dec);
                 sandbox.delete(signer_list_key);
             }
 
             // `checkReserve(preFeeBalance_, ownerCountDelta = 1)` after the
             // removal ("may reduce the reserve, so this is done before checking
             // the reserve"); a tec here rolls the removal back with the rest.
-            if let Some(a) = crate::tx::offer::json_at(sandbox, &acct_key) {
-                let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
-                    return TxResult::InsufficientReserve;
-                }
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
 
             let page = crate::ledger::directory::owner_dir_insert(
@@ -309,7 +308,7 @@ impl Transactor for SignerListSetTransactor {
             // (SetSignerList.cpp:428-431), for a fresh list and a replacement
             // alike. #106699661 55F46ED0: mainnet's one-entry SignerList is 118
             // bytes, ours was 96 — exactly the 22-byte Owner field.
-            let signer_list_obj = serde_json::json!({
+            let mut signer_list_obj = serde_json::json!({
                 "LedgerEntryType": "SignerList",
                 "Flags": 65536,
                 "Owner": hex::encode(tx.account),
@@ -319,8 +318,10 @@ impl Transactor for SignerListSetTransactor {
                 "OwnerNode": format!("{page:x}"),
             });
 
+            let by = sponsor::payer(tx, &tx.account);
+            sponsor::mark(&mut signer_list_obj, "Sponsor", by);
             sandbox.write(signer_list_key, serde_json::to_vec(&signer_list_obj).unwrap());
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+            sponsor::owner_count(sandbox, &tx.account, by, 1);
         }
 
         TxResult::Success
@@ -501,17 +502,8 @@ impl Transactor for DepositPreauthTransactor {
             // the reserve. rKcKQAeu1 authorises rDFdzbujD with 2 XRP less than
             // its reserve at OwnerCount + 1; mainnet tecINSUFFICIENT_RESERVE,
             // we created the entry.
-            {
-                let (bal, oc) = match crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&tx.account)) {
-                    Some(a) => (
-                        a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                        a["OwnerCount"].as_u64().unwrap_or(0),
-                    ),
-                    None => return TxResult::NoAccount,
-                };
-                if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-                    return TxResult::InsufficientReserve;
-                }
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
             let mut dp_obj = serde_json::json!({
                 "LedgerEntryType": "DepositPreauth",
@@ -522,8 +514,10 @@ impl Transactor for DepositPreauthTransactor {
             let owner_node =
                 crate::ledger::directory::owner_dir_insert(sandbox, &tx.account, &dp_key);
             dp_obj["OwnerNode"] = serde_json::Value::String(format!("{owner_node:x}"));
+            let by = sponsor::payer(tx, &tx.account);
+            sponsor::mark(&mut dp_obj, "Sponsor", by);
             sandbox.write(dp_key, serde_json::to_vec(&dp_obj).unwrap());
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+            sponsor::owner_count(sandbox, &tx.account, by, 1);
         } else if let Some(unauth_val) = tx.fields.get("Unauthorize") {
             let unauthorized = match decode_account_id(unauth_val) {
                 Some(id) => id,
@@ -555,24 +549,15 @@ impl Transactor for DepositPreauthTransactor {
             // we.
             crate::ledger::directory::owner_dir_remove(sandbox, &tx.account, &dp_key, hint, false);
             sandbox.delete(dp_key);
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+            sponsor::gone(sandbox, &tx.account, &serde_json::from_slice(&data).unwrap_or_default(), 1);
         } else if let Some(arr) = tx.fields.get("AuthorizeCredentials") {
             let sorted = match credentials_checked_sorted(arr, 8) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
             let dp_key = keylet::deposit_preauth_credentials_key(&tx.account, &sorted);
-            {
-                let (bal, oc) = match crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&tx.account)) {
-                    Some(a) => (
-                        a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                        a["OwnerCount"].as_u64().unwrap_or(0),
-                    ),
-                    None => return TxResult::NoAccount,
-                };
-                if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-                    return TxResult::InsufficientReserve;
-                }
+            if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                return short;
             }
             let mut dp_obj = serde_json::json!({
                 "LedgerEntryType": "DepositPreauth",
@@ -582,8 +567,10 @@ impl Transactor for DepositPreauthTransactor {
             });
             let owner_node = crate::ledger::directory::owner_dir_insert(sandbox, &tx.account, &dp_key);
             dp_obj["OwnerNode"] = serde_json::Value::String(format!("{owner_node:x}"));
+            let by = sponsor::payer(tx, &tx.account);
+            sponsor::mark(&mut dp_obj, "Sponsor", by);
             sandbox.write(dp_key, serde_json::to_vec(&dp_obj).unwrap());
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+            sponsor::owner_count(sandbox, &tx.account, by, 1);
         } else if let Some(arr) = tx.fields.get("UnauthorizeCredentials") {
             let sorted = match credentials_checked_sorted(arr, 8) {
                 Ok(v) => v,
@@ -599,7 +586,7 @@ impl Transactor for DepositPreauthTransactor {
                 .and_then(|s| u64::from_str_radix(&s, 16).ok());
             crate::ledger::directory::owner_dir_remove(sandbox, &tx.account, &dp_key, hint, false);
             sandbox.delete(dp_key);
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+            sponsor::gone(sandbox, &tx.account, &serde_json::from_slice(&data).unwrap_or_default(), 1);
         }
         TxResult::Success
     }
@@ -729,11 +716,9 @@ impl Transactor for ClawbackTransactor {
                 return TxResult::ObjectNotFound;
             };
             crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut token);
-            let spendable = token
-                .get("MPTAmount")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(0);
+            let held = crate::tx::mpt::dec_field(&token, "MPTAmount");
+            // What was voted with stays until the ballot closes (AlphaNet).
+            let spendable = held.saturating_sub(crate::tx::alphanet::ballots::locked(sandbox, &token));
             if spendable == 0 {
                 return TxResult::InsufficientFunds;
             }
@@ -741,7 +726,7 @@ impl Transactor for ClawbackTransactor {
             // omitted — SoeDefault), issuance OutstandingAmount down
             // (SoeRequired — "0" stays written).
             let claw = spendable.min(value);
-            let rest = spendable - claw;
+            let rest = held - claw;
             if rest == 0 {
                 if let Some(o) = token.as_object_mut() {
                     o.remove("MPTAmount");
@@ -1541,8 +1526,7 @@ fn add_owned_object(
         return TxResult::NoAccount;
     };
     let balance = acct["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let oc = acct["OwnerCount"].as_u64().unwrap_or(0);
-    if balance < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
+    if balance < sponsor::reserve(sandbox, &acct, 1, 0) {
         return TxResult::InsufficientReserve;
     }
     let node = crate::ledger::directory::owner_dir_insert(sandbox, owner, &key);
@@ -1881,6 +1865,11 @@ pub(crate) fn verify_valid_domain(sandbox: &mut Sandbox, subject: &[u8; 20], dom
     if found_expired { TxResult::Expired } else { TxResult::NoPermission }
 }
 
+fn credential_ids(tx: &TxFields) -> Vec<xrpl_core::types::Hash256> {
+    let ids = tx.fields.get("CredentialIDs").and_then(|v| v.as_array()).into_iter().flatten();
+    ids.filter_map(|v| hex::decode(v.as_str()?).ok()?.try_into().ok().map(xrpl_core::types::Hash256)).collect()
+}
+
 /// rippled `isPseudoAccount` — an AccountRoot carrying a designator field
 /// (sfAMMID / sfVaultID / sfLoanBrokerID); such an account cannot submit
 /// transactions and only stores assets for the object that owns it.
@@ -1905,19 +1894,7 @@ pub(crate) fn verify_deposit_preauth(
     dst: &[u8; 20],
     dst_root: &serde_json::Value,
 ) -> TxResult {
-    let cred_ids: Vec<xrpl_core::types::Hash256> = tx
-        .fields
-        .get("CredentialIDs")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .filter_map(|h| hex::decode(h).ok())
-                .filter_map(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                .map(xrpl_core::types::Hash256)
-                .collect()
-        })
-        .unwrap_or_default();
+    let cred_ids = credential_ids(tx);
     if !cred_ids.is_empty() {
         let now = sandbox.base().close_time() as u64;
         let mut expired = false;
@@ -1932,6 +1909,12 @@ pub(crate) fn verify_deposit_preauth(
             return TxResult::Expired;
         }
     }
+    deposit_allowed(sandbox, tx, src, dst, dst_root)
+}
+
+/// `checkDepositPreauth`: whether `src` may deposit with `dst`, by a preauthorization or by its credentials, expired or not.
+pub(crate) fn deposit_allowed(sandbox: &Sandbox, tx: &TxFields, src: &[u8; 20], dst: &[u8; 20], dst_root: &serde_json::Value) -> TxResult {
+    let cred_ids = credential_ids(tx);
     if dst_root["Flags"].as_u64().unwrap_or(0) & 0x0100_0000 == 0 || src == dst {
         return TxResult::Success;
     }

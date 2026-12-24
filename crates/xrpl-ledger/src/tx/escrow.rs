@@ -17,6 +17,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -59,7 +60,7 @@ fn balance_of(acct: &serde_json::Value) -> u64 {
 
 /// `calculateAdditionalReserve`: how many entries an escrow counts for, one, or one for each 500 bytes of its code begun
 /// (AlphaNet, `SmartEscrow`).
-fn items(code: Option<&serde_json::Value>) -> u64 {
+pub(crate) fn items(code: Option<&serde_json::Value>) -> u64 {
     const PER_ITEM: usize = 500;
     code.and_then(|c| c.as_str()).map_or(1, |c| (c.len() / 2).div_ceil(PER_ITEM).max(1) as u64)
 }
@@ -388,7 +389,8 @@ impl Transactor for EscrowCreateTransactor {
                 return transferable;
             }
             // accountHolds(IGNORE_FREEZE, IGNORE_AUTH) = the token's MPTAmount.
-            let spendable = mp::dec_field(&token, "MPTAmount");
+            let locked = crate::tx::alphanet::ballots::locked(sandbox, &token);
+            let spendable = mp::dec_field(&token, "MPTAmount").saturating_sub(locked);
             if spendable == 0 || spendable < want {
                 return TxResult::InsufficientFunds;
             }
@@ -435,11 +437,18 @@ impl Transactor for EscrowCreateTransactor {
         // 26 B esc1-esc3: OC 4/5 with a ticket needs reserve(OC), not
         // reserve(OC + 1) — the network escrows (or, short of reserve +
         // amount, answers tecUNFUNDED) where we said tecINSUFFICIENT_RESERVE.
-        let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(u64::from(tx.uses_ticket()));
-        let reserve = crate::ledger::fees::account_reserve(sandbox, oc + items(tx.fields.get("Bytecode")));
-        if post_fee < reserve {
+        let adds = items(tx.fields.get("Bytecode")) as i64;
+        let spent = crate::tx::alphanet::proposals::spent(tx, sandbox);
+        let by = sponsor::payer(tx, &tx.account);
+        let short = match by {
+            None => post_fee < sponsor::reserve(sandbox, &acct, adds - spent, 0),
+            Some(_) => sponsor::check_before_fee(sandbox, tx, &tx.account, post_fee, by, adds, TxResult::InsufficientReserve).is_err(),
+        };
+        if short {
             return TxResult::InsufficientReserve;
         }
+        // The sponsor pays for the new entry, and never for the XRP it locks.
+        let reserve = sponsor::reserve(sandbox, &acct, if by.is_some() { 0 } else { adds } - spent, 0);
         if Self::iou_amount(tx).is_some() || Self::mpt_amount(tx).is_some() {
             if needs_tag {
                 return TxResult::DstTagNeeded;
@@ -491,10 +500,9 @@ impl Transactor for EscrowCreateTransactor {
             sender["Balance"] = serde_json::Value::String((sender_balance - amount).to_string());
         }
 
-        let oc = owner_count_of(&sender);
-        sender["OwnerCount"] = serde_json::Value::Number((oc + items(tx.fields.get("Bytecode"))).into());
-
         sandbox.write(sender_key, serde_json::to_vec(&sender).expect("serializing valid JSON Value"));
+        let by = sponsor::payer(tx, &tx.account);
+        sponsor::owner_count(sandbox, &tx.account, by, items(tx.fields.get("Bytecode")) as i64);
 
         // --- Create the Escrow ledger entry ---
         // rippled keys the escrow AND stamps the object with getSeqValue()
@@ -518,6 +526,7 @@ impl Transactor for EscrowCreateTransactor {
             },
         });
 
+        sponsor::mark(&mut escrow, "Sponsor", by);
         // Optional fields
         for f in ["FinishAfter", "CancelAfter", "Condition", "SourceTag", "DestinationTag", "Bytecode", "Data"] {
             if let Some(v) = tx.fields.get(f) {
@@ -648,7 +657,7 @@ fn escrow_mpt(escrow: &serde_json::Value) -> Option<([u8; 24], u64)> {
 /// `(issuance key, net, gross)`; the caller runs `unlock_escrow`.
 fn mpt_unlock_plan(
     sandbox: &mut Sandbox,
-    escrow: &serde_json::Value,
+    tx: &TxFields,
     mptid: [u8; 24],
     want: u64,
     owner_id: &[u8; 20],
@@ -670,17 +679,15 @@ fn mpt_unlock_plan(
     let owner_is_issuer = *owner_id == issuer;
     let tkey = keylet::mptoken_key(&ikey, dest_id);
     if !sandbox.exists(&tkey) && create_asset && !dest_is_issuer {
-        let oc = dest["OwnerCount"].as_u64().unwrap_or(0);
-        if prior_balance < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-            return Err(TxResult::InsufficientReserve);
-        }
+        sponsor::check(sandbox, tx, dest_id, prior_balance, sponsor::payer(tx, dest_id), 1, 0, TxResult::InsufficientReserve)?;
         mp::create_mptoken(sandbox, &ikey, &mptid, dest_id);
-        dest["OwnerCount"] = serde_json::Value::Number((oc + 1).into());
+        sponsor::owner_count(sandbox, dest_id, None, 1);
+        sponsor::pays(sandbox, &tkey, dest_id, sponsor::payer(tx, dest_id), 1);
+        *dest = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(dest_id)).unwrap_or_default();
     }
     if !sandbox.exists(&tkey) && !dest_is_issuer {
         return Err(TxResult::NoPermission);
     }
-    let _ = escrow;
     let mut locked = locked_rate;
     let now = mp::issuance_transfer_rate(&issuance);
     if now < locked {
@@ -1135,6 +1142,14 @@ impl Transactor for EscrowFinishTransactor {
             return refused;
         }
 
+        // `recycleReserve`: with fixCleanup3_4_0 (or Sponsor) the escrow's own count is given back before anything new is made.
+        let recycled = crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) || sponsor::on(sandbox);
+        if recycled {
+            sponsor::gone(sandbox, &owner_id, &escrow, items(escrow.get("Bytecode")) as i64);
+            // The destination may be the owner, or who paid for the escrow.
+            dest = crate::tx::offer::json_at(sandbox, &dest_key).unwrap_or_default();
+        }
+
         // Finding 164: a token escrow's delivery, `escrowUnlockApplyHelper`
         // (EscrowHelpers.h). The receiver must hold a line unless it is the
         // sender (tecNO_LINE), the locked rate is the lesser of the escrow's
@@ -1182,22 +1197,14 @@ impl Transactor for EscrowFinishTransactor {
                             return t;
                         }
                     }
-                    let (bal, oc) = match crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
-                        Some(a) => (
-                            a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0),
-                            a["OwnerCount"].as_u64().unwrap_or(0),
-                        ),
-                        None => return TxResult::NoDst,
-                    };
                     // fixCleanup3_4_0 (EscrowFinish.cpp:345-348): the escrow
                     // being removed no longer counts against its owner's
                     // reserve — `decreaseOwnerCountForObject(account)` runs
                     // BEFORE the delivery, so when the destination IS the owner
                     // the line's reserve is judged at OwnerCount (not + 1).
-                    let recycled = crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) && dest_id == owner_id;
-                    let need = oc + 1 - u64::from(recycled);
-                    if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, need) {
-                        return TxResult::NoLineInsufReserve;
+                    // The count is given back above, so one more is asked here.
+                    if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::NoLineInsufReserve) {
+                        return short;
                     }
                     // `line_adjust` below creates the line as `trustCreate` does.
                 }
@@ -1257,7 +1264,7 @@ impl Transactor for EscrowFinishTransactor {
                 // created only when the finisher IS the destination.
                 let prior = balance_of(&dest).saturating_add(tx.account_fee());
                 match mpt_unlock_plan(
-                    sandbox, &escrow, mptid, want, &owner_id, &dest_id, &mut dest,
+                    sandbox, tx, mptid, want, &owner_id, &dest_id, &mut dest,
                     dest_id == tx.account, prior, locked_rate,
                 ) {
                     Ok(plan) => Some(plan),
@@ -1286,26 +1293,21 @@ impl Transactor for EscrowFinishTransactor {
         // them off the sender's line and nothing ever gave them back.
         // Finding 164: net of the locked transfer rate (decided above).
         if let Some((leg, final_amt)) = iou_credit {
+            let line_key = keylet::ripple_state_key(&dest_id, &leg.issuer, &leg.cur);
+            let new = !sandbox.exists(&line_key);
             crate::tx::offer::line_adjust(sandbox, &dest_id, &leg, final_amt, true);
+            if new {
+                sponsor::pays_line(sandbox, &line_key, &dest_id, sponsor::payer(tx, &dest_id));
+            }
         }
 
         // --- Delete the Escrow object ---
         sandbox.delete(esc_key);
 
         // --- Decrement the owner's OwnerCount ---
-        let owner_key = keylet::account_root_key(&owner_id);
-        let owner_data = match sandbox.read(&owner_key) {
-            Some(d) => d,
-            None => return TxResult::NoAccount,
-        };
-        let mut owner_acct: serde_json::Value = match serde_json::from_slice(&owner_data) {
-            Ok(v) => v,
-            Err(_) => return TxResult::Malformed,
-        };
-
-        let oc = owner_count_of(&owner_acct);
-        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(items(escrow.get("Bytecode"))).into());
-        sandbox.write(owner_key, serde_json::to_vec(&owner_acct).expect("serializing valid JSON Value"));
+        if !recycled {
+            sponsor::gone(sandbox, &owner_id, &escrow, items(escrow.get("Bytecode")) as i64);
+        }
 
         escrow_dir_teardown(sandbox, &escrow, &esc_key, &owner_id, true);
 
@@ -1443,11 +1445,13 @@ impl Transactor for EscrowCancelTransactor {
             None => return TxResult::Malformed,
         };
         owner_acct["Balance"] = serde_json::Value::String(new_owner_balance.to_string());
-
-        let oc = owner_count_of(&owner_acct);
-        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(items(escrow.get("Bytecode"))).into());
-
         sandbox.write(owner_key, serde_json::to_vec(&owner_acct).expect("serializing valid JSON Value"));
+        // With fixCleanup3_4_0 the escrow's own count is given back before anything new is made, without it after.
+        let counts = items(escrow.get("Bytecode")) as i64;
+        let recycled = crate::ledger::amendments::fix_cleanup_3_4_0(sandbox);
+        if recycled {
+            sponsor::gone(sandbox, &owner_id, &escrow, counts);
+        }
 
         // A TOKEN escrow returns the issued currency to the sender's line —
         // the mirror of the `line_adjust(.., false)` that `EscrowCreate` used
@@ -1463,16 +1467,17 @@ impl Transactor for EscrowCancelTransactor {
             // the reserve at OwnerCount + 1 on the pre-fee balance
             // (tecNO_LINE_INSUF_RESERVE) — under fixCleanup3_4_0 the escrow's
             // own count is recycled first, so the bar is OwnerCount.
-            if owner_id == tx.account
-                && owner_id != leg.issuer
-                && !sandbox.exists(&keylet::ripple_state_key(&owner_id, &leg.issuer, &leg.cur))
-            {
-                let need = if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) { oc } else { oc + 1 };
-                if owner_balance.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, need) {
-                    return TxResult::NoLineInsufReserve;
+            let line_key = keylet::ripple_state_key(&owner_id, &leg.issuer, &leg.cur);
+            let new = owner_id != leg.issuer && !sandbox.exists(&line_key);
+            if new && owner_id == tx.account {
+                if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::NoLineInsufReserve) {
+                    return short;
                 }
             }
             crate::tx::offer::line_adjust(sandbox, &owner_id, &leg, want, true);
+            if new {
+                sponsor::pays_line(sandbox, &line_key, &owner_id, sponsor::payer(tx, &owner_id));
+            }
         }
         // Finding 332: an MPT escrow unlocks back onto the owner's own token
         // at parity — sender and receiver are the same (Escrow.cpp:1407-1424).
@@ -1480,7 +1485,7 @@ impl Transactor for EscrowCancelTransactor {
             let mut owner_json = crate::tx::offer::json_at(sandbox, &owner_key).unwrap_or_default();
             let prior = balance_of(&owner_json).saturating_add(tx.account_fee());
             match mpt_unlock_plan(
-                sandbox, &escrow, mptid, want, &owner_id, &owner_id, &mut owner_json,
+                sandbox, tx, mptid, want, &owner_id, &owner_id, &mut owner_json,
                 owner_id == tx.account, prior, 1_000_000_000,
             ) {
                 Ok((ikey, net, gross)) => {
@@ -1496,6 +1501,9 @@ impl Transactor for EscrowCancelTransactor {
 
         // --- Delete the Escrow object and unlink it everywhere ---
         sandbox.delete(esc_key);
+        if !recycled {
+            sponsor::gone(sandbox, &owner_id, &escrow, counts);
+        }
         escrow_dir_teardown(sandbox, &escrow, &esc_key, &owner_id, false);
 
         TxResult::Success

@@ -6,11 +6,11 @@ use super::*;
 const KIND: &str = "PQPublicKey";
 
 /// `pq::calcAccountID`: a key's id, by the bytes of its form (two for its kind, then the key).
-fn id_of(form: &[u8]) -> [u8; 20] {
+pub(super) fn id_of(form: &[u8]) -> [u8; 20] {
     xrpl_core::crypto::signing::public_key_to_account_id(form)
 }
 
-fn key(id: &[u8; 20]) -> Hash256 {
+pub(super) fn key(id: &[u8; 20]) -> Hash256 {
     index(b'8', &[id])
 }
 

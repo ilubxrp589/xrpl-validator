@@ -408,6 +408,8 @@ fn must_modify_vault(tt: &str) -> bool {
     matches!(
         tt,
         "VaultCreate" | "VaultSet" | "VaultDelete" | "VaultDeposit" | "VaultWithdraw" | "VaultClawback" | "LoanSet" | "LoanPay"
+            // AlphaNet's.
+            | "VaultTrade" | "LoanTransfer"
     )
 }
 
@@ -434,6 +436,24 @@ fn raw_balance(v: &Value) -> Option<(Bal, i8)> {
     }
 }
 
+/// `ValidVault::deltaAssets` (VaultInvariant.cpp:207-237), and `holdingDelta` of AlphaNet's `ValidLoanBroker`.
+fn delta_assets(deltas: &HashMap<Hash256, RawDelta>, asset: &HeldAsset, id: &[u8; 20]) -> R<Option<DeltaInfo>> {
+    let at = |key: &Hash256| deltas.get(key).map(RawDelta::info).transpose();
+    match asset {
+        HeldAsset::Xrp => at(&keylet::account_root_key(id)),
+        HeldAsset::Iou { currency, issuer } => {
+            let mut r = at(&keylet::ripple_state_key(id, issuer, currency))?;
+            if let Some(d) = r.as_mut() {
+                if id > issuer {
+                    d.delta = d.delta.negated();
+                }
+            }
+            Ok(r)
+        }
+        HeldAsset::Mpt(m) => at(&keylet::mptoken_key(&keylet::mpt_issuance_key(m), id)),
+    }
+}
+
 impl ValidVault {
     fn delta(&self, key: &Hash256) -> R<Option<DeltaInfo>> {
         self.deltas.get(key).map(RawDelta::info).transpose()
@@ -441,19 +461,46 @@ impl ValidVault {
 
     /// `ValidVault::deltaAssets` (VaultInvariant.cpp:207-237).
     fn delta_assets(&self, asset: &HeldAsset, id: &[u8; 20]) -> R<Option<DeltaInfo>> {
-        match asset {
-            HeldAsset::Xrp => self.delta(&keylet::account_root_key(id)),
-            HeldAsset::Iou { currency, issuer } => {
-                let mut r = self.delta(&keylet::ripple_state_key(id, issuer, currency))?;
-                if let Some(d) = r.as_mut() {
-                    if id > issuer {
-                        d.delta = d.delta.negated();
-                    }
-                }
-                Ok(r)
-            }
-            HeldAsset::Mpt(m) => self.delta(&keylet::mptoken_key(&keylet::mpt_issuance_key(m), id)),
+        delta_assets(&self.deltas, asset, id)
+    }
+
+    /// `finalizeLoanTransfer` (AlphaNet): a loan goes from one vault to another, which pays for it out of what it has at hand.
+    fn judge_sale(&self) -> R<()> {
+        if self.before_vaults.len() != 2 || self.after_vaults.len() != 2 {
+            return Err("loan transfer must change exactly two vaults".to_string());
         }
+        let after = self.after_vaults.iter().map(|(k, v)| VaultInfo::make(k, v)).collect::<R<Vec<_>>>()?;
+        let before = self.before_vaults.iter().map(|(k, v)| VaultInfo::make(k, v)).collect::<R<Vec<_>>>()?;
+        let asset = after[0].asset;
+        let (mut cash, mut income, mut errs) = (Number::ZERO, Number::ZERO, Vec::new());
+        for a in &after {
+            let Some(b) = before.iter().find(|b| b.key == a.key).filter(|_| a.asset == asset) else {
+                return Err("loan transfer must be between two vaults of one asset".to_string());
+            };
+            if a.total != b.total || a.loss != b.loss {
+                errs.push("loan transfer must not change assets total or loss unrealized".to_string());
+            }
+            let paid = make_delta(b.available, a.available, asset)?;
+            cash = add(cash, paid.delta)?;
+            let moved = self.delta_assets(&asset, &a.pseudo)?;
+            let at = coarsest(&[paid, moved.unwrap_or(DeltaInfo { delta: Number::ZERO, scale: Some(0) })]);
+            if !moved.map_or(Ok(false), |m| agrees_within_one_unit(paid.delta, m.delta, asset, at))? {
+                errs.push("loan transfer must change assets available by the balance change".to_string());
+            }
+            if a.by_parts {
+                if a.deployed < Number::ZERO || sub(a.deployed, b.deployed)? != paid.delta.negated() {
+                    errs.push("loan transfer must change assets deployed against assets available".to_string());
+                }
+                if a.income < Number::ZERO {
+                    errs.push("loan transfer made yield unrealized negative".to_string());
+                }
+                income = add(income, sub(a.income, b.income)?)?;
+            }
+        }
+        if !income.is_zero() || !cash.is_zero() {
+            errs.push("loan transfer must move cash and yield from one vault to the other".to_string());
+        }
+        if errs.is_empty() { Ok(()) } else { Err(join(errs)) }
     }
 
     /// `ValidVault::deltaAssetsForParty` (VaultInvariant.cpp:248-294).
@@ -541,7 +588,7 @@ impl ValidVault {
         let fix320 = view.enabled("fixCleanup3_2_0");
         let must_modify = must_modify_vault(tt);
         // Privilege::MayModifyVault (transactions.macro:1010).
-        let may_modify = tt == "LoanManage";
+        let may_modify = matches!(tt, "LoanManage" | "CouponPay" | "VaultManagerSet" | "VaultMark" | "VaultManagerClaim");
 
         if self.after_vaults.is_empty() && self.before_vaults.is_empty() {
             if must_modify && !loan_pay_says(cx, COLLATERAL_MOVES) {
@@ -550,12 +597,11 @@ impl ValidVault {
             return Ok(());
         }
         let any_key = self.after_vaults.first().or(self.before_vaults.first()).map(|(k, _)| hex_key(k)).unwrap_or_default();
-        // AlphaNet's own types that change a vault: what they do to it is compared byte for byte (`tests/alphanet_apply.rs`), not here.
-        if matches!(tt, "VaultTrade" | "VaultMark" | "VaultManagerSet" | "VaultManagerClaim" | "CouponPay" | "LoanTransfer") {
-            return Ok(());
-        }
         if !(must_modify || may_modify) {
             return gated(format!("vault {any_key} updated by a wrong transaction type ({tt})"));
+        }
+        if tt == "LoanTransfer" {
+            return self.judge_sale().map_err(Fail::Gated);
         }
         if self.before_vaults.len() > 1 || self.after_vaults.len() > 1 {
             return gated(format!("vault operation {tt} updated more than a single vault"));
@@ -583,6 +629,16 @@ impl ValidVault {
             }
             if bv.classes.iter().any(|c| view.read(&keylet::mpt_issuance_key(&c.share)).is_some()) {
                 errs.push("deleted vault must also delete every tranche issuance".to_string());
+            }
+            if !bv.classes.is_empty() || view.enabled("StructuredCredit") {
+                let of_class = |s: &Shares| bv.classes.iter().any(|c| c.share == s.id);
+                let gone: Vec<&Shares> = self.before_mpts.iter().filter(|s| view.read(&keylet::mpt_issuance_key(&s.id)).is_none()).collect();
+                if gone.iter().any(|s| of_class(s) && s.total != 0) {
+                    errs.push("deleted tranche must have no shares outstanding".to_string());
+                }
+                if gone.len() != 1 + bv.classes.len() || gone.iter().any(|s| s.id != bv.share && !of_class(s)) {
+                    errs.push("deleted vault must delete exactly its own issuances".to_string());
+                }
             }
             // Not gated by `enforce` in rippled (:519).
             return if errs.is_empty() { Ok(()) } else { Err(Fail::Always(format!("vault {}: {}", hex_key(key), join(errs)))) };
@@ -763,6 +819,12 @@ impl ValidVault {
                 if !av.available.is_zero() || !av.total.is_zero() || !av.loss.is_zero() || updated_shares.total != 0 {
                     errs.push("created vault must be empty".to_string());
                 }
+                for class in &av.classes {
+                    let made = read_typed(view, &keylet::mpt_issuance_key(&class.share), "MPTokenIssuance").map(|v| Shares::make(&v));
+                    if made.is_none_or(|s| s.issuer != av.pseudo || s.total != 0) {
+                        errs.push("created vault must issue every tranche, with nothing outstanding".to_string());
+                    }
+                }
                 if av.pseudo != updated_shares.issuer {
                     errs.push("shares issuer and vault pseudo-account must be the same".to_string());
                 }
@@ -788,6 +850,43 @@ impl ValidVault {
                             }
                         }
                         _ => errs.push("closed-ended vault must have SubscriptionDate and RedemptionDate".to_string()),
+                    }
+                }
+            }
+            // AlphaNet's: a coupon paid by the vault, what its manager does, and what its valuer says.
+            "CouponPay" | "VaultTrade" | "VaultManagerClaim" | "VaultMark" | "VaultManagerSet" => {
+                let Some(bv) = bv else { return Ok(()) };
+                if before_shares.is_some_and(|bs| bs.total != updated_shares.total) {
+                    errs.push(format!("{tt} must not change shares outstanding"));
+                }
+                let (total, available) = (sub(av.total, bv.total)?, sub(av.available, bv.available)?);
+                let moved = self.delta_assets(&asset, &av.pseudo)?;
+                match (tt, moved) {
+                    ("CouponPay", _) => {
+                        if total != available {
+                            errs.push("coupon must change assets outstanding and available alike".to_string());
+                        }
+                        if available >= Number::ZERO {
+                            errs.push("coupon moved vault assets the wrong way".to_string());
+                        }
+                    }
+                    ("VaultMark" | "VaultManagerSet", moved) => {
+                        if moved.is_some() || !total.is_zero() || !available.is_zero() {
+                            errs.push(format!("{tt} must not move the vault's assets"));
+                        }
+                    }
+                    (_, None) => errs.push(format!("{tt} must change vault balance")),
+                    (_, Some(moved)) => {
+                        let at = Self::min_scale(&moved, av, bv, fix320)?;
+                        let by = round(asset, moved.delta, at)?;
+                        if tt == "VaultManagerClaim" && by >= Number::ZERO {
+                            errs.push("a manager's claim must decrease vault balance".to_string());
+                        }
+                        for (what, n) in [("outstanding", total), ("available", available)] {
+                            if !agrees_within_one_unit(round(asset, n, at)?, by, asset, at)? {
+                                errs.push(format!("{tt} and assets {what} must add up"));
+                            }
+                        }
                     }
                 }
             }
@@ -1106,6 +1205,9 @@ pub struct ValidLoanBroker {
     /// The two accounts of every touched trust line and the holder of every touched MPToken, each once: a gateway
     /// on thirty touched lines has its AccountRoot read once.
     holders: HashSet<[u8; 20]>,
+    /// AlphaNet: what balances changed by, and what the collateral of each broker's loans did.
+    balances: HashMap<Hash256, RawDelta>,
+    collateral: BTreeMap<[u8; 32], Vec<(Option<Value>, Option<Value>)>>,
 }
 
 /// `accountHolds(view, account, asset, IgnoreFreeze, IgnoreAuth)` (TokenHelpers.cpp) on the view AFTER the
@@ -1151,6 +1253,11 @@ fn page_link(v: &Value, field: &str) -> u64 {
     }
 }
 
+/// `loanCollateral`: none counts as zero.
+fn collateral_of(loan: Option<&Value>) -> Number {
+    loan.and_then(|l| l.get("CollateralAmount")).and_then(Amount::from_json).map_or(Number::ZERO, |a| a.number())
+}
+
 /// `ValidLoanBroker::goodZeroDirectory` (LoanBrokerInvariant.cpp:73-113).
 fn good_zero_directory(view: &View<'_>, dir: &Value, most: usize, broker: &str) -> R<()> {
     if page_link(dir, "IndexPrevious") != 0 || page_link(dir, "IndexNext") != 0 {
@@ -1185,7 +1292,96 @@ impl ValidLoanBroker {
         }
     }
 
-    fn check_broker(cx: &Ctx<'_>, id: &[u8; 32], before: Option<&Value>, after: Option<&Value>) -> R<()> {
+    /// AlphaNet: a broker's account got or gave as much collateral as its loans (and its cover, if that is of the same asset) say.
+    /// On a trust line each change may lose less than the last digit, and only in the broker's favour.
+    fn check_collateral(&self, cx: &Ctx<'_>, id: &[u8; 32], before: Option<&Value>, broker: &Value, same: bool, pseudo: &[u8; 20]) -> R<()> {
+        let Some(asset) = broker.get("CollateralAsset").and_then(parse_asset).filter(|_| cx.tx.tx_type != "LoanBrokerDelete") else {
+            return Ok(());
+        };
+        let line = delta_assets(&self.balances, &asset, pseudo)?.map_or(Number::ZERO, |d| d.delta);
+        let mut moves = Vec::new();
+        for (was, is) in self.collateral.get(id).into_iter().flatten() {
+            moves.push(sub(collateral_of(is.as_ref()), collateral_of(was.as_ref()))?);
+        }
+        // A broker that the transaction did not reach has no cover that changed.
+        if same && self.brokers.get(id).is_some_and(|(_, after)| after.is_some()) {
+            moves.push(sub(num(broker, "CoverAvailable"), before.map_or(Number::ZERO, |b| num(b, "CoverAvailable")))?);
+        }
+        moves.retain(|m| !m.is_zero());
+        let (mut all, mut falls) = (Number::ZERO, Number::ZERO);
+        for m in &moves {
+            all = add(all, *m)?;
+            if *m < Number::ZERO {
+                falls = add(falls, m.negated())?;
+            }
+        }
+        let kept = sub(line, all)?;
+        let forgiven = if integral(&asset) {
+            Number::ZERO
+        } else {
+            let up = |a: Number, b: Number| a.add(b, Rounding::Upward).map_err(arith);
+            let after = account_holds_after(cx.view, pseudo, &asset)?;
+            let (then, now) = (up(after, line.negated())?.abs(), up(after.abs(), falls)?);
+            let peak = Amount::from_number(asset, if then > now { then } else { now }, Rounding::Upward).map_err(arith)?;
+            let at = if peak.is_zero() { IOU_ZERO_EXPONENT } else { peak.exponent };
+            number_of_int(moves.len() as i128)?.mul(unit(1, at)?, Rounding::Upward).map_err(arith)?
+        };
+        if kept < Number::ZERO || (kept > Number::ZERO && kept >= forgiven) {
+            return Err(format!("Loan Broker {} collateral differs from its loans and cover", hex::encode_upper(id)));
+        }
+        Ok(())
+    }
+
+    /// `finalizeLiquidation` (AlphaNet): who repays for a borrower gets collateral worth the repayment and the bonus, no more.
+    fn check_liquidation(&self, cx: &Ctx<'_>) -> R<()> {
+        const WHOLE: i128 = 100_000;
+        if !loan_pay_says(cx, LIQUIDATE) {
+            return Ok(());
+        }
+        let view = cx.view;
+        let loan = hash(&cx.tx.fields, "LoanID").and_then(|k| read_typed(view, &k, "Loan"));
+        let broker = loan.as_ref().and_then(|l| hash(l, "LoanBrokerID")).and_then(|k| read_typed(view, &k, "LoanBroker"));
+        let vault = broker.as_ref().and_then(|b| hash(b, "VaultID")).and_then(|k| read_typed(view, &k, "Vault"));
+        let (Some(loan), Some(broker), Some(asset)) = (loan, broker, vault.as_ref().and_then(|v| v.get("Asset")).and_then(parse_asset)) else {
+            return Ok(());
+        };
+        let Some(of) = broker.get("CollateralAsset").and_then(parse_asset).filter(|a| *a != asset) else { return Ok(()) };
+        let who = cx.tx.account;
+        let fee_in = |a: &HeldAsset| if *a == HeldAsset::Xrp && fee_payer_id(cx) == who { number_of_int(cx.fee_drops.into()) } else { Ok(Number::ZERO) };
+        let change = |a: &HeldAsset| -> R<(Number, Number)> {
+            let Some(d) = delta_assets(&self.balances, a, &who)? else { return Ok((Number::ZERO, Number::ZERO)) };
+            Ok((d.delta, if integral(a) { Number::ZERO } else { unit(1, d.scale.unwrap_or(0))? }))
+        };
+        let ((got, got_unit), (spent, spent_unit)) = (change(&of)?, change(&asset)?);
+        let got = add(got, fee_in(&of)?)?;
+        if got <= Number::ZERO {
+            return Ok(());
+        }
+        // A borrower who repays all gets what is left back.
+        let over = if flags(&loan) & LSF_LOAN_DEFAULT != 0 {
+            add(num(&loan, "RecoveryVault"), num(&loan, "RecoveryCover"))?.is_zero()
+        } else {
+            u32_field(&loan, "PaymentRemaining").unwrap_or(0) == 0
+        };
+        if account(&loan, "Borrower") == Some(who) && collateral_of(Some(&loan)).is_zero() && over {
+            return Ok(());
+        }
+        let price = crate::tx::alphanet::collateral::price(&view.sandbox(), &broker, asset);
+        let (_, high) = price.map_err(|_| "liquidation without a price of the collateral".to_string())?;
+        let paid = add(sub(spent.negated(), fee_in(&asset)?)?, spent_unit)?;
+        let times = |a: Number, b: Number| a.mul(b, NEAREST).map_err(arith);
+        let bonus = number_of_int(WHOLE + i128::from(u32_field(&broker, "LiquidationBonus").unwrap_or(0)))?;
+        let most = times(paid, bonus)?.div(number_of_int(WHOLE)?, NEAREST).and_then(|n| n.div(high, NEAREST)).map_err(arith)?;
+        let within = if crate::tx::holding::is_representable(&of, most) {
+            let most = Amount::from_number(of, most, Rounding::Upward).map_err(arith)?.number();
+            got.sub(got_unit, Rounding::Upward).map_err(arith)? <= most
+        } else {
+            most > Number::ZERO
+        };
+        if within { Ok(()) } else { Err("a liquidator got more collateral than the repayment and the bonus are worth".to_string()) }
+    }
+
+    fn check_broker(&self, cx: &Ctx<'_>, id: &[u8; 32], before: Option<&Value>, after: Option<&Value>) -> R<()> {
         let view = cx.view;
         let name = hex::encode_upper(id);
         let read;
@@ -1199,11 +1395,20 @@ impl ValidLoanBroker {
         let pseudo = account(after, "Account").unwrap_or([0; 20]);
         let vault = hash(after, "VaultID").and_then(|k| read_typed(view, &k, "Vault"));
         // AlphaNet's brokers may lend on collateral, which lies with their cover; if it is of the vault's asset, on the same holding.
-        // (`ValidLoanBroker` there also counts what a loan's collateral changed by, and what a liquidator got, which only a fault of
-        // the transactors could fail; those two are not here.)
         let secured = after.get("CollateralAsset").and_then(parse_asset);
         let same = secured.is_some() && secured == vault.as_ref().and_then(|v| v.get("Asset")).and_then(parse_asset);
         let secured = secured.is_some();
+        // 3.5.0 :223-246.
+        if view.enabled("LendingProtocolV1_2") {
+            const PRIVATE: u32 = 0x0001_0000;
+            let domain = after.get("DomainID").is_some();
+            if domain && (flags(after) & PRIVATE == 0 || hash(after, "DomainID").is_none_or(|d| d.0 == [0; 32])) {
+                return Err(format!("Loan Broker {name} has a DomainID that is zero, or is public"));
+            }
+            if flags(after) & !PRIVATE != 0 {
+                return Err(format!("Loan Broker {name} contains an unknown flag"));
+            }
+        }
         if u32_field(after, "OwnerCount").unwrap_or(0) == 0 {
             if let Some(dir) = read_typed(view, &keylet::owner_dir_key(&pseudo), "DirectoryNode") {
                 let most = 1 + usize::from(secured && !same);
@@ -1227,6 +1432,7 @@ impl ValidLoanBroker {
         };
         let asset = vault.get("Asset").and_then(parse_asset).ok_or_else(|| format!("Loan Broker {name}: vault Asset unreadable"))?;
         let pseudo_balance = account_holds_after(view, &pseudo, &asset)?;
+        self.check_collateral(cx, id, before, after, same, &pseudo)?;
         if cover < pseudo_balance && !same {
             return Err(format!("Loan Broker {name} cover available is less than pseudo-account asset balance"));
         }
@@ -1250,6 +1456,16 @@ impl Invariant for ValidLoanBroker {
                     self.deleted = Some(before.clone());
                 }
             }
+        }
+        let is = change.after.filter(|_| !change.is_delete);
+        let (was, now) = (change.before.and_then(raw_balance), is.and_then(raw_balance));
+        if let Some((_, sign)) = was.or(now) {
+            self.balances.insert(*change.key, RawDelta { before: was.map(|b| b.0), after: now.map(|b| b.0), sign });
+        }
+        let secured = |v: &&Value| entry_type(v) == Some("Loan") && v.get("CollateralAmount").is_some();
+        if let Some(broker) = change.before.filter(secured).or(change.after.filter(secured)).and_then(|l| hash(change.after.unwrap_or(l), "LoanBrokerID")) {
+            self.collateral.entry(broker.0).or_default().push((change.before.cloned(), is.cloned()));
+            self.brokers.entry(broker.0).or_insert((None, None));
         }
         let Some(after) = change.after else { return };
         match entry_type(after) {
@@ -1319,9 +1535,9 @@ impl Invariant for ValidLoanBroker {
         }
 
         for (id, (before, after)) in &self.brokers {
-            Self::check_broker(cx, id, before.as_ref(), after.as_ref())?;
+            self.check_broker(cx, id, before.as_ref(), after.as_ref())?;
         }
-        Ok(())
+        self.check_liquidation(cx)
     }
 }
 
@@ -2024,6 +2240,95 @@ mod tests {
         fails_with(vv(ALL, &shares, &touches, set), "set must not change vault balance");
     }
 
+    /// AlphaNet: what a vault's manager and valuer do, and a coupon that the vault pays.
+    #[test]
+    fn a_managed_vaults_books_follow_its_money() {
+        let shares = [(share_key(), issuance(1000))];
+        let to = |tt: &str, total: &str, available: &str, holds: Option<u64>| {
+            let mut touches = vec![modify(VKEY, vault(xrp(), "1000", "1000"), vault(xrp(), total, available))];
+            touches.extend(holds.map(|n| modify(root_key(&PSEUDO), pseudo_root(1000), pseudo_root(n))));
+            vv(ALL, &shares, &touches, txn(tt, &OWNER, json!({})))
+        };
+        for tt in ["VaultTrade", "VaultManagerClaim"] {
+            to(tt, "900", "900", Some(900)).unwrap();
+            fails_with(to(tt, "901", "900", Some(900)), "assets outstanding must add up");
+            fails_with(to(tt, "900", "899", Some(900)), "assets available must add up");
+            fails_with(to(tt, "900", "900", None), "must change vault balance");
+        }
+        to("VaultTrade", "1100", "1100", Some(1100)).unwrap();
+        fails_with(to("VaultManagerClaim", "1100", "1100", Some(1100)), "must decrease vault balance");
+        for tt in ["VaultMark", "VaultManagerSet"] {
+            to(tt, "1000", "1000", None).unwrap();
+            fails_with(to(tt, "1000", "1000", Some(999)), "must not move the vault's assets");
+            fails_with(to(tt, "1000", "999", None), "must not move the vault's assets");
+        }
+        to("CouponPay", "950", "950", Some(950)).unwrap();
+        fails_with(to("CouponPay", "950", "940", Some(940)), "alike");
+        fails_with(to("CouponPay", "1050", "1050", Some(1050)), "wrong way");
+        let more = [modify(VKEY, vault(xrp(), "1000", "1000"), vault(xrp(), "1000", "1000")), modify(share_key(), issuance(1000), issuance(1001))];
+        fails_with(vv(ALL, &[], &more, txn("VaultMark", &OWNER, json!({}))), "must not change shares");
+        fails_with(vv(ALL, &shares, &[], txn("VaultTrade", &OWNER, json!({}))), "without modifying a vault");
+    }
+
+    /// AlphaNet: a loan is sold by one vault to another.
+    #[test]
+    fn a_sold_loan_moves_cash_between_two_vaults() {
+        const OTHER: Hash256 = Hash256([0xAD; 32]);
+        let parts = |v: Value, deployed: &str, income: &str| with(with(with(v, "LEVersion", json!(2)), "AssetsDeployed", json!(deployed)), "YieldUnrealized", json!(income));
+        let other = |v: Value| with(v, "Account", json!(h(&BOB)));
+        let sale = |seller: Value, buyer: Value, got: u64, paid: u64| {
+            let touches = [
+                modify(VKEY, parts(vault(xrp(), "1000", "700"), "300", "9"), seller),
+                modify(OTHER, other(parts(vault(xrp(), "1000", "1000"), "0", "0")), other(buyer)),
+                modify(root_key(&PSEUDO), pseudo_root(700), pseudo_root(got)),
+                modify(root_key(&BOB), root(&BOB, 1000), root(&BOB, paid)),
+            ];
+            vv(ALL, &[], &touches, txn("LoanTransfer", &OWNER, json!({})))
+        };
+        let sold = |deployed: &str, income: &str| parts(vault(xrp(), "1000", "900"), deployed, income);
+        let bought = |deployed: &str, income: &str| parts(vault(xrp(), "1000", "800"), deployed, income);
+        sale(sold("100", "2"), bought("200", "7"), 900, 800).unwrap();
+        fails_with(sale(sold("100", "2"), bought("200", "8"), 900, 800), "from one vault to the other");
+        fails_with(sale(sold("101", "2"), bought("200", "7"), 900, 800), "assets deployed against");
+        fails_with(sale(sold("100", "2"), bought("200", "7"), 901, 800), "by the balance change");
+        fails_with(sale(with(sold("100", "2"), "AssetsTotal", json!("1001")), bought("200", "7"), 900, 800), "must not change assets total");
+        fails_with(sale(sold("100", "-1"), bought("200", "10"), 900, 800), "negative");
+        let one = [modify(VKEY, vault(xrp(), "1000", "700"), vault(xrp(), "1000", "900"))];
+        fails_with(vv(ALL, &[], &one, txn("LoanTransfer", &OWNER, json!({}))), "exactly two vaults");
+    }
+
+    /// AlphaNet: the shares of each class of debt are made with the vault and go with it.
+    #[test]
+    fn a_vaults_classes_come_and_go_with_it() {
+        let on: Vec<&str> = ALL.iter().copied().chain(["StructuredCredit"]).collect();
+        let class = {
+            let mut id = share_id();
+            id[3] = 2;
+            id
+        };
+        let tranches = json!([{"Tranche": {"ShareMPTID": hex::encode_upper(class), "InterestRate": 5, "SubordinationMinimum": 7}}]);
+        let v = with(vault(xrp(), "0", "0"), "Tranches", tranches);
+        let (key, own) = (keylet::mpt_issuance_key(&class), |n: u64| with(issuance(n), "Sequence", json!(2)));
+        let end = |more: Vec<Touch>| {
+            let mut touches = vec![delete(VKEY, v.clone()), delete(share_key(), issuance(0))];
+            touches.extend(more);
+            vv(&on, &[], &touches, txn("VaultDelete", &OWNER, json!({})))
+        };
+        end(vec![delete(key, own(0))]).unwrap();
+        fails_with(end(vec![delete(key, own(3))]), "tranche must have no shares outstanding");
+        fails_with(end(vec![]), "exactly its own issuances");
+        fails_with(end(vec![delete(key, own(0)), delete(Hash256([9; 32]), with(issuance(0), "Sequence", json!(3)))]), "exactly its own issuances");
+        let start = |made: Vec<Touch>| {
+            let mut touches = vec![create(VKEY, v.clone()), create(share_key(), issuance(0)), create(root_key(&PSEUDO), pseudo_root(0))];
+            touches.extend(made);
+            vv(&on, &[], &touches, txn("VaultCreate", &OWNER, json!({})))
+        };
+        start(vec![create(key, own(0))]).unwrap();
+        fails_with(start(vec![]), "issue every tranche");
+        fails_with(start(vec![create(key, own(1))]), "issue every tranche");
+        fails_with(start(vec![create(key, with(own(0), "Issuer", json!(h(&ALICE))))]), "issue every tranche");
+    }
+
     /// AssetsTotal above the cap is legal when the cap was there before (interest grew the total); after
     /// fixCleanup3_4_0 VaultSet fails only when it supplies or changes the cap.
     #[test]
@@ -2231,6 +2536,166 @@ mod tests {
         fails_with(lb(ALL, &[], &cover_deposit("90", 100), "LoanBrokerCoverDeposit"), "cover available is less than");
         fails_with(lb(ALL, &[], &cover_deposit("110", 100), "LoanBrokerCoverDeposit"), "cover available is greater than");
         lb(&without(&["fixCleanup3_1_3"]), &[], &cover_deposit("110", 100), "LoanBrokerCoverDeposit").unwrap();
+    }
+
+    /// 3.5.0's, once LendingProtocolV1_2 is on.
+    #[test]
+    fn a_private_broker_has_a_domain_and_no_other_flag() {
+        let on: Vec<&str> = ALL.iter().copied().chain(["LendingProtocolV1_2"]).collect();
+        let to = |amendments: &[&str], flags: u32, domain: Option<&str>| {
+            let mut now = with(broker("50", 1), "Flags", json!(flags));
+            if let Some(d) = domain {
+                now["DomainID"] = json!(d.repeat(32));
+            }
+            lb(amendments, &[(root_key(&BROKER_PSEUDO), broker_root(50))], &[modify(BKEY, broker("50", 1), now)], "LoanBrokerSet")
+        };
+        to(&on, 0x10000, Some("07")).unwrap();
+        to(&on, 0x10000, None).unwrap();
+        fails_with(to(&on, 0, Some("07")), "DomainID");
+        fails_with(to(&on, 0x10000, Some("00")), "DomainID");
+        fails_with(to(&on, 0x20000, None), "unknown flag");
+        to(ALL, 0x20000, None).unwrap();
+    }
+
+    fn loan_on(collateral: Option<Value>, extra: Value) -> Value {
+        let mut l = json!({"LedgerEntryType": "Loan", "Flags": 0, "LoanBrokerID": hk(&BKEY), "Borrower": h(&ALICE), "PaymentRemaining": 3});
+        if let Some(c) = collateral {
+            l["CollateralAmount"] = c;
+        }
+        for (k, v) in extra.as_object().unwrap() {
+            l[k] = v.clone();
+        }
+        l
+    }
+
+    /// AlphaNet: a broker holds as much collateral as its loans say.
+    #[test]
+    fn a_brokers_collateral_is_its_loans() {
+        let secured = with(broker("50", 1), "CollateralAsset", usd_asset());
+        let line_key = keylet::ripple_state_key(&BROKER_PSEUDO, &ISSUER, &usd());
+        let extra = [(BKEY, secured.clone()), (root_key(&BROKER_PSEUDO), broker_root(50))];
+        let add = |from: &str, to: &str, says: (&str, &str)| {
+            let loan = |v: &str| loan_on(Some(usd_amount(v)), json!({}));
+            let touches = [modify(line_key, line(&BROKER_PSEUDO, from), line(&BROKER_PSEUDO, to)), modify(LKEY, loan(says.0), loan(says.1))];
+            lb(ALL, &extra, &touches, "LoanPay")
+        };
+        add("70", "90", ("20", "40")).unwrap();
+        add("70", "50", ("20", "0")).unwrap();
+        fails_with(add("70", "89", ("20", "40")), "collateral differs");
+        fails_with(add("70", "91", ("20", "40")), "collateral differs");
+        // Less than the line's last digit may be left over, in the broker's favour.
+        add("7000000000000001", "7000000000000003", ("20", "21.5")).unwrap();
+        fails_with(add("7000000000000001", "7000000000000002", ("20", "21.5")), "collateral differs");
+        // A loan that is gone gave its collateral back.
+        let touches = [modify(line_key, line(&BROKER_PSEUDO, "70"), line(&BROKER_PSEUDO, "50")), delete(LKEY, loan_on(Some(usd_amount("20")), json!({})))];
+        lb(ALL, &extra, &touches, "LoanDelete").unwrap();
+        fails_with(lb(ALL, &extra, &touches[1..], "LoanDelete"), "collateral differs");
+        // Collateral of the vault's own asset lies with the cover.
+        let of_xrp = |cover: &str| with(broker(cover, 1), "CollateralAsset", xrp());
+        let both = |cover: &str, holds: u64| {
+            let touches = [
+                modify(BKEY, of_xrp("50"), of_xrp(cover)),
+                modify(root_key(&BROKER_PSEUDO), broker_root(70), broker_root(holds)),
+                modify(LKEY, loan_on(Some(json!("20")), json!({})), loan_on(Some(json!("30")), json!({}))),
+            ];
+            lb(ALL, &[], &touches, "LoanPay")
+        };
+        both("55", 85).unwrap();
+        fails_with(both("55", 84), "collateral differs");
+        fails_with(both("55", 86), "collateral differs");
+    }
+
+    /// AlphaNet: a margin call is on a running loan with collateral, and what a defaulted one may recover only falls, by what came in.
+    #[test]
+    fn a_defaulted_loans_claims_only_fall() {
+        const LOST: u32 = 0x0001_0000;
+        let secured = with(broker("50", 1), "CollateralAsset", usd_asset());
+        let full = |mut l: Value, more: Value| {
+            for (f, v) in json!({"TotalValueOutstanding": "9", "PrincipalOutstanding": "9", "PeriodicPayment": "3", "PaymentInterval": 60, "NextPaymentDueDate": 60})
+                .as_object().unwrap().iter().chain(more.as_object().unwrap()) {
+                l[f] = v.clone();
+            }
+            l
+        };
+        let l = |more: Value| full(loan_on(Some(usd_amount("20")), json!({})), more);
+        let say = |was: Value, now: Value, t: Value, vault_now: &str, cover: &str| {
+            let touches = [
+                modify(LKEY, was, now),
+                modify(VKEY, vault(xrp(), "1000", "700"), vault(xrp(), "1000", vault_now)),
+                modify(BKEY, secured.clone(), with(secured.clone(), "CoverAvailable", json!(cover))),
+            ];
+            check::<ValidLoan>(ALL, &[], &touches, t, "tesSUCCESS")
+        };
+        let manage = || txn("LoanManage", &OWNER, json!({}));
+        say(l(json!({})), l(json!({"MarginCallTime": 5})), manage(), "700", "50").unwrap();
+        let bare = full(loan_on(None, json!({})), json!({"MarginCallTime": 5}));
+        fails_with(say(l(json!({})), bare, manage(), "700", "50"), "margin call");
+        let lost = |of_vault: &str, of_cover: &str| {
+            l(json!({"Flags": LOST, "PaymentRemaining": 0, "NextPaymentDueDate": 0, "TotalValueOutstanding": "0", "PrincipalOutstanding": "0", "RecoveryVault": of_vault, "RecoveryCover": of_cover}))
+        };
+        say(l(json!({})), lost("30", "10"), manage(), "700", "50").unwrap();
+        fails_with(say(l(json!({})), lost("0", "0"), manage(), "700", "50"), "no recovery claims");
+        let repay = || txn("LoanPay", &BOB, json!({"LoanID": hk(&LKEY), "Flags": LIQUIDATE}));
+        say(lost("30", "10"), lost("10", "10"), repay(), "720", "50").unwrap();
+        say(lost("30", "10"), lost("0", "5"), repay(), "730", "55").unwrap();
+        fails_with(say(lost("30", "10"), lost("31", "10"), repay(), "700", "50"), "claims increased");
+        fails_with(say(lost("30", "10"), lost("20", "5"), repay(), "710", "55"), "cover recovered before");
+        fails_with(say(lost("30", "10"), lost("10", "10"), repay(), "719", "50"), "AssetsAvailable rose by other");
+        fails_with(say(lost("30", "10"), lost("0", "5"), repay(), "730", "56"), "CoverAvailable rose by other");
+    }
+
+    /// AlphaNet: adding or taking back collateral is no payment.
+    #[test]
+    fn moving_collateral_leaves_vault_and_broker_alone() {
+        let l = |c: &str| {
+            let more = json!({"TotalValueOutstanding": "9", "PrincipalOutstanding": "9", "PeriodicPayment": "3", "PaymentInterval": 60, "NextPaymentDueDate": 60});
+            loan_on(Some(usd_amount(c)), more)
+        };
+        let add = |more: Vec<Touch>| {
+            let mut touches = vec![modify(LKEY, l("20"), l("30"))];
+            touches.extend(more);
+            let extra = [(VKEY, vault(xrp(), "1000", "700")), (BKEY, with(broker("50", 1), "CollateralAsset", usd_asset()))];
+            check::<ValidLoan>(ALL, &extra, &touches, txn("LoanPay", &ALICE, json!({"LoanID": hk(&LKEY), "Flags": 0x0008_0000})), "tesSUCCESS")
+        };
+        add(vec![]).unwrap();
+        fails_with(add(vec![modify(BKEY, broker("50", 1), broker("51", 1))]), "changed a Vault or LoanBroker");
+    }
+
+    /// AlphaNet: who repays for a borrower gets that much collateral and the bonus.
+    #[test]
+    fn a_liquidator_gets_what_the_repayment_buys() {
+        // One dollar is worth two drops: the price is of a dollar in XRP.
+        let feed = json!({"LedgerEntryType": "Oracle", "LastUpdateTime": NOW + 946_684_800, "PriceDataSeries": [
+            {"PriceData": {"BaseAsset": "USD", "QuoteAsset": "XRP", "AssetPrice": "2", "Scale": 6}}]});
+        let secured = json!({"CollateralAsset": usd_asset(), "PriceMaxAge": 60, "LiquidationBonus": 10_000,
+            "PriceOracles": [{"PriceOracle": {"Owner": h(&OWNER), "OracleDocumentID": 1}}]});
+        let mut b = broker("50", 1);
+        for (k, v) in secured.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        let line_key = keylet::ripple_state_key(&BROKER_PSEUDO, &ISSUER, &usd());
+        let pay = |who: &[u8; 20], paid: u64, got: &str, left: Value| {
+            let kept = (100 - got.parse::<i64>().unwrap()).to_string();
+            let touches = [
+                modify(line_key, line(&BROKER_PSEUDO, "100"), line(&BROKER_PSEUDO, &kept)),
+                modify(LKEY, loan_on(Some(usd_amount("100")), json!({})), loan_on(Some(usd_amount(&kept)), left)),
+                modify(line_key_of(who), line(who, "0"), line(who, got)),
+                modify(root_key(who), root(who, 5000), root(who, 5000 - 10 - paid)),
+            ];
+            let extra = [(VKEY, vault(xrp(), "1000", "1000")), (BKEY, b.clone()), (root_key(&BROKER_PSEUDO), broker_root(50)), (keylet::oracle_key(&OWNER, 1), feed.clone())];
+            let t = txn("LoanPay", who, json!({"LoanID": hk(&LKEY), "Flags": LIQUIDATE}));
+            check::<ValidLoanBroker>(ALL, &extra, &touches, t, "tesSUCCESS")
+        };
+        // 100 drops and a tenth: 55 dollars.
+        pay(&BOB, 100, "55", json!({})).unwrap();
+        fails_with(pay(&BOB, 100, "56", json!({})), "more collateral than");
+        // A borrower who repays all gets the rest back.
+        pay(&ALICE, 100, "100", json!({"PaymentRemaining": 0})).unwrap();
+        fails_with(pay(&ALICE, 100, "100", json!({"PaymentRemaining": 1})), "more collateral than");
+    }
+
+    fn line_key_of(a: &[u8; 20]) -> Hash256 {
+        line_key(a)
     }
 
     /// An IOU broker's pseudo-account (the high side of its line) holds the negated line balance.

@@ -35,6 +35,7 @@ pub mod pay_channel;
 pub mod protocol;
 pub mod payment;
 pub mod pseudo;
+pub mod sponsor;
 pub mod st_number;
 pub mod ticket;
 pub mod trust_set;

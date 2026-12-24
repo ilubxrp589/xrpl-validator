@@ -554,6 +554,12 @@ fn paychan_claim(top: &[Field<'_>]) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The types of a vault's manager, which a Batch never holds (`kManagedVaultTxTypes`).
+#[cfg(feature = "pq")]
+fn a_vault_managers(tt: u16) -> bool {
+    matches!(tt, 244..=249)
+}
+
 /// The inner types a Batch may not hold before LendingProtocolV1_2 (`kDisabledTxTypes`, `Batch.h:66-82`): the vault
 /// and lending types.
 fn disabled_inner(tt: u16) -> bool {
@@ -605,6 +611,10 @@ fn batch(top: &[Field<'_>], type_preflight: &dyn Fn(&[Field<'_>], u16) -> Result
         let stx = inner(m).unwrap_or_default();
         let itt = tx_type(&stx).unwrap_or(u16::MAX);
         if amendment_enabled("LendingProtocolV1_2") != Some(true) && disabled_inner(itt) {
+            return Err(invalid("temINVALID_INNER_BATCH"));
+        }
+        #[cfg(feature = "pq")]
+        if crate::pq::profile() == crate::pq::Profile::AlphaNet && a_vault_managers(itt) {
             return Err(invalid("temINVALID_INNER_BATCH"));
         }
         #[cfg(feature = "pq")]

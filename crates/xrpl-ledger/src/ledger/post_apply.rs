@@ -60,6 +60,17 @@ pub fn with_cap<R>(n: usize, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// The transaction's own changes, and what its account's firewall counts of them (AlphaNet, `chargeFirewallLimits`): more than it
+/// allows is a tec, and with it all the transaction did goes. A Batch's own part is charged before its inner transactions run.
+/// `entry`: the sandbox when the transaction started (empty for a lone one).
+pub fn do_apply(transactor: &dyn super::transactor::Transactor, tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot) -> TxResult {
+    let applied = transactor.do_apply(tx, sb);
+    if !applied.is_success() || tx.tx_type == "Batch" {
+        return applied;
+    }
+    crate::tx::alphanet::firewall::charge(tx, sb, entry).err().unwrap_or(applied)
+}
+
 /// `ctx_.size() > kOversizeMetaDataCap`: the entries written since `entry` (the sandbox when the transaction
 /// started: empty for a lone transaction) are more than the cap. Counted on the sandbox as `apply()` left it,
 /// before the tec reset: rippled's `ctx_` still holds doApply's writes at :1604. See `invariants::table_size`

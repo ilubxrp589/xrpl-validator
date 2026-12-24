@@ -17,6 +17,7 @@ use crate::tx::holding::{self, ExpiryComparison};
 use crate::tx::mpt::{dec_field, set_dec_field, AuthType, HeldAsset};
 use crate::tx::number::{Number, Rounding};
 use crate::tx::offer::{decode20, json_at, owner_count_add, put_json};
+use crate::tx::sponsor;
 use crate::tx::st_number::Amount;
 
 pub(crate) mod beneficiary;
@@ -25,19 +26,32 @@ pub(crate) mod channels;
 pub mod code;
 #[cfg(feature = "code")]
 mod contracts;
-mod collateral;
+pub(crate) mod collateral;
+pub(crate) mod accrual;
+#[cfg(feature = "code")]
+pub(crate) mod checks;
+pub mod ballots;
+pub mod confidential;
+mod confidential_curve;
+pub(crate) mod lease;
 pub(crate) mod coupons;
+pub(crate) mod firewall;
 mod keys;
 pub(crate) mod lending;
 pub(crate) mod loans;
 pub(crate) mod managers;
+#[cfg(feature = "code")]
+mod manifests;
+pub mod moves;
 mod options;
 pub(crate) mod curves;
 mod perps;
 pub(crate) mod payouts;
 pub(crate) mod pool_checks;
 pub(crate) mod pools;
+pub(crate) mod proposals;
 mod repo;
+pub(crate) mod sponsorship;
 mod subscription;
 pub(crate) mod token_checks;
 pub(crate) mod token_offers;
@@ -74,6 +88,27 @@ impl Transactor for Own {
 pub fn get(tx_type: &str) -> Option<Box<dyn Transactor>> {
     let own = |feature, preclaim, apply| Some(Box::new(Own { feature, preclaim, apply }) as Box<dyn Transactor>);
     match tx_type {
+        #[cfg(feature = "code")]
+        "SetManifest" => own("OnChainManifests", manifests::set_preclaim, manifests::set),
+        "ConfidentialMPTConvert" => own("ConfidentialTransfer", confidential::convert_preclaim, confidential::convert),
+        "ConfidentialMPTMergeInbox" => own("ConfidentialTransfer", confidential::merge_preclaim, confidential::merge),
+        "ConfidentialMPTConvertBack" => own("ConfidentialTransfer", confidential::back_preclaim, confidential::back),
+        "ConfidentialMPTSend" => own("ConfidentialTransfer", confidential::send_preclaim, confidential::send),
+        "ConfidentialMPTClawback" => own("ConfidentialTransfer", confidential::clawback_preclaim, confidential::clawback),
+        "ConfidentialMPTMigrate" => own("ConfidentialMPTMigration", confidential::migrate_preclaim, confidential::migrate),
+        "QuantumRecover" => own("QuantumSunset", moves::recover_preclaim, moves::recover),
+        "BallotCreate" => own("ConfidentialVoting", ballots::create_preclaim, ballots::create),
+        "BallotCastVote" => own("ConfidentialVoting", ballots::cast_preclaim, ballots::cast),
+        "BallotFinalize" => own("ConfidentialVoting", ballots::finalize_preclaim, ballots::finalize),
+        "BallotDelete" => own("ConfidentialVoting", ballots::delete_preclaim, ballots::delete),
+        "TransactionProposalCreate" => own("Cosign", proposals::create_preclaim, proposals::create),
+        "TransactionProposalCancel" => own("Cosign", proposals::cancel_preclaim, proposals::cancel),
+        "FirewallSet" => own("Firewall", firewall::set_preclaim, firewall::set),
+        "FirewallDelete" => own("Firewall", firewall::delete_preclaim, firewall::delete),
+        "WithdrawPreauth" => own("Firewall", firewall::preauth_preclaim, firewall::preauth),
+        "FirewallLimitSet" => own("FirewallLimits", firewall::limit_preclaim, firewall::limit),
+        "SponsorshipSet" => own("Sponsor", sponsorship::set_preclaim, sponsorship::set),
+        "SponsorshipTransfer" => own("Sponsor", sponsorship::transfer_preclaim, sponsorship::transfer),
         "SubscriptionSet" => own("Subscription", subscription::set_preclaim, subscription::set),
         "SubscriptionCancel" => own("Subscription", subscription::cancel_preclaim, subscription::cancel),
         "SubscriptionClaim" => own("Subscription", subscription::claim_preclaim, subscription::claim),
@@ -229,6 +264,17 @@ pub(crate) fn escrow_code_on(sb: &Sandbox) -> bool {
     enabled(sb, "SmartEscrow")
 }
 
+/// Whether an amendment that is on lets validators have keys of this kind (`validatorMasterKeyEnabled`, `enabledPublicKeyType`).
+#[cfg(feature = "code")]
+pub(crate) fn is_validator_key(sb: &Sandbox, key: &[u8]) -> bool {
+    code::key_needs(key).is_some_and(|amendment| enabled(sb, amendment))
+}
+
+#[cfg(not(feature = "code"))]
+pub(crate) fn is_validator_key(_: &Sandbox, _: &[u8]) -> bool {
+    false
+}
+
 /// `sfGasLimit` and its like, of the ledger's fees.
 fn fee_setting(sb: &Sandbox, field: &str) -> u64 {
     json_at(sb, &keylet::fee_settings_key()).and_then(|f| f[field].as_u64()).unwrap_or(0)
@@ -294,7 +340,7 @@ fn balance(sb: &Sandbox, id: &[u8; 20]) -> u64 {
 
 /// `accountReserve(view, account, {.ownerCountDelta = more})`.
 fn reserve(sb: &Sandbox, id: &[u8; 20], more: u64) -> u64 {
-    fees::account_reserve(sb, root(sb, id).and_then(|r| r["OwnerCount"].as_u64()).unwrap_or(0) + more)
+    sponsor::reserve(sb, &root(sb, id).unwrap_or_default(), more as i64, 0)
 }
 
 /// Into the account's owner directory; the page, as the entry keeps it.

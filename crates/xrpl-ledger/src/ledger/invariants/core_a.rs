@@ -522,7 +522,9 @@ impl Invariant for AccountRootsNotDeleted {
                 n => Err(format!("account deletion succeeded but deleted multiple accounts! ({ty}, {n})")),
             };
         }
-        if MAY_DELETE_ACCT.contains(&ty) && cx.is_tes() && self.deleted == 1 {
+        // AlphaNet: a loan's own account goes with it, and a sponsor takes back an account that has nothing.
+        let leasing = matches!(ty, "LoanDelete" | "SponsorshipTransfer") && cx.view.enabled("AccountLeasing");
+        if (leasing || MAY_DELETE_ACCT.contains(&ty)) && cx.is_tes() && self.deleted == 1 {
             return Ok(());
         }
         if self.deleted == 0 {
@@ -695,7 +697,7 @@ pub const ALPHANET_ENTRY_TYPES: &[&str] = &[
     "AMMBin", "AMMBinHolding", "AMMPosition", "AMMTick", "AMMTickBitmap", "Ballot", "BallotVote", "Beneficiary", "Contract", "ContractData",
     "ContractSource", "CouponSchedule", "Firewall", "Manifest", "MarginAccount", "MarginPosition", "Option", "OptionOffer", "OptionPair",
     "PQPublicKey", "PasskeyList", "PerpExchange", "PerpMarket", "PerpOrder", "Repo", "Subscription", "TokenIssuance", "VaultManager",
-    "VaultPosition", "WithdrawPreauth",
+    "TransactionProposal", "VaultPosition", "WithdrawPreauth",
 ];
 
 /// rippled `LedgerEntryTypesMatch` (InvariantCheck.cpp:604-654): a modified object keeps its type, and every
@@ -1299,7 +1301,7 @@ mod tests {
         let t = vec![modify(keylet::account_root_key(&A1), root(&A1, "10"), json!({"LedgerEntryType": "Ticket"}))];
         let e = run::<LedgerEntryTypesMatch>(&s, &t, &txn("AccountSet", "0"), "tesSUCCESS", 0).unwrap_err();
         assert!(e.starts_with("ledger entry type mismatch"), "{e}");
-        for bad in [json!({"LedgerEntryType": "Nickname"}), json!({"LedgerEntryType": "TransactionProposal"}), json!({"Flags": 0})] {
+        for bad in [json!({"LedgerEntryType": "Nickname"}), json!({"LedgerEntryType": "GeneratorMap"}), json!({"Flags": 0})] {
             let e = run::<LedgerEntryTypesMatch>(&s, &[create(h(9), bad.clone())], &txn("AccountSet", "0"), "tesSUCCESS", 0).unwrap_err();
             assert!(e.starts_with("invalid ledger entry type added"), "{bad}: {e}");
         }

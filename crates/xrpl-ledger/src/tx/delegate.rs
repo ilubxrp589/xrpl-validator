@@ -21,6 +21,7 @@
 //! terNO_DELEGATE_PERMISSION or tem codes — never in a ledger — so a
 //! delegated transaction that landed has passed them.
 
+use crate::tx::sponsor;
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
@@ -44,9 +45,20 @@ fn permissions(tx: &TxFields) -> Vec<Value> {
 fn permission_value(v: &Value) -> Option<u64> {
     match v {
         Value::Number(n) => n.as_u64(),
-        Value::String(s) => xrpl_core::codec::definitions::permission_value_code(s).ok().map(u64::from),
+        Value::String(s) => {
+            let whole = || type_code(s).map(|t| u32::from(t) + 1);
+            xrpl_core::codec::definitions::permission_value_code(s).ok().or_else(whole).map(u64::from)
+        }
         _ => None,
     }
+}
+
+/// A transaction type's number, by its name: the main network's, or, for a type that it does not have, AlphaNet's.
+fn type_code(name: &str) -> Option<u16> {
+    let here = xrpl_core::codec::transaction_type_code(name).ok();
+    #[cfg(feature = "code")]
+    let here = here.or_else(|| xrpl_core::codec::definitions::Definitions::alphanet().transaction_type_code(name).ok());
+    here
 }
 
 fn node_of(obj: &Value, field: &str) -> Option<u64> {
@@ -113,17 +125,12 @@ impl Transactor for DelegateSetTransactor {
             return TxResult::Malformed; // tecINTERNAL: preclaim refused this
         }
         // checkReserve(sleOwner, preFeeBalance_, {ownerCountDelta = 1}).
-        let Some(owner) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&tx.account)) else {
-            return TxResult::NoAccount;
-        };
-        let bal = owner["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let oc = owner["OwnerCount"].as_u64().unwrap_or(0);
-        if bal.saturating_add(tx.account_fee()) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-            return TxResult::InsufficientReserve;
+        if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+            return short;
         }
         let owner_node = owner_dir_insert(sandbox, &tx.account, &key);
         let dest_node = owner_dir_insert(sandbox, &auth, &key);
-        let obj = json!({
+        let mut obj = json!({
             "LedgerEntryType": "Delegate",
             "Flags": 0,
             "Account": hex::encode(tx.account),
@@ -132,8 +139,10 @@ impl Transactor for DelegateSetTransactor {
             "OwnerNode": format!("{owner_node:x}"),
             "DestinationNode": format!("{dest_node:x}"),
         });
+        let by = sponsor::payer(tx, &tx.account);
+        sponsor::mark(&mut obj, "Sponsor", by);
         sandbox.write(key, serde_json::to_vec(&obj).unwrap_or_default());
-        crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+        sponsor::owner_count(sandbox, &tx.account, by, 1);
         TxResult::Success
     }
 }
@@ -222,7 +231,7 @@ pub fn check_delegate_permission(tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         .flatten()
         .filter_map(|p| permission_value(&p["Permission"]["PermissionValue"]))
         .collect();
-    let Ok(tt) = xrpl_core::codec::transaction_type_code(&tx.tx_type) else {
+    let Some(tt) = type_code(&tx.tx_type) else {
         return TxResult::NoDelegatePermission;
     };
     if held.contains(&(u64::from(tt) + 1)) {
@@ -373,7 +382,7 @@ pub fn delete_delegate_object(sandbox: &mut Sandbox, key: &Hash256) -> TxResult 
     if obj.get("DestinationNode").is_some() {
         owner_dir_remove(sandbox, &delegatee, key, node_of(&obj, "DestinationNode"), false);
     }
-    crate::tx::offer::owner_count_add(sandbox, &delegator, -1);
+    sponsor::gone(sandbox, &delegator, &obj, 1);
     sandbox.delete(*key);
     TxResult::Success
 }

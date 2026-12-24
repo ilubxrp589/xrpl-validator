@@ -60,6 +60,18 @@ pub const DISABLED_INNER_TYPES: &[&str] = &[
     "LoanPay",
 ];
 
+/// AlphaNet's that never may: a vault's manager's, and a manifest, which no account signs (`kManagedVaultTxTypes`, `ttMANIFEST_SET`).
+const NEVER_INNER: [&str; 7] = ["VaultManagerSet", "VaultTrade", "VaultMark", "VaultManagerCover", "VaultManagerClaim", "VaultManagerDelete", "SetManifest"];
+
+/// What the ledger's rules change of [`BatchTransactor`]'s first checks.
+#[derive(Clone, Copy, Default)]
+struct Rules {
+    fix_batch_v1_2: bool,
+    fix_cleanup_3_5_0: bool,
+    /// `LendingProtocolV1_2` (AlphaNet): vaults and loans may be in a batch.
+    lending_v1_2: bool,
+}
+
 thread_local! {
     static INNER_RESULTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static INNER_TOUCHED: RefCell<Vec<Vec<InnerTouch>>> = const { RefCell::new(Vec::new()) };
@@ -408,9 +420,9 @@ impl BatchTransactor {
     /// is ALSO malformed in a way rippled catches earlier (a non-zero `Fee`,
     /// say) must return the earlier code, which it would not if the pseudo
     /// test ran first.
-    fn preflight_inner(inner: &Value) -> TxResult {
+    fn preflight_inner(inner: &Value, rules: Rules) -> TxResult {
         let ty = inner.get("TransactionType").and_then(|t| t.as_str()).unwrap_or("");
-        if DISABLED_INNER_TYPES.contains(&ty) {
+        if !rules.lending_v1_2 && DISABLED_INNER_TYPES.contains(&ty) || NEVER_INNER.contains(&ty) {
             return TxResult::InvalidInnerBatch;
         }
         if flags_of(inner) & TF_INNER_BATCH_TXN == 0 {
@@ -447,7 +459,8 @@ impl BatchTransactor {
     /// and fixCleanup3_5_0 as the ledger's rules have them, behind the
     /// construction failures that stop rippled from building the transaction
     /// at all.
-    fn preflight_rules(tx: &TxFields, fix_batch_v1_2: bool, fix_cleanup_3_5_0: bool) -> TxResult {
+    fn preflight_rules(tx: &TxFields, rules: Rules) -> TxResult {
+        let Rules { fix_batch_v1_2, fix_cleanup_3_5_0, .. } = rules;
         if tx.tx_type != "Batch" {
             return TxResult::Malformed;
         }
@@ -510,7 +523,7 @@ impl BatchTransactor {
                 return TxResult::Redundant;
             }
             seen_json.push(*inner);
-            let r = Self::preflight_inner(inner);
+            let r = Self::preflight_inner(inner, rules);
             if !r.is_success() {
                 return r;
             }
@@ -611,12 +624,13 @@ impl Transactor for BatchTransactor {
     /// a ledger without an Amendments object (amendments.rs). The apply
     /// pipelines call `preflight_in`.
     fn preflight(&self, tx: &TxFields) -> TxResult {
-        Self::preflight_rules(tx, false, false)
+        Self::preflight_rules(tx, Rules::default())
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
         use crate::ledger::amendments as am;
-        Self::preflight_rules(tx, am::fix_batch_v1_2(rules), am::fix_cleanup_3_5_0(rules))
+        let lending_v1_2 = am::enabled(rules, &hex::encode_upper(xrpl_core::crypto::signing::sha512_half(b"LendingProtocolV1_2")));
+        Self::preflight_rules(tx, Rules { fix_batch_v1_2: am::fix_batch_v1_2(rules), fix_cleanup_3_5_0: am::fix_cleanup_3_5_0(rules), lending_v1_2 })
     }
 
     fn preclaim(&self, _tx: &TxFields, _sandbox: &Sandbox) -> TxResult {
@@ -644,6 +658,10 @@ impl Transactor for BatchTransactor {
     /// rollback; AllOrNothing's `return false` is a restore to the entry
     /// snapshot. The outer's own result is always tesSUCCESS.
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        // Its own part is its fee: the account's firewall counts none of it, and may begin a new period with it (AlphaNet).
+        if let Err(refused) = crate::tx::alphanet::firewall::charge(tx, sandbox, &HashMap::new()) {
+            return refused;
+        }
         apply_inners(tx, inner_jsons(&tx.fields), flags_of(&tx.fields), sandbox);
         TxResult::Success
     }
@@ -1001,6 +1019,28 @@ mod tests {
         // own codes, so the assertion above is about the type, not the fields.
         let mut bad_flag = inner_payment(1, 2, 1, 6); bad_flag["RawTransaction"]["Flags"] = json!(0);
         assert_eq!(pf(&outer(TF_INDEPENDENT, vec![bad_flag, inner_payment(1, 2, 1, 7)], None)), "temINVALID_FLAG");
+    }
+
+    /// AlphaNet: with LendingProtocolV1_2 a vault's and a loan's transactions go on to the other rules; a vault manager's and a manifest
+    /// never do (`Batch.cpp`, `Batch.h`).
+    #[test]
+    fn preflight_lets_vaults_and_loans_in_with_lending_v1_2_and_a_managers_never() {
+        let no_flag = |ty: &str| {
+            let mut inner = inner_payment(1, 2, 1, 6)["RawTransaction"].clone();
+            inner["TransactionType"] = json!(ty);
+            inner["Flags"] = json!(0);
+            inner
+        };
+        for on in [false, true] {
+            let rules = Rules { lending_v1_2: on, ..Rules::default() };
+            for ty in DISABLED_INNER_TYPES {
+                let want = if on { TxResult::InvalidFlag } else { TxResult::InvalidInnerBatch };
+                assert_eq!(BatchTransactor::preflight_inner(&no_flag(ty), rules), want, "{ty}, {on}");
+            }
+            for ty in NEVER_INNER {
+                assert_eq!(BatchTransactor::preflight_inner(&no_flag(ty), rules), TxResult::InvalidInnerBatch, "{ty}, {on}");
+            }
+        }
     }
 
     /// The pseudo check moved down beside the parse, so a pseudo inner that is

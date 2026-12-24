@@ -958,7 +958,7 @@ pub(crate) fn available(sandbox: &Sandbox, id: &[u8; 20], leg: &Leg) -> Me {
         let oc = owner_count_remembered(id).map_or(oc_now, |r| r.max(oc_now)) as u128;
         // The ledger's reserves (FeeSettings as of the parent, `fees::`), not constants: rippled's
         // `xrpLiquid` reads `view.fees().accountReserve` (finding H12, pre-freeze hunt).
-        let reserve = crate::ledger::fees::account_reserve(sandbox, oc as u64) as u128;
+        let reserve = (crate::flow::view::xrp_reserve(sandbox, &a, oc as i64 - oc_now as i64 + crate::tx::sponsor::owns(&a))) as u128;
         // Finding 192: what the account may SPEND is its original balance
         // less its debits in this flow (PaymentSandbox::balanceHook via
         // xrpLiquid) — XRP credited to it earlier in the same flow does not
@@ -1496,8 +1496,9 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
                 && flags & my_freeze == 0
                 && limit_zero
                 && quality_zero
+                && !crate::tx::alphanet::firewall::on_line(&line, !party_low)
             {
-                owner_count_add(sandbox, party, -1);
+                crate::tx::sponsor::line_side_gone(sandbox, &mut line, !party_low, party);
                 line["Flags"] = serde_json::Value::from(flags & !my_reserve);
                 if flags & their_reserve == 0 {
                     // Default on both sides: the line stops existing.
@@ -10319,8 +10320,7 @@ impl Transactor for OfferCreateTransactor {
         {
             let acct_key = keylet::account_root_key(&tx.account);
             if let Some(a) = json_at(sandbox, &acct_key) {
-                let oc = a["OwnerCount"].as_u64().unwrap_or(0) as u128;
-                if pre_fee_xrp < crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 {
+                if pre_fee_xrp < crate::tx::sponsor::reserve(sandbox, &a, 1, 0) as u128 {
                     return if crossed == 0 {
                         TxResult::InsufReserveOffer
                     } else {

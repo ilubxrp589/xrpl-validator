@@ -204,13 +204,12 @@ impl Transactor for AMMCreateTransactor {
         };
         let bal: u128 =
             acct["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let oc = acct["OwnerCount"].as_u64().unwrap_or(0);
         // 3. The creator must clear the reserve WITH the LPToken line it is
         //    about to open: xrpLiquid(account, +1) ≤ 0 is
         //    tecINSUF_RESERVE_LINE (:150-157). Preclaim runs pre-fee, which
         //    IS rippled's view of it.
         let liquid = bal
-            .saturating_sub(crate::ledger::fees::account_reserve(sandbox, oc + 1) as u128);
+            .saturating_sub(crate::tx::sponsor::reserve(sandbox, &acct, 1, 0) as u128);
         if liquid == 0 {
             return TxResult::InsufReserveLine;
         }
@@ -1234,7 +1233,7 @@ fn deposit_leg_funded(
         let lp_line = keylet::ripple_state_key(who, amm_acct, lp_cur);
         let adj = u64::from(!sandbox.exists(&lp_line));
         let liquid =
-            bal.saturating_sub(crate::ledger::fees::account_reserve(sandbox, oc + adj) as u128);
+            bal.saturating_sub(crate::tx::sponsor::reserve(sandbox, &acct, adj as i64, 0) as u128);
         let want = ox::me_rescale(amt, 0, false);
         if dbg {
             eprintln!("DX_AMMFUND xrp bal={bal} oc={oc} adj={adj} liquid={liquid} want={want}");
@@ -1459,10 +1458,9 @@ impl Transactor for AMMDepositTransactor {
                 return TxResult::Success;
             }
             let Some(acct) = ox::json_at(sandbox, &acct_key) else { return TxResult::Success };
-            let oc = acct["OwnerCount"].as_u64().unwrap_or(0);
             let bal = acct["Balance"].as_str().and_then(|s| s.parse::<u128>().ok()).unwrap_or(0);
             let liquid = bal.saturating_sub(
-                crate::ledger::fees::account_reserve(sandbox, oc + u64::from(!lp_line_exists)) as u128,
+                crate::tx::sponsor::reserve(sandbox, &acct, i64::from(!lp_line_exists), 0) as u128,
             );
             if liquid < ox::me_rescale(amt, 0, false) {
                 return if lp_line_exists { TxResult::UnfundedAmm } else { TxResult::InsufReserveLine };
@@ -1519,9 +1517,8 @@ impl Transactor for AMMDepositTransactor {
         };
         if lp_balance_zero {
             if let Some(acct) = ox::json_at(sandbox, &acct_key) {
-                let oc = acct["OwnerCount"].as_u64().unwrap_or(0);
                 let bal = acct["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                if bal <= crate::ledger::fees::account_reserve(sandbox, oc + 1) {
+                if bal <= crate::tx::sponsor::reserve(sandbox, &acct, 1, 0) {
                     return TxResult::InsufReserveLine;
                 }
             }
@@ -1993,8 +1990,8 @@ fn tear_down_lp_line(
             b["value"] = serde_json::Value::String("0".to_string());
         }
         line["Flags"] = serde_json::Value::from(flags & !my_reserve);
+        crate::tx::sponsor::line_side_gone(sandbox, &mut line, who > amm_acct, who);
         sandbox.write(lp_key, serde_json::to_vec(&line).unwrap_or_default());
-        crate::tx::offer::owner_count_add(sandbox, who, -1);
         return;
     }
     let node = |field: &str| {
@@ -2009,10 +2006,6 @@ fn tear_down_lp_line(
         b["value"] = serde_json::Value::String("0".to_string());
     }
     line["Flags"] = serde_json::Value::from(flags & !my_reserve);
-    sandbox.write(lp_key, serde_json::to_vec(&line).unwrap_or_default());
-    sandbox.delete(lp_key);
-    crate::ledger::directory::owner_dir_remove(sandbox, who, &lp_key, node(w_node), false);
-    crate::ledger::directory::owner_dir_remove(sandbox, amm_acct, &lp_key, node(a_node), false);
     // ONLY the holder's count falls. The pool is the LP token's ISSUER and
     // never pays reserve on these lines — rippled's deleteAMMTrustLine
     // adjusts the NON-AMM side alone (AMMUtils), the trustCreate rule
@@ -2021,7 +2014,11 @@ fn tear_down_lp_line(
     // untouched at OwnerCount 1 and takes the holder 80 → 79; decrementing
     // the pool here wrote its root to 0 — the replay's ledger-end diff was
     // the only instrument that saw it (OwnerCount has no valcheck field).
-    crate::tx::offer::owner_count_add(sandbox, who, -1);
+    crate::tx::sponsor::line_side_gone(sandbox, &mut line, who > amm_acct, who);
+    sandbox.write(lp_key, serde_json::to_vec(&line).unwrap_or_default());
+    sandbox.delete(lp_key);
+    crate::ledger::directory::owner_dir_remove(sandbox, who, &lp_key, node(w_node), false);
+    crate::ledger::directory::owner_dir_remove(sandbox, amm_acct, &lp_key, node(a_node), false);
 }
 
 /// `deleteAMMAccount` — the last LP's withdrawal leaves LPTokenBalance at
@@ -2066,7 +2063,7 @@ pub(crate) fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash
         page_key = keylet::dir_page_key(&dir_root, next);
     }
     for lkey in lines {
-        let Some(line) = ox::json_at(sandbox, &lkey) else { continue };
+        let Some(mut line) = ox::json_at(sandbox, &lkey) else { continue };
         if line["LedgerEntryType"] == "MPToken" {
             // A pool's own holding: gone with it, and never counted for its owner count.
             let page = line.get("OwnerNode").map(ox::dirnum);
@@ -2084,10 +2081,10 @@ pub(crate) fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash
         crate::ledger::directory::owner_dir_remove(sandbox, &low, &lkey, node("LowNode"), false);
         crate::ledger::directory::owner_dir_remove(sandbox, &high, &lkey, node("HighNode"), false);
         if flags & 0x0001_0000 != 0 {
-            crate::tx::offer::owner_count_add(sandbox, &low, -1); // lsfLowReserve
+            crate::tx::sponsor::line_side_gone(sandbox, &mut line, false, &low); // lsfLowReserve
         }
         if flags & 0x0002_0000 != 0 {
-            crate::tx::offer::owner_count_add(sandbox, &high, -1); // lsfHighReserve
+            crate::tx::sponsor::line_side_gone(sandbox, &mut line, true, &high); // lsfHighReserve
         }
     }
     let amm_hint = ox::json_at(sandbox, amm_key)
@@ -2415,8 +2412,7 @@ fn withdraw_reserve_ok(sandbox: &Sandbox, account: &[u8; 20], leg: &crate::tx::o
         return true;
     }
     let Some(root) = ox::json_at(sandbox, &keylet::account_root_key(account)) else { return true };
-    let oc = root["OwnerCount"].as_u64().unwrap_or(0) as u128;
-    let reserve = if oc < 2 { 0 } else { crate::ledger::fees::account_reserve(sandbox, (oc + 1) as u64) as u128 };
+    let reserve = if crate::tx::sponsor::owns(&root) < 2 { 0 } else { crate::tx::sponsor::reserve(sandbox, &root, 1, 0) as u128 };
     let balance: u128 = root["Balance"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     pre_fee_xrp.max(balance) >= reserve
 }

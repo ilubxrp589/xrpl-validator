@@ -250,10 +250,12 @@ impl Invariant for ValidNewAccountRoot {
         }
         let at = self.key.as_ref().map(key_hex).unwrap_or_default();
         let tx_type = cx.tx.tx_type.as_str();
-        if may_create_account(tx_type) && cx.is_tes() {
+        // AlphaNet: the money of a lease has an account of its own.
+        let lease = tx_type == "LoanSet" && cx.view.enabled("AccountLeasing");
+        if (lease || may_create_account(tx_type)) && cx.is_tes() {
             let pseudo =
                 self.pseudo && (cx.view.enabled("SingleAssetVault") || cx.view.enabled("LendingProtocol"));
-            if pseudo && !may_create_pseudo_account(tx_type) {
+            if pseudo && !lease && !may_create_pseudo_account(tx_type) {
                 return Err(format!("pseudo-account created by a wrong transaction type ({tx_type}): {at}"));
             }
             let starting = if pseudo { 0 } else { cx.ledger_seq };
@@ -711,9 +713,11 @@ impl Invariant for ValidPseudoAccounts {
         if !matches!(after.get("RegularKey"), None | Some(Value::Null)) {
             self.errors.push(format!("pseudo-account has a regular key: {at}"));
         }
+        // AlphaNet: the account of a loan (`AccountLeasing`) pays for the accounts it lets live, and for nothing else.
+        let lease = after.get("LoanID").is_some();
         if ["SponsoredOwnerCount", "SponsoringOwnerCount", "Sponsor", "SponsoringAccountCount"]
             .iter()
-            .any(|f| present_default_style(after, f))
+            .any(|f| present_default_style(after, f) && !(lease && *f == "SponsoringAccountCount"))
         {
             self.errors.push(format!("pseudo-account has a sponsorship field: {at}"));
         }
@@ -939,6 +943,19 @@ impl Invariant for NoModifiedUnmodifiableFields {
                     bad.push((*f).to_string());
                 }
             }
+            if let Some((feature, fields)) = fixed_there(ty) {
+                if cx.view.enabled(feature) {
+                    let changed = fields.iter().filter(|f| match **f {
+                        "Flags" => flags(before) != flags(after),
+                        f => field_changed(before, after, f, format.and_then(|fm| fm.style(f))),
+                    });
+                    bad.extend(changed.map(|f| (*f).to_string()));
+                }
+            }
+            // 3.5.0 :1303-1305.
+            if ty == "LoanBroker" && flags(before) != flags(after) && cx.view.enabled("LendingProtocolV1_2") {
+                bad.push("Flags".into());
+            }
             if ty == "Loan" && v1_1 {
                 let (bf, af) = (flags(before), flags(after));
                 if bf & LSF_LOAN_OVERPAYMENT != af & LSF_LOAN_OVERPAYMENT {
@@ -948,6 +965,8 @@ impl Invariant for NoModifiedUnmodifiableFields {
                     bad.push("lsfLoanDefault flag cleared".into());
                 }
             }
+            // Of the futures their own amendment asks it.
+            let enforce = if ty.starts_with("Perp") || ty.starts_with("Margin") { true } else { enforce };
             if !bad.is_empty() && enforce {
                 return Err(format!(
                     "changed an unchangeable field on {} {}: {}",
@@ -964,6 +983,33 @@ impl Invariant for NoModifiedUnmodifiableFields {
 // ---------------------------------------------------------------------------------------------------------------
 // ValidAmounts
 // ---------------------------------------------------------------------------------------------------------------
+
+/// What never changes in the entries of AlphaNet's managed vaults and futures, and the amendment that says so.
+fn fixed_there(ty: &str) -> Option<(&'static str, &'static [&'static str])> {
+    const PERPS: &str = "PerpetualFutures";
+    Some(match ty {
+        "VaultManager" => ("ManagedVault", &["VaultID", "Account", "OwnerNode"]),
+        "VaultPosition" => ("ManagedVault", &["VaultID", "Asset", "OwnerNode"]),
+        "PerpExchange" => (
+            PERPS,
+            &["Flags", "Owner", "Sequence", "Account", "Asset", "Scale", "DomainID", "LiquidationRewardMin", "LiquidationChunkMin", "OwnerNode"],
+        ),
+        "PerpMarket" => (
+            PERPS,
+            &["Flags", "ExchangeID", "BaseAsset", "QuoteAsset", "IndexOracles", "IndexMaxLedgers", "PriceTick", "LotSize", "OwnerNode"],
+        ),
+        "MarginAccount" => (PERPS, &["Flags", "Account", "ExchangeID", "OwnerNode"]),
+        "MarginPosition" => (PERPS, &["Flags", "MarginAccountID", "MarketID", "OwnerNode"]),
+        "PerpOrder" => (
+            PERPS,
+            &[
+                "Flags", "Account", "Sequence", "MarginAccountID", "MarketID", "LimitPrice", "Expiration", "Builder", "BuilderFee", "BookDirectory",
+                "BookNode", "OwnerNode",
+            ],
+        ),
+        _ => return None,
+    })
+}
 
 /// `isLegalNet(a) && isLegalMPT(a)` (STAmount.h:615-626) for one STAmount field: an XRP amount's magnitude is at
 /// most 1e17 drops; an MPT amount is not negative and at most 0x7FFF_FFFF_FFFF_FFFF; an IOU is always legal here.
@@ -1101,7 +1147,7 @@ impl Invariant for ObjectHasPseudoAccount {
             return;
         }
         let Some(before) = change.before.or(change.after) else { return };
-        if matches!(entry_type(before), Some("AMM" | "Vault" | "LoanBroker")) {
+        if matches!(entry_type(before), Some("AMM" | "Vault" | "LoanBroker" | "PerpExchange" | "VaultManager")) {
             self.deleted.push((*change.key, before.clone()));
         }
     }
@@ -1763,6 +1809,38 @@ mod tests {
         v
     }
 
+    /// AlphaNet's managed vaults and futures.
+    #[test]
+    fn unmodifiable_fields_of_alphanets_entries() {
+        let on = state_with(&["LendingProtocol", "ManagedVault", "PerpetualFutures"]);
+        let lending_only = state_with(&["LendingProtocol"]);
+        let e = |ty: &str| json!({"LedgerEntryType": ty, "Flags": 0, "Account": a(&OTHER), "VaultID": "05".repeat(32), "MarketID": "06".repeat(32), "LotSize": "5"});
+        for (ty, f, v) in [
+            ("VaultManager", "VaultID", json!("07".repeat(32))),
+            ("VaultManager", "Account", json!(a(&ISSUER))),
+            ("VaultPosition", "VaultID", json!("07".repeat(32))),
+            ("PerpExchange", "Account", json!(a(&ISSUER))),
+            ("PerpExchange", "Flags", json!(1)),
+            ("PerpMarket", "LotSize", json!("6")),
+            ("PerpMarket", "IndexOracles", json!([{"PriceOracle": {"OracleDocumentID": 1}}])),
+            ("MarginAccount", "Account", json!(a(&ISSUER))),
+            ("MarginPosition", "MarketID", json!("07".repeat(32))),
+            ("PerpOrder", "LimitPrice", json!("3")),
+        ] {
+            let said = |st: &_, after: Value| {
+                run::<NoModifiedUnmodifiableFields>(st, &[modified(h(1), e(ty), after)], &account_set(), "tesSUCCESS", 10)
+            };
+            expect_err(said(&on, with(e(ty), f, v.clone())), f);
+            assert!(said(&lending_only, with(e(ty), f, v)).is_ok(), "{ty} {f} without its amendment");
+            assert!(said(&on, with(e(ty), "DebtTotal", json!("5"))).is_ok(), "{ty}: another field");
+        }
+        // 3.5.0: a broker's flags, once LendingProtocolV1_2 is on.
+        let private = [modified(h(1), broker(), with(broker(), "Flags", json!(0x10000)))];
+        assert!(run::<NoModifiedUnmodifiableFields>(&on, &private, &account_set(), "tesSUCCESS", 10).is_ok());
+        let v1_2 = state_with(&["LendingProtocol", "LendingProtocolV1_2"]);
+        expect_err(run::<NoModifiedUnmodifiableFields>(&v1_2, &private, &account_set(), "tesSUCCESS", 10), "Flags");
+    }
+
     #[test]
     fn unmodifiable_loan_broker_fields() {
         let on = state_with(&["LendingProtocol"]);
@@ -1946,7 +2024,7 @@ mod tests {
             super::super::testkit::put(&mut s, pseudo_key, &root(0, json!({})));
             s
         };
-        for ty in ["Vault", "AMM", "LoanBroker"] {
+        for ty in ["Vault", "AMM", "LoanBroker", "PerpExchange", "VaultManager"] {
             let obj = json!({"LedgerEntryType": ty, "Flags": 0, "Account": a(&OTHER)});
             let touch = [deleted(h(1), obj.clone())];
             expect_err(

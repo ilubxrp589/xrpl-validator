@@ -337,7 +337,9 @@ impl Transactor for LoanBrokerSetTransactor {
             // LendingProtocolV1_1: only a closed-ended vault may host a
             // broker — the lending protocol relies on its Subscription /
             // Investment / Redemption phases.
-            if enabled(sandbox, am::LENDING_PROTOCOL_V1_1) && vh::vault_kind(&vault) != VaultKind::ClosedEnded {
+            // One that earns by the second has no step in its price, and may (AlphaNet).
+            let steady = crate::tx::alphanet::accrual::accrues(&vault);
+            if enabled(sandbox, am::LENDING_PROTOCOL_V1_1) && !steady && vh::vault_kind(&vault) != VaultKind::ClosedEnded {
                 return TxResult::NoPermission;
             }
             let holdable = holding::can_add_holding(sandbox, &asset);
@@ -404,9 +406,8 @@ impl Transactor for LoanBrokerSetTransactor {
 
         // The LoanBroker and its pseudo-account count as two owned objects;
         // the reserve is judged with both already counted.
-        let owner_count = uint_field(&owner, "OwnerCount") + 2;
         crate::tx::offer::owner_count_add(sandbox, &account, 2);
-        if prior < crate::ledger::fees::account_reserve(sandbox, owner_count) {
+        if prior < crate::tx::sponsor::reserve(sandbox, &owner, 2, 0) {
             return TxResult::InsufficientReserve;
         }
 

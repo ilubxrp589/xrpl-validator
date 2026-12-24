@@ -13,6 +13,7 @@
 //! If you are adding a new amendment or tx type: add it to the FFI path,
 //! not here. See `ffi/ARCHITECTURE.md` for the architectural decision record.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
@@ -137,7 +138,8 @@ impl TrustSetTransactor {
             || ((!no_ripple_set) != sender_default_ripple)
             || freeze_set
             || limit_nonzero
-            || sender_balance_positive;
+            || sender_balance_positive
+            || crate::tx::alphanet::firewall::on_line(line, !sender_low);
         let currently_reserved = flags_in & reserve_bit != 0;
         (reserve_set, currently_reserved)
     }
@@ -340,15 +342,17 @@ impl Transactor for TrustSetTransactor {
         // (tes at 1.2 XRP), OC 3 needs reserve(3) not reserve(4) — the network
         // creates the line where we answered tecNO_LINE_INSUF_RESERVE /
         // tecINSUF_RESERVE_LINE.
-        let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(u64::from(tx.uses_ticket()));
-        let reserve_create = if oc < 2 {
-            0
-        } else {
-            crate::ledger::fees::account_reserve(sandbox, oc + 1)
-        };
+        let spent = crate::tx::alphanet::proposals::spent(tx, sandbox);
+        let by = sponsor::payer(tx, &tx.account);
+        let reserve_create = if by.is_none() && sponsor::owns(&acct) - spent < 2 { 0 } else { sponsor::reserve(sandbox, &acct, 1 - spent, 0) };
         // preclaim runs before apply_common deducts the fee → this IS
         // rippled's preFeeBalance_.
         let balance = acct["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        // A sponsor pays from the first entry on: the two free ones are the account's own.
+        let too_little = |code| match by {
+            None => balance < reserve_create,
+            Some(_) => sponsor::check_before_fee(sandbox, tx, &tx.account, balance, by, 1, code).is_err(),
+        };
 
         let currency = Self::currency_code(currency_str);
         let line_key = keylet::ripple_state_key(&tx.account, &issuer, &currency);
@@ -392,7 +396,7 @@ impl Transactor for TrustSetTransactor {
                 let (reserve_set, currently_reserved) =
                     Self::sender_reserve_state(tx, sandbox, &line, &issuer);
                 let reserve_increase = reserve_set && !currently_reserved;
-                if reserve_increase && balance < reserve_create {
+                if reserve_increase && too_little(TxResult::InsufReserveLine) {
                     return TxResult::InsufReserveLine;
                 }
             }
@@ -415,7 +419,7 @@ impl Transactor for TrustSetTransactor {
                 // (#105765676 DD72D291).
                 return TxResult::NoLineRedundant;
             }
-            if balance < reserve_create {
+            if too_little(TxResult::NoLineInsufReserve) {
                 return TxResult::NoLineInsufReserve;
             }
         }
@@ -601,13 +605,15 @@ impl Transactor for TrustSetTransactor {
                     || quality("LowQualityIn")
                     || quality("LowQualityOut")
                     || ((flags & LSF_LOW_NO_RIPPLE != 0) == low_dr)
-                    || flags & LSF_LOW_FREEZE != 0;
+                    || flags & LSF_LOW_FREEZE != 0
+                    || crate::tx::alphanet::firewall::on_line(&line, false);
                 let high_interest = !limit_zero("HighLimit")
                     || bal_neg
                     || quality("HighQualityIn")
                     || quality("HighQualityOut")
                     || ((flags & LSF_HIGH_NO_RIPPLE != 0) == high_dr)
-                    || flags & LSF_HIGH_FREEZE != 0;
+                    || flags & LSF_HIGH_FREEZE != 0
+                    || crate::tx::alphanet::firewall::on_line(&line, true);
 
                 if bal_zero && !low_interest && !high_interest {
                     let hint = |v: &serde_json::Value| -> Option<u64> {
@@ -624,6 +630,9 @@ impl Transactor for TrustSetTransactor {
                     // version carries neither reserve bit (#107541200: 0x220000 → mainnet's 0x200000).
                     let mut erased = line.clone();
                     erased["Flags"] = serde_json::Value::from(flags & !(LSF_LOW_RESERVE | LSF_HIGH_RESERVE));
+                    for field in ["LowSponsor", "HighSponsor"] {
+                        erased.as_object_mut().map(|o| o.remove(field));
+                    }
                     sandbox.write(line_key, serde_json::to_vec(&erased).unwrap_or_default());
                     sandbox.delete(line_key);
                     crate::ledger::directory::owner_dir_remove(sandbox, &low_id, &line_key, low_hint, false);
@@ -640,14 +649,7 @@ impl Transactor for TrustSetTransactor {
                         if flags & reserve_bit == 0 {
                             continue;
                         }
-                        let acct_key = keylet::account_root_key(&id);
-                        if let Some(data) = sandbox.read(&acct_key) {
-                            if let Ok(mut acct) = serde_json::from_slice::<serde_json::Value>(&data) {
-                                let c = acct["OwnerCount"].as_u64().unwrap_or(0);
-                                acct["OwnerCount"] = serde_json::Value::Number(c.saturating_sub(1).into());
-                                sandbox.write(acct_key, serde_json::to_vec(&acct).expect("valid JSON"));
-                            }
-                        }
+                        sponsor::line_side_gone(sandbox, &mut line, id == high_id, &id);
                     }
                 } else {
                     // BOTH sides' reserve flags are recomputed on EVERY
@@ -669,10 +671,12 @@ impl Transactor for TrustSetTransactor {
                         let reserved = flags & bit != 0;
                         if interest && !reserved {
                             lf |= bit;
-                            crate::tx::offer::owner_count_add(sandbox, &id, 1);
+                            let by = sponsor::payer(tx, &id);
+                            sponsor::mark(&mut line, if id == high_id { "HighSponsor" } else { "LowSponsor" }, by);
+                            sponsor::owner_count(sandbox, &id, by, 1);
                         } else if !interest && reserved {
                             lf &= !bit;
-                            crate::tx::offer::owner_count_add(sandbox, &id, -1);
+                            sponsor::line_side_gone(sandbox, &mut line, id == high_id, &id);
                         }
                     }
                     line["Flags"] = serde_json::Value::Number(lf.into());
@@ -814,7 +818,9 @@ impl Transactor for TrustSetTransactor {
             // untouched however its side is flagged. Charging both was the
             // byte census's OwnerCount 14-vs-13 on rGm7 (56557F05) —
             // invisible to the key-level gates, which never compare counts.
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+            let by = sponsor::payer(tx, &tx.account);
+            sponsor::owner_count(sandbox, &tx.account, None, 1);
+            sponsor::pays_line(sandbox, &line_key, &tx.account, by);
         }
 
         TxResult::Success

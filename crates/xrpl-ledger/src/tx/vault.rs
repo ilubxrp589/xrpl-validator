@@ -417,9 +417,8 @@ impl Transactor for VaultCreateTransactor {
         // dirLink, then the Vault and its pseudo-account count as two owned
         // objects; the reserve is judged with both already counted.
         let owner_node = owner_dir_insert(sandbox, &tx.account, &vault_key);
-        let owner_count = owner.get("OwnerCount").and_then(|c| c.as_u64()).unwrap_or(0) + 2;
         crate::tx::offer::owner_count_add(sandbox, &tx.account, 2);
-        if prior < crate::ledger::fees::account_reserve(sandbox, owner_count) {
+        if prior < crate::tx::sponsor::reserve(sandbox, &owner, 2, 0) {
             return TxResult::InsufficientReserve;
         }
 

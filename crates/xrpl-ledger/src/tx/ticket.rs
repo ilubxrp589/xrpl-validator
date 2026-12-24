@@ -66,8 +66,7 @@ impl Transactor for TicketCreateTransactor {
         // preclaim runs before apply_common deducts the fee, so the sandbox
         // balance here IS preFeeBalance_ (#105762093 B03E3974, #105779059).
         let balance = acct["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-        let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(spent);
-        let reserve = crate::ledger::fees::account_reserve(sandbox, oc + count);
+        let reserve = crate::tx::sponsor::reserve(sandbox, &acct, count as i64 - crate::tx::alphanet::proposals::spent(tx, sandbox), 0);
         if balance < reserve {
             return TxResult::InsufficientReserve;
         }

@@ -106,12 +106,12 @@ fn walk(schema: &[u8], mut data: Option<&mut Cursor<'_>>) -> bool {
 }
 
 /// `isWellFormedSchema`.
-pub(super) fn well_formed(schema: &[u8]) -> bool {
+pub(crate) fn well_formed(schema: &[u8]) -> bool {
     walk(schema, None)
 }
 
 /// `dataMatchesSchema`: to the last byte of both.
-pub(super) fn describes(schema: &[u8], data: &[u8]) -> bool {
+pub(crate) fn describes(schema: &[u8], data: &[u8]) -> bool {
     let mut d = Cursor(data, 0);
     walk(schema, Some(&mut d)) && d.1 == data.len()
 }

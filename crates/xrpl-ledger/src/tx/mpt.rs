@@ -23,6 +23,7 @@
 //! before the amendment, so each is unit-tested against objects seated in
 //! their ledger_entries.macro JSON form, not against a ledger specimen.
 
+use crate::tx::sponsor;
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{TxFields, TxResult};
@@ -505,7 +506,7 @@ pub fn account_holds(
             return 0;
         }
     }
-    dec_field(&token, "MPTAmount")
+    dec_field(&token, "MPTAmount").saturating_sub(crate::tx::alphanet::ballots::locked(sandbox, &token))
 }
 
 /// `transferRate(view, MPTID)` (View.cpp:851): 1e9 + 10,000 × TransferFee
@@ -1096,9 +1097,8 @@ impl Transactor for MPTokenIssuanceCreateTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
-        let oc = owner_count(sandbox, &tx.account);
-        if prior_balance(sandbox, tx) < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
-            return TxResult::InsufficientReserve;
+        if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+            return short;
         }
         // makeMptID(seq, account): seq_be32 || account — the tx's seq value
         // (ticket seq when ticketed), same rule as offer/check keylets.
@@ -1148,8 +1148,10 @@ impl Transactor for MPTokenIssuanceCreateTransactor {
                 _ => {}
             }
         }
+        let by = sponsor::payer(tx, &tx.account);
+        sponsor::mark(&mut obj, "Sponsor", by);
         sandbox.write(ikey, serde_json::to_vec(&obj).unwrap_or_default());
-        crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+        sponsor::owner_count(sandbox, &tx.account, by, 1);
         TxResult::Success
     }
 }
@@ -1204,7 +1206,7 @@ impl Transactor for MPTokenIssuanceDestroyTransactor {
             .and_then(|s| u64::from_str_radix(s, 16).ok());
         sandbox.delete(ikey);
         crate::ledger::directory::owner_dir_remove(sandbox, &tx.account, &ikey, hint, false);
-        crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+        sponsor::gone(sandbox, &tx.account, &iss, 1);
         TxResult::Success
     }
 }
@@ -1258,6 +1260,10 @@ impl Transactor for MPTokenAuthorizeTransactor {
                 if dec_field(&tok, "MPTAmount") != 0 || dec_field(&tok, "LockedAmount") != 0 || tok.get("CouponAccrued").is_some() {
                     return TxResult::HasObligations;
                 }
+                // Nor does a place go that carries a firewall's limit (AlphaNet).
+                if tok.get("FirewallLimit").is_some() {
+                    return TxResult::HasObligations;
+                }
                 // fixCleanup3_4_0 (MPTokenAuthorize.cpp:79-83): a holder cannot
                 // drop a LOCKED MPToken while the issuance exists —
                 // tecNO_PERMISSION (pre-amendment only under SingleAssetVault,
@@ -1268,6 +1274,14 @@ impl Transactor for MPTokenAuthorizeTransactor {
                 {
                     return TxResult::NoPermission;
                 }
+                // While anything of the token is encrypted, nobody knows whether this holding's part is nothing (AlphaNet, `ConfidentialTransfer`).
+                let encrypted = tok.get("ConfidentialBalanceInbox").is_some() || tok.get("ConfidentialBalanceSpending").is_some();
+                if encrypted
+                    && crate::ledger::amendments::enabled(sandbox, crate::ledger::amendments::CONFIDENTIAL_TRANSFER)
+                    && read_json(sandbox, &ikey).is_some_and(|i| dec_field(&i, "ConfidentialOutstandingAmount") != 0)
+                {
+                    return TxResult::HasObligations;
+                }
                 let hint = tok
                     .get("OwnerNode")
                     .and_then(|v| v.as_str())
@@ -1276,7 +1290,7 @@ impl Transactor for MPTokenAuthorizeTransactor {
                 crate::ledger::directory::owner_dir_remove(
                     sandbox, &tx.account, &tkey, hint, false,
                 );
-                crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+                sponsor::gone(sandbox, &tx.account, &tok, 1);
                 return TxResult::Success;
             }
             // Create own MPToken (opt in).
@@ -1295,25 +1309,24 @@ impl Transactor for MPTokenAuthorizeTransactor {
             }
             // Trust-line-style reserve: the first two owned items are free
             // (authorizeMPToken: uOwnerCount < 2 ⇒ zero reserve required).
-            let oc = owner_count(sandbox, &tx.account);
-            let need = if oc < 2 {
-                0
-            } else {
-                crate::ledger::fees::account_reserve(sandbox, oc + 1)
-            };
-            if prior_balance(sandbox, tx) < need {
-                return TxResult::InsufficientReserve;
+            let by = sponsor::payer(tx, &tx.account);
+            let few = sponsor::owns(&read_json(sandbox, &keylet::account_root_key(&tx.account)).unwrap_or_default()) < 2;
+            if by.is_some() || !few {
+                if let Err(short) = sponsor::affords(sandbox, tx, 1, TxResult::InsufficientReserve) {
+                    return short;
+                }
             }
             let node = crate::ledger::directory::owner_dir_insert(sandbox, &tx.account, &tkey);
-            let obj = serde_json::json!({
+            let mut obj = serde_json::json!({
                 "LedgerEntryType": "MPToken",
                 "Account": hex::encode(tx.account),
                 "MPTokenIssuanceID": hex::encode_upper(id),
                 "Flags": 0,
                 "OwnerNode": format!("{node:x}"),
             });
+            sponsor::mark(&mut obj, "Sponsor", by);
             sandbox.write(tkey, serde_json::to_vec(&obj).unwrap_or_default());
-            crate::tx::offer::owner_count_add(sandbox, &tx.account, 1);
+            sponsor::owner_count(sandbox, &tx.account, by, 1);
             return TxResult::Success;
         };
 
@@ -1499,6 +1512,14 @@ impl Transactor for MPTokenIssuanceSetTransactor {
                 }
             }
         }
+        // `DynamicMPT` and a confidential token's key (AlphaNet has both).
+        let changes = flags & TF_MPT_SET_ENABLE_FLAG_MASK != 0
+            || ["MPTokenMetadata", "MPTokenSchema", "TransferFee", "ImmutableFlags", "IssuerEncryptionKey"].iter().any(|f| tx.fields.get(*f).is_some());
+        if changes {
+            if let Err(refused) = crate::tx::alphanet::confidential::may_change(tx, sandbox, &target) {
+                return refused;
+            }
+        }
         let fin = target.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0);
         let mut fout = fin;
         if flags & TF_MPT_LOCK != 0 {
@@ -1533,6 +1554,11 @@ impl Transactor for MPTokenIssuanceSetTransactor {
                 } else {
                     target["DomainID"] = d.clone();
                 }
+            }
+        }
+        if changes {
+            if let Err(refused) = crate::tx::alphanet::confidential::change(tx, sandbox, &mut target) {
+                return refused;
             }
         }
         sandbox.write(target_key, serde_json::to_vec(&target).unwrap_or_default());

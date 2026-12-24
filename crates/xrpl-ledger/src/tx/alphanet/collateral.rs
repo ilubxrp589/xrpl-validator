@@ -124,7 +124,7 @@ pub(super) fn move_line(sb: &mut Sandbox, id: &Id, other: &Id, a: &Amount, to_it
 // ---- its price and the loan against it ------------------------------------------------------------------------------
 
 /// `collateralPrice`: the lower and the higher of the middle prices, of one unit of collateral in units of the vault's asset.
-pub(super) fn price(sb: &Sandbox, broker: &Value, vault_asset: HeldAsset) -> Said<(Number, Number)> {
+pub(crate) fn price(sb: &Sandbox, broker: &Value, vault_asset: HeldAsset) -> Said<(Number, Number)> {
     let of = secured_by(broker).ok_or(TxResult::TecInternal)?;
     if of == vault_asset {
         return Ok((int(1), int(1)));

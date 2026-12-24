@@ -480,6 +480,9 @@ pub fn loan_origination_exceeds_vault_maximum(vault: &Value, vault_total: Number
 
 /// `loanVaultExposure(vaultSle, loanSle)` (:289-294).
 pub fn loan_vault_exposure(vault: &Value, loan: &Value) -> M<Number> {
+    if crate::tx::alphanet::accrual::accrues(vault) {
+        return crate::tx::alphanet::accrual::exposure(vault, loan).map_err(|_| StError::Overflow);
+    }
     if cash_basis_enabled(vault) {
         Ok(cash_basis::loan_vault_exposure(loan))
     } else {

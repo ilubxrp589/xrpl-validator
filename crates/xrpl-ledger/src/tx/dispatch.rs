@@ -252,12 +252,24 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         if !gate.is_success() {
             return (gate, false);
         }
+        // A ticket somebody proposed a transaction for is kept for that one (AlphaNet).
+        if crate::tx::alphanet::proposals::ticket_kept(sb, tx) {
+            return (TxResult::Own("terTICKET_RESERVED"), false);
+        }
+        // Then checkSponsor, where the transaction names one (AlphaNet).
+        if let Err(refused) = crate::tx::sponsor::may_name(tx, sb) {
+            return (refused, false);
+        }
         // Finding 393: then checkPermission (applySteps.cpp:188-190) — a
         // delegated inner its Delegate object does not authorize is refused
         // terNO_DELEGATE_PERMISSION and not applied.
         let perm = crate::tx::delegate::check_delegate_permission(tx, sb);
         if !perm.is_success() {
             return (perm, false);
+        }
+        // Then what the account's firewall refuses (AlphaNet): no counterparty can sign in here.
+        if let Err(refused) = crate::tx::alphanet::firewall::lets(tx, sb) {
+            return (refused, false);
         }
     }
     let preclaim = transactor.preclaim(tx, sb);
@@ -283,7 +295,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
     if early {
         stamp_account_txn_id(tx, sb, txn_id_armed);
     }
-    let applied = transactor.do_apply(tx, sb);
+    let applied = crate::ledger::post_apply::do_apply(&*transactor, tx, sb, entry);
     // The 5,200-entry cap (Transactor.cpp:1604-1605 at 3.4.1, :1732-1733 at 3.5.0), on the sandbox as doApply
     // left it, whatever it returned (ledger::post_apply).
     if crate::ledger::post_apply::over_cap(sb, entry) {

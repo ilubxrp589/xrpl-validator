@@ -88,7 +88,7 @@ fn scale(e: &Value) -> u32 {
 }
 
 /// `supplyWouldExceed`.
-fn past(e: &Value, sb: &Sandbox, issued: Number) -> bool {
+pub(super) fn past(e: &Value, sb: &Sandbox, issued: Number) -> bool {
     match left_of_cap(e, &|k| json_at(sb, k)) {
         None => false,
         Some(None) => true,

@@ -25,6 +25,19 @@ pub struct Node {
     pub signed: fn(key: &[u8], message: &[u8], signature: &[u8]) -> bool,
     /// The fields a transaction of a type may have, the common ones among them, and whether it must (`TxFormats`).
     pub template: fn(kind: &str) -> Option<&'static [(String, bool)]>,
+    /// The name under which a manifest is stored for one of its keys: the key, or a UOV key's reference.
+    pub manifest_key: fn(key: &[u8]) -> Vec<u8>,
+    /// The amendment that a validator's key of this kind needs; none for the usual kinds and for what is no key.
+    pub key_needs: fn(key: &[u8]) -> Option<&'static str>,
+}
+
+pub(super) fn key_needs(key: &[u8]) -> Option<&'static str> {
+    (NODE.get()?.key_needs)(key)
+}
+
+/// What a manifest's entry for this key goes by.
+pub(super) fn manifest_key(key: &[u8]) -> Vec<u8> {
+    NODE.get().map_or_else(|| key.to_vec(), |n| (n.manifest_key)(key))
 }
 
 static NODE: OnceLock<Node> = OnceLock::new();

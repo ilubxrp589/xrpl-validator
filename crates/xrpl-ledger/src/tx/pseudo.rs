@@ -72,12 +72,25 @@ fn set_fee_fields(tx: &TxFields, rules: &Sandbox) -> TxResult {
     if amendments::enabled(rules, amendments::XRP_FEES) && (!DROPS.iter().all(has) || LEGACY.iter().any(has)) {
         return TxResult::Malformed;
     }
-    TxResult::Success
+    // AlphaNet: what code may use is part of the vote exactly while there is code.
+    if !amendments::enabled(rules, amendments::SMART_ESCROW) {
+        return if CODE_LIMITS.iter().any(has) { TxResult::Disabled } else { TxResult::Success };
+    }
+    let limit = |k: &str| tx.fields.get(k).and_then(|v| v.as_u64());
+    match CODE_LIMITS.map(limit) {
+        [Some(gas), Some(size), Some(price)] if gas > 2_000_000 || size > 200_000 || price < 1 => TxResult::BadFee,
+        [Some(_), Some(_), Some(_)] => TxResult::Success,
+        _ => TxResult::Malformed,
+    }
 }
 
-/// rippled's `publicKeyType`: a 33-byte ed25519 (0xED) or secp256k1 (0x02, 0x03) key.
-fn is_public_key(hex_key: &str) -> bool {
-    hex::decode(hex_key).is_ok_and(|k| k.len() == 33 && matches!(k[0], 0xED | 0x02 | 0x03))
+const CODE_LIMITS: [&str; 3] = ["GasLimit", "BytecodeSizeLimit", "GasPrice"];
+
+/// A validator's key: ed25519 (0xED) or secp256k1 (0x02, 0x03), 33 bytes; on AlphaNet also the kinds that an amendment has switched on.
+fn is_validator_key(hex_key: &str, rules: &Sandbox) -> bool {
+    let Ok(key) = hex::decode(hex_key) else { return false };
+    let usual = key.len() == 33 && matches!(key[0], 0xED | 0x02 | 0x03);
+    usual || crate::tx::alphanet::is_validator_key(rules, &key)
 }
 
 /// UNLModify (Change::applyUNLModify): on a flag ledger, records the PENDING
@@ -120,7 +133,7 @@ impl Transactor for UNLModifyTransactor {
         let Some(validator) = tx.fields.get("UNLModifyValidator").and_then(|v| v.as_str()) else {
             return TxResult::Failure;
         };
-        if !is_public_key(validator) {
+        if !is_validator_key(validator, sandbox) {
             return TxResult::Failure;
         }
         let k = keylet::negative_unl_key();
@@ -189,6 +202,11 @@ impl Transactor for SetFeeTransactor {
         for f in ["BaseFeeDrops", "ReserveBaseDrops", "ReserveIncrementDrops"] {
             if let Some(v) = tx.fields.get(f) {
                 fees[f] = v.clone();
+            }
+        }
+        if amendments::enabled(sandbox, amendments::SMART_ESCROW) {
+            for f in CODE_LIMITS {
+                fees[f] = tx.fields.get(f).cloned().unwrap_or(0.into());
             }
         }
         // XRPFees is active on mainnet: the legacy fields are removed.
@@ -280,6 +298,15 @@ impl Transactor for EnableAmendmentTransactor {
             obj["Amendments"] = serde_json::Value::Array(
                 e.into_iter().map(serde_json::Value::String).collect(),
             );
+            if amendment.eq_ignore_ascii_case(amendments::SMART_ESCROW) {
+                // `initializeVMFees`: what code may use, until a vote changes it.
+                let k = keylet::fee_settings_key();
+                let mut fees = read_or_new(sandbox, &k, "FeeSettings");
+                for (f, most) in CODE_LIMITS.into_iter().zip([1_000_000, 100_000, 1_000_000]) {
+                    fees[f] = serde_json::json!(most);
+                }
+                sandbox.write(k, serde_json::to_vec(&fees).unwrap_or_default());
+            }
         }
         if majorities.is_empty() {
             obj.as_object_mut().map(|o| o.remove("Majorities"));
@@ -423,6 +450,48 @@ mod tests {
         assert_eq!(check(&set_fee(json!({})), &rules), TxResult::Success);
         let lending = state(107068415, &[amendments::XRP_FEES, amendments::LENDING_PROTOCOL]);
         assert_eq!(check(&with(enable_amendment(), "Flags", json!(TF_GOT_MAJORITY)), &lending), TxResult::Success);
+    }
+
+    /// The three limits of code are part of a fee vote exactly while SmartEscrow is on (`Change::preclaim`).
+    #[test]
+    fn a_fee_vote_has_the_limits_of_code_only_with_smart_escrow() {
+        let limits = |gas: u64, size: u64, price: u64| json!({"GasLimit": gas, "BytecodeSizeLimit": size, "GasPrice": price});
+        let off = state(255, &[amendments::XRP_FEES]);
+        let on = state(255, &[amendments::XRP_FEES, amendments::SMART_ESCROW]);
+        assert_eq!(check(&set_fee(json!({"GasPrice": 1})), &off), TxResult::Disabled);
+        assert_eq!(check(&set_fee(json!({})), &on), TxResult::Malformed);
+        assert_eq!(check(&set_fee(json!({"GasLimit": 1, "GasPrice": 1})), &on), TxResult::Malformed);
+        assert_eq!(check(&set_fee(limits(2_000_000, 200_000, 1)), &on), TxResult::Success);
+        for wrong in [limits(2_000_001, 0, 1), limits(0, 200_001, 1), limits(0, 0, 0)] {
+            assert_eq!(check(&set_fee(wrong), &on), TxResult::BadFee);
+        }
+    }
+
+    fn fees_after(transactor: &dyn Transactor, tx: &TxFields, st: &LedgerState) -> Value {
+        let mut sb = Sandbox::new(st);
+        assert_eq!(transactor.do_apply(tx, &mut sb), TxResult::Success);
+        sb.read(&keylet::fee_settings_key()).map_or(Value::Null, |b| serde_json::from_slice(&b).unwrap())
+    }
+
+    /// `Change::applyFee`.
+    #[test]
+    fn a_fee_vote_stores_the_limits_of_code() {
+        let vote = set_fee(json!({"GasLimit": 500_000, "BytecodeSizeLimit": 0, "GasPrice": 1000}));
+        let fees = fees_after(&SetFeeTransactor, &vote, &state(255, &[amendments::XRP_FEES, amendments::SMART_ESCROW]));
+        assert_eq!([&fees["GasLimit"], &fees["BytecodeSizeLimit"], &fees["GasPrice"]], [&json!(500_000), &json!(0), &json!(1000)]);
+        let fees = fees_after(&SetFeeTransactor, &set_fee(json!({})), &state(255, &[amendments::XRP_FEES]));
+        assert!(fees.get("GasLimit").is_none() && fees["BaseFeeDrops"] == "10");
+    }
+
+    /// `Change::initializeVMFees`: only when the amendment itself comes on, not with its majority.
+    #[test]
+    fn smart_escrow_comes_with_its_limits() {
+        let st = state(255, &[amendments::XRP_FEES]);
+        let on = with(enable_amendment(), "Amendment", json!(amendments::SMART_ESCROW));
+        let fees = fees_after(&EnableAmendmentTransactor, &on, &st);
+        assert_eq!([&fees["GasLimit"], &fees["BytecodeSizeLimit"], &fees["GasPrice"]], [&json!(1_000_000), &json!(100_000), &json!(1_000_000)]);
+        assert_eq!(fees_after(&EnableAmendmentTransactor, &with(on, "Flags", json!(TF_GOT_MAJORITY)), &st), Value::Null);
+        assert_eq!(fees_after(&EnableAmendmentTransactor, &enable_amendment(), &st), Value::Null);
     }
 
     #[test]

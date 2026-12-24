@@ -263,8 +263,7 @@ impl Transactor for XChainCreateClaimIDTransactor {
             .as_ref()
             .and_then(|a| a["Balance"].as_str().and_then(|s| s.parse::<u64>().ok()))
             .unwrap_or(0);
-        let oc = acct.as_ref().and_then(|a| a["OwnerCount"].as_u64()).unwrap_or(0);
-        if bal < crate::ledger::fees::account_reserve(sandbox, oc + 1) {
+        if bal < crate::tx::sponsor::reserve(sandbox, &acct.unwrap_or_default(), 1, 0) {
             return TxResult::InsufficientReserve;
         }
         let claim_id = u64_field(&bridge, "XChainClaimID") + 1;

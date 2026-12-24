@@ -399,6 +399,12 @@ pub fn owner_counts(sb: &Sandbox, account: &[u8; 20]) -> OwnerCounts {
     }
 }
 
+/// `accountReserve(count, accountCount(root))`: with so many entries, and the accounts this one pays for (`Sponsor`).
+pub fn xrp_reserve(sb: &Sandbox, root: &serde_json::Value, count: i64) -> i128 {
+    let own = crate::tx::sponsor::owns(root);
+    i128::from(crate::tx::sponsor::reserve(sb, root, count.max(0) - own, 0))
+}
+
 /// `xrpLiquid(view, account, ownerCountAdj, j)`: the balance less the
 /// reserve at the owner count the sandbox remembers (`ownerCountHook`),
 /// floored at zero. The reserve is the ledger's (fees.rs).
@@ -407,8 +413,7 @@ pub fn xrp_liquid(ps: &PaymentSandbox, account: &[u8; 20], owner_count_adj: i64)
     let Some(root) = json_at(sb, &keylet::account_root_key(account)) else { return 0 };
     let balance: i128 = root["Balance"].as_str().and_then(|s| s.parse::<i128>().ok()).unwrap_or(0);
     let counts = ps.owner_count_hook(account, owner_counts(sb, account));
-    let count = (counts.count() as i64 + owner_count_adj).max(0) as u64;
-    let reserve = crate::ledger::fees::account_reserve(sb, count) as i128;
+    let reserve = xrp_reserve(sb, &root, counts.count() as i64 + owner_count_adj);
     // `xrpLiquid`: `balance = balanceHook(id, xrpAccount(), fullBalance)`
     // FIRST — the deferred credits clamp the FULL balance to what it was
     // when the flow opened — then `balance < reserve ? 0 : balance −
@@ -714,6 +719,7 @@ fn ripple_credit(ps: &mut PaymentSandbox, sender: &[u8; 20], receiver: &[u8; 20]
         }
     };
     ps.credit_hook_iou(sender, receiver, &asset.currency, amount, pre);
+    let counts = [sender, receiver].map(|who| (*who, owner_counts(ps.sandbox(), who)));
     if sender == &issuer {
         crate::tx::offer::line_adjust(ps.view(), receiver, &leg, magnitude, true);
     } else if receiver == &issuer {
@@ -723,6 +729,14 @@ fn ripple_credit(ps: &mut PaymentSandbox, sender: &[u8; 20], receiver: &[u8; 20]
         // sides move on the one line.
         crate::tx::offer::line_adjust(ps.view(), sender, &leg, magnitude, false);
         crate::tx::offer::line_adjust(ps.view(), receiver, &leg, magnitude, true);
+    }
+    // `adjustOwnerCount` tells the PaymentSandbox (`adjustOwnerCountHook`), whatever changed the count. A line
+    // that ends here frees its reserve for nothing more in this payment: its holder's offers of XRP do not grow.
+    for (who, was) in counts {
+        let now = owner_counts(ps.sandbox(), &who);
+        if now != was {
+            ps.adjust_owner_count_hook(&who, was, now);
+        }
     }
 }
 
@@ -784,5 +798,49 @@ pub fn account_send_fee(ps: &mut PaymentSandbox, from: &[u8; 20], to: &[u8; 20],
             ripple_credit(ps, from, &issuer, asset, actual);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod line_end_tests {
+    use super::*;
+    use crate::ledger::header::LedgerHeader;
+    use crate::ledger::state::LedgerState;
+    use serde_json::json;
+    use xrpl_core::types::Hash256;
+
+    /// From a private network's payments, 2026-12-24: a holder with 100 drops above the reserve of three entries pays the last of
+    /// a currency away. The line ends and the count falls to two, but for the rest of the payment the holder may spend the 100 drops
+    /// only, as rippled's `PaymentSandbox::ownerCountHook` has it.
+    #[test]
+    fn a_line_that_ends_frees_no_reserve_within_the_payment() {
+        const HOLDER: [u8; 20] = [0x11; 20];
+        const GW: [u8; 20] = [0xA0; 20];
+        const LOW_RESERVE_AND_NO_RIPPLE: u64 = 0x0011_0000;
+        let zero = Hash256([0; 32]);
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 100, total_coins: 100_000_000_000_000_000, parent_hash: zero, transaction_hash: zero, account_hash: zero,
+            parent_close_time: 0, close_time: 10, close_time_resolution: 10, close_flags: 0,
+        });
+        let mut usd = [0u8; 20];
+        usd[12..15].copy_from_slice(b"USD");
+        let side = |id: &[u8; 20], v: &str| json!({"currency": "USD", "issuer": hex::encode(id), "value": v});
+        let line_key = keylet::ripple_state_key(&HOLDER, &GW, &usd);
+        let entries = [
+            // 1 XRP and 0.2 XRP for each entry is the reserve of a ledger without FeeSettings.
+            (keylet::account_root_key(&HOLDER), json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(HOLDER), "Balance": "1600100", "Sequence": 1, "OwnerCount": 3, "Flags": 0})),
+            (keylet::account_root_key(&GW), json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(GW), "Balance": "9000000000", "Sequence": 1, "OwnerCount": 0, "Flags": 0x0080_0000})),
+            (line_key, json!({"LedgerEntryType": "RippleState", "Flags": LOW_RESERVE_AND_NO_RIPPLE, "Balance": side(&[0; 20], "5"), "LowLimit": side(&HOLDER, "0"), "HighLimit": side(&GW, "0"), "LowNode": "0", "HighNode": "0"})),
+        ];
+        for (key, entry) in entries {
+            state.state_map.insert(key, serde_json::to_vec(&entry).unwrap()).unwrap();
+        }
+        let mut sb = Sandbox::new(&state);
+        let mut ps = PaymentSandbox::new(&mut sb);
+        assert_eq!(xrp_liquid(&ps, &HOLDER, 0), 100);
+        ripple_credit_pub(&mut ps, &HOLDER, &GW, &Asset::iou(usd, GW), IouAmount { mantissa: 5_000_000_000_000_000, exponent: -15, negative: false });
+        assert!(json_at(ps.sandbox(), &line_key).is_none(), "the line has ended");
+        assert_eq!(owner_counts(ps.sandbox(), &HOLDER).count(), 2);
+        assert_eq!(xrp_liquid(&ps, &HOLDER, 0), 100, "and its reserve pays for nothing more in this payment");
     }
 }

@@ -844,7 +844,7 @@ fn xrp_liquid_original(ps: &PaymentSandbox, owner: &[u8; 20]) -> i128 {
     // chain stops at the flow's tables: the strand trial's own layer is not
     // in it (`af_owner_count_hook`).
     let counts = ps.af_owner_count_hook(owner, raw);
-    let reserve = crate::ledger::fees::account_reserve(ps.sandbox(), counts.count() as u64) as i128;
+    let reserve = super::view::xrp_reserve(ps.sandbox(), &root, counts.count() as i64);
     // Then `balance = balanceHookIOU(id, xrpAccount(), fullBalance)` on the
     // same view, and `balance < reserve ? 0 : balance − reserve` — the live
     // read's order (`xrp_liquid`).

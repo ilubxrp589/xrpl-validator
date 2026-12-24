@@ -185,8 +185,7 @@ fn place(tx: &TxFields, sb: &mut Sandbox) -> Step {
     if flags & IMMEDIATE != 0 || price == 0 || too_much {
         return if crossed { DONE } else { killed(sb, &r) };
     }
-    let count = crate::flow::view::owner_counts(sb, &tx.account).count();
-    if had < fees::account_reserve(sb, u64::from(count) + 1) {
+    if had < reserve(sb, &tx.account, 1) {
         return if crossed { DONE } else { Err(TxResult::InsufReserveOffer) };
     }
     rest(tx, sb, &pays, &gets, price, flags, domain)

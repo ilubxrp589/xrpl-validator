@@ -286,6 +286,10 @@ pub const CONFIDENTIAL_TRANSFER: &str =
 pub const XRP_FEES: &str =
     "93E516234E35E08CA689FA33A6D38E103881F8DCB53023F728C307AA89D515A7";
 
+/// `SmartEscrow` (AlphaNet): escrows released by code. With it, a vote on fees is also one on what code may use.
+pub const SMART_ESCROW: &str =
+    "78ECD9CE17B0BF5B83BB3B275921FB5F5E0F672E9D24BD2E848B7C6277AE296E";
+
 /// rippled `createPseudoAccount`'s sequence rule: 0 once SingleAssetVault or
 /// LendingProtocol is enabled, else the sequence of the ledger being built.
 pub fn pseudo_account_sequence_is_zero(sandbox: &Sandbox) -> bool {

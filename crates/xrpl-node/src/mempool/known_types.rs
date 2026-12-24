@@ -20,7 +20,7 @@ use super::stobject::{get, Field};
 mod first;
 mod refused;
 mod result;
-mod schema;
+pub(crate) mod schema;
 
 pub(crate) use result::{predict, tells};
 

@@ -302,11 +302,27 @@ pub(super) fn strike(sb: &Sandbox, k: &Hash256, v: &mut Value, shares: u64) -> S
     if rest <= ZERO {
         return Ok(());
     }
-    let shares = whole(shares);
-    put(v, "StruckDepositPrice", NEAR.div(all, shares)?);
-    put(v, "StruckPrice", NEAR.div(rest, shares)?);
+    prices(v, all, rest, shares)?;
     put_u(v, "StruckUntil", end);
     Ok(())
+}
+
+/// `setStruckPrices`: who puts in pays for all there is, who takes out gets what is not lost.
+fn prices(v: &mut Value, all: Number, rest: Number, shares: u64) -> Step {
+    let shares = whole(shares);
+    put(v, "StruckDepositPrice", NEAR.div(all, shares)?);
+    put(v, "StruckPrice", if rest > ZERO { NEAR.div(rest, shares)? } else { ZERO });
+    Ok(())
+}
+
+/// `refreshStruckPrice`: a loan of the vault got into trouble, or out of it, and the window's prices are set again.
+pub(super) fn strike_again(sb: &Sandbox, k: &Hash256, v: &mut Value) -> Step {
+    let shares = token_of(v, "ShareMPTID").map_or(0, |t| payouts::outstanding(sb, &t));
+    if !rolls(v) || !deals_now(sb, v) || u32_of(v, "StruckUntil").unwrap_or(0) != window_end(sb, v) || shares == 0 {
+        return Ok(());
+    }
+    let all = net(sb, k, v)?;
+    prices(v, all, NEAR.sub(all, number_field(v, "LossUnrealized"))?, shares)
 }
 
 pub(super) fn whole(n: u64) -> Number {

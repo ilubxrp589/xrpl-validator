@@ -350,7 +350,7 @@ pub struct AccountDeleteTransactor;
 
 /// `checkAccountDeletable`: whether an account may go: no token of its own out, `delta` ledgers old, and nothing in its directory that
 /// somebody relies on. A contract's account may at once (`deletePreclaim`, AlphaNet).
-pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_json::Value, delta: u32) -> TxResult {
+pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_json::Value, delta: u32, to: Option<&[u8; 20]>) -> TxResult {
     // AccountDelete.cpp:256-303, in rippled's order and all BEFORE the
     // directory walk (an NFT-holding or too-young account answers here
     // even when its directory also holds obligations):
@@ -373,6 +373,17 @@ pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_j
     let mut page_max = keylet::nftoken_page_key(account);
     page_max.0[20..32].fill(0xFF);
     if sandbox.exists(&page_max) {
+        return TxResult::HasObligations;
+    }
+    // An account somebody pays for leaves its XRP to them, and one that pays for others stays (AlphaNet, `Sponsor`).
+    let sponsor = crate::tx::sponsor::of_entry(acct, "Sponsor");
+    // A leased account's leaves it to who acts for that account of the ledger's own.
+    let sponsor = sponsor.map(|by| crate::tx::alphanet::lease::acting(sandbox, &by).unwrap_or(by));
+    if to.is_some_and(|to| sponsor.is_some_and(|by| by != *to)) {
+        return TxResult::Own("tecNO_SPONSOR_PERMISSION");
+    }
+    // So does one whose manifest is in the ledger (AlphaNet, `OnChainManifests`).
+    if acct.get("SponsoringOwnerCount").is_some() || acct.get("SponsoringAccountCount").is_some() || acct.get("ManifestID").is_some() {
         return TxResult::HasObligations;
     }
     let acct_seq = acct["Sequence"].as_u64().unwrap_or(0) as u32;
@@ -450,7 +461,7 @@ pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_j
                 // Unreadable means unhydrated, not absent — refusing on it
                 // would invent obligations. Anything we CAN read decides.
                 None => {}
-                Some(t) if DELETABLE.contains(&t.as_str()) => {}
+                Some(t) if DELETABLE.contains(&t.as_str()) || (t == "Sponsorship" && crate::tx::alphanet::lease::on(sandbox)) => {}
                 Some(_) => return TxResult::HasObligations,
             }
             deletable_entries += 1;
@@ -552,11 +563,19 @@ impl Transactor for AccountDeleteTransactor {
                 return TxResult::NoPermission;
             }
         }
-        nothing_owed(sandbox, &tx.account, &acct, 255)
+        let to = tx.fields.get("Destination").and_then(|v| v.as_str()).and_then(crate::tx::offer::decode20);
+        nothing_owed(sandbox, &tx.account, &acct, 255, to.as_ref())
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
+        if crate::tx::alphanet::lease::on(sandbox) {
+            // What it set aside for others is its own again.
+            let r = crate::tx::alphanet::sponsorship::all_ended(sandbox, &tx.account);
+            if r != TxResult::Success {
+                return r;
+            }
+        }
         let data = match sandbox.read(&acct_key) {
             Some(d) => d,
             None => return TxResult::NoAccount,
@@ -733,12 +752,14 @@ impl Transactor for AccountDeleteTransactor {
                         }
                         crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
                         sandbox.delete(*kh);
+                        let n = obj["TicketSequence"].as_u64().unwrap_or(0) as u32;
+                        crate::tx::alphanet::proposals::ticket_used(sandbox, &tx.account, n);
                     }
                     Some("DepositPreauth") => {
                         crate::ledger::directory::owner_dir_remove(
                             sandbox, &tx.account, kh, hint_of(obj, "OwnerNode"), true,
                         );
-                        crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+                        crate::tx::sponsor::gone(sandbox, &tx.account, obj, 1);
                         sandbox.delete(*kh);
                     }
                     // removeSignersFromLedger: one unit with lsfOneOwnerCount, else a legacy list's 2 + entries.
@@ -751,7 +772,7 @@ impl Transactor for AccountDeleteTransactor {
                         } else {
                             2 + obj["SignerEntries"].as_array().map_or(0, |a| a.len()) as i64
                         };
-                        crate::tx::offer::owner_count_add(sandbox, &tx.account, -units);
+                        crate::tx::sponsor::gone(sandbox, &tx.account, obj, units);
                         sandbox.delete(*kh);
                     }
                     // Finding 354 (testnet campaign 11, #20938045 6B90AAED): rippled's
@@ -821,6 +842,11 @@ impl Transactor for AccountDeleteTransactor {
         // 36B39129A459 and 22 more, soak #47). The state is the same either way; the record is not.
         if let Some(mut src) = sandbox.read(&acct_key).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) {
             src["Balance"] = serde_json::Value::String("0".into());
+            // Who paid for the account pays for one less.
+            if let Some(by) = crate::tx::sponsor::of_entry(&src, "Sponsor") {
+                crate::tx::sponsor::add(sandbox, keylet::account_root_key(&by), "SponsoringAccountCount", -1);
+                src.as_object_mut().map(|o| o.remove("Sponsor"));
+            }
             sandbox.write(acct_key, serde_json::to_vec(&src).unwrap_or_default());
         }
         sandbox.delete(acct_key);

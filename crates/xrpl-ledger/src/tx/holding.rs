@@ -36,6 +36,7 @@
 //! Only the vault transactors (`tx::vault`, behind SingleAssetVault) call any
 //! of this: with the vault amendments off nothing changes.
 
+use crate::tx::sponsor;
 use crate::flow::steps::Asset as IouAsset;
 use crate::ledger::amendments::{self, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
@@ -129,7 +130,7 @@ pub fn decrease_owner_count_for_object(sandbox: &mut Sandbox, account: &[u8; 20]
     if count == 0 || object.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("AccountRoot") {
         return;
     }
-    crate::tx::offer::owner_count_add(sandbox, account, -(count as i64));
+    crate::tx::sponsor::gone(sandbox, account, object, i64::from(count));
 }
 
 // ---------------------------------------------------------------------------
@@ -330,7 +331,7 @@ fn add_empty_line(sandbox: &mut Sandbox, account: &[u8; 20], prior_balance: u64,
     }
     // checkReserve(…, {.ownerCountDelta = 1}, tecNO_LINE_INSUF_RESERVE)
     // (AccountRootHelpers.cpp:472-476, featureSponsor off).
-    if prior_balance < crate::ledger::fees::account_reserve(sandbox, owner_count(&account_root) + 1) {
+    if prior_balance < sponsor::reserve(sandbox, &account_root, 1, 0) {
         return TxResult::NoLineInsufReserve;
     }
     // trustCreate(view, high = issuer > account, src = issuer, dst = account,
@@ -398,6 +399,10 @@ pub fn remove_empty_holding(sandbox: &mut Sandbox, account: &[u8; 20], asset: &H
             if !account_is_issuer && crate::tx::offer::signed_value(&line["Balance"]).1 .0 != 0 {
                 return TxResult::HasObligations;
             }
+            // Only FirewallLimitSet takes a firewall's limit away (AlphaNet), and what carries one stays.
+            if [false, true].into_iter().any(|high| crate::tx::alphanet::firewall::on_line(&line, high)) {
+                return TxResult::HasObligations;
+            }
             let side = |line: &serde_json::Value, field: &str| crate::tx::offer::amount_issuer20(&line[field]);
             let (Some(low), Some(high)) = (side(&line, "LowLimit"), side(&line, "HighLimit")) else {
                 return TxResult::TecInternal;
@@ -407,7 +412,7 @@ pub fn remove_empty_holding(sandbox: &mut Sandbox, account: &[u8; 20], asset: &H
                     if root(sandbox, &owner).is_none() {
                         return TxResult::TecInternal;
                     }
-                    crate::tx::offer::owner_count_add(sandbox, &owner, -1);
+                    sponsor::line_side_gone(sandbox, &mut line, reserve == LSF_HIGH_RESERVE, &owner);
                     line["Flags"] = serde_json::Value::from(flags(&line) & !reserve);
                 }
             }
@@ -429,6 +434,7 @@ pub fn remove_empty_holding(sandbox: &mut Sandbox, account: &[u8; 20], asset: &H
             if mpt::dec_field(&token, "MPTAmount") != 0
                 || (enabled(sandbox, amendments::FIX_CLEANUP_3_1_3) && mpt::dec_field(&token, "LockedAmount") != 0)
                 || token.get("CouponAccrued").is_some()
+                || token.get("FirewallLimit").is_some()
             {
                 return TxResult::HasObligations;
             }
@@ -487,8 +493,8 @@ pub fn authorize_mptoken(
             sandbox.delete(token_key);
             return TxResult::Success;
         }
-        if owner_count(&account_root) >= 2
-            && prior_balance < crate::ledger::fees::account_reserve(sandbox, owner_count(&account_root) + 1)
+        if sponsor::owns(&account_root) >= 2
+            && prior_balance < sponsor::reserve(sandbox, &account_root, 1, 0)
         {
             return TxResult::InsufficientReserve;
         }
@@ -607,7 +613,7 @@ pub struct MptCreateArgs {
 pub fn create_mpt_issuance(sandbox: &mut Sandbox, args: &MptCreateArgs) -> Result<[u8; 24], TxResult> {
     let Some(account_root) = root(sandbox, &args.account) else { return Err(TxResult::TecInternal) };
     if let Some(prior_balance) = args.prior_balance {
-        if prior_balance < crate::ledger::fees::account_reserve(sandbox, owner_count(&account_root) + 1) {
+        if prior_balance < sponsor::reserve(sandbox, &account_root, 1, 0) {
             return Err(TxResult::InsufficientReserve);
         }
     }
@@ -669,7 +675,7 @@ pub fn xrp_liquid(sandbox: &Sandbox, account: &[u8; 20]) -> u64 {
     let reserve = if crate::tx::misc::is_pseudo_account(sandbox, account) {
         0
     } else {
-        crate::ledger::fees::account_reserve(sandbox, owner_count(&account_root))
+        sponsor::reserve(sandbox, &account_root, 0, 0)
     };
     balance.saturating_sub(reserve)
 }

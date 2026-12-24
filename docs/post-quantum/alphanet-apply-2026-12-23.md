@@ -2,8 +2,8 @@
 
 Branch `pq/alphanet-apply`, on `pq/alphanet-own-rules`. Not on main, not in the live validator.
 
-Until now our engine could check AlphaNet's transactions before a ledger, and apply only the types the main network has: 67 of the
-141 types of AlphaNet's build `c755b98`. A validator must do both, and end each ledger with the same bytes as the others.
+Before this branch our engine could check AlphaNet's transactions before a ledger, and apply only the types the main network has: 67 of the
+141 types of AlphaNet's build `c755b98`. Now it applies 136; what the other five are is at the end. A validator must do both, and end each ledger with the same bytes as the others.
 
 ## The exam
 
@@ -11,9 +11,9 @@ Nine private networks of 23 December (three validators each, our own merge of XR
 AlphaNet's build) held every one of AlphaNet's 49 newest types, twenty of them with eight kinds of key. The lab repo's `export_chain.py`
 wrote their ledgers out: 912 ledgers, 2,802 transactions, in the ledgers' own bytes (`crates/xrpl-node/tests/vectors/alphanet_exam`).
 A tenth file (`CO`, 69 ledgers, 284 transactions) holds what code may ask, three more (`VA`, `LT`, `LO`, 1,468 ledgers, 907 transactions)
-vaults and loans, and two (`PO`, `PB`, 467 ledgers, 1,008 transactions) trades: see below.
+vaults and loans, two (`PO`, `PB`, 467 ledgers, 1,008 transactions) trades, three (`TK`, `TP`, `TQ`) tokens, eleven of 24 December one of each family further down, and two (`CE`, `CF`) the elliptic form of the encrypted balances: 9,215 ledgers in all.
 
-`tests/alphanet_apply.rs` applies them all with our engine, in under a second in a release build, and compares every entry that changed here
+`tests/alphanet_apply.rs` applies them all with our engine, in some fifteen seconds in a release build (most of it the proofs), and compares every entry that changed here
 or there, byte for byte, with the checks a ledger ends with (invariants) on. Each ledger starts from the true state of the one before.
 Where an escrow's or a contract's code ran, the fuel it used is compared too. A transaction the codec cannot read stops the exam: at first
 four with a contract's parameters were passed over in silence (their ledgers were counted as wrong all the same).
@@ -79,8 +79,8 @@ Among them, with success: 3,735 loans, 958 liquidations, 841 margin calls, 2,324
 this was written, had 88 of 919 transactions wrong. Two smaller things the runs found: our checks after a transaction did not know that collateral
 may move without its vault, nor that a broker may hold a second asset.
 
-Not here: loans that lease an account (`AccountLeasing` is off on AlphaNet), vaults that count interest as it is earned (accounting method 2, which no
-vault can have while `LendingProtocolV1_2` is on), and two of `ValidLoanBroker`'s checks after the fact, which only a wrong transactor could fail.
+Loans that lease an account, and vaults that count interest by the second, came a day later: see "Off on AlphaNet, and here all the same". Not here: two of
+`ValidLoanBroker`'s checks after the fact, which only a wrong transactor could fail.
 
 ## Trades
 
@@ -136,7 +136,112 @@ The first runs of the finished code had 15 of 3,271 ledgers wrong; the larger on
 - Our check after a transaction of who may make a place for a token did not know AlphaNet's pools.
 
 AlphaNet's own ledgers, from its public server since 24 December (reading only): the state's hash is worked out from ours and compared.
-The first 831 are the same. No transaction was in any of them, so this shows that we read and hash all of AlphaNet's state as it does, and no more than that.
+The first 831 are the same. No transaction was in any of them, so this shows that we read and hash all of AlphaNet's state as it does, and no more than that. (Those with transactions: see "AlphaNet's own transactions".)
+
+## Who pays for whom, what may leave, what others sign
+
+`Sponsor`: somebody else pays an account's fee, or the reserve of what it owns, or of the account itself. That is asked at some forty-five places where an
+entry is made or goes, now by one module (`tx/sponsor.rs`), and the two types of its own are in `sponsorship.rs`. `Firewall`: an account says what may leave it, how much
+in a time, and to whom; every transaction is measured after it ran (`firewall.rs`), and `FirewallLimits` with it, which is off on AlphaNet. `Cosign`: a transaction waits in the ledger for others
+to sign (`proposals.rs`). `OnChainManifests`: a validator's manifest as an entry (`manifests.rs`).
+
+## Balances that nobody can read
+
+`confidential.rs`: a token whose balances are encrypted with a lattice (`ConfidentialTransferLattice`): put in, merged, refreshed, sent, taken out, clawed back. The ledger adds
+ciphertexts without reading them; the arithmetic and the proofs are the SDK's (`crates/xrpl-node/src/alphanet_lattice.rs`). With it came what `MPTokenIssuanceSet` changes under
+`DynamicMPT`: flags for good, and what is made unchangeable.
+
+`ballots.rs`: secret ballots. Votes are ciphertexts on the curve secp256k1, added up by the ledger; what was voted with stays locked until the ballot closes. The four proofs
+(of a key, of a sum's content, of a number's range, of one amount in several places) are checked in Rust, on the crate `k256` (`alphanet_curve.rs`), after XRPLF's C library mpt-crypto 1.0.2. In the drill
+that library makes them, so prover and verifier are not of one hand. A ballot of more than two options can be made, but nobody can vote on it: their range check takes one or two
+values (lab repo, `privnet/ballot-options-drill-2026-12-17.md`); ours does the same.
+
+## Off on AlphaNet, and here all the same
+
+- `AccountLeasing` (`lease.rs`): a loan whose XRP pays the reserves of accounts that the borrower makes; and a sponsor who takes back an account that has nothing left.
+- Vaults that count interest by the second (`accrual.rs`): they can only be made while `LendingProtocolV1_2` is off. None of AlphaNet's 411 vaults is one.
+- `FirewallLimits`, and a channel's new key.
+- `QuantumRecover` (`moves.rs`, amendment `QuantumSunset`): who proves to know the seed of an account's older key may sign for it from then on, with a post-quantum key.
+- `ConfidentialMPTMigrate` (`confidential.rs`, `ConfidentialMPTMigration`): a holder encrypts for the lattice what was encrypted on the elliptic curve.
+
+The last two rest on receipts of RISC Zero's machine, which the node checks through the SDK. Three private networks of 23 December had made such proofs for real, with XRPLF's two
+programs as we built them: 6 of 6 and 2 of 2, three of them with a byte of the proof changed, in 6,122 ledgers, all but two the same to the byte (in the two are the elliptic form's own types).
+A normal build takes only proofs of XRPLF's own programs, and refuses those (`tests/alphanet_apply.rs`, both ways).
+
+## What the main network could vote in next: XRPLF's released 3.5.0
+
+3.5.0 has `ConfidentialTransfer` with elliptic curves, supported and voted down so far. `confidential_curve.rs` has its five types: every amount is encrypted by the sender, once for each who may read it
+(the holder, the issuer, an auditor), the ledger adds the ciphertexts, and the proofs say that all hold one amount and that nobody spends what is not there. The proofs are checked by the same Rust code as the
+ballots' (`alphanet_curve.rs`); in the drill XRPLF's own library makes them (lab repo, `privnet/curve_drill.py`, `curve-proof-driver.c`).
+
+Here the server is not our merge but the released 3.5.0 itself, alone, with the main network's amendments and what it supports besides:
+
+| Drill, on 3.5.0 | Runs | Transactions | Ledgers the same to the byte |
+|---|---|---|---|
+| `curve_drill.py` (encrypted balances on the elliptic curve) | 21 | 6,640 | 9,375 of 9,375 |
+| `money_drill.py` (vaults and loans) | 6 | 5,582 | 106,012 of 106,012 |
+| `sponsor_drill.py` (who pays for whom) | 6 | 882 | 1,841 of 1,841 |
+| `token_drill.py` (tokens (MPT)) | 6 | 4,386 | 4,543 of 4,543 |
+| `trade_drill.py` (trades through pools and books) | 6 | 6,623 | 6,325 of 6,325 |
+| `poor_drill.py` (accounts at the edge of their reserve) | 6 | 11,309 | 6,665 of 6,665 |
+
+Not here: `ConfidentialMPTKeyRotation` without the lattice, which 3.5.0 does not support and XRPLF has not finished (its two types do not check their proofs yet). And one thing to know: the curve is
+compiled in with feature `pq` only, which the live validator's build does not have.
+
+## Votes
+
+With `SmartEscrow` on, a vote on fees is also one on what code may use, and the amendment itself writes the first limits. The engine left both out, in silence; no drill had voted.
+Found by reading XRPLF's code for every amendment our crate never names, shown by `fee_drill.py` (one ledger wrong in each of three runs), fixed. In the same file: a validator with a post-quantum key can be
+put on the list of those that are away (its key was no key to us).
+
+## Accounts at the edge of their reserve
+
+When a payment ends a trust line, its owner has one entry less. xrpld lets the payment itself still count with the old number, so the freed reserve cannot be spent in it.
+A drill of accounts at the edge of their reserve (`poor_drill.py`) asks that and more: 3,744 of 3,744 ledgers the same.
+
+## The drills of the night of 24 December
+
+One server alone each, random steps, every refusal counted too.
+
+| Drill (lab repo, `privnet/`) | Runs | Transactions | Ledgers the same to the byte |
+|---|---|---|---|
+| `sponsor_drill.py` | 41 | 43,365 | 248,771 of 248,771 |
+| `wall_drill.py` (firewalls) | 36 | 27,011 | 48,832 of 48,832 |
+| `proposal_drill.py` | 16 | 16,729 | 106,334 of 106,334 |
+| `manifest_drill.py` | 12 | 2,460 | 16,395 of 16,395 |
+| `secret_drill.py` (encrypted balances, `DynamicMPT`) | 41 | 8,547 | 7,962 of 7,962 |
+| `vote_drill.py` (secret ballots) | 35 | 15,101 | 21,408 of 21,408 |
+| `lease_drill.py` (`AccountLeasing`) | 17 | 6,456 | 144,336 of 144,336 |
+| `money_drill.py` with interest by the second | 11 | 10,069 | 116,689 of 116,689 |
+| `fee_drill.py` (a vote on the fees) | 4 | 180 | 1,080 of 1,080 |
+| `poor_drill.py` (at the edge of the reserve), on both rules | 8 | 12,973 | 7,578 of 7,578 |
+
+With `MIX=<seed>` any of these drills sends some of its transactions another way: with a ticket, in a batch beside another, signed by a delegate, or with a sponsor
+paying the fee. 56 of the runs (37,561 transactions) are of that kind. They found what no drill of one feature could: `DelegateSet` did not know the names of
+AlphaNet's own types, and a batch refused loans and vaults, which `LendingProtocolV1_2` lets in (the mempool, the other way round, let a vault manager's in, which never may be).
+Two more such crossings were found by looking for every field that only AlphaNet has in XRPLF's older code: an issuer cannot take back what was voted with, and a place for a token cannot be given up while it may hold something encrypted.
+
+All recordings of these two days together, with the engine as it is now: 642 files, 428,931 of 428,933 transactions, 1,198,308 of 1,198,310 ledgers (the released 3.5.0's above included). The two are a contract's
+transaction under its old id (see "Code") in two recordings made before the tool noted such ids.
+
+## AlphaNet's own transactions
+
+AlphaNet's public server keeps the whole state of its last day or so. Where one of its ledgers held transactions, we read the state before it and after it, and let the engine apply them (reading only, one question at a time):
+**630 transactions of other people's, in 60 ledgers: all 60 the same to the byte.** They are 616 payments, 8 trust lines and 6 account settings. This is the first look at AlphaNet's own build, `c755b98`, and not at our merge of
+its branches. For 71 more ledgers the server no longer had the state.
+From 1:10 to 5:54 (New York) on 24 December we followed every ledger it closed: 5,271 in a row, 12 of the 60 among them, all the same.
+
+## From the set alone
+
+So far the exam gave the engine each ledger's transactions in the order they were applied. A validator is given only the set, and has to find the order, and which transactions wait for a second pass, by
+itself. `alphanet_exam --from-sets` asks that too: the canonical order and the three passes that the live engine's shadow already uses (`native_order.rs`, `ledger/close.rs`), on AlphaNet's transactions.
+
+- AlphaNet's own ledgers: 60 of 60, order and every result.
+- The nine networks and `CO`: 981 of 981. The first time 980: what an escrow's or a contract's code refuses (`tecBYTECODE_REJECTED`) is claimed in the first pass, like four other results, and our list had only those four.
+- 28 fresh runs over all ten drills, tickets, batches, delegates and sponsors mixed in: 11,807 of 11,807 ledgers with transactions.
+
+The order is salted with the hash of the whole agreed set, and that set may hold a transaction that came to nothing and is in no ledger. The older recordings do not have that hash, so in 541 of their 229,590 ledgers
+with transactions our order was another, and in one of the 263 we looked at also a result, which hung on it; `lone.py` now takes it from the server's log. In a network a validator knows it: it is what the validators agree on.
 
 ## Code
 
@@ -151,9 +256,19 @@ One thing looks like a mistake in XRPLF's code, and is followed as it is: a cont
 inner one; xrpld adds the flag to its copy, and files the copy under the id the transaction had before. In that ledger's transaction tree the
 id is not the hash of what stands under it. Seen on the private server in each run (the drill computes the tree both ways).
 
-Each type is off (`temDISABLED`) where its amendment is not enabled, so a network without them is not touched. The invariants know
-AlphaNet's entries: which types there are, which hold XRP that is in no account, what their pseudo-accounts may own. Its own new invariants
-(such as `ValidCouponSchedule`) are not ported: they only speak up when a transactor is wrong, and the exam compares what it wrote.
+Each type is off (`temDISABLED`) where its amendment is not enabled, so a network without them is not touched.
+
+After every transaction XRPLF's code checks what it left (its invariants), and where a check fails the transaction becomes `tecINVARIANT_FAILED`.
+So when a transactor of theirs slips, the check decides what is in the ledger, and a server without that check has another ledger. It does happen: the
+lab repo's `findings/2026-12-24-clawing-back-what-was-voted-with.md` is such a case. AlphaNet has 49 checks, and all are here now:
+
+- the main network's 32, with what AlphaNet's build adds to them: XRP that lies in repos, coupon pools and options, what its pseudo-accounts may
+  own, classes of debt, loans on collateral, sold loans, pools of ranges and bins, what may never change in its entries;
+- the firewall's two (`tx/alphanet/firewall.rs`);
+- fifteen for its own entries (`tx/alphanet/checks.rs`): offers with a condition, channels of tokens, repos, subscriptions, manifests,
+  beneficiaries, tokens' own entries, coupons, published keys, proposals, futures, managed vaults, leases, interest by the second, ballots.
+
+The fifteen, and what was added to the others last, have tests that give them something right and something wrong. None raised a false alarm in the recordings above.
 
 What may not be paid, sent a check, a channel or an escrow because it is no person's account is now one rule in one place (`is_pseudo_root`),
 with AlphaNet's five kinds beside the main network's three.
@@ -163,5 +278,12 @@ come out as theirs.
 
 ## What is left
 
-24 types, and what AlphaNet's amendments change in 21 of the main network's (`alphanet-known-types-2026-12-23.md`): the firewall, confidential amounts and ballots, sponsorships, proposals, and the lattice key type. Passkeys are on hold.
-The exam proves what its ledgers hold, not every branch of every type. Not in it yet: a token channel's claim, a channel's new key, the types with confidential amounts, the firewall's, ballots, sponsorships, proposals; their networks have to be exported too.
+Five of the 141 types:
+
+- `ContractClawback` and `ContractUserDelete`, which XRPLF's code refuses always, and `ConfidentialMPTMirrorUpdate` and `ConfidentialMPTHolderKeyUpdate`, which it refuses while
+  `ConfidentialTransferLattice` is on, as on AlphaNet (new keys for the elliptic form; without the lattice their proofs are not checked yet, XRPLF's code says so);
+- `PasskeyListSet`, on hold.
+
+So of what AlphaNet takes today only the passkeys' list is missing.
+
+The exam proves what its ledgers hold, not every branch of every type, and AlphaNet's build changes.
