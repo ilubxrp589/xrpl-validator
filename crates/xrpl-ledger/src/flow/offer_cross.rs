@@ -114,7 +114,7 @@ pub(crate) fn cross_prelude(ps: &PaymentSandbox, fix350: bool, account: &[u8; 20
     let mut fee_adjusted_threshold: Option<Quality> = None;
     if let (EitherAmount::Iou(_), Some(iss)) = (taker_in, asset_in.issuer) {
         if *account != iss {
-            gateway_rate = transfer_rate(ps.sandbox(), &iss);
+            gateway_rate = transfer_rate(ps.sandbox(), &iss, &asset_in.currency);
             if gateway_rate != QUALITY_ONE {
                 // `multiplyRound(takerAmount.in, rate, issue, true)`.
                 let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
@@ -187,7 +187,8 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     }
     let tf_passive = flags & 0x0001_0000 != 0;
     let tf_sell = flags & 0x0008_0000 != 0;
-    let tf_fill_or_kill = flags & 0x0004_0000 != 0;
+    // AlphaNet's tfAllOrNone crosses whole or not at all as well, and then rests.
+    let tf_fill_or_kill = flags & (0x0004_0000 | 0x0020_0000) != 0;
     let Some((gateway_rate, mut send_max, threshold)) = cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, tf_passive) else {
         return unchanged(TxResult::TecInternal);
     };

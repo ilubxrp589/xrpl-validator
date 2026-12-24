@@ -107,7 +107,7 @@ fn h(id: &[u8]) -> String {
 /// rippled's `isPseudoAccount(sle)` (AccountRootHelpers.cpp:549-557): an AccountRoot with any
 /// `kSmdPseudoAccount` field — sfAMMID, sfVaultID, sfLoanBrokerID (sfields.macro:185-209).
 fn is_pseudo_root(v: &Value) -> bool {
-    is(v, "AccountRoot") && ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| v.get(*f).is_some())
+    is(v, "AccountRoot") && crate::tx::misc::is_pseudo_root(v)
 }
 
 /// What a failed check returns when it is only advisory (rippled logs fatal and returns true): Ok.
@@ -149,13 +149,21 @@ fn privileges(tx_type: &str) -> u16 {
         }
         "VaultWithdraw" => MAY_AUTHORIZE_MPT | MAY_DELETE_MPT,
         "VaultClawback" => MAY_DELETE_MPT,
+        // AlphaNet's (`transactions.macro` of its build).
+        "AMMCollectFees" | "RepoClose" | "RepoDefault" | "SubscriptionClaim" => MAY_CREATE_MPT,
+        "AMMBinCreate" => CREATE_MPT_ISSUANCE,
+        "AMMBinDestroy" => DESTROY_MPT_ISSUANCE,
+        "PerpExchangeSet" | "PerpExchangeDelete" | "MarginWithdraw" | "VaultManagerSet" | "VaultTrade" | "VaultManagerCover" | "VaultManagerClaim"
+        | "VaultManagerDelete" => MAY_AUTHORIZE_MPT,
         _ => 0,
     }
 }
 
 /// rippled `hasPrivilege(tx, priv)` (InvariantCheck.cpp:56): any of the bits.
 fn has_privilege(tx: &TxFields, p: u16) -> bool {
-    privileges(&tx.tx_type) & p != 0
+    // A deposit into one of AlphaNet's pools of bins is paid in a token of the bin.
+    let bins = tx.tx_type == "AMMDeposit" && tx.fields.get("CurveType").is_some() && p & privilege::MAY_AUTHORIZE_MPT != 0;
+    bins || privileges(&tx.tx_type) & p != 0
 }
 
 /// `kConfidentialMptTxTypes` (MPTInvariant.cpp:37-43; rippled 3.5.0 :37-45). 3.5.0 adds
@@ -267,7 +275,9 @@ impl Invariant for ValidMPTIssuance {
                     h(&k.0)
                 ));
             }
-            if !self.deleted_holdings.is_empty() && txn != "VaultDelete" {
+            // AlphaNet: a vault's manager may sell all of what it bought.
+            let sold = txn == "VaultTrade" && cx.view.enabled("ManagedVault");
+            if !self.deleted_holdings.is_empty() && txn != "VaultDelete" && !sold {
                 let is_vault_pseudo = |a: Option<AccountId>| {
                     a.and_then(|a| cx.view.read(&keylet::account_root_key(&a))).is_some_and(|r| r.get("VaultID").is_some())
                 };
@@ -296,7 +306,9 @@ impl Invariant for ValidMPTIssuance {
         // rippled 3.5.0 MPTInvariant.cpp:209-231, fixCleanup3_5_0, whatever the result: no issuance flag but
         // lsfMPTLocked may be cleared, and no MPToken may be deleted holding an MPTAmount.
         let fix350 = cx.view.enabled("fixCleanup3_5_0");
-        if fix350 && self.issuance_flags_cleared != 0 {
+        // AlphaNet: a schedule of coupons that goes takes its mark (lsfMPTCouponSchedule) off the token.
+        let may = if cx.tx.tx_type == "CouponScheduleDelete" { 0x0100 } else { 0 };
+        if fix350 && self.issuance_flags_cleared & !may != 0 {
             return Err(format!("immutable MPTokenIssuance flag cleared: {:#x}", self.issuance_flags_cleared));
         }
         if fix350 {
@@ -320,12 +332,14 @@ impl Invariant for ValidMPTIssuance {
                 }
             }
 
+            // One for each class of debt of a new AlphaNet vault beside its own share.
+            let tranches = tx.fields.get("Tranches").and_then(Value::as_array).filter(|_| txn == "VaultCreate").map_or(0, Vec::len);
             if has_privilege(tx, privilege::CREATE_MPT_ISSUANCE) {
                 return if ic == 0 {
                     Err(format!("{txn} succeeded without creating a MPT issuance"))
                 } else if id != 0 {
                     Err(format!("{txn} succeeded while removing MPT issuances"))
-                } else if ic > 1 {
+                } else if ic as usize != 1 + tranches {
                     Err(format!("{txn} succeeded but created multiple issuances ({ic})"))
                 } else {
                     Ok(())
@@ -333,11 +347,13 @@ impl Invariant for ValidMPTIssuance {
             }
 
             if has_privilege(tx, privilege::DESTROY_MPT_ISSUANCE) {
+                // `kMaxVaultTranches`.
+                let most = if txn == "VaultDelete" && cx.view.enabled("StructuredCredit") { 1 + 6 } else { 1 };
                 return if id == 0 {
                     Err(format!("MPT issuance deletion ({txn}) succeeded without removing a MPT issuance"))
                 } else if ic > 0 {
                     Err(format!("MPT issuance deletion ({txn}) succeeded while creating MPT issuances"))
-                } else if id > 1 {
+                } else if id > most {
                     Err(format!("MPT issuance deletion ({txn}) succeeded but deleted multiple issuances ({id})"))
                 } else {
                     Ok(())

@@ -25,6 +25,7 @@
 use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
+use crate::tx::alphanet::channels;
 
 /// Extract a 20-byte account ID from a hex string field.
 fn parse_account_id(val: &serde_json::Value) -> Option<[u8; 20]> {
@@ -76,7 +77,7 @@ fn is_pay_channel(entry: &serde_json::Value) -> bool {
     entry.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("PayChannel")
 }
 
-fn is_channel_expired(sandbox: &Sandbox, t: Option<u64>) -> bool {
+pub(crate) fn is_channel_expired(sandbox: &Sandbox, t: Option<u64>) -> bool {
     t.is_some_and(|t| (sandbox.base().header.close_time as u64) > t)
 }
 
@@ -85,7 +86,7 @@ fn is_channel_expired(sandbox: &Sandbox, t: Option<u64>) -> bool {
 /// from the DESTINATION's when sfDestinationNode is present (channels made
 /// after fixPayChanRecipientOwnerDir live in both); refund Amount − Balance to
 /// the source; OwnerCount −1 on the source only; erase the channel.
-fn close_channel(
+pub(crate) fn close_channel(
     sandbox: &mut Sandbox,
     channel_key: &xrpl_core::types::Hash256,
     channel: &serde_json::Value,
@@ -151,7 +152,7 @@ impl Transactor for PaymentChannelCreateTransactor {
     /// last check of rippled's preflight (after `publicKeyType`, :66-67), so
     /// it follows ours.
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
-        let basic = self.preflight(tx);
+        let basic = if channels::of_token(tx, rules) { self.preflight(&channels::as_xrp(tx)) } else { self.preflight(tx) };
         if !basic.is_success() {
             return basic;
         }
@@ -165,6 +166,9 @@ impl Transactor for PaymentChannelCreateTransactor {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
+        }
+        if channels::of_token(tx, sandbox) {
+            return channels::create_preclaim(tx, sandbox);
         }
 
         // Check sender has enough balance for Amount + fee
@@ -237,7 +241,7 @@ impl Transactor for PaymentChannelCreateTransactor {
             // ⚠ No failing ledger pins this — it is the sibling of the escrow
             // rule (`8e48764`), written because rippled applies `isPseudoAccount`
             // in five places and we had implemented two.
-            if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(f).is_some()) {
+            if crate::tx::misc::is_pseudo_root(&dst) {
                 return TxResult::NoPermission;
             }
         } else {
@@ -248,6 +252,9 @@ impl Transactor for PaymentChannelCreateTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if channels::of_token(tx, sandbox) {
+            return channels::create(tx, sandbox);
+        }
         let amount = match tx.fields.get("Amount").and_then(|a| parse_drops(a)) {
             Some(a) => a,
             None => return TxResult::Malformed,
@@ -406,7 +413,7 @@ impl Transactor for PaymentChannelClaimTransactor {
     /// or is the Signature branch's own temMALFORMED, which cannot fail
     /// together with B-N2 (one needs a Signature, the other its absence).
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
-        let basic = self.preflight(tx);
+        let basic = if channels::enabled(rules) { self.preflight(&channels::as_xrp(tx)) } else { self.preflight(tx) };
         if !basic.is_success() {
             return basic;
         }
@@ -455,10 +462,16 @@ impl Transactor for PaymentChannelClaimTransactor {
         if cv != TxResult::Success {
             return cv;
         }
+        if channels::enabled(sandbox) {
+            return channels::claim_preclaim(tx, sandbox);
+        }
         TxResult::Success
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if let Some(done) = channels::claim(tx, sandbox) {
+            return done;
+        }
         // Decode Channel (hex of the 32-byte keylet)
         let channel_hex = match tx.fields.get("Channel").and_then(|v| v.as_str()) {
             Some(s) => s,
@@ -530,8 +543,7 @@ impl Transactor for PaymentChannelClaimTransactor {
             }
             if has_sig {
                 let tx_pk = tx.fields.get("PublicKey").and_then(|v| v.as_str()).unwrap_or("");
-                let ch_pk = channel.get("PublicKey").and_then(|v| v.as_str()).unwrap_or("");
-                if !tx_pk.eq_ignore_ascii_case(ch_pk) {
+                if !channels::key_of(sandbox, &channel, tx_pk) {
                     return TxResult::NoPermission;
                 }
             }
@@ -637,15 +649,25 @@ impl Transactor for PaymentChannelFundTransactor {
         TxResult::Success
     }
 
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if channels::enabled(rules) { self.preflight(&channels::as_xrp(tx)) } else { self.preflight(tx) }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
         }
+        if channels::enabled(sandbox) {
+            return channels::fund_preclaim(tx, sandbox);
+        }
         TxResult::Success
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if let Some(done) = channels::fund(tx, sandbox) {
+            return done;
+        }
         let add_amount = match tx.fields.get("Amount").and_then(|a| parse_drops(a)) {
             Some(a) => a,
             None => return TxResult::Malformed,
@@ -871,7 +893,7 @@ mod tests {
         );
 
         // Each pseudo-account discriminator alone is enough.
-        for f in ["AMMID", "VaultID", "LoanBrokerID"] {
+        for f in ["AMMID", "VaultID", "LoanBrokerID", "OptionPairID", "ContractID"] {
             let pseudo = build(&|a| a[f] = serde_json::json!(hex::encode_upper([0xABu8; 32])));
             assert_eq!(
                 PaymentChannelCreateTransactor.preclaim(&tx, &Sandbox::new(&pseudo)),

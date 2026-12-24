@@ -288,6 +288,9 @@ pub fn stamp_threading_keys(
     thread_owner_roots(mods, pre, &hash_upper, ledger_seq, owners);
 }
 
+/// The entries that do not keep their last transaction (`ledger_entries.macro`); all but the first are AlphaNet's.
+const UNTHREADED: [&str; 6] = ["LedgerHashes", "AMMPosition", "AMMTick", "AMMTickBitmap", "AMMBin", "AMMBinHolding"];
+
 /// The materially-changed writes among `only` (all of `mods` when None),
 /// stamped with this transaction — no `threadOwners`.
 fn stamp_threading_keys_only(
@@ -311,7 +314,7 @@ fn stamp_threading_keys_only(
         let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(bytes.as_slice()) else {
             continue;
         };
-        if v.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("LedgerHashes") {
+        if v.get("LedgerEntryType").and_then(|t| t.as_str()).is_some_and(|t| UNTHREADED.contains(&t)) {
             continue;
         }
         // A write-back against the pre-image is no change — rippled never

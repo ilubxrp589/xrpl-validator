@@ -43,7 +43,13 @@ const MAX_MPT_AMOUNT: u128 = 0x7FFF_FFFF_FFFF_FFFF;
 
 /// `getPseudoAccountFields()` (AccountRootHelpers.cpp:523-546): the AccountRoot template's fields flagged
 /// `kSmdPseudoAccount` (sfields.macro:185, 205, 208), in template order.
-const PSEUDO_ACCOUNT_FIELDS: [&str; 3] = ["AMMID", "VaultID", "LoanBrokerID"];
+const PSEUDO_ACCOUNT_FIELDS: [&str; 3] = crate::tx::misc::PSEUDO_FIELDS;
+
+/// Those, and the ones only AlphaNet's accounts carry.
+fn pseudo_fields_of(root: &Value) -> usize {
+    let there = |f: &&&str| !matches!(root.get(**f), None | Some(Value::Null));
+    PSEUDO_ACCOUNT_FIELDS.iter().chain(&crate::tx::misc::ALPHANET_PSEUDO_FIELDS).filter(there).count()
+}
 
 fn key_hex(key: &Hash256) -> String {
     hex::encode_upper(key.0)
@@ -74,7 +80,7 @@ fn present_default_style(v: &Value, field: &str) -> bool {
 /// designator field present.
 fn is_pseudo_account(v: &Value) -> bool {
     entry_type(v) == Some("AccountRoot")
-        && PSEUDO_ACCOUNT_FIELDS.iter().any(|f| !matches!(v.get(*f), None | Some(Value::Null)))
+        && pseudo_fields_of(v) != 0
 }
 
 /// `amount.asset() == xrpIssue()` for an STAmount field: an absent field reads as the default STAmount, which
@@ -199,6 +205,8 @@ fn may_create_account(tx_type: &str) -> bool {
 /// `hasPrivilege(tx, CreatePseudoAcct)`: AMMCreate (:373), VaultCreate (:774), LoanBrokerSet (:890).
 fn may_create_pseudo_account(tx_type: &str) -> bool {
     matches!(tx_type, "AMMCreate" | "VaultCreate" | "LoanBrokerSet")
+        // AlphaNet's (`transactions.macro` of its build).
+        || matches!(tx_type, "ContractCreate" | "PerpExchangeSet" | "VaultManagerSet" | "OptionPairCreate")
 }
 
 /// rippled `ValidNewAccountRoot` (InvariantCheck.cpp:741-812): at most one AccountRoot is created per
@@ -257,7 +265,9 @@ impl Invariant for ValidNewAccountRoot {
             }
             if pseudo {
                 let expected = LSF_DISABLE_MASTER | LSF_DEFAULT_RIPPLE | LSF_DEPOSIT_AUTH;
-                if self.flags != expected {
+                // From fixTokenEscrowV1_1 on (AlphaNet) a pool's shares may be locked.
+                let lockable = cx.view.enabled("fixTokenEscrowV1_1") && self.flags == expected | 0x4000_0000;
+                if self.flags != expected && !lockable {
                     return Err(format!(
                         "pseudo-account created with wrong flags {:#010x} (expected {expected:#010x}): {at}",
                         self.flags
@@ -562,6 +572,17 @@ fn is_owned_by_pseudo_account(cx: &Ctx<'_>, pseudo: &Value, entry: &Value, key: 
         if is_holding(entry, key, amm.get("Asset"), &pseudo_acct) || is_holding(entry, key, amm.get("Asset2"), &pseudo_acct) {
             return true;
         }
+        // AlphaNet: a pool of bins owns them, and the token each one's shares are.
+        if entry_type(entry) == Some("AMMBin") {
+            return id(entry, "AMMID") == amm_id;
+        }
+        if entry_type(entry) == Some("MPTokenIssuance") {
+            let bin = amm_id.zip(entry["Sequence"].as_i64()).and_then(|(amm, n)| {
+                read_typed(cx, &crate::tx::alphanet::curves::bin_of_token(&amm, n)?, "AMMBin")
+            });
+            let token = bin.and_then(|b| hex::decode(b["MPTokenIssuanceID"].as_str()?).ok()).and_then(|b| <[u8; 24]>::try_from(b).ok());
+            return token.is_some_and(|t| *key == keylet::mpt_issuance_key(&t));
+        }
         // The AMM issues LP tokens, so each liquidity provider's trust line links into its directory.
         if entry_type(entry) != Some("RippleState") {
             return false;
@@ -585,7 +606,15 @@ fn is_owned_by_pseudo_account(cx: &Ctx<'_>, pseudo: &Value, entry: &Value, key: 
             .and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok());
         let is_share_issuance =
             entry_type(entry) == Some("MPTokenIssuance") && share.is_some_and(|sh| *key == keylet::mpt_issuance_key(&sh));
-        return is_share_issuance || is_holding(entry, key, vault.get("Asset"), &pseudo_acct);
+        // AlphaNet's vaults may have classes of debt, each with a share, and what their manager bought.
+        let of_class = |t: &Value| crate::tx::alphanet::vaults::share_of_class(t).is_some_and(|sh| *key == keylet::mpt_issuance_key(&sh));
+        let is_class = entry_type(entry) == Some("MPTokenIssuance") && vault["Tranches"].as_array().is_some_and(|t| t.iter().any(of_class));
+        let bought = || {
+            let manager = vault_id.and_then(|k| read_typed(cx, &crate::tx::alphanet::managers::manager_key(&k), "VaultManager"));
+            let mandate = manager.and_then(|m| m["Mandate"].as_array().cloned()).unwrap_or_default();
+            mandate.iter().any(|m| is_holding(entry, key, m["MandateEntry"].get("Asset"), &pseudo_acct))
+        };
+        return is_share_issuance || is_holding(entry, key, vault.get("Asset"), &pseudo_acct) || is_class || bought();
     }
     if present(pseudo, "LoanBrokerID") {
         let broker_id = id(pseudo, "LoanBrokerID");
@@ -595,6 +624,26 @@ fn is_owned_by_pseudo_account(cx: &Ctx<'_>, pseudo: &Value, entry: &Value, key: 
         let Some(broker) = broker_id.and_then(|k| read_typed(cx, &k, "LoanBroker")) else { return false };
         let vault = id(&broker, "VaultID").and_then(|k| read_typed(cx, &k, "Vault"));
         return vault.is_some_and(|v| is_holding(entry, key, v.get("Asset"), &pseudo_acct));
+    }
+    // AlphaNet's. A contract may hold whatever an account can.
+    if present(pseudo, "ContractID") {
+        return true;
+    }
+    let holds = |of: &Value, fields: &[&str]| fields.iter().any(|f| is_holding(entry, key, of.get(*f), &pseudo_acct));
+    if present(pseudo, "PerpExchangeID") {
+        return id(pseudo, "PerpExchangeID").and_then(|k| read_typed(cx, &k, "PerpExchange")).is_some_and(|e| holds(&e, &["Asset"]));
+    }
+    if present(pseudo, "VaultManagerID") {
+        let manager = id(pseudo, "VaultManagerID").and_then(|k| read_typed(cx, &k, "VaultManager"));
+        let vault = manager.and_then(|m| id(&m, "VaultID")).and_then(|k| read_typed(cx, &k, "Vault"));
+        return vault.is_some_and(|v| holds(&v, &["Asset"]));
+    }
+    if present(pseudo, "OptionPairID") {
+        let pair_id = id(pseudo, "OptionPairID");
+        if entry_type(entry) == Some("OptionPair") {
+            return Some(*key) == pair_id;
+        }
+        return pair_id.and_then(|k| read_typed(cx, &k, "OptionPair")).is_some_and(|p| holds(&p, &["Asset", "Asset2"]));
     }
     // A new pseudo-account kind must say what it owns.
     false
@@ -641,7 +690,7 @@ impl Invariant for ValidPseudoAccounts {
             return;
         }
         let at = key_hex(change.key);
-        let n = PSEUDO_ACCOUNT_FIELDS.iter().filter(|f| !matches!(after.get(**f), None | Some(Value::Null))).count();
+        let n = pseudo_fields_of(after);
         if n != 1 {
             self.errors.push(format!("pseudo-account has {n} pseudo-account fields set: {at}"));
         }
@@ -878,7 +927,9 @@ impl Invariant for NoModifiedUnmodifiableFields {
                 "Vault" if v1_1 => &VAULT_FIXED,
                 _ => &[],
             };
-            for f in fixed {
+            // AlphaNet: a loan that is sold moves to another broker.
+            let sold = ty == "Loan" && cx.tx.tx_type == "LoanTransfer";
+            for f in fixed.iter().filter(|f| !(sold && f.starts_with("LoanBroker"))) {
                 if field_changed(before, after, f, format.and_then(|fm| fm.style(f))) {
                     bad.push((*f).to_string());
                 }

@@ -92,7 +92,7 @@ fn read_typed(view: &View<'_>, key: &Hash256, ty: &str) -> Option<Value> {
 /// `isPseudoAccount(sle)` (AccountRootHelpers.cpp:549-557): an AccountRoot carrying any `kSmdPseudoAccount` field
 /// (sfields.macro: AMMID, VaultID, LoanBrokerID).
 fn is_pseudo_account(root: &Value) -> bool {
-    entry_type(root) == Some("AccountRoot") && ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| root.get(*f).is_some())
+    entry_type(root) == Some("AccountRoot") && crate::tx::misc::is_pseudo_root(root)
 }
 
 /// `Asset::integral()`: XRP and MPT.
@@ -512,6 +512,10 @@ impl ValidVault {
             return Ok(());
         }
         let any_key = self.after_vaults.first().or(self.before_vaults.first()).map(|(k, _)| hex_key(k)).unwrap_or_default();
+        // AlphaNet's own types that change a vault: what they do to it is compared byte for byte (`tests/alphanet_apply.rs`), not here.
+        if matches!(tt, "VaultTrade" | "VaultMark" | "VaultManagerSet" | "VaultManagerClaim" | "CouponPay" | "LoanTransfer") {
+            return Ok(());
+        }
         if !(must_modify || may_modify) {
             return gated(format!("vault {any_key} updated by a wrong transaction type ({tt})"));
         }

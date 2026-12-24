@@ -66,6 +66,7 @@
 //! for the places where rippled's final result is the invariant's
 //! (tecINVARIANT_FAILED) rather than the transactor's.
 
+use crate::tx::alphanet::vaults;
 use crate::flow::st_amount::StError;
 use crate::ledger::amendments::{self as am, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
@@ -225,7 +226,10 @@ fn store_vault(sandbox: &mut Sandbox, key: Hash256, vault: &mut Value, asset: He
     if associate_asset(vault, asset, AMBIENT).is_err() {
         return TxResult::TefException;
     }
-    if VAULT.finish(vault).is_err() {
+    if vaults::here(sandbox) && vaults::fit(vault, asset).is_err() {
+        return TxResult::TefException;
+    }
+    if (if vaults::here(sandbox) { VAULT.finish_with_more(vault) } else { VAULT.finish(vault) }).is_err() {
         return TxResult::TefInternal;
     }
     put_json(sandbox, key, vault);
@@ -275,6 +279,10 @@ impl VaultCreateTransactor {
         }
     }
 }
+
+/// What a vault may have on AlphaNet only.
+const VAULT_TERMS: [&str; 7] =
+    ["DealingInterval", "DealingWindow", "DepositFee", "RedemptionFee", "RedemptionPeriod", "AccountingMethod", "Tranches"];
 
 impl Transactor for VaultCreateTransactor {
     /// `VaultCreate::preflight` (VaultCreate.cpp:61-125); every refusal is
@@ -334,6 +342,9 @@ impl Transactor for VaultCreateTransactor {
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if vaults::new_in(tx, rules, &VAULT_TERMS, 0) || (vaults::here(rules) && vaults::rolling(tx)) {
+            return TxResult::Success;
+        }
         if let Some(refused) = gate(tx, rules, Self::extra_features(tx, rules), TF_VAULT_CREATE_MASK) {
             return refused;
         }
@@ -389,6 +400,9 @@ impl Transactor for VaultCreateTransactor {
         {
             return TxResult::Expired;
         }
+        if vaults::here(sandbox) {
+            return vaults::may_create(tx, sandbox);
+        }
         TxResult::Success
     }
 
@@ -439,21 +453,19 @@ impl Transactor for VaultCreateTransactor {
                 HeldAsset::Iou { currency, issuer } => Some(keylet::ripple_state_key(&pseudo, issuer, currency)),
             }
         };
-        let share = match holding::create_mpt_issuance(
-            sandbox,
-            &holding::MptCreateArgs {
-                prior_balance: None,
-                account: pseudo,
-                sequence: 1,
-                flags: share_flags,
-                asset_scale: Some(scale),
-                transfer_fee: None,
-                metadata: tx.fields.get("MPTokenMetadata").and_then(|m| m.as_str()).map(|m| m.to_uppercase()),
-                domain_id: mpt::key_field(&tx.fields, "DomainID"),
-                reference_holding,
-                ..Default::default()
-            },
-        ) {
+        let share_args = holding::MptCreateArgs {
+            prior_balance: None,
+            account: pseudo,
+            sequence: 1,
+            flags: share_flags,
+            asset_scale: Some(scale),
+            transfer_fee: None,
+            metadata: tx.fields.get("MPTokenMetadata").and_then(|m| m.as_str()).map(|m| m.to_uppercase()),
+            domain_id: mpt::key_field(&tx.fields, "DomainID"),
+            reference_holding,
+            ..Default::default()
+        };
+        let share = match holding::create_mpt_issuance(sandbox, &share_args) {
             Ok(share) => share,
             Err(refused) => return refused,
         };
@@ -504,6 +516,9 @@ impl Transactor for VaultCreateTransactor {
             if authorized != TxResult::Success {
                 return authorized;
             }
+        }
+        if vaults::here(sandbox) {
+            return vaults::created(tx, sandbox, vault_key, vault, &share_args);
         }
         store_vault(sandbox, vault_key, &mut vault, asset)
     }
@@ -565,6 +580,9 @@ impl Transactor for VaultDepositTransactor {
 
     /// `VaultDeposit::preclaim` (VaultDeposit.cpp:100-227).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return vaults::deposit_preclaim(tx, sandbox);
+        }
         let fix320 = am::fix_cleanup_3_2_0(sandbox);
         let fix330 = am::fix_cleanup_3_3_0(sandbox);
         let Some((_, vault)) = read_vault(sandbox, tx) else { return TxResult::NoEntry };
@@ -661,6 +679,9 @@ impl Transactor for VaultDepositTransactor {
 
     /// `VaultDeposit::doApply` (VaultDeposit.cpp:229-427).
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return vaults::deposit(tx, sandbox);
+        }
         let fix320 = am::fix_cleanup_3_2_0(sandbox);
         let fix340 = am::fix_cleanup_3_4_0(sandbox);
         let Some((vault_key, mut vault)) = read_vault(sandbox, tx) else { return TxResult::TefInternal };
@@ -1192,6 +1213,9 @@ impl Transactor for VaultSetTransactor {
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if vaults::new_in(tx, rules, &["DepositFee", "RedemptionFee", "RedemptionPeriod"], 0) {
+            return TxResult::Success;
+        }
         // `VaultSet::checkExtraFeatures` (:20-24).
         let extra = !has(tx, "DomainID") || enabled(rules, am::PERMISSIONED_DOMAINS);
         gate(tx, rules, extra, TF_UNIVERSAL_MASK).unwrap_or_else(|| self.preflight(tx))
@@ -1200,6 +1224,9 @@ impl Transactor for VaultSetTransactor {
     /// `VaultSet::preclaim` (VaultSet.cpp:63-114; the range check is
     /// 3.5.0-rc1's :80-88).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return vaults::set_preclaim(tx, sandbox);
+        }
         let Some((_, vault)) = read_vault(sandbox, tx) else { return TxResult::NoEntry };
         if account_of(&vault, "Owner") != Some(tx.account) {
             return TxResult::NoPermission;
@@ -1232,6 +1259,9 @@ impl Transactor for VaultSetTransactor {
 
     /// `VaultSet::doApply` (VaultSet.cpp:116-178).
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return vaults::set(tx, sandbox);
+        }
         let Some((vault_key, mut vault)) = read_vault(sandbox, tx) else { return TxResult::TefInternal };
         let Some(asset) = vault_asset(&vault) else { return TxResult::TefInternal };
         let Some((_, share_key, Some(mut share_issuance))) = read_share(sandbox, &vault) else { return TxResult::TefInternal };
@@ -1609,7 +1639,7 @@ impl Transactor for VaultDeleteTransactor {
         if mpt::issuance_issuer(&share_issuance) != account_of(&vault, "Account") {
             return TxResult::NoPermission;
         }
-        if mpt::dec_field(&share_issuance, "OutstandingAmount") != 0 {
+        if mpt::dec_field(&share_issuance, "OutstandingAmount") != 0 || crate::tx::alphanet::coupons::has_schedule(&share_issuance) {
             return TxResult::HasObligations;
         }
         TxResult::Success

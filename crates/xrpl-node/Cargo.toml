@@ -113,6 +113,10 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
 tempfile = "3"
 
 [[example]]
+name = "alphanet_exam"
+required-features = ["pq"]
+
+[[example]]
 name = "pq_peer_listen"
 required-features = ["pq"]
 

@@ -117,9 +117,22 @@ pub fn can_apply_to_broker_cover(sandbox: &Sandbox, broker: &Value, asset: HeldA
 /// `scale(sfAssetsTotal, sfAsset)` — 0 for an XRP or MPT vault, the
 /// sixteen-digit exponent of the total for an IOU vault (-100 while it is
 /// empty) — converted under `mode`, the thread's rounding mode at the call.
+///
+/// AlphaNet's vaults on a grid (`LEVersion` 2): the grid's, or what the total has outgrown it to (`getVaultScale`).
 pub fn assets_total_scale(vault: &Value, mode: Rounding) -> Result<i32, StError> {
+    if crate::tx::alphanet::vaults::on_grid_now(vault) {
+        return crate::tx::alphanet::vaults::grid(vault).map_err(|_| StError::Overflow);
+    }
     let asset = vault_asset(vault).ok_or(StError::Overflow)?;
     scale(number_field(vault, "AssetsTotal"), asset, mode)
+}
+
+/// `getVaultBaseScale(vault)`: the grid's own scale, of a vault on one; else [`assets_total_scale`].
+pub fn base_scale(vault: &Value, mode: Rounding) -> Result<i32, StError> {
+    if crate::tx::alphanet::vaults::on_grid_now(vault) {
+        return crate::tx::alphanet::vaults::base(vault).map_err(|_| StError::Overflow);
+    }
+    assets_total_scale(vault, mode)
 }
 
 /// `minimumBrokerCover(debtTotal, coverRateMinimum, vaultSle)`
@@ -132,7 +145,7 @@ pub fn minimum_broker_cover(debt_total: Number, cover_rate_minimum: u32, vault: 
     let up = Rounding::Upward;
     let asset = vault_asset(vault).ok_or(StError::Overflow)?;
     let raw = tenth_bips_of_value(debt_total, cover_rate_minimum, up).map_err(|_| StError::Overflow)?;
-    round_to_asset(asset, raw, assets_total_scale(vault, up)?, up)
+    round_to_asset(asset, raw, base_scale(vault, up)?, up)
 }
 
 #[cfg(test)]

@@ -585,6 +585,9 @@ pub(crate) fn unlock_escrow(
     if issuer != *receiver {
         let rkey = keylet::mptoken_key(issuance_key, receiver);
         let Some(mut rtok) = json_at(sandbox, &rkey) else { return TxResult::ObjectNotFound };
+        if sender != receiver {
+            crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut rtok);
+        }
         let rb = dec_field(&rtok, "MPTAmount") + net;
         set_dec_field(&mut rtok, "MPTAmount", rb, false);
         sandbox.write(rkey, serde_json::to_vec(&rtok).unwrap_or_default());
@@ -598,6 +601,9 @@ pub(crate) fn unlock_escrow(
     {
         let skey = keylet::mptoken_key(issuance_key, sender);
         let Some(mut stok) = json_at(sandbox, &skey) else { return TxResult::ObjectNotFound };
+        if sender != receiver {
+            crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut stok);
+        }
         let slocked = dec_field(&stok, "LockedAmount");
         if stok.get("LockedAmount").is_none() || slocked < gross {
             return TxResult::Malformed;
@@ -637,11 +643,16 @@ pub fn direct_send_no_fee(
     if *sender == issuer {
         // V1 has no overflow check HERE (V2-gated); the mint cap lives in
         // directSendNoLimitMPT's issuer branch, which our caller applies.
+        // AlphaNet: a token bound to a currency shares its cap.
+        if crate::tx::alphanet::tokens::token_headroom(sandbox, &issuance).is_some_and(|left| amt > left) {
+            return TxResult::Own("tecSUPPLY_EXCEEDED");
+        }
         set_dec_field(&mut issuance, "OutstandingAmount", outstanding + amt, true);
         issuance_dirty = true;
     } else {
         let tkey = keylet::mptoken_key(issuance_key, sender);
         let Some(mut token) = json_at(sandbox, &tkey) else { return TxResult::NoAuth };
+        crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut token);
         let bal = dec_field(&token, "MPTAmount");
         if bal < amt {
             return TxResult::InsufficientFunds;
@@ -660,6 +671,7 @@ pub fn direct_send_no_fee(
     } else {
         let tkey = keylet::mptoken_key(issuance_key, receiver);
         let Some(mut token) = json_at(sandbox, &tkey) else { return TxResult::NoAuth };
+        crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut token);
         let bal = dec_field(&token, "MPTAmount");
         set_dec_field(&mut token, "MPTAmount", bal + amt, false);
         sandbox.write(tkey, serde_json::to_vec(&token).unwrap_or_default());
@@ -1129,7 +1141,8 @@ impl Transactor for MPTokenIssuanceCreateTransactor {
                 _ => {}
             }
         }
-        for f in ["MPTokenMetadata", "DomainID"] {
+        // The schema of its metadata: AlphaNet (MPTStructuredData).
+        for f in ["MPTokenMetadata", "DomainID", "MPTokenSchema"] {
             match tx.fields.get(f).and_then(|v| v.as_str()) {
                 Some(s) if !s.is_empty() => obj[f] = serde_json::Value::String(s.to_string()),
                 _ => {}
@@ -1179,6 +1192,10 @@ impl Transactor for MPTokenIssuanceDestroyTransactor {
             return TxResult::NoPermission;
         }
         if dec_field(&iss, "OutstandingAmount") != 0 || dec_field(&iss, "LockedAmount") != 0 {
+            return TxResult::HasObligations;
+        }
+        // AlphaNet: bound to a currency, or with coupons to pay.
+        if iss.get("TokenIssuanceID").is_some() || crate::tx::alphanet::coupons::has_schedule(&iss) {
             return TxResult::HasObligations;
         }
         let hint = iss
@@ -1237,7 +1254,8 @@ impl Transactor for MPTokenAuthorizeTransactor {
                 let Some(tok) = read_json(sandbox, &tkey) else {
                     return TxResult::ObjectNotFound;
                 };
-                if dec_field(&tok, "MPTAmount") != 0 || dec_field(&tok, "LockedAmount") != 0 {
+                // A coupon not claimed (AlphaNet) is owed to them like a balance.
+                if dec_field(&tok, "MPTAmount") != 0 || dec_field(&tok, "LockedAmount") != 0 || tok.get("CouponAccrued").is_some() {
                     return TxResult::HasObligations;
                 }
                 // fixCleanup3_4_0 (MPTokenAuthorize.cpp:79-83): a holder cannot
@@ -1320,7 +1338,7 @@ impl Transactor for MPTokenAuthorizeTransactor {
         let tkey = keylet::mptoken_key(&ikey, &holder_id);
         let Some(mut tok) = read_json(sandbox, &tkey) else { return TxResult::ObjectNotFound };
         if let Some(root) = read_json(sandbox, &keylet::account_root_key(&holder_id)) {
-            if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| root.get(f).is_some()) {
+            if crate::tx::misc::is_pseudo_root(&root) {
                 return TxResult::NoPermission; // pseudo-accounts are implicitly authorized
             }
         }

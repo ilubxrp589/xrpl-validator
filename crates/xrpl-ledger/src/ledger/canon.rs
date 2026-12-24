@@ -36,6 +36,9 @@ pub fn canon_for_encode(v: &mut Value) {
         // fed to the base58 address parser (InvalidBase58/InvalidAddress).
         "Subject", "Delegate", "Counterparty", "Borrower",
         "OtherChainDestination", "EmitCallback", "HookAccount",
+        // AlphaNet's (its `server_definitions` of build c755b98), and Sponsor's.
+        "Sponsor", "HighSponsor", "LowSponsor", "CounterpartySponsor", "Sponsee", "SigningFor", "ContractAccount", "Manager",
+        "Valuer", "Guardian", "Builder", "Backup", "Beneficiary",
     ];
     match v {
         Value::Array(a) => {

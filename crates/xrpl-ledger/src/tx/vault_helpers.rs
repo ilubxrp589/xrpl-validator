@@ -297,6 +297,7 @@ pub fn is_sole_shareholder(sandbox: &Sandbox, account: &[u8; 20], issuance: &Val
 pub fn vault_version(vault: &Value) -> VaultVersion {
     match vault.get("LEVersion").and_then(|v| v.as_u64()) {
         Some(1) => VaultVersion::CashBasis,
+        Some(2) => VaultVersion::FixedPrecision,
         _ => VaultVersion::Legacy,
     }
 }

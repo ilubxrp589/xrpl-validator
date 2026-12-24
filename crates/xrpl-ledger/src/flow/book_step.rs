@@ -83,7 +83,8 @@ pub struct BookStep {
     offers_used: u32,
     cache: Option<(EitherAmount, EitherAmount)>,
     /// `ammLiquidity_`: set when the pair has a pool with LP tokens.
-    amm: Option<AmmLiquidity>,
+    /// AlphaNet: one more for each pool of the pair with another curve.
+    amm: Vec<AmmLiquidity>,
     amm_ctx: SharedAmmContext,
 }
 
@@ -123,13 +124,13 @@ impl BookStep {
             inactive: false,
             offers_used: 0,
             cache: None,
-            amm: AmmLiquidity::discover(sb.sandbox(), amm_ctx, &input, &output),
+            amm: AmmLiquidity::discover_all(sb.sandbox(), amm_ctx, &input, &output),
             amm_ctx: amm_ctx.clone(),
         }
     }
 
     fn amm_multi_path(&self) -> bool {
-        self.amm.is_some() && self.amm_ctx.borrow().multi_path()
+        !self.amm.is_empty() && self.amm_ctx.borrow().multi_path()
     }
 
     fn in_is_xrp(&self) -> bool {
@@ -141,11 +142,11 @@ impl BookStep {
 
     /// The `rate` lambda: parity for XRP and for the strand's destination,
     /// else the issuer's TransferRate.
-    fn rate(&self, sb: &PaymentSandbox, issuer: Option<[u8; 20]>) -> u32 {
-        match issuer {
+    fn rate(&self, sb: &PaymentSandbox, asset: &Asset) -> u32 {
+        match asset.issuer {
             None => QUALITY_ONE,
             Some(id) if id == self.strand_dst => QUALITY_ONE,
-            Some(id) => transfer_rate(sb.sandbox(), &id),
+            Some(id) => transfer_rate(sb.sandbox(), &id, &asset.currency),
         }
     }
 
@@ -220,9 +221,9 @@ impl BookStep {
     /// multi-path AMM) quality alone and composes only the in rate for a
     /// single-path AMM offer.
     fn adjust_quality_with_fees(&self, sb: &PaymentSandbox, ofr_q: Quality, prev_dir: DebtDirection, waive: bool, offer_type: OfferType, amm_multi_path: bool) -> Quality {
-        let tr_in = if redeems(prev_dir) { self.rate(sb, self.book.input.issuer) } else { QUALITY_ONE };
+        let tr_in = if redeems(prev_dir) { self.rate(sb, &self.book.input) } else { QUALITY_ONE };
         let (tr_out, apply) = match self.kind {
-            BookKind::Payment => (if self.owner_pays_transfer_fee && !waive { self.rate(sb, self.book.output.issuer) } else { QUALITY_ONE }, true),
+            BookKind::Payment => (if self.owner_pays_transfer_fee && !waive { self.rate(sb, &self.book.output) } else { QUALITY_ONE }, true),
             BookKind::OfferCrossing { .. } => {
                 if offer_type == OfferType::Clob || amm_multi_path {
                     return ofr_q;
@@ -273,7 +274,14 @@ impl BookStep {
         if self.book.domain.is_some() && crate::ledger::amendments::fix_cleanup_3_3_0(sb.sandbox()) {
             return None;
         }
-        self.amm.as_ref().and_then(|l| l.get_offer(sb.sandbox(), clob_quality)).map(Offer::from_amm)
+        // The best by what it really gives; of two as good, the first.
+        let mut best: Option<super::amm::AmmOffer> = None;
+        for offer in self.amm.iter().filter_map(|l| l.get_offer(sb.sandbox(), clob_quality)) {
+            if best.as_ref().is_none_or(|b| offer.realized().0 < b.realized().0) {
+                best = Some(offer);
+            }
+        }
+        best.map(Offer::from_amm)
     }
 
     /// `tip(view)`: the raw BookTip quality, or the AMM offer when it is
@@ -293,13 +301,21 @@ impl BookStep {
         lob_quality.map(|q| (q, OfferType::Clob))
     }
 
+    /// `tokenIssuanceHeadroom` for an offer that is always funded, less what such offers gave before it.
+    fn left_of_cap(&self, sb: &PaymentSandbox, offer: &Offer, gave: IouAmount) -> Option<EitherAmount> {
+        let issuer = self.book.output.issuer.filter(|_| offer.is_funded())?;
+        let left = crate::tx::alphanet::tokens::headroom(sb.sandbox(), &issuer, &self.book.output.currency, &|k| sb.af_json(k))?;
+        let left = left.sub(gave);
+        Some(EitherAmount::Iou(if left.signum() < 0 { IouAmount::ZERO } else { left }))
+    }
+
     // ---- forEachOffer ------------------------------------------------------
 
     /// `forEachOffer(sb, afView, prevStepDir, callback)` → (permToRemove,
     /// steps counted).
-    pub fn for_each_offer(&self, sb: &mut PaymentSandbox, prev_step_dir: DebtDirection, callback: &mut OfferCallback<'_>) -> Result<(Vec<Hash256>, u32), FlowError> {
-        let tr_in = if redeems(prev_step_dir) { self.rate(sb, self.book.input.issuer) } else { QUALITY_ONE };
-        let tr_out = if self.owner_pays_transfer_fee { self.rate(sb, self.book.output.issuer) } else { QUALITY_ONE };
+    pub fn for_each_offer(&self, sb: &mut PaymentSandbox, prev_step_dir: DebtDirection, callback: &mut OfferCallback<'_>, wanted: &dyn Fn(StepAmounts) -> bool) -> Result<(Vec<Hash256>, u32), FlowError> {
+        let tr_in = if redeems(prev_step_dir) { self.rate(sb, &self.book.input) } else { QUALITY_ONE };
+        let tr_out = if self.owner_pays_transfer_fee { self.rate(sb, &self.book.output) } else { QUALITY_ONE };
         let mut counter = StepCounter::new(self.max_offers_to_consume);
         let expire = sb.sandbox().base().header.close_time as u64;
         let mut offers = FlowOfferStream::new(self.book.input, self.book.output, self.book.domain.as_ref(), expire);
@@ -321,6 +337,8 @@ impl BookStep {
         // removal."
         let mut ranked_q: Option<Quality> = None;
 
+        // `issuerOffersOut`: what funded offers have given in this pass.
+        let issuer_gave = std::cell::Cell::new(IouAmount::ZERO);
         // `execOffer`, written as a closure over the same state.
         #[allow(clippy::too_many_arguments)]
         let mut exec_offer = |this: &BookStep, sb: &mut PaymentSandbox, offers: &mut FlowOfferStream, offer: &mut Offer, offer_attempted: &mut bool, ofr_q: &mut Option<Quality>, ranked_q: &mut Option<Quality>, callback: &mut OfferCallback<'_>| -> Result<bool, FlowError> {
@@ -355,13 +373,25 @@ impl BookStep {
             let (ofr_in_rate, ofr_out_rate) = offer.adjust_rates(this.ofr_in_rate(&offer.owner, tr_in), this.ofr_out_rate(&offer.owner, tr_out));
             // The `try` of 3.5.0 BookStep.cpp:892-1046 (3.4.1 :788-866), up to
             // the callback: the transfer-rate gross-ups and the funds clamp.
+            let (mut none_left, mut short) = (false, false);
             let ((ofr_amt, stp_amt, owner_gives), thrown) = super::exception::catching(|| {
                 let mut ofr_amt = StepAmounts { input: offer.amount_in, output: offer.amount_out };
                 let mut stp_amt = StepAmounts { input: mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true), output: ofr_amt.output };
                 // The owner pays the transfer fee.
                 let mut owner_gives = mul_ratio_either(ofr_amt.output, ofr_out_rate, QUALITY_ONE, false);
-                let funds = if offer.is_funded() { owner_gives } else { offers.owner_funds().unwrap_or(owner_gives) };
+                let mut funds = if offer.is_funded() { owner_gives } else { offers.owner_funds().unwrap_or(owner_gives) };
+                // AlphaNet: an issuer with a cap gives no more than it leaves, by the ledger as the strand found it.
+                if let Some(left) = this.left_of_cap(sb, offer, issuer_gave.get()) {
+                    if left.lt(&funds) {
+                        funds = left;
+                        if funds.signum() <= 0 {
+                            none_left = true;
+                            return (ofr_amt, stp_amt, owner_gives);
+                        }
+                    }
+                }
                 if funds.lt(&owner_gives) {
+                    short = true;
                     owner_gives = funds;
                     stp_amt.output = mul_ratio_either(owner_gives, QUALITY_ONE, ofr_out_rate, false);
                     let (i, o) = offer.limit_out(ofr_amt.input, ofr_amt.output, stp_amt.output, false);
@@ -402,7 +432,54 @@ impl BookStep {
             if strands_ranked && *ofr_q != *ranked_q && !offers.perm_to_remove().is_empty() {
                 return Ok(false);
             }
+            if none_left {
+                if let Some(key) = offer.key {
+                    offers.perm_rm_offer_pub(key);
+                }
+                if !*offer_attempted {
+                    *ofr_q = None;
+                }
+                return Ok(true);
+            }
+            // AlphaNet (OfferQualifiers): an offer that is taken whole or not at all, or by no less than a part.
+            if offer.whole || offer.at_least.is_some() {
+                let mut pass = |offers: &mut FlowOfferStream, dead: bool| {
+                    match offer.key.filter(|_| dead) {
+                        Some(key) => offers.perm_rm_offer_pub(key),
+                        None => offers.keep_current_offer(),
+                    }
+                    if !*offer_attempted {
+                        *ofr_q = None;
+                    }
+                    Ok(true)
+                };
+                if !matches!(this.kind, BookKind::OfferCrossing { .. }) {
+                    return pass(offers, false);
+                }
+                match offer.at_least {
+                    // Its owner cannot give it whole, or this taker does not want all of it.
+                    None if short => return pass(offers, true),
+                    None if !wanted(stp_amt) => return pass(offers, false),
+                    None => {}
+                    Some(least) => {
+                        let least = if least.lt(&offer.amount_out) { least } else { offer.amount_out };
+                        if stp_amt.output.lt(&least) {
+                            return pass(offers, true);
+                        }
+                        let floor = offer.limit_out(ofr_amt.input, ofr_amt.output, least, true).0;
+                        let floor = StepAmounts { input: mul_ratio_either(floor, ofr_in_rate, QUALITY_ONE, true), output: least };
+                        if !wanted(floor) {
+                            return pass(offers, false);
+                        }
+                    }
+                }
+            }
             *offer_attempted = true;
+            if offer.is_funded() {
+                if let EitherAmount::Iou(a) = owner_gives {
+                    issuer_gave.set(issuer_gave.get().add(a));
+                }
+            }
             callback(sb, offer, ofr_amt, stp_amt, owner_gives, ofr_in_rate, ofr_out_rate)
         };
 
@@ -425,7 +502,7 @@ impl BookStep {
             eprintln!(
                 "FLOW   book {}: amm={} tip={} perm_rm={}",
                 self.log_string(),
-                self.amm.is_some(),
+                !self.amm.is_empty(),
                 offers.tip().map(|o| format!("{} q={:x} in={} out={}", hex::encode(&o.key.map(|k| k.0).unwrap_or([0; 32])[..6]), o.quality.0, o.amount_in, o.amount_out)).unwrap_or_else(|| "none".into()),
                 offers.perm_to_remove().len()
             );
@@ -485,8 +562,7 @@ impl BookStep {
         }
         account_send(sb, &in_issuer, &offer.owner, &self.book.input, ofr_amt.input).map_err(FlowError)?;
         account_send(sb, &offer.owner, &out_issuer, &self.book.output, owner_gives).map_err(FlowError)?;
-        offer.consume(sb, Some(&self.amm_ctx), ofr_amt.input, ofr_amt.output);
-        Ok(())
+        offer.consume(sb, Some(&self.amm_ctx), ofr_amt.input, ofr_amt.output).map_err(FlowError)
     }
 
     /// `revImp(sb, afView, ofrsToRm, out)`.
@@ -495,7 +571,7 @@ impl BookStep {
         let out_xrp = self.out_is_xrp();
         let in_xrp = self.in_is_xrp();
         let mut result = (EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp));
-        let mut remaining_out = out;
+        let left_out = std::cell::Cell::new(out);
         let mut saved_ins: Vec<EitherAmount> = Vec::new();
         let mut saved_outs: Vec<EitherAmount> = Vec::new();
         let this: *const BookStep = self;
@@ -503,23 +579,23 @@ impl BookStep {
             // SAFETY: `self` outlives the closure and is not mutated while
             // the callback runs (only `cache`/`offers_used` after).
             let this = unsafe { &*this };
-            if remaining_out.signum() <= 0 {
+            if left_out.get().signum() <= 0 {
                 return Ok(false);
             }
-            if stp_amt.output.le(&remaining_out) {
+            if stp_amt.output.le(&left_out.get()) {
                 saved_ins.push(stp_amt.input);
                 saved_outs.push(stp_amt.output);
                 result = (sum(&saved_ins, in_xrp)?, sum(&saved_outs, out_xrp)?);
-                remaining_out = out.sub(result.1);
+                left_out.set(out.sub(result.1));
                 this.consume_offer(sb, offer, ofr_amt, stp_amt, owner_gives)?;
                 // Even if the payment is satisfied, we need to consume the
                 // offer.
                 Ok(true)
             } else {
-                let (ofr_adj, stp_adj, owner_gives_adj) = limit_step_out(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, remaining_out);
-                remaining_out = EitherAmount::zero(out_xrp);
+                let (ofr_adj, stp_adj, owner_gives_adj) = limit_step_out(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, left_out.get());
+                left_out.set(EitherAmount::zero(out_xrp));
                 saved_ins.push(stp_adj.input);
-                saved_outs.push(remaining_out);
+                saved_outs.push(left_out.get());
                 result = (sum(&saved_ins, in_xrp)?, out);
                 this.consume_offer(sb, offer, ofr_adj, stp_adj, owner_gives_adj)?;
                 // Given stpAmt.out > remainingOut the offer is usually still
@@ -529,14 +605,14 @@ impl BookStep {
             }
         };
         let prev_dir = self.prev_dir_reverse;
-        let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer)?;
+        let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer, &|a: StepAmounts| a.output.le(&left_out.get()))?;
         self.offers_used = consumed;
         ofrs_to_rm.extend(to_rm.into_iter().map(|k| k.0));
         if consumed >= self.max_offers_to_consume {
             // fix1515: use the liquidity, mark the strand inactive.
             self.inactive = true;
         }
-        match remaining_out.signum() {
+        match left_out.get().signum() {
             -1 => {
                 self.cache = Some((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
                 return Ok((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
@@ -558,13 +634,13 @@ impl BookStep {
         let out_xrp = self.out_is_xrp();
         let in_xrp = self.in_is_xrp();
         let mut result = (EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp));
-        let mut remaining_in = input;
+        let left_in = std::cell::Cell::new(input);
         let mut saved_ins: Vec<EitherAmount> = Vec::new();
         let mut saved_outs: Vec<EitherAmount> = Vec::new();
         let this: *const BookStep = self;
         let mut each_offer = |sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, stp_amt: StepAmounts, owner_gives: EitherAmount, tr_in: u32, tr_out: u32| -> Result<bool, FlowError> {
             let this = unsafe { &*this };
-            if remaining_in.signum() <= 0 {
+            if left_in.get().signum() <= 0 {
                 return Ok(false);
             }
             let process_more;
@@ -572,7 +648,7 @@ impl BookStep {
             let mut stp_adj = stp_amt;
             let mut owner_gives_adj = owner_gives;
             let last_out_idx;
-            if stp_amt.input.le(&remaining_in) {
+            if stp_amt.input.le(&left_in.get()) {
                 saved_ins.push(stp_amt.input);
                 saved_outs.push(stp_amt.output);
                 last_out_idx = saved_outs.len() - 1;
@@ -580,11 +656,11 @@ impl BookStep {
                 // Consume the offer even if stepAmt.in == remainingIn.
                 process_more = true;
             } else {
-                let (a, s, g) = limit_step_in(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, remaining_in);
+                let (a, s, g) = limit_step_in(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, left_in.get());
                 ofr_adj = a;
                 stp_adj = s;
                 owner_gives_adj = g;
-                saved_ins.push(remaining_in);
+                saved_ins.push(left_in.get());
                 saved_outs.push(stp_adj.output);
                 last_out_idx = saved_outs.len() - 1;
                 result.1 = sum(&saved_outs, out_xrp)?;
@@ -599,33 +675,33 @@ impl BookStep {
                 let last_out_amt = saved_outs.remove(last_out_idx);
                 let remaining_out = cache.1.sub(sum(&saved_outs, out_xrp)?);
                 let (ofr_rev, stp_rev, gives_rev) = limit_step_out(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, remaining_out);
-                if stp_rev.input == remaining_in {
+                if stp_rev.input == left_in.get() {
                     result = (input, cache.1);
                     saved_ins.clear();
                     saved_ins.push(result.0);
                     saved_outs.clear();
                     saved_outs.push(result.1);
                     ofr_adj = ofr_rev;
-                    stp_adj = StepAmounts { input: remaining_in, output: remaining_out };
+                    stp_adj = StepAmounts { input: left_in.get(), output: remaining_out };
                     owner_gives_adj = gives_rev;
                 } else {
                     saved_outs.push(last_out_amt);
                 }
             }
-            remaining_in = input.sub(result.0);
+            left_in.set(input.sub(result.0));
             this.consume_offer(sb, offer, ofr_adj, stp_adj, owner_gives_adj)?;
             // Two IOU mantissas within ten of each other subtract to zero:
             // the offer may be spent even when stpAmt.in > remainingIn.
             Ok(process_more || offer.fully_consumed())
         };
         let prev_dir = self.prev_dir_forward;
-        let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer)?;
+        let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer, &|a: StepAmounts| a.input.le(&left_in.get()))?;
         self.offers_used = consumed;
         ofrs_to_rm.extend(to_rm.into_iter().map(|k| k.0));
         if consumed >= self.max_offers_to_consume {
             self.inactive = true;
         }
-        match remaining_in.signum() {
+        match left_in.get().signum() {
             -1 => {
                 self.cache = Some((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
                 return Ok((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));

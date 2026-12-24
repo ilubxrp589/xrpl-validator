@@ -1392,6 +1392,8 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
     if party == &leg.issuer {
         return;
     }
+    // AlphaNet: a currency with an entry of its own counts what is out.
+    crate::tx::alphanet::tokens::moved(sandbox, party, &leg.issuer, &leg.cur, amt, receiving);
     let lkey = keylet::ripple_state_key(party, &leg.issuer, &leg.cur);
     let party_low = party < &leg.issuer;
     // rippled flag layout (per side of the line).
@@ -1997,6 +1999,9 @@ pub(crate) fn remove_additional_books(sandbox: &mut Sandbox, okey: &xrpl_core::t
 pub(crate) fn transfer_rate(sandbox: &Sandbox, leg: &Leg) -> Option<u64> {
     if leg.xrp {
         return None;
+    }
+    if let Some(own) = crate::tx::alphanet::tokens::rate(sandbox, &leg.issuer, &leg.cur) {
+        return (own > 1_000_000_000).then_some(u64::from(own));
     }
     let acct = json_at(sandbox, &keylet::account_root_key(&leg.issuer))?;
     let rate = acct.get("TransferRate")?.as_u64()?;
@@ -10089,7 +10094,18 @@ impl Transactor for OfferCreateTransactor {
             return TxResult::TecInternal;
         }
         let (rem_pays, rem_gets_cross, crossed) = if crate::flow::payment_flow::port_enabled() && !(book_refused || freeze_refused) {
-            let r = crate::flow::offer_cross::flow_cross(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), asset_of(&pays_leg), amt_of(&pays_leg, tp0), flags, domain);
+            // AlphaNet: an offer that wants no less than so much at once (MinQuantity) rests whole when it crosses less.
+            let least = tx.fields.get("MinQuantity").and_then(|m| Some((leg_of(m)?, keylet::amount_mant_exp(m)?)));
+            let before = least.as_ref().map(|_| sandbox.snapshot());
+            let mut r = crate::flow::offer_cross::flow_cross(sandbox, &tx.account, asset_of(&gets_leg), amt_of(&gets_leg, tg0), asset_of(&pays_leg), amt_of(&pays_leg, tp0), flags, domain);
+            if let Some(((leg, least), before)) = least.zip(before).filter(|_| r.ter == TxResult::Success) {
+                let (all_in, all_out) = (amt_of(&gets_leg, tg0), amt_of(&pays_leg, tp0));
+                let part = (r.after_in != all_in || r.after_out != all_out) && r.after_in.signum() > 0 && r.after_out.signum() > 0;
+                if part && all_in.sub(r.after_in).lt(&amt_of(&leg, least)) {
+                    sandbox.restore_snapshot(before);
+                    (r.after_in, r.after_out) = (all_in, all_out);
+                }
+            }
             // The crossing threw: applyGuts returns flowCross's tecINTERNAL
             // (3.4.1 OfferCreate.cpp:773, :794-798) — no offer placed, only
             // the fee kept.
@@ -10202,6 +10218,10 @@ impl Transactor for OfferCreateTransactor {
         } else {
             me_is_zero(rem_pays)
         };
+        // AlphaNet: tfPostOnly, an offer that must not take anything.
+        if flags & 0x0040_0000 != 0 && crossed != 0 {
+            return TxResult::Own("tecWOULD_CROSS");
+        }
         if fok && !filled {
             // FillOrKill not fully filled: nothing survives but the fee and
             // the stale-offer cleanup.
@@ -10605,6 +10625,13 @@ impl Transactor for OfferCreateTransactor {
         }
         if let Some(e) = tx.fields.get("Expiration") {
             offer_obj["Expiration"] = e.clone();
+        }
+        // AlphaNet: lsfAllOrNone, and the least it is taken by.
+        if flags & 0x0020_0000 != 0 {
+            offer_obj["Flags"] = serde_json::Value::from(offer_obj["Flags"].as_u64().unwrap_or(0) | 0x0008_0000);
+        }
+        if let Some(least) = tx.fields.get("MinQuantity") {
+            offer_obj["MinQuantity"] = least.clone();
         }
         if let Some(d) = &domain {
             offer_obj["DomainID"] = serde_json::Value::String(hex::encode_upper(d.0));

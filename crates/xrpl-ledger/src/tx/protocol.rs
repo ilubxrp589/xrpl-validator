@@ -118,6 +118,8 @@ pub const MAX_ASSET_CHECK_DEPTH: u8 = crate::tx::mpt::MAX_ASSET_CHECK_DEPTH;
 pub enum VaultVersion {
     Legacy = 0,
     CashBasis = 1,
+    /// Counted by its parts on a fixed grid (LendingProtocolV1_2: AlphaNet).
+    FixedPrecision = 2,
 }
 
 /// `VaultKind` (Protocol.h:335-338): `sfVaultKind`; absent is OpenEnded.
@@ -336,6 +338,18 @@ impl LedgerFormat {
             "index" => Some(Soe::Optional),
             _ => self.fields.iter().find(|(name, _)| *name == field).map(|(_, style)| *style),
         }
+    }
+
+    /// [`Self::finish`], for an entry that may have fields of AlphaNet's, which the template does not know: they stay as they are.
+    pub fn finish_with_more(&self, obj: &mut Value) -> Result<(), String> {
+        let more: Vec<String> = obj.as_object().into_iter().flat_map(|m| m.keys()).filter(|k| self.style(k).is_none()).cloned().collect();
+        let Some(map) = obj.as_object_mut() else { return self.finish(obj) };
+        let kept: Vec<(String, Value)> = more.into_iter().filter_map(|k| map.remove(&k).map(|v| (k, v))).collect();
+        self.finish(obj)?;
+        for (k, v) in kept {
+            obj[k] = v;
+        }
+        Ok(())
     }
 
     /// Bring an object a transactor built or changed to the form rippled

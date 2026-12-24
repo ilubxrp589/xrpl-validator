@@ -1,0 +1,235 @@
+//! Feature `pq`: the engine applies AlphaNet's transactions, ledger by ledger, and every entry it leaves is compared with the
+//! one XRPLF's code left, byte for byte. The ledgers are a drill network's, exported by the lab repo's `export_chain.py`.
+//! Used by `examples/alphanet_exam.rs` and `tests/alphanet_apply.rs`.
+//!
+//! Each ledger starts from the true state of the one before, so that one mistake costs one ledger. A difference is put down to
+//! the last transaction whose metadata names the entry.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Read;
+use std::sync::LazyLock;
+
+use serde_json::{json, Value};
+use xrpl_core::codec::definitions::Definitions;
+use xrpl_core::types::Hash256;
+use xrpl_ledger::ledger::header::LedgerHeader;
+use xrpl_ledger::ledger::invariants::{take_enforced, with_mode, Mode};
+use xrpl_ledger::ledger::sandbox::SandboxEntry;
+use xrpl_ledger::ledger::state::LedgerState;
+use xrpl_ledger::ledger::threading::stamp_threading;
+use crate::native_apply::{build_txfields, canon_for_encode, hexify_addresses, native_apply_one, update_skip_list};
+use crate::numbering;
+
+static DEFS: LazyLock<Definitions> = LazyLock::new(|| numbering::alphanet().clone());
+
+fn key(hex_key: &str) -> Hash256 {
+    let mut k = [0; 32];
+    k.copy_from_slice(&hex::decode(hex_key).unwrap_or(vec![0; 32]));
+    Hash256(k)
+}
+
+/// A leaf's bytes as the engine's JSON.
+fn decode_leaf(key: &Hash256, blob: &[u8]) -> Option<Vec<u8>> {
+    let mut j = DEFS.decode(blob).ok()?;
+    hexify_addresses(&mut j);
+    j["index"] = json!(hex::encode_upper(key.0));
+    serde_json::to_vec(&j).ok()
+}
+
+/// The engine's JSON as the ledger's bytes.
+fn encode_leaf(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    canon_for_encode(&mut v);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("index");
+    }
+    DEFS.encode(&v).map_err(|e| e.to_string())
+}
+
+/// What a type's transactions came to.
+#[derive(Default)]
+pub struct Mark {
+    /// How many there are, how many got the right code, and how many left every entry as it should be.
+    pub all: usize,
+    pub code: usize,
+    pub entries: usize,
+    /// Those the engine has no code to apply.
+    pub no_code: usize,
+}
+
+struct Tx {
+    kind: String,
+    json: Value,
+    want: String,
+    touched: HashSet<String>,
+    hash: String,
+}
+
+fn transactions(ledger: &Value) -> Vec<Tx> {
+    let mut out: Vec<(u64, Tx)> = ledger["txs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| {
+            let blob = hex::decode(t["blob"].as_str()?).ok()?;
+            let json = DEFS.decode(&blob).ok()?;
+            let meta = DEFS.decode(&hex::decode(t["meta"].as_str()?).ok()?).ok()?;
+            let nodes = meta["AffectedNodes"].as_array().cloned().unwrap_or_default();
+            let touched = nodes.iter().filter_map(|n| Some(n.as_object()?.values().next()?["LedgerIndex"].as_str()?.to_uppercase())).collect();
+            let hash = hex::encode_upper(crate::mempool::validate::transaction_hash(&blob).0);
+            let tx = Tx {
+                kind: json["TransactionType"].as_str()?.into(),
+                want: meta["TransactionResult"].as_str()?.into(),
+                json,
+                touched,
+                hash,
+            };
+            Some((meta["TransactionIndex"].as_u64()?, tx))
+        })
+        .collect();
+    out.sort_by_key(|t| t.0);
+    out.into_iter().map(|t| t.1).collect()
+}
+
+/// The fields in which two entries differ, for a reader.
+fn differences(ours: Option<&[u8]>, theirs: Option<&[u8]>) -> String {
+    let read = |b: Option<&[u8]>| b.and_then(|b| DEFS.decode(b).ok());
+    match (read(ours), read(theirs)) {
+        (Some(Value::Object(o)), Some(Value::Object(t))) => {
+            let names: BTreeSet<&String> = o.keys().chain(t.keys()).collect();
+            let diff = names.into_iter().filter(|n| o.get(*n) != t.get(*n));
+            let show = |v: Option<&Value>| v.map_or("-".into(), |v| v.to_string().chars().take(90).collect::<String>());
+            diff.map(|n| format!("{n}: ours {} theirs {}", show(o.get(n)), show(t.get(n)))).collect::<Vec<_>>().join("; ")
+        }
+        (None, Some(t)) => format!("missing here: {}", t["LedgerEntryType"]),
+        (Some(o), None) => format!("not there: {}", o["LedgerEntryType"]),
+        _ => "unreadable".into(),
+    }
+}
+
+/// The exam's result: each type's marks, the ledgers and how many are the same to the byte, and the first differences.
+pub struct Report {
+    pub marks: BTreeMap<String, Mark>,
+    pub ledgers: usize,
+    pub same: usize,
+    pub said: Vec<String>,
+}
+
+/// Apply every ledger of these files; tell up to `show` differences, of one type if `only` names it.
+pub fn sit(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize) -> Report {
+    let mut said = Vec::new();
+    let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
+    let (mut ledgers, mut same) = (0, 0);
+    for path in paths {
+        let mut text = String::new();
+        let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        flate2::read::GzDecoder::new(file).read_to_string(&mut text).unwrap();
+        let chain: Value = serde_json::from_str(&text).unwrap();
+        let zero = Hash256([0; 32]);
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 0, total_coins: 0, parent_hash: zero, transaction_hash: zero, account_hash: zero, parent_close_time: 0, close_time: 0,
+            close_time_resolution: 10, close_flags: 0,
+        });
+        state.leaf_decoder = Some(decode_leaf);
+        for e in chain["state"].as_array().unwrap() {
+            let _ = state.state_map.insert(key(e[0].as_str().unwrap()), hex::decode(e[1].as_str().unwrap()).unwrap());
+        }
+        let net = path.file_name().and_then(|n| n.to_str()).unwrap_or("?").replace(".json.gz", "");
+        for l in chain["ledgers"].as_array().unwrap().iter().skip(1) {
+            let number = |f: &str| l[f].as_u64().or_else(|| l[f].as_str()?.parse().ok()).unwrap_or(0);
+            let seq = number("seq") as u32;
+            state.header.sequence = seq - 1;
+            state.header.total_coins = number("total_coins");
+            state.header.parent_hash = key(l["parent_hash"].as_str().unwrap());
+            state.header.parent_close_time = number("parent_close_time") as u32;
+            state.header.close_time = number("parent_close_time") as u32;
+            state.header.close_time_resolution = number("close_time_resolution") as u8;
+            state.freeze_rules();
+            let mut dirty: HashSet<Hash256> = HashSet::new();
+            let mut undo: BTreeMap<[u8; 32], Option<Vec<u8>>> = BTreeMap::new();
+            let txs = transactions(l);
+            let mut blamed: HashSet<usize> = HashSet::new();
+            for (i, tx) in txs.iter().enumerate() {
+                let m = marks.entry(tx.kind.clone()).or_default();
+                m.all += 1;
+                let Some(fields) = build_txfields(&tx.json) else { continue };
+                // With the checks a ledger ends with (`checkInvariants`), as xrpld runs them.
+                let (code, mut mods) = with_mode(Mode::Enforce, || native_apply_one(&state, &fields));
+                let broken: Vec<String> = take_enforced().iter().flat_map(|e| &e.failures).map(|f| format!("{f:?}")).collect();
+                stamp_threading(&mut mods, &|k| state.read_json(k), &tx.hash, seq);
+                if code == "tecUNSUPPORTED" {
+                    m.no_code += 1;
+                    blamed.insert(i);
+                } else if code == tx.want {
+                    m.code += 1;
+                } else {
+                    blamed.insert(i);
+                    if show > 0 && only.as_ref().is_none_or(|t| *t == tx.kind) {
+                        said.push(format!("{net} #{seq} {} {}: ours {code}, theirs {} {}", tx.kind, &tx.hash[..12], tx.want, broken.join("; ")));
+                        show -= 1;
+                    }
+                }
+                for (k, e) in mods {
+                    undo.entry(k.0).or_insert_with(|| state.state_map.lookup(&k).map(|b| b.to_vec()));
+                    let _ = match e {
+                        SandboxEntry::Created(b) | SandboxEntry::Modified(b) => state.state_map.insert(k, b).map(|_| ()),
+                        SandboxEntry::Deleted => state.state_map.delete(&k).map(|_| ()),
+                    };
+                    dirty.insert(k);
+                }
+            }
+            for k in [xrpl_ledger::ledger::keylet::skip_list_key(), crate::native_apply::skip_every_key(seq - 1)] {
+                undo.entry(k.0).or_insert_with(|| state.state_map.lookup(&k).map(|b| b.to_vec()));
+            }
+            update_skip_list(&mut state, &mut dirty, seq, l["parent_hash"].as_str().unwrap());
+            // Every entry that changed here or there.
+            let changed = l["changed"].as_object().unwrap();
+            let keys: BTreeSet<[u8; 32]> = changed.keys().map(|k| key(k).0).chain(dirty.iter().map(|k| k.0)).collect();
+            let mut wrong = false;
+            for k in keys {
+                let name = hex::encode_upper(k);
+                let theirs = match changed.get(&name) {
+                    Some(Value::Null) => None,
+                    Some(v) => v.as_str().and_then(|v| hex::decode(v).ok()),
+                    None => undo.get(&k).cloned().unwrap_or_else(|| state.state_map.lookup(&Hash256(k)).map(|b| b.to_vec())),
+                };
+                let ours = state.state_map.lookup(&Hash256(k)).map(|b| b.to_vec());
+                let ours = match ours.as_deref() {
+                    Some(b) if b.first() == Some(&b'{') => encode_leaf(b).map(Some),
+                    other => Ok(other.map(<[u8]>::to_vec)),
+                };
+                if ours.as_ref().ok() != Some(&theirs) {
+                    wrong = true;
+                    let who = txs.iter().rposition(|t| t.touched.contains(&name)).or(txs.len().checked_sub(1));
+                    let kind = who.map_or("(no transaction)", |i| &txs[i].kind);
+                    let ported = who.is_none_or(|i| !blamed.contains(&i));
+                    if show > 0 && ported && only.as_ref().is_none_or(|t| *t == kind) {
+                        let why = match &ours {
+                            Err(e) => format!("not written: {e}"),
+                            Ok(o) => differences(o.as_deref(), theirs.as_deref()),
+                        };
+                        said.push(format!("{net} #{seq} {kind} {}: {why}", &name[..12]));
+                        show -= 1;
+                    }
+                    if let Some(i) = who {
+                        blamed.insert(i);
+                    }
+                }
+                // The truth, for the next ledger.
+                let _ = match theirs {
+                    Some(b) => state.state_map.insert(Hash256(k), b).map(|_| ()),
+                    None => state.state_map.delete(&Hash256(k)).map(|_| ()),
+                };
+            }
+            for (i, tx) in txs.iter().enumerate() {
+                if !blamed.contains(&i) {
+                    marks.entry(tx.kind.clone()).or_default().entries += 1;
+                }
+            }
+            state.thaw_rules();
+            ledgers += 1;
+            same += usize::from(!wrong);
+        }
+    }
+    Report { marks, ledgers, same, said }
+}

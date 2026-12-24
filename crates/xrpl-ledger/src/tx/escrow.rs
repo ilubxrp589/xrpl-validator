@@ -242,7 +242,7 @@ impl Transactor for EscrowCreateTransactor {
         // mid-chain (`idx=2/13`, `2/6`), which is what page placement depends
         // on. ⇒ a mut-count pair erring in both directions and sharing keys is
         // one misplacement, not two bugs.
-        if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(*f).is_some()) {
+        if crate::tx::misc::is_pseudo_root(&dst) {
             return TxResult::NoPermission;
         }
         let needs_tag = dst["Flags"].as_u64().unwrap_or(0) & 0x0002_0000 != 0
@@ -265,7 +265,7 @@ impl Transactor for EscrowCreateTransactor {
             // rather than inventing tecNO_ISSUER out of a fixture gap.
             if let Some(iss) = ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer)) {
                 let iss_flags = iss["Flags"].as_u64().unwrap_or(0);
-                if iss_flags & 0x4000_0000 == 0 {
+                if iss_flags & 0x4000_0000 == 0 && !crate::tx::alphanet::lockable_anyway(sandbox, &leg.issuer, &iss) {
                     // lsfAllowTrustLineLocking
                     return TxResult::NoPermission;
                 }
@@ -528,7 +528,14 @@ impl Transactor for EscrowCreateTransactor {
                     escrow["TransferRate"] = serde_json::Value::from(rate);
                 }
             }
-            if leg.issuer != tx.account && leg.issuer != dest_id {
+            // AlphaNet: the escrow opts a pool's, or nobody's, tokens in; and an issuer that is no person has no list.
+            let issuer = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&leg.issuer));
+            if let Some(mut root) = issuer.clone().filter(|r| crate::tx::alphanet::lockable_anyway(sandbox, &leg.issuer, r)) {
+                root["Flags"] = serde_json::Value::from(root["Flags"].as_u64().unwrap_or(0) | 0x4000_0000);
+                crate::tx::offer::put_json(sandbox, keylet::account_root_key(&leg.issuer), &root);
+            }
+            let unlisted = issuer.is_some_and(|r| crate::tx::alphanet::unlisted_issuer(sandbox, &r));
+            if leg.issuer != tx.account && leg.issuer != dest_id && !unlisted {
                 let inode =
                     crate::ledger::directory::owner_dir_insert(sandbox, &leg.issuer, &escrow_key);
                 escrow["IssuerNode"] = serde_json::Value::String(format!("{inode:x}"));
@@ -1597,7 +1604,7 @@ mod tests {
         );
 
         // Each discriminator alone is enough, and it outranks everything after.
-        for f in ["AMMID", "VaultID", "LoanBrokerID"] {
+        for f in ["AMMID", "VaultID", "LoanBrokerID", "OptionPairID", "ContractID"] {
             let state = build(Some(f));
             assert_eq!(
                 EscrowCreateTransactor.preclaim(&tx, &Sandbox::new(&state)),

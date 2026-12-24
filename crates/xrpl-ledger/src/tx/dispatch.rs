@@ -152,7 +152,8 @@ pub fn get_transactor(tx_type: &str) -> Option<Box<dyn Transactor>> {
         "UNLModify" => Some(Box::new(UNLModifyTransactor)),
         "SetFee" => Some(Box::new(SetFeeTransactor)),
         "EnableAmendment" => Some(Box::new(EnableAmendmentTransactor)),
-        _ => None,
+        // AlphaNet's own, each off without its amendment.
+        other => super::alphanet::get(other),
     }
 }
 

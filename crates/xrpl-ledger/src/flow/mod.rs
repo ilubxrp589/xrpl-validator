@@ -19,6 +19,7 @@
 //!      judge, toStrands) and the Payment dispatch; then OfferCreate's
 //!      crossing.
 pub mod amm;
+pub mod amm_curves;
 pub mod amounts;
 pub mod book_step;
 pub mod direct_step;

@@ -237,9 +237,37 @@ pub struct ValidAMM {
     lpt_before_deletion: Option<Amt>,
     pool_changed: bool,
     amm_deleted: bool,
+    /// The pool as it ends, when it is one of AlphaNet's with another curve (`CurveType`).
+    curved: Option<Value>,
 }
 
 impl ValidAMM {
+    fn curve(&self) -> u64 {
+        self.curved.as_ref().and_then(|a| a["CurveType"].as_u64()).unwrap_or(0)
+    }
+
+    /// AlphaNet's pools of ranges (1) and bins (3) have no LP tokens; of ranges, no liquidity without a position.
+    fn holds_as_curved(&self, amount: (bool, ox::Me), amount2: (bool, ox::Me), lpt: &Amt) -> bool {
+        let Some(pool) = self.curved.as_ref() else { return false };
+        let (a, b) = (signum(amount.0, amount.1), signum(amount2.0, amount2.1));
+        let bare = lpt.mag.0 == 0 && a >= 0 && b >= 0;
+        if self.curve() == 3 {
+            return bare;
+        }
+        let positions = pool["PositionCount"].as_u64().unwrap_or(0);
+        let active = pool["ActiveLiquidity"].as_str().and_then(|s| u64::from_str_radix(s, 16).ok()).unwrap_or(0);
+        let tick = pool["CurrentTick"].as_i64().unwrap_or(0);
+        bare && (positions == 0 || a > 0 || b > 0) && (positions != 0 || active == 0) && tick.abs() <= 887_272
+    }
+
+    /// What the LP tokens of a pool with these sides stand for: AlphaNet's pools of two assets of one worth (2) count otherwise.
+    fn mean(&self, a: ox::Me, b: ox::Me) -> ox::Me {
+        match self.curved.as_ref().filter(|_| self.curve() == 2) {
+            Some(pool) => crate::tx::alphanet::curves::stable_mean(pool, a, b),
+            None => sw::n_sqrt(sw::n_mul(a, b, Rnd::Near)),
+        }
+    }
+
     /// rippled `generalInvariant` (AMMInvariant.cpp:249-288).
     fn general_invariant(&self, cx: &Ctx<'_>, zero_allowed: bool) -> Found {
         let (Some(amm), Some(lpt)) = (self.amm_account, self.lpt_after.as_ref()) else { return Found::Holds };
@@ -260,7 +288,13 @@ impl ValidAMM {
                 hex::encode_upper(amm)
             ));
         }
-        let mean = sw::n_sqrt(sw::n_mul(amount.1, amount2.1, Rnd::Near));
+        if matches!(self.curve(), 1 | 3) {
+            if self.holds_as_curved(amount, amount2, lpt) {
+                return Found::Holds;
+            }
+            return Found::Fails(format!("AMM {} on pool {} of another curve", cx.tx.tx_type, hex::encode_upper(amm)));
+        }
+        let mean = self.mean(amount.1, amount2.1);
         let balances_ok = valid_balances(amount, amount2, lpt, zero_allowed);
         if !balances_ok || precision_lost(mean, lpt) {
             return Found::Fails(format!(
@@ -294,7 +328,11 @@ impl ValidAMM {
         let amount2 = pool_holds(cx, &amm, &a2);
         // `!validBalances(...) || ammLPTokens(amount, amount2, lptIssue) != lpt`: the second only when the first holds
         // (both sides positive). ammLPTokens runs Downward under fixAMMv1_3, the only case this verdict counts.
-        let bad = !valid_balances(amount, amount2, lpt, false) || norm(sw::amm_lp_tokens(amount.1, amount2.1)) != lpt.mag;
+        let bad = match self.curve() {
+            1 | 3 => !valid_balances(amount, amount2, lpt, true) || lpt.mag.0 != 0,
+            2 => !valid_balances(amount, amount2, lpt, false) || norm(self.mean(amount.1, amount2.1)) != lpt.mag,
+            _ => !valid_balances(amount, amount2, lpt, false) || norm(sw::amm_lp_tokens(amount.1, amount2.1)) != lpt.mag,
+        };
         if bad {
             return Found::Fails(format!(
                 "AMMCreate failed on pool {}: pool {} and {}, LPTokenBalance {}",
@@ -355,6 +393,7 @@ impl Invariant for ValidAMM {
                 Some("AMM") => {
                     self.amm_account = a.get("Account").and_then(Value::as_str).and_then(ox::decode20);
                     self.lpt_after = Some(amt_of(a.get("LPTokenBalance")));
+                    self.curved = Some(a.clone()).filter(|a| a.get("CurveType").is_some());
                 }
                 Some("RippleState") if flags(a) & LSF_AMM_NODE != 0 => self.pool_changed = true,
                 Some("AccountRoot") if a.get("AMMID").is_some() => self.pool_changed = true,
@@ -456,7 +495,9 @@ impl Invariant for ValidAMM {
             }
             "AMMDelete" => self.finalize_delete(cx),
             "CheckCash" | "OfferCreate" | "Payment" => {
-                if let Some(amm) = self.amm_account {
+                // A swap moves the price of AlphaNet's pools of ranges and bins, which the entry keeps.
+                let moves = matches!(self.curve(), 1 | 3) && self.lpt_after.as_ref().is_some_and(|l| l.mag.0 == 0);
+                if let Some(amm) = self.amm_account.filter(|_| !moves) {
                     return enforced(Found::Fails(format!(
                         "AMM swap failed, AMM object of {} changed by {tx_type}",
                         hex::encode_upper(amm)

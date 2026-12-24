@@ -54,13 +54,16 @@ pub struct BookTip {
     /// right after the first `tip_.step()` that returns true, before the step
     /// counter and every test of the entry. Read only under fixCleanup3_5_0.
     first_quality: Option<Quality>,
+    /// AlphaNet: offers that were passed over and stay on the book, and whether the current one does.
+    kept: Vec<Hash256>,
+    keep_current: bool,
 }
 
 impl BookTip {
     /// `BookTip(view, book)`.
     pub fn new(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> BookTip {
         let base = book_base(input, output, domain);
-        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false, first_quality: None }
+        BookTip { base, book: base, end: quality_next(&base), dir: None, index: None, entry: None, quality: None, valid: false, first_quality: None, kept: Vec::new(), keep_current: false }
     }
 
     pub fn dir(&self) -> Option<Hash256> {
@@ -104,17 +107,18 @@ impl BookTip {
     pub fn step(&mut self, ps: &mut PaymentSandbox) -> bool {
         if self.valid {
             if let Some(key) = self.index.take() {
-                if self.entry.is_some() {
+                if self.entry.is_some() && !self.keep_current {
                     offer_delete(ps, &key);
                 }
             }
             self.entry = None;
         }
+        self.keep_current = false;
         loop {
             let Some(first_page) = succ_in_book(ps.sandbox(), &self.base, &self.book, &self.end) else {
                 return false;
             };
-            if let Some((page, index)) = dir_first(ps.sandbox(), &first_page) {
+            if let Some((page, index)) = self.first_of(ps.sandbox(), &first_page) {
                 self.dir = Some(page);
                 self.index = Some(index);
                 self.entry = read_offer(ps.sandbox(), &index);
@@ -132,6 +136,24 @@ impl BookTip {
             // An empty directory: advance past it.
             self.book = first_page;
         }
+    }
+}
+
+impl BookTip {
+    /// The first offer of a level that was not passed over.
+    fn first_of(&self, sb: &crate::ledger::sandbox::Sandbox, level: &Hash256) -> Option<(Hash256, Hash256)> {
+        let first = dir_first(sb, level)?;
+        if !self.kept.contains(&first.1) {
+            return Some(first);
+        }
+        let next = crate::ledger::directory::dir_items(sb, level).into_iter().find(|k| !self.kept.contains(k))?;
+        Some((first.0, next))
+    }
+
+    /// `keepCurrent`: the next step leaves the current offer where it is.
+    pub fn keep_current(&mut self) {
+        self.keep_current = true;
+        self.kept.extend(self.index);
     }
 }
 
@@ -205,6 +227,9 @@ pub struct Offer {
     pub amount_out: EitherAmount,
     /// `AMMOffer`: the pool offer's own state (slice 3).
     pub amm: Option<super::amm::AmmOffer>,
+    /// AlphaNet: `lsfAllOrNone`, `MinQuantity`.
+    pub whole: bool,
+    pub at_least: Option<EitherAmount>,
 }
 
 impl Offer {
@@ -218,6 +243,8 @@ impl Offer {
             amount_in: either(e.asset_in.is_xrp(), e.taker_pays),
             amount_out: either(e.asset_out.is_xrp(), e.taker_gets),
             amm: None,
+            whole: e.json["Flags"].as_u64().unwrap_or(0) & 0x0008_0000 != 0,
+            at_least: e.json.get("MinQuantity").and_then(keylet::amount_mant_exp).map(|m| either(e.asset_out.is_xrp(), (false, m))),
         }
     }
 
@@ -232,6 +259,8 @@ impl Offer {
             amount_in: a.amount_in,
             amount_out: a.amount_out,
             amm: Some(a),
+            whole: false,
+            at_least: None,
         }
     }
 
@@ -265,20 +294,32 @@ impl Offer {
     /// `TOffer::consume`: subtract what a fill took and write the entry.
     /// `AMMOffer::consume`: nothing written (the pool moved with the
     /// transfers); the context learns the pool was used.
-    pub fn consume(&mut self, ps: &mut PaymentSandbox, ctx: Option<&super::amm::SharedAmmContext>, consumed_in: EitherAmount, consumed_out: EitherAmount) {
+    ///
+    /// The error: AlphaNet's pools with another curve move with a fill, and one cannot be filled further.
+    pub fn consume(
+        &mut self,
+        ps: &mut PaymentSandbox,
+        ctx: Option<&super::amm::SharedAmmContext>,
+        consumed_in: EitherAmount,
+        consumed_out: EitherAmount,
+    ) -> Result<(), crate::ledger::transactor::TxResult> {
         if let Some(a) = self.amm.as_mut() {
             if let Some(ctx) = ctx {
                 a.consume(ctx, consumed_in, consumed_out);
             }
-            return;
+            if let Some(stand) = &a.stand {
+                stand.consumed(ps.view(), (&a.asset_in, &a.asset_out), a.tfee, (consumed_in, consumed_out))?;
+            }
+            return Ok(());
         }
         self.amount_in = self.amount_in.sub(consumed_in);
         self.amount_out = self.amount_out.sub(consumed_out);
-        let Some(key) = self.key else { return };
-        let Some(mut offer) = json_at(ps.sandbox(), &key) else { return };
+        let Some(key) = self.key else { return Ok(()) };
+        let Some(mut offer) = json_at(ps.sandbox(), &key) else { return Ok(()) };
         set_amount(&mut offer, "TakerPays", &self.amount_in);
         set_amount(&mut offer, "TakerGets", &self.amount_out);
         crate::tx::offer::put_json(ps.view(), key, &offer);
+        Ok(())
     }
 
     /// `TOffer::limitOut` (fixReducedOffersV1 on mainnet):
@@ -495,6 +536,11 @@ impl FlowOfferStream {
             Ok(Some(pool)) => crate::tx::lptoken_auth::check_pool_authorization(af, owner, pool).is_success(),
         };
         authorized(lp_in) && authorized(lp_out)
+    }
+
+    /// The offer that was looked at stays on the book.
+    pub fn keep_current_offer(&mut self) {
+        self.tip.keep_current();
     }
 
     pub fn tip(&self) -> Option<&Offer> {

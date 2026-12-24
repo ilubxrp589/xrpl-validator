@@ -111,7 +111,15 @@ impl DirectStep {
         if src_owed.signum() > 0 {
             return (src_owed, DebtDirection::Redeems);
         }
-        (credit_limit(sb.sandbox(), &self.dst, &self.src, &self.currency).add(src_owed), DebtDirection::Issues)
+        let mut most = credit_limit(sb.sandbox(), &self.dst, &self.src, &self.currency).add(src_owed);
+        // AlphaNet: an issuer at the head of a strand gives out no more than its cap leaves.
+        if self.prev.is_none() {
+            let read = |k: &xrpl_core::types::Hash256| crate::tx::offer::json_at(sb.sandbox(), k);
+            if let Some(left) = crate::tx::alphanet::tokens::headroom(sb.sandbox(), &self.src, &self.currency, &read) {
+                most = most.min(left);
+            }
+        }
+        (most, DebtDirection::Issues)
     }
 
     /// `maxFlow(sb, desired)`: a crossing's last step is non-limiting.
@@ -133,7 +141,7 @@ impl DirectStep {
     }
 
     fn qualities_src_issues(&self, sb: &PaymentSandbox, prev_step_dir: DebtDirection) -> (u32, u32) {
-        let src_q_out = if redeems(prev_step_dir) { transfer_rate(sb.sandbox(), &self.src) } else { QUALITY_ONE };
+        let src_q_out = if redeems(prev_step_dir) { transfer_rate(sb.sandbox(), &self.src, &self.currency) } else { QUALITY_ONE };
         let mut dst_q_in = self.quality(sb, QualityDirection::In);
         if self.is_last && dst_q_in > QUALITY_ONE {
             dst_q_in = QUALITY_ONE;

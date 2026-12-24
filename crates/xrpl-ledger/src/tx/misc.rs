@@ -728,6 +728,7 @@ impl Transactor for ClawbackTransactor {
             else {
                 return TxResult::ObjectNotFound;
             };
+            crate::tx::alphanet::coupons::settle(sandbox, &issuance, &mut token);
             let spendable = token
                 .get("MPTAmount")
                 .and_then(|v| v.as_str())
@@ -2003,6 +2004,8 @@ pub enum PseudoOwner {
     Vault,
     /// `sfLoanBrokerID`: a LoanBroker (LoanBrokerSet.cpp:261).
     LoanBroker,
+    /// One of AlphaNet's own (`tx::alphanet`), by its field's name.
+    Own(&'static str),
 }
 
 impl PseudoOwner {
@@ -2012,6 +2015,7 @@ impl PseudoOwner {
             PseudoOwner::Amm => "AMMID",
             PseudoOwner::Vault => "VaultID",
             PseudoOwner::LoanBroker => "LoanBrokerID",
+            PseudoOwner::Own(name) => name,
         }
     }
 }
@@ -2052,8 +2056,17 @@ pub(crate) fn create_pseudo_account(
 }
 
 pub(crate) fn is_pseudo_account(sandbox: &Sandbox, account: &[u8; 20]) -> bool {
-    crate::tx::offer::json_at(sandbox, &keylet::account_root_key(account))
-        .is_some_and(|a| a.get("AMMID").is_some() || a.get("VaultID").is_some() || a.get("LoanBrokerID").is_some())
+    crate::tx::offer::json_at(sandbox, &keylet::account_root_key(account)).is_some_and(|a| is_pseudo_root(&a))
+}
+
+/// `getPseudoAccountFields()`: the AccountRoot fields flagged `kSmdPseudoAccount` in the main network's rippled.
+pub(crate) const PSEUDO_FIELDS: [&str; 3] = ["AMMID", "VaultID", "LoanBrokerID"];
+/// Those that only AlphaNet's build has: no account of another network can carry one.
+pub(crate) const ALPHANET_PSEUDO_FIELDS: [&str; 5] = ["LoanID", "ContractID", "OptionPairID", "VaultManagerID", "PerpExchangeID"];
+
+/// `isPseudoAccount(sle)`, of an account's root.
+pub(crate) fn is_pseudo_root(root: &serde_json::Value) -> bool {
+    PSEUDO_FIELDS.iter().chain(&ALPHANET_PSEUDO_FIELDS).any(|f| root.get(*f).is_some())
 }
 
 pub struct PermissionedDomainDeleteTransactor;

@@ -1821,13 +1821,7 @@ impl PaymentTransactor {
     /// `None` for XRP, for an issuer that charges nothing, or when the issuer
     /// account is not hydrated.
     fn transfer_rate(sandbox: &Sandbox, leg: &crate::tx::offer::Leg) -> Option<u64> {
-        if leg.xrp {
-            return None;
-        }
-        let root = keylet::account_root_key(&leg.issuer);
-        let acct: serde_json::Value = serde_json::from_slice(&sandbox.read(&root)?).ok()?;
-        let rate = acct.get("TransferRate")?.as_u64()?;
-        (rate > 1_000_000_000).then_some(rate)
+        crate::tx::offer::transfer_rate(sandbox, leg)
     }
 
     /// Extract the Amount in drops from the transaction fields.
@@ -2264,7 +2258,7 @@ impl Transactor for PaymentTransactor {
         // #105741244 BF560571 pays XPM straight to an AMM account (AMMID set)
         // — mainnet tecNO_PERMISSION, we delivered.
         if let Some(dst) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
-            if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(f).is_some()) {
+            if crate::tx::misc::is_pseudo_root(&dst) {
                 return TxResult::NoPermission;
             }
         }

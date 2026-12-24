@@ -355,6 +355,9 @@ pub enum TxResult {
 
     // Unsupported transaction type — deduct fee but skip apply
     Unsupported,
+
+    /// A `tec` of the types only AlphaNet has (`tx::alphanet`), by its name: the fee is claimed.
+    Own(&'static str),
 }
 
 impl TxResult {
@@ -435,7 +438,8 @@ impl TxResult {
             | TxResult::InvariantFailed
             // The 5,200-entry cap (Transactor.cpp:1604-1605, 3.4.1), a fee claim in every pass.
             | TxResult::Oversize
-            | TxResult::Unsupported => true,
+            | TxResult::Unsupported
+            | TxResult::Own(_) => true,
             // tem/tef: not claimed
             _ => false,
         }
@@ -573,6 +577,7 @@ impl TxResult {
             TxResult::Failure => "tefFAILURE",
             TxResult::FailedProcessing => "telFAILED_PROCESSING",
             TxResult::Unsupported => "tecUNSUPPORTED",
+            TxResult::Own(code) => code,
         }
     }
 }
@@ -894,6 +899,8 @@ pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         acct["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
     }
 
+    // An account with a beneficiary keeps the time of its last word (AlphaNet's Beneficiary; no such field elsewhere).
+    crate::tx::alphanet::beneficiary::spoke(tx, sandbox, &mut acct);
 
     // Increment sequence only for non-ticket transactions.
     // Ticket-based txs (Sequence=0, TicketSequence present) don't touch the account sequence.

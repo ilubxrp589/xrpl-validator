@@ -70,7 +70,7 @@ impl AmmContext {
 
 pub type SharedAmmContext = Rc<RefCell<AmmContext>>;
 
-fn leg(asset: &Asset) -> Leg {
+pub(super) fn leg(asset: &Asset) -> Leg {
     Leg { xrp: asset.is_xrp(), cur: asset.currency, issuer: asset.issuer.unwrap_or([0; 20]) }
 }
 
@@ -94,6 +94,8 @@ pub struct AmmLiquidity {
     asset_out: Asset,
     /// `initialBalances_`: (in, out) as the step was built.
     initial_balances: (Me, Me),
+    /// AlphaNet: one of its pools with another curve than `x · y = k`.
+    curve: Option<super::amm_curves::Curved>,
 }
 
 impl AmmLiquidity {
@@ -118,9 +120,54 @@ impl AmmLiquidity {
         let account = obj.get("Account").and_then(|v| v.as_str()).and_then(decode20)?;
         let tfee = amm_swap::effective_trading_fee(sb, &obj, &ctx.borrow().account);
         let amm = Amm { account, tfee };
-        let mut l = AmmLiquidity { ctx: ctx.clone(), amm, asset_in: *asset_in, asset_out: *asset_out, initial_balances: ((0, 0), (0, 0)) };
+        let mut l = AmmLiquidity { ctx: ctx.clone(), amm, asset_in: *asset_in, asset_out: *asset_out, initial_balances: ((0, 0), (0, 0)), curve: None };
         l.initial_balances = l.fetch_balances(sb);
         Some(l)
+    }
+
+    /// Every pool for the pair: the one of `x · y = k`, then AlphaNet's by their curve.
+    pub fn discover_all(sb: &Sandbox, ctx: &SharedAmmContext, asset_in: &Asset, asset_out: &Asset) -> Vec<AmmLiquidity> {
+        let mut found: Vec<AmmLiquidity> = Self::discover(sb, ctx, asset_in, asset_out).into_iter().collect();
+        for (curve, obj) in super::amm_curves::all(sb, asset_in, asset_out) {
+            let Some(account) = obj.get("Account").and_then(|v| v.as_str()).and_then(decode20) else { continue };
+            let tfee = amm_swap::effective_trading_fee(sb, &obj, &ctx.borrow().account);
+            let amm = Amm { account, tfee };
+            let mut l =
+                AmmLiquidity { ctx: ctx.clone(), amm, asset_in: *asset_in, asset_out: *asset_out, initial_balances: ((0, 0), (0, 0)), curve: Some(curve) };
+            l.initial_balances = l.fetch_balances(sb);
+            // A pool of ranges or of bins may have but one of the two.
+            let shut = if curve.kind == crate::tx::alphanet::curves::STABLE {
+                l.initial_balances.0 .0 == 0
+            } else {
+                super::view::is_frozen(sb, &account, asset_in)
+            };
+            if l.initial_balances.1 .0 != 0 && !shut {
+                found.push(l);
+            }
+        }
+        found
+    }
+
+    fn curve_offer(&self, sb: &Sandbox, curve: super::amm_curves::Curved, clob_quality: Option<Quality>) -> Option<AmmOffer> {
+        let ctx = self.ctx.borrow();
+        let asked = super::amm_curves::Asked {
+            sb, ctx: &ctx, amm: &self.amm, curve, input: self.asset_in, output: self.asset_out, initial: self.initial_balances,
+        };
+        let o = asked.answer(clob_quality)?;
+        Some(AmmOffer {
+            owner: self.amm.account,
+            asset_in: self.asset_in,
+            asset_out: self.asset_out,
+            amount_in: o.amounts.0,
+            amount_out: o.amounts.1,
+            balances_in: o.balances.0,
+            balances_out: o.balances.1,
+            quality: o.quality,
+            tfee: self.amm.tfee,
+            multi_path: ctx.multi_path(),
+            consumed: false,
+            stand: Some(o.stand),
+        })
     }
 
     pub fn amm_account(&self) -> [u8; 20] {
@@ -165,6 +212,9 @@ impl AmmLiquidity {
     }
 
     fn get_offer_inner(&self, sb: &Sandbox, clob_quality: Option<Quality>) -> Option<AmmOffer> {
+        if let Some(curve) = self.curve {
+            return self.curve_offer(sb, curve, clob_quality);
+        }
         if self.ctx.borrow().max_iters_reached() {
             return None;
         }
@@ -263,12 +313,13 @@ impl AmmLiquidity {
             tfee: self.amm.tfee,
             multi_path: multi,
             consumed: false,
+            stand: None,
         })
     }
 }
 
 /// `Quality{TAmounts{in, out}}` = `getRate(out, in)`.
-fn quality_of_me(inp: Me, out: Me, in_xrp: bool, out_xrp: bool) -> Option<Quality> {
+pub(super) fn quality_of_me(inp: Me, out: Me, in_xrp: bool, out_xrp: bool) -> Option<Quality> {
     keylet::rate_encode_native(inp.0, inp.1, in_xrp, out.0, out.1, out_xrp).map(Quality)
 }
 
@@ -301,14 +352,37 @@ pub struct AmmOffer {
     pub tfee: u16,
     pub multi_path: bool,
     pub consumed: bool,
+    /// AlphaNet: the pool with another curve that made it, as it stood.
+    pub stand: Option<super::amm_curves::Stand>,
 }
 
 impl AmmOffer {
+    /// The quality of the amounts themselves, by which the best of several pools is picked (`Quality{offer->amount()}`).
+    pub fn realized(&self) -> Quality {
+        quality_of_me(me(self.amount_in), me(self.amount_out), self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
+    }
+
+    fn of_bins(&self) -> bool {
+        self.stand.as_ref().is_some_and(|s| s.curve.kind == crate::tx::alphanet::curves::BINS)
+    }
+
+    fn by_curve(&self, limit: EitherAmount, of_out: bool) -> Option<EitherAmount> {
+        let sides = (&self.asset_in, &self.asset_out);
+        self.stand.as_ref().map(|s| s.limited(sides, (self.balances_in, self.balances_out), self.tfee, limit, of_out))
+    }
+
     /// `AMMOffer::limitOut`: under multi-path the filed quality
     /// (`ceil_out_strict`); single-path re-prices through `swapAssetOut`.
     pub fn limit_out(&self, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount, round_up: bool) -> (EitherAmount, EitherAmount) {
         if self.multi_path {
             return super::offer_stream::ceil_out_strict(self.quality, amt_in, amt_out, limit, round_up);
+        }
+        if self.of_bins() {
+            let q = quality_of_me(me(amt_in), me(amt_out), amt_in.is_xrp(), amt_out.is_xrp()).unwrap_or(Quality(0));
+            return super::offer_stream::ceil_out_strict(q, amt_in, amt_out, limit, round_up);
+        }
+        if let Some(inp) = self.by_curve(limit, true) {
+            return (inp, limit);
         }
         let inp = amm_swap::swap_asset_out(me(self.balances_in), me(self.balances_out), me(limit), self.tfee, self.asset_in.is_xrp(), self.asset_out.is_xrp())
             .map(|m| either(self.asset_in.is_xrp(), m))
@@ -322,6 +396,13 @@ impl AmmOffer {
         if self.multi_path {
             return super::offer_stream::ceil_in_strict(self.quality, amt_in, amt_out, limit, round_up);
         }
+        if self.of_bins() {
+            let q = quality_of_me(me(amt_in), me(amt_out), amt_in.is_xrp(), amt_out.is_xrp()).unwrap_or(Quality(0));
+            return super::offer_stream::ceil_in_strict(q, amt_in, amt_out, limit, round_up);
+        }
+        if let Some(out) = self.by_curve(limit, false) {
+            return (limit, out);
+        }
         let out = amm_swap::swap_asset_in(me(self.balances_in), me(self.balances_out), me(limit), self.tfee, self.asset_out.is_xrp());
         (limit, either(self.asset_out.is_xrp(), out))
     }
@@ -329,7 +410,7 @@ impl AmmOffer {
     /// `getQualityFunc`: constant under multi-path, the pool's line
     /// through its balances otherwise.
     pub fn get_quality_func(&self) -> Option<QualityFunction> {
-        if self.multi_path {
+        if self.multi_path || self.of_bins() {
             return QualityFunction::clob_like(self.quality).ok();
         }
         let n = |m: Me| crate::tx::number::Number::from_parts(false, m.0, m.1, crate::tx::number::Rounding::ToNearest).ok();
@@ -341,6 +422,9 @@ impl AmmOffer {
     pub fn check_invariant(&self, consumed_in: EitherAmount, consumed_out: EitherAmount) -> bool {
         if consumed_in.gt(&self.amount_in) || consumed_out.gt(&self.amount_out) {
             return false;
+        }
+        if let Some(s) = &self.stand {
+            return s.holds((self.amount_in, self.amount_out), (self.balances_in, self.balances_out), (consumed_in, consumed_out));
         }
         // R10: with XRP in, `balances_.in + consumed.in` (AMMOffer.cpp:146-147 at tag 3.5.0) is
         // XRPAmount arithmetic in int64 drops. Past int64 it wrapped negative before fixCleanup3_5_0

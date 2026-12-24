@@ -217,7 +217,7 @@ fn check_invariant_on_the_int64_edge() {
         amount_in: EitherAmount::Xrp(amount_in), amount_out: EitherAmount::Iou(usd_out),
         balances_in: EitherAmount::Xrp(pool),
         balances_out: EitherAmount::Iou(IouAmount { negative: false, mantissa: 1_000_000_000_000_000, exponent: -9 }),
-        quality: Quality(0), tfee: 0, multi_path: false, consumed: false,
+        quality: Quality(0), tfee: 0, multi_path: false, consumed: false, stand: None,
     };
     for fix in [false, true] {
         let _g = super::exception::FlowGuard::enter(fix);

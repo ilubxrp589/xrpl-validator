@@ -133,7 +133,7 @@ impl Transactor for CheckCreateTransactor {
         }
         // Pseudo-accounts cannot cash checks — same designator fields as the
         // Payment rule (`3a718aa`): sfAMMID / sfVaultID / sfLoanBrokerID.
-        if ["AMMID", "VaultID", "LoanBrokerID"].iter().any(|f| dst.get(f).is_some()) {
+        if crate::tx::misc::is_pseudo_root(&dst) {
             return TxResult::NoPermission;
         }
         // #105846674 F6CC9A594B17: a VRTY airdrop check to rnabZzjg, whose

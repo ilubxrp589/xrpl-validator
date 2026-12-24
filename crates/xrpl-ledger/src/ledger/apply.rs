@@ -57,6 +57,13 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
             .and_then(|v| v.get("LedgerEntryType").and_then(|t| t.as_str()).map(str::to_string))
     };
     let mods = sandbox.modifications().clone();
+    // AlphaNet's Options: an offer that expires is settled again after the reset (`removeExpiredOptionOffers`), all of it.
+    let settled = |(key, entry): (&Hash256, &SandboxEntry)| {
+        matches!(entry, SandboxEntry::Deleted) && sandbox.read_base(key).as_deref().and_then(entry_type).as_deref() == Some("OptionOffer")
+    };
+    if mods.iter().any(settled) {
+        return;
+    }
     for (key, entry) in mods {
         // Only do_apply's own delta is judged; what apply_common wrote stands.
         let unchanged = match (&entry, snapshot.get(&key)) {

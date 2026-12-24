@@ -51,7 +51,7 @@ pub fn is_global_frozen(sb: &Sandbox, issuer: &[u8; 20]) -> bool {
 /// the issuer's global freeze, or the ISSUER's side of the line frozen.
 pub fn is_frozen(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> bool {
     let Some(issuer) = asset.issuer else { return false };
-    if is_global_frozen(sb, &issuer) {
+    if is_global_frozen(sb, &issuer) || crate::tx::alphanet::tokens::locked(sb, &issuer, &asset.currency) {
         return true;
     }
     let Some(line) = json_at(sb, &keylet::ripple_state_key(account, &issuer, &asset.currency)) else { return false };
@@ -323,6 +323,9 @@ fn check_freeze_lines(sb: &Sandbox, src: &[u8; 20], dst: &[u8; 20], currency: &[
                 return Err(StepCheckError::NoLine);
             }
         }
+        if crate::tx::alphanet::tokens::locked(sb, dst, currency) {
+            return Err(StepCheckError::NoLine);
+        }
     }
     if src != &[0u8; 20] && dst != &[0u8; 20] {
         if let Some(line) = json_at(sb, &keylet::ripple_state_key(src, dst, currency)) {
@@ -416,9 +419,14 @@ pub fn account_funds_iou(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset,
 
 /// `transferRate(view, issuer)`: the issuer's TransferRate, QUALITY_ONE
 /// when absent, zero, or the issuer is XRP.
-pub fn transfer_rate(sb: &Sandbox, issuer: &[u8; 20]) -> u32 {
+///
+/// A currency with an entry of its own (AlphaNet's TokenIssuance) may have a fee of its own.
+pub fn transfer_rate(sb: &Sandbox, issuer: &[u8; 20], currency: &[u8; 20]) -> u32 {
     if issuer == &[0u8; 20] {
         return QUALITY_ONE;
+    }
+    if let Some(own) = crate::tx::alphanet::tokens::rate(sb, issuer, currency) {
+        return own;
     }
     json_at(sb, &keylet::account_root_key(issuer))
         .and_then(|a| a["TransferRate"].as_u64())
@@ -669,14 +677,19 @@ pub fn account_send_fee(ps: &mut PaymentSandbox, from: &[u8; 20], to: &[u8; 20],
         EitherAmount::Xrp(d) => xrp_send(ps, from, to, d),
         EitherAmount::Iou(a) => {
             let issuer = asset.issuer.unwrap_or([0; 20]);
+            use crate::tx::alphanet::tokens;
+            let over = |ps: &PaymentSandbox| tokens::over_cap(ps.sandbox(), to, &issuer, &asset.currency, a.magnitude());
             if from == &issuer || to == &issuer {
+                if let Some(over) = over(ps).filter(|_| from == &issuer) {
+                    return Err(over);
+                }
                 ripple_credit(ps, from, to, asset, a);
                 return Ok(());
             }
             let actual = if waive_fee {
                 a
             } else {
-                let rate = transfer_rate(ps.sandbox(), &issuer);
+                let rate = transfer_rate(ps.sandbox(), &issuer, &asset.currency);
                 if rate == QUALITY_ONE {
                     a
                 } else {
@@ -686,6 +699,14 @@ pub fn account_send_fee(ps: &mut PaymentSandbox, from: &[u8; 20], to: &[u8; 20],
                     IouAmount::from_me(a.negative, r)
                 }
             };
+            if tokens::enabled(ps.sandbox()) {
+                ripple_credit(ps, from, &issuer, asset, actual);
+                if let Some(over) = over(ps) {
+                    return Err(over);
+                }
+                ripple_credit(ps, &issuer, to, asset, a);
+                return Ok(());
+            }
             ripple_credit(ps, &issuer, to, asset, a);
             ripple_credit(ps, from, &issuer, asset, actual);
             Ok(())

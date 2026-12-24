@@ -1055,7 +1055,7 @@ pub(crate) fn get_rate_pub(pays: Me, gets: Me) -> u64 {
 ///
 /// Both operands are taken as IOU amounts: sixteen digits at any scale ([`n_norm_pub`]). [`rate_of_legs`] with
 /// neither side XRP, which is `keylet::rate_encode_native`'s computation on those sixteen digits.
-fn rate_of(pays: Me, gets: Me) -> u64 {
+pub(crate) fn rate_of(pays: Me, gets: Me) -> u64 {
     rate_of_legs(pays, gets, false, false)
 }
 
@@ -1233,6 +1233,14 @@ fn anchored_offer(
     match anchored(pool_in, pool_out, in_xrp, out_xrp, target, tfee) {
         Anchored::Offer(i, o) => Some((i, o)),
         Anchored::Empty | Anchored::Failed => None,
+    }
+}
+
+/// `changeSpotPriceQuality(pool, quality, tfee)` of any two balances.
+pub(crate) fn change_spot_price(pool_in: Me, pool_out: Me, in_xrp: bool, out_xrp: bool, target: u64, tfee: u16) -> Option<(Me, Me)> {
+    match anchored(pool_in, pool_out, in_xrp, out_xrp, target, tfee) {
+        Anchored::Offer(i, o) => Some((i, o)),
+        _ => None,
     }
 }
 

@@ -224,6 +224,18 @@ impl XRPNotCreated {
     }
 }
 
+/// The XRP that one of AlphaNet's entries keeps for somebody, in no account: a repo's security until its price is there, a
+/// bond's coupons, what a written option would be exercised for.
+fn xrp_kept_by(e: &Value) -> i128 {
+    let field = match entry_type(e) {
+        Some("Repo") if e.get("Amount").is_none() => "CollateralAmount",
+        Some("CouponSchedule") => "PoolAmount",
+        Some("OptionOffer") => "Amount",
+        _ => return 0,
+    };
+    if let Amt::Xrp(d) = amount(e, field) { d } else { 0 }
+}
+
 impl Invariant for XRPNotCreated {
     const NAME: &'static str = "XRPNotCreated";
     const ABOUT: &'static str = "XRP is never created; total XRP falls by exactly the fee";
@@ -232,6 +244,8 @@ impl Invariant for XRPNotCreated {
         if !visited(c) {
             return;
         }
+        self.drops -= c.before.map_or(0, xrp_kept_by);
+        self.drops += c.after.filter(|_| !c.is_delete).map_or(0, xrp_kept_by);
         if let Some(b) = c.before {
             match entry_type(b) {
                 Some("AccountRoot") => {
@@ -281,7 +295,9 @@ impl Invariant for XRPNotCreated {
     }
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
-        if let Some(at) = &self.not_xrp {
+        // AlphaNet's channels may hold tokens, which are no XRP (`take` counted none).
+        let tokens = |at: &String| at.starts_with("PayChannel ") && cx.view.enabled("TokenPaychan");
+        if let Some(at) = self.not_xrp.as_ref().filter(|at| !tokens(at)) {
             return Err(format!("Cannot return non-native STAmount as XRPAmount: {at}"));
         }
         if self.drops > 0 {
@@ -473,7 +489,9 @@ impl Invariant for NoZeroEscrow {
 }
 
 /// rippled `Privilege::MustDeleteAcct` (transactions.macro): a successful one deletes exactly one account root.
-const MUST_DELETE_ACCT: &[&str] = &["AccountDelete", "AMMDelete", "VaultDelete", "LoanBrokerDelete"];
+/// The last three are AlphaNet's.
+const MUST_DELETE_ACCT: &[&str] =
+    &["AccountDelete", "AMMDelete", "VaultDelete", "LoanBrokerDelete", "ContractDelete", "PerpExchangeDelete", "VaultManagerDelete"];
 /// rippled `Privilege::MayDeleteAcct`: a successful one may delete one.
 const MAY_DELETE_ACCT: &[&str] = &["AMMClawback", "AMMWithdraw"];
 
@@ -540,7 +558,7 @@ fn direct_account_keylets(acct: &[u8; 20]) -> [(Hash256, &'static str); 6] {
 }
 
 /// `getPseudoAccountFields()`: the AccountRoot fields flagged kSmdPseudoAccount, in template order.
-const PSEUDO_ACCOUNT_FIELDS: &[&str] = &["AMMID", "VaultID", "LoanBrokerID"];
+const PSEUDO_ACCOUNT_FIELDS: &[&str] = &crate::tx::misc::PSEUDO_FIELDS;
 
 /// The fields whose presence on a deleted account rippled refuses (InvariantCheck.cpp:550-552), with whether the
 /// field is SoeDefault: the three counts are SoeDefault in AccountRoot (ledger_entries.macro:150-152), so at 0
@@ -586,7 +604,7 @@ impl AccountRootsDeletedClean {
                 }
             }
         }
-        for f in PSEUDO_ACCOUNT_FIELDS {
+        for f in PSEUDO_ACCOUNT_FIELDS.iter().chain(&crate::tx::misc::ALPHANET_PSEUDO_FIELDS) {
             let Some(id) = before.get(*f).and_then(|v| v.as_str()) else { continue };
             let Some(key) = hex::decode(id).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).map(Hash256) else {
                 continue;
@@ -672,6 +690,14 @@ pub const LEDGER_ENTRY_TYPES: &[&str] = &[
     "Sponsorship",
 ];
 
+/// The types only AlphaNet has (its build `c755b98`): entries that no other network can hold (`tx::alphanet`).
+pub const ALPHANET_ENTRY_TYPES: &[&str] = &[
+    "AMMBin", "AMMBinHolding", "AMMPosition", "AMMTick", "AMMTickBitmap", "Ballot", "BallotVote", "Beneficiary", "Contract", "ContractData",
+    "ContractSource", "CouponSchedule", "Firewall", "Manifest", "MarginAccount", "MarginPosition", "Option", "OptionOffer", "OptionPair",
+    "PQPublicKey", "PasskeyList", "PerpExchange", "PerpMarket", "PerpOrder", "Repo", "Subscription", "TokenIssuance", "VaultManager",
+    "VaultPosition", "WithdrawPreauth",
+];
+
 /// rippled `LedgerEntryTypesMatch` (InvariantCheck.cpp:604-654): a modified object keeps its type, and every
 /// object the transaction leaves (or deletes) is of a type rippled 3.4.1 knows.
 #[derive(Default)]
@@ -700,7 +726,7 @@ impl Invariant for LedgerEntryTypesMatch {
         }
         if let Some(a) = c.after {
             let ty = entry_type(a);
-            if !ty.is_some_and(|t| LEDGER_ENTRY_TYPES.contains(&t)) && self.invalid.is_none() {
+            if !ty.is_some_and(|t| LEDGER_ENTRY_TYPES.contains(&t) || ALPHANET_ENTRY_TYPES.contains(&t)) && self.invalid.is_none() {
                 self.invalid = Some(format!("{} {}", key_hex(c.key), ty.unwrap_or("none")));
             }
         }

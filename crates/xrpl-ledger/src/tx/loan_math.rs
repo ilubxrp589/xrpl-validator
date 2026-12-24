@@ -457,7 +457,7 @@ pub mod cash_basis {
 /// ever. (3.5.0-rc1: `>= CashBasis`, the same for the two versions that
 /// exist without LendingProtocolV1_2.)
 pub fn cash_basis_enabled(vault: &Value) -> bool {
-    vault_version(vault) == VaultVersion::CashBasis
+    vault_version(vault) != VaultVersion::Legacy
 }
 
 /// `loanOriginationDeltas(vaultSle, principalRequested, interestDue)` (:263-272).

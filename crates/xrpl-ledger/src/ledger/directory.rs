@@ -236,6 +236,21 @@ pub fn dir_insert_with(
     new_num
 }
 
+/// Every entry a directory lists, page after page (`cdirFirst`, `cdirNext`).
+pub fn dir_items(sandbox: &Sandbox, root_key: &Hash256) -> Vec<Hash256> {
+    let mut out = Vec::new();
+    let mut num = 0;
+    while let Some(page) = read_dir(sandbox, &page_key(root_key, num)) {
+        let ids = page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten();
+        out.extend(ids.filter_map(|x| hex::decode(x.as_str()?).ok()?.try_into().ok().map(Hash256)));
+        num = page.get("IndexNext").map(page_num).unwrap_or(0);
+        if num == 0 {
+            break;
+        }
+    }
+    out
+}
+
 /// Insert `object_key` into `owner`'s owner directory. See [`dir_insert`].
 pub fn owner_dir_insert(sandbox: &mut Sandbox, owner: &[u8; 20], object_key: &Hash256) -> u64 {
     dir_insert(sandbox, &keylet::owner_dir_key(owner), Some(owner), object_key)

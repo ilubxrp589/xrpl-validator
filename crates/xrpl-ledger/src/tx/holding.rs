@@ -425,8 +425,10 @@ pub fn remove_empty_holding(sandbox: &mut Sandbox, account: &[u8; 20], asset: &H
             let Some(token) = json_at(sandbox, &keylet::mptoken_key(&keylet::mpt_issuance_key(id), account)) else {
                 return if account_is_issuer { TxResult::Success } else { TxResult::ObjectNotFound };
             };
+            // An AlphaNet coupon that nobody claimed is owed to the holder, like a balance.
             if mpt::dec_field(&token, "MPTAmount") != 0
                 || (enabled(sandbox, amendments::FIX_CLEANUP_3_1_3) && mpt::dec_field(&token, "LockedAmount") != 0)
+                || token.get("CouponAccrued").is_some()
             {
                 return TxResult::HasObligations;
             }
@@ -762,7 +764,11 @@ pub fn account_send(sandbox: &mut Sandbox, from: &[u8; 20], to: &[u8; 20], amoun
         HeldAsset::Iou { currency, issuer } => {
             let leg = Leg { xrp: false, cur: *currency, issuer: *issuer };
             let value = (amount.mantissa as u128, amount.exponent);
+            use crate::tx::alphanet::tokens;
             if from == issuer {
+                if let Some(over) = tokens::over_cap(sandbox, to, issuer, currency, value) {
+                    return over;
+                }
                 crate::tx::offer::line_adjust(sandbox, to, &leg, value, true);
             } else if to == issuer {
                 crate::tx::offer::line_adjust(sandbox, from, &leg, value, false);
@@ -777,6 +783,14 @@ pub fn account_send(sandbox: &mut Sandbox, from: &[u8; 20], to: &[u8; 20], amoun
                     }
                     _ => value,
                 };
+                if tokens::enabled(sandbox) {
+                    crate::tx::offer::line_adjust(sandbox, from, &leg, actual, false);
+                    if let Some(over) = tokens::over_cap(sandbox, to, issuer, currency, value) {
+                        return over;
+                    }
+                    crate::tx::offer::line_adjust(sandbox, to, &leg, value, true);
+                    return TxResult::Success;
+                }
                 crate::tx::offer::line_adjust(sandbox, to, &leg, value, true);
                 crate::tx::offer::line_adjust(sandbox, from, &leg, actual, false);
             }
@@ -931,6 +945,11 @@ pub fn account_send_multi(
                     continue;
                 }
                 let magnitude = (amount.mantissa as u128, amount.exponent);
+                if receiver != issuer {
+                    if let Some(over) = crate::tx::alphanet::tokens::over_cap(sandbox, receiver, issuer, currency, magnitude) {
+                        return Ok(over);
+                    }
+                }
                 if sender == issuer {
                     crate::tx::offer::line_adjust(sandbox, receiver, &leg, magnitude, true);
                     continue;
@@ -1185,7 +1204,9 @@ fn frozen_code(asset: &HeldAsset) -> TxResult {
 pub fn is_global_frozen(sandbox: &Sandbox, asset: &HeldAsset) -> bool {
     match asset {
         HeldAsset::Xrp => false,
-        HeldAsset::Iou { issuer, .. } => crate::flow::view::is_global_frozen(sandbox, issuer),
+        HeldAsset::Iou { currency, issuer } => {
+            crate::flow::view::is_global_frozen(sandbox, issuer) || crate::tx::alphanet::tokens::locked(sandbox, issuer, currency)
+        }
         HeldAsset::Mpt(id) => {
             json_at(sandbox, &keylet::mpt_issuance_key(id)).is_some_and(|i| flags(&i) & mpt::LSF_MPT_LOCKED != 0)
         }
@@ -1368,6 +1389,8 @@ pub fn account_holds_full(
             let Some(issuance) = json_at(sandbox, &keylet::mpt_issuance_key(id)) else { return Ok(Amount::zero(*asset)) };
             let max = issuance.get("MaximumAmount").map(|_| mpt::dec_field(&issuance, "MaximumAmount")).unwrap_or(mpt::MAX_MPT_AMOUNT);
             let available = max.saturating_sub(mpt::dec_field(&issuance, "OutstandingAmount"));
+            // AlphaNet: a token bound to a currency shares its cap.
+            let available = available.min(crate::tx::alphanet::tokens::token_headroom(sandbox, &issuance).unwrap_or(u64::MAX));
             Ok(Amount { asset: *asset, negative: false, mantissa: available, exponent: 0 })
         }
     }
@@ -1382,7 +1405,7 @@ pub const PARITY_RATE: u64 = 1_000_000_000;
 pub fn asset_transfer_rate(sandbox: &Sandbox, asset: &HeldAsset) -> u64 {
     match asset {
         HeldAsset::Xrp => PARITY_RATE,
-        HeldAsset::Iou { issuer, .. } => crate::flow::view::transfer_rate(sandbox, issuer) as u64,
+        HeldAsset::Iou { currency, issuer } => crate::flow::view::transfer_rate(sandbox, issuer, currency) as u64,
         HeldAsset::Mpt(id) => json_at(sandbox, &keylet::mpt_issuance_key(id))
             .map(|issuance| mpt::issuance_transfer_rate(&issuance))
             .unwrap_or(PARITY_RATE),

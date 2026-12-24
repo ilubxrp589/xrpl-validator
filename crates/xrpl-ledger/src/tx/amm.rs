@@ -24,6 +24,10 @@ use crate::ledger::transactor::{Transactor, TxFields, TxResult};
 /// AMM key = SHA512Half(0x0041 || issue1_currency(20) || issue1_issuer(20) || issue2_currency(20) || issue2_issuer(20))
 /// For XRP, issuer is all zeros and currency is all zeros.
 fn amm_key(tx: &TxFields) -> Option<[u8; 32]> {
+    // AlphaNet: a pool of two assets may be there once for each kind of curve.
+    if let Some(curve) = tx.fields.get("CurveType").and_then(|c| c.as_u64()).filter(|c| *c != 0) {
+        return crate::tx::alphanet::pools::key_of(tx, curve as u32).map(|k| k.0);
+    }
     let asset1 = tx.fields.get("Asset")?;
     let asset2 = tx.fields.get("Asset2")?;
     // rippled keylet::amm orders the issues and serializes account-first —
@@ -117,6 +121,10 @@ impl Transactor for AMMCreateTransactor {
     }
 
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        if curve != 0 {
+            return crate::tx::alphanet::pools::create_preclaim(tx, sandbox, curve);
+        }
         use crate::tx::offer as ox;
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) { return TxResult::NoAccount; }
@@ -239,6 +247,10 @@ impl Transactor for AMMCreateTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        if curve != 0 {
+            return crate::tx::alphanet::pools::create(tx, sandbox, curve);
+        }
         // Compute AMM key from the asset pair
         // AMMCreate uses Amount/Amount2, but the AMM object key uses Asset/Asset2
         // We derive asset info from the Amount fields
@@ -310,6 +322,7 @@ impl Transactor for AMMCreateTransactor {
             Ok(account) => account,
             Err(ter) => return ter,
         };
+        crate::tx::alphanet::pools::shares_may_lock(sandbox, &amm_acct);
 
         // Mint the creator's LP tokens: `ammLPTokens` = sqrt(Amount * Amount2),
         // XRP counted in DROPS. This was a hardcoded 1e7 placeholder, which
@@ -1272,6 +1285,11 @@ impl Transactor for AMMDepositTransactor {
     }
 
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        // Of a range or of a bin; two assets of one worth go the way of every pool.
+        if curve == 1 || curve == 3 {
+            return crate::tx::alphanet::pools::deposit_preclaim(tx, sandbox, curve);
+        }
         use crate::tx::offer as ox;
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) { return TxResult::NoAccount; }
@@ -1481,6 +1499,11 @@ impl Transactor for AMMDepositTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        // Of a range or of a bin; two assets of one worth go the way of every pool.
+        if curve == 1 || curve == 3 {
+            return crate::tx::alphanet::pools::deposit(tx, sandbox, curve);
+        }
         use crate::tx::offer as ox;
         let Some((amm_key, amm_acct, lp_leg)) = amm_ctx(tx, sandbox) else {
             return TxResult::NoEntry;
@@ -2064,7 +2087,7 @@ fn withdraw_pool_guards(
     None
 }
 
-fn initialize_fee_auction_vote(
+pub(crate) fn initialize_fee_auction_vote(
     sandbox: &mut Sandbox,
     amm_key: &xrpl_core::types::Hash256,
     account: &[u8; 20],
@@ -2325,6 +2348,11 @@ impl Transactor for AMMWithdrawTransactor {
     /// line. The balances come from `ammHolds` under IgnoreFreeze — a frozen
     /// asset is refused by the freeze test, not read as an empty pool.
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        // Of a range or of a bin; two assets of one worth go the way of every pool.
+        if curve == 1 || curve == 3 {
+            return crate::tx::alphanet::pools::withdraw_preclaim(tx, sandbox, curve);
+        }
         use crate::tx::offer as ox;
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) { return TxResult::NoAccount; }
@@ -2422,6 +2450,11 @@ impl Transactor for AMMWithdrawTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+        // Of a range or of a bin; two assets of one worth go the way of every pool.
+        if curve == 1 || curve == 3 {
+            return crate::tx::alphanet::pools::withdraw(tx, sandbox, curve);
+        }
         use crate::tx::offer as ox;
         // Taken up front so a refusal discovered mid-payout leaves nothing
         // behind: tecAMM_FAILED on a rounded-away side is decided after the
