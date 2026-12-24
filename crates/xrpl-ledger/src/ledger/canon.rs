@@ -236,12 +236,10 @@ mod uint64_tests {
     /// cannot hold) and 2^63 − 1 (`maxMPTokenAmount`).
     const EDGES: [u64; 5] = [0, 1, 100, (1 << 53) + 1, i64::MAX as u64];
 
-    /// The UInt64 fields rippled 3.5.0 renders base 10 (`sfields.macro:157-165`, `kSmdBaseTen`) that the codec
-    /// (halcyon-xrpl-core 0.9.0 and 0.9.1) reads and writes as hex: `ConfidentialOutstandingAmount` (nth 32) is in
-    /// its definitions but not in its base-10 list (`codec/definitions.rs` `UINT64_BASE_TEN`). The codec's bug, kept
-    /// here as it is so that a fixed codec fails this test and this list is emptied. Mainnet has no such field until
-    /// ConfidentialTransfer is enabled, and the engine writes none (it has no ConfidentialTransfer transactor).
-    const CODEC_READS_HEX: [&str; 1] = ["ConfidentialOutstandingAmount"];
+    /// The UInt64 fields rippled 3.5.0 renders base 10 (`sfields.macro:157-165`, `kSmdBaseTen`) that the codec reads
+    /// and writes as hex. None since halcyon-xrpl-core 0.9.2; 0.9.0 and 0.9.1 read `ConfidentialOutstandingAmount`
+    /// (nth 32) as hex. A field named here is tested as the codec's disagreement; a codec that regresses fails.
+    const CODEC_READS_HEX: [&str; 0] = [];
 
     /// Every serialized UInt64 field in the codec's definitions: its name and field code.
     fn uint64_fields() -> Vec<(String, u8)> {

@@ -12,7 +12,8 @@ members = [
 # `xrpl_core::codec::definitions::DEFINITIONS_JSON`), it refuses a field rippled does not know, and its secp256k1
 # signing is on k256 0.14 (RUSTSEC-2026-0387). Cargo.lock (not tracked: the deploy ships the working tree's) pins
 # the exact release. Until then: a path to a sibling checkout (`../XRPL Rust SDK`, branch validator-k256-vault).
-xrpl-core = { version = "0.9", package = "halcyon-xrpl-core" }
+# 0.9.2 at least: it reads ConfidentialOutstandingAmount in base 10, as rippled does.
+xrpl-core = { version = "0.9.2", package = "halcyon-xrpl-core" }
 
 # Serialization
 serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
