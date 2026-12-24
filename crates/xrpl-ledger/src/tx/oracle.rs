@@ -193,6 +193,27 @@ impl Transactor for OracleSetTransactor {
             .as_ref()
             .and_then(|o| o["PriceDataSeries"].as_array().cloned())
             .unwrap_or_default();
+        // Finding 433: what is malformed only here, in rippled's order: a pair of one currency, a pair named twice, a scale above twenty, a pair to
+        // take out of an oracle that is not there; then another provider or class than the oracle's, or a new oracle without them. Alone such a
+        // transaction is in no ledger, but in a Batch it fails its inner.
+        let mut named = std::collections::BTreeSet::new();
+        for item in &tx_series {
+            let (pair, price) = (pair_key(item), &item["PriceData"]);
+            let scale = price.get("Scale").and_then(|v| v.as_u64()).unwrap_or(0);
+            if pair.0 == pair.1 || !named.insert(pair) || scale > 20 || (price.get("AssetPrice").is_none() && existing.is_none()) {
+                return TxResult::Malformed;
+            }
+        }
+        for field in ["Provider", "AssetClass"] {
+            let sent = tx.fields.get(field).and_then(|v| v.as_str());
+            let fits = match &existing {
+                Some(oracle) => sent.is_none_or(|v| oracle[field].as_str().is_some_and(|held| held.eq_ignore_ascii_case(v))),
+                None => sent.is_some(),
+            };
+            if !fits {
+                return TxResult::Malformed;
+            }
+        }
         if existing.is_some() {
             let held: std::collections::BTreeSet<([u8; 20], [u8; 20])> = old_series.iter().map(pair_key).collect();
             for item in &tx_series {
@@ -299,8 +320,9 @@ impl Transactor for OracleSetTransactor {
                 }
             }
             let units = reserve_units(&oracle["PriceDataSeries"]);
+            // Finding 428: the page of the owner's directory, not always the first.
+            oracle["OwnerNode"] = serde_json::json!(owner_dir_insert(sandbox, &tx.account, &key));
             sandbox.write(key, serde_json::to_vec(&oracle).unwrap_or_default());
-            owner_dir_insert(sandbox, &tx.account, &key);
             bump_owner_count(sandbox, &tx.account, units);
         }
 
@@ -441,6 +463,60 @@ mod tests {
         assert_eq!(series[0]["PriceData"]["AssetPrice"], "3");
         assert_eq!(series[1]["PriceData"]["BaseAsset"], "BTC");
         assert_eq!(series[1]["PriceData"]["AssetPrice"], "99");
+    }
+
+    /// Finding 433: what only the ledger's side of the check finds malformed.
+    #[test]
+    fn a_malformed_oracle_update_is_told() {
+        let id = [0x54u8; 20];
+        let state = state_with_account(&id);
+        let mut sb = Sandbox::new(&state);
+        let ask = |sb: &Sandbox, series: Vec<serde_json::Value>, with: &[(&str, Option<serde_json::Value>)]| {
+            let mut tx = set_tx(id, series);
+            tx.fields["LastUpdateTime"] = serde_json::json!(946_684_800u64 + 20 + sb.exists(&keylet::oracle_key(&id, 1)) as u64);
+            for (field, v) in with {
+                match v {
+                    Some(v) => tx.fields[*field] = v.clone(),
+                    None => drop(tx.fields.as_object_mut().unwrap().remove(*field)),
+                }
+            }
+            (OracleSetTransactor.preclaim(&tx, sb), tx)
+        };
+        let btc = || pd("BTC", Some("1"));
+        let mut fine_scale = btc();
+        fine_scale["PriceData"]["Scale"] = serde_json::json!(21);
+        let bad = |sb: &Sandbox| {
+            assert_eq!(ask(sb, vec![btc(), pd("USD", Some("1"))], &[]).0, TxResult::Malformed, "a pair of one currency");
+            assert_eq!(ask(sb, vec![btc(), btc()], &[]).0, TxResult::Malformed, "a pair twice");
+            assert_eq!(ask(sb, vec![fine_scale.clone()], &[]).0, TxResult::Malformed, "a scale of 21");
+        };
+        bad(&sb);
+        assert_eq!(ask(&sb, vec![btc(), pd("ETH", None)], &[]).0, TxResult::Malformed, "nothing to take it out of");
+        assert_eq!(ask(&sb, vec![btc()], &[("Provider", None)]).0, TxResult::Malformed, "a new oracle names its provider");
+        let (r, tx) = ask(&sb, vec![btc()], &[]);
+        assert_eq!((r, OracleSetTransactor.do_apply(&tx, &mut sb)), (TxResult::Success, TxResult::Success));
+        bad(&sb);
+        assert_eq!(ask(&sb, vec![btc(), pd("ETH", None)], &[]).0, TxResult::TokenPairNotFound);
+        assert_eq!(ask(&sb, vec![btc()], &[("Provider", None), ("AssetClass", None)]).0, TxResult::Success);
+        assert_eq!(ask(&sb, vec![btc()], &[("AssetClass", Some(serde_json::json!("00")))]).0, TxResult::Malformed, "another class");
+    }
+
+    /// Finding 428: an oracle that joins a full directory is on its second page, and says so; when it goes, it is found there.
+    #[test]
+    fn an_oracle_names_its_page() {
+        let id = [0x53u8; 20];
+        let state = state_with_account(&id);
+        let mut sb = Sandbox::new(&state);
+        for n in 0..32u8 {
+            crate::ledger::directory::owner_dir_insert(&mut sb, &id, &Hash256([n + 1; 32]));
+        }
+        assert_eq!(OracleSetTransactor.do_apply(&set_tx(id, vec![pd("BTC", Some("1"))]), &mut sb), TxResult::Success);
+        let oracle: serde_json::Value = serde_json::from_slice(&sb.read(&keylet::oracle_key(&id, 1)).unwrap()).unwrap();
+        assert_eq!(oracle["OwnerNode"], 1);
+        let mut del = set_tx(id, vec![]);
+        (del.tx_type, del.fields) = ("OracleDelete".into(), serde_json::json!({ "OracleDocumentID": 1 }));
+        assert_eq!(OracleDeleteTransactor.do_apply(&del, &mut sb), TxResult::Success);
+        assert!(!sb.exists(&keylet::dir_page_key(&keylet::owner_dir_key(&id), 1)), "its page went with it");
     }
 
     #[test]

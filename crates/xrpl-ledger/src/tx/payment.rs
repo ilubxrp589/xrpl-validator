@@ -2290,6 +2290,14 @@ impl Transactor for PaymentTransactor {
         let no_direct_flag = tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0) & 0x0001_0000 != 0;
         let xrp_direct = amt_json.is_string() && sendmax.as_ref().is_none_or(|s| s.is_string());
         if no_direct_flag && !xrp_direct && tx.fields.get("Paths").and_then(|p| p.as_array()).is_none_or(|a| a.is_empty()) {
+            // Finding 427: a destination that takes no deposit from this account says so first (Payment.cpp, `verifyDepositPreauth` before
+            // `rippleCalculate`).
+            if let Some(root) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
+                let r = crate::tx::misc::verify_deposit_preauth(sandbox, tx, &tx.account, &dest_id, &root);
+                if r != TxResult::Success {
+                    return r;
+                }
+            }
             return TxResult::RippleEmpty;
         }
         let cross_currency = match (&sendmax, amt_json.is_string()) {

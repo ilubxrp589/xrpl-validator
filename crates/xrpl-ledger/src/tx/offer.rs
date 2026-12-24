@@ -1467,16 +1467,21 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
         // once the counterparty holds no reserve on it either. Guarded the
         // rippled way: their side must be unfrozen, NoRipple-vs-DefaultRipple
         // divergent, with a zero limit and zero quality settings.
-        let spent_out = !receiving && pmag.0 > 0 && nmag.0 == 0;
+        // Finding 429: the sender is the issuer when the party receives, and it
+        // too may have held something here before: two gateways that hold each
+        // other's money on one line. And the balance need not stop at zero.
+        let (sender, sender_low) = if receiving { (&leg.issuer, !party_low) } else { (party, party_low) };
+        let holds = |owes: bool, m: Me| m.0 > 0 && owes == receiving;
+        let spent_out = holds(pneg, pmag) && !holds(nneg, nmag);
         if spent_out {
             let flags = line["Flags"].as_u64().unwrap_or(0);
-            let (my_reserve, my_no_ripple, my_freeze, my_limit, their_reserve) = if party_low {
+            let (my_reserve, my_no_ripple, my_freeze, my_limit, their_reserve) = if sender_low {
                 (LOW_RESERVE, LOW_NO_RIPPLE, LOW_FREEZE, "LowLimit", HIGH_RESERVE)
             } else {
                 (HIGH_RESERVE, HIGH_NO_RIPPLE, HIGH_FREEZE, "HighLimit", LOW_RESERVE)
             };
             let limit_zero = line[my_limit]["value"].as_str().map(|v| v == "0").unwrap_or(true);
-            let default_ripple = json_at(sandbox, &keylet::account_root_key(party))
+            let default_ripple = json_at(sandbox, &keylet::account_root_key(sender))
                 .and_then(|a| a["Flags"].as_u64())
                 .map(|f| f & 0x0080_0000 != 0)
                 .unwrap_or(false);
@@ -1484,7 +1489,7 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
             // sfLowQualityIn`, and QualityOut the same): a counterparty's QualityIn/Out on its own side doesn't keep
             // the sender's side out of its default state. Absent or 0 is zero (getFieldU32 of an absent field).
             let q = |f: &str| line.get(f).and_then(|v| v.as_u64()).unwrap_or(0) == 0;
-            let quality_zero = if party_low {
+            let quality_zero = if sender_low {
                 q("LowQualityIn") && q("LowQualityOut")
             } else {
                 q("HighQualityIn") && q("HighQualityOut")
@@ -1495,9 +1500,9 @@ pub(crate) fn line_adjust(sandbox: &mut Sandbox, party: &[u8; 20], leg: &Leg, am
                 && limit_zero
                 && quality_zero
             {
-                owner_count_add(sandbox, party, -1);
+                owner_count_add(sandbox, sender, -1);
                 line["Flags"] = serde_json::Value::from(flags & !my_reserve);
-                if flags & their_reserve == 0 {
+                if nmag.0 == 0 && flags & their_reserve == 0 {
                     // Default on both sides: the line stops existing.
                     //
                     // Both removals need the line's LowNode/HighNode page hint,
@@ -11536,6 +11541,30 @@ mod tests {
 
         assert!(!sandbox.exists(&lkey), "default line deleted at zero balance");
         assert_eq!(owner_count(&sandbox, &holder), 0, "reserve released");
+    }
+
+    /// Finding 429: two gateways on one line. The second holds 5 of the first's money and then pays it 8, or 5, of its own: whatever it held is
+    /// used up, so its reserve goes back, also when the balance swings past zero.
+    #[test]
+    fn a_line_that_swings_past_zero_frees_the_payers_reserve() {
+        let (first, second) = ([0x01u8; 20], [0x02u8; 20]);
+        for (paid, lives) in [(8, true), (5, false)] {
+            let mut state = state_for_line(&first, &second);
+            let ripples = serde_json::json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(second), "Balance": "50000000", "Sequence": 1,
+                "OwnerCount": 0, "Flags": 0x0080_0000});
+            state.state_map.insert(keylet::account_root_key(&second), serde_json::to_vec(&ripples).unwrap()).unwrap();
+            let mut sandbox = Sandbox::new(&state);
+            let cur = *b"USD\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+            line_adjust(&mut sandbox, &second, &Leg { xrp: false, cur, issuer: first }, (5, 0), true);
+            assert_eq!((owner_count(&sandbox, &first), owner_count(&sandbox, &second)), (0, 1));
+            line_adjust(&mut sandbox, &first, &Leg { xrp: false, cur, issuer: second }, (paid, 0), true);
+            assert_eq!((owner_count(&sandbox, &first), owner_count(&sandbox, &second)), (0, 0), "{paid}");
+            let line = json_at(&sandbox, &keylet::ripple_state_key(&first, &second, &cur));
+            assert_eq!(line.is_some(), lives, "{paid}");
+            if let Some(line) = line {
+                assert_eq!((line["Flags"].as_u64().unwrap() & 0x0003_0000, line["Balance"]["value"].as_str()), (0, Some("3")));
+            }
+        }
     }
 
     /// A line spent only PART of the way down survives untouched.

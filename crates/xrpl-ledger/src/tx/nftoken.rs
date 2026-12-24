@@ -606,7 +606,10 @@ fn token_offer_create_preclaim(
         {
             return TxResult::NoLine;
         }
-        if let Some(TxResult::Frozen) = ox::frozen_ter(sandbox, &leg, &nft_issuer) {
+        // Finding 430: `isFrozen`, which an issuer's own global freeze is too; the exemption below is for the account that offers, not here.
+        let frozen_all = ox::json_at(sandbox, &keylet::account_root_key(&leg.issuer))
+            .is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & 0x0040_0000 != 0);
+        if frozen_all || ox::frozen_ter(sandbox, &leg, &nft_issuer) == Some(TxResult::Frozen) {
             return TxResult::Frozen;
         }
     }
@@ -2549,6 +2552,16 @@ mod tests {
         });
         sb.write(keylet::amendments_key(), serde_json::to_vec(&am).unwrap());
         assert_eq!(NFTokenCreateOfferTransactor.preclaim(&tx, &sb), TxResult::Success, "fixCleanup3_4_0 exempts the issuer");
+        // Finding 430: but not as the token's issuer who is to get the transfer fee.
+        let mut mint = mint_tx(issuer, 0);
+        mint.sequence = 9;
+        mint.fields["TransferFee"] = serde_json::json!(500);
+        let before = page_tokens(&sb, &issuer);
+        assert_eq!(NFTokenMintTransactor.do_apply(&mint, &mut sb), TxResult::Success);
+        let paid = page_tokens(&sb, &issuer).into_iter().find(|id| !before.contains(id)).expect("a second token");
+        let mut tx = tx;
+        tx.fields["NFTokenID"] = serde_json::json!(paid);
+        assert_eq!(NFTokenCreateOfferTransactor.preclaim(&tx, &sb), TxResult::Frozen, "its fee is asked first");
     }
 
 }

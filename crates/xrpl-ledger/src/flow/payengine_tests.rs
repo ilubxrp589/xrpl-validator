@@ -249,6 +249,74 @@ fn a_token_in_a_path_is_an_empty_book() {
     assert_eq!(said(&world(CAN_TRADE), eur("1"), then), TxResult::BadPath);
 }
 
+/// Finding 427: a payment that forbids the direct way and names no other is malformed, but not where the destination takes no deposit from the
+/// sender: that is asked first, and claimed.
+#[test]
+fn a_deposit_is_asked_before_the_missing_path() {
+    const DEPOSIT_AUTH: u64 = 0x0100_0000;
+    for (flags, want) in [(0, TxResult::RippleEmpty), (DEPOSIT_AUTH, TxResult::NoPermission)] {
+        let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+        [ALICE, BOB, GW].iter().for_each(|id| account(&mut state, id));
+        let mut bob = get(&state, &keylet::account_root_key(&BOB));
+        bob["Flags"] = json!(flags);
+        put(&mut state, keylet::account_root_key(&BOB), &bob);
+        line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+        line(&mut state, &BOB, &GW, b"USD", "5", 0);
+        let mut pay = payment(usd("1"), usd("9"), json!([]));
+        pay.fields.as_object_mut().unwrap().remove("Paths");
+        pay.fields["Flags"] = json!(0x0001_0000);
+        assert_eq!(apply(&state, &pay).0 .0, want, "{flags:#x}");
+    }
+}
+
+/// A ledger with a check of ALICE's for BOB over `send_max`, and BOB's transaction that cashes it for `fields`.
+fn a_check(state: &mut LedgerState, to: &[u8; 20], send_max: Value, fields: Value) -> TxFields {
+    let id = Hash256([0xCC; 32]);
+    put(state, id, &json!({"LedgerEntryType": "Check", "Account": hex::encode(ALICE), "Destination": hex::encode(to), "SendMax": send_max,
+        "Sequence": 1, "OwnerNode": "0", "DestinationNode": "0", "Flags": 0}));
+    let mut tx = payment(json!(null), json!(null), json!(null));
+    (tx.account, tx.tx_type, tx.fields) = (*to, "CheckCash".to_string(), fields);
+    tx.fields["CheckID"] = json!(hex::encode(id.0));
+    tx
+}
+
+/// Finding 432: a check is cashed by the payment engine. The gateway holds 20 of BOB's own dollars, so the first 20 redeem those; the check still
+/// gives what its SendMax buys. Cashed by the gateway itself it takes the SendMax, not all that ALICE holds.
+#[test]
+fn a_check_is_cashed_by_the_payment_engine() {
+    let mut state = base(false, &[]);
+    [ALICE, BOB, GW].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+    line(&mut state, &BOB, &GW, b"USD", "-20", 0);
+    let key = keylet::ripple_state_key(&BOB, &GW, &cur(b"USD"));
+    let mut both = get(&state, &key);
+    (both["Flags"], both["HighLimit"]["value"]) = (json!(0x0003_0000), json!("1000"));
+    put(&mut state, key, &both);
+    let tx = a_check(&mut state, &BOB, usd("30"), json!({"DeliverMin": usd("25")}));
+    let (r, after) = apply(&state, &tx);
+    assert_eq!(r.0, TxResult::Success);
+    let sb = Sandbox::new(&after);
+    assert_eq!((held(&sb, &ALICE, &GW, b"USD"), held(&sb, &BOB, &GW, b"USD")), (iou("20"), iou("10")));
+
+    let tx = a_check(&mut state, &GW, usd("30"), json!({"DeliverMin": usd("2")}));
+    let (r, after) = apply(&state, &tx);
+    assert_eq!((r.0, held(&Sandbox::new(&after), &ALICE, &GW, b"USD")), (TxResult::Success, iou("20")));
+}
+
+/// Finding 431: another currency or another issuer than the check's is malformed.
+#[test]
+fn a_check_is_cashed_in_its_own_currency() {
+    let mut state = base(false, &[]);
+    [ALICE, BOB, GW, EGW].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+    line(&mut state, &BOB, &GW, b"USD", "0", 0);
+    let others = json!({"currency": "USD", "issuer": hex::encode(EGW), "value": "1"});
+    for (amount, want) in [(usd("1"), TxResult::Success), (others, TxResult::Malformed), (eur("1"), TxResult::Malformed), (xrp(5), TxResult::Malformed)] {
+        let tx = a_check(&mut state, &BOB, usd("30"), json!({"Amount": amount}));
+        assert_eq!(apply(&state, &tx).0 .0, want, "{:?}", tx.fields["Amount"]);
+    }
+}
+
 // ---- P6: a stale ranked tip -------------------------------------------------
 
 /// Two strands: USD→EUR (the direct book) and USD→XRP→EUR. The direct book's
