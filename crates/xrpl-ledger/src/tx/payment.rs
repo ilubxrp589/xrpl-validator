@@ -1845,11 +1845,6 @@ impl PaymentTransactor {
     fn reserve_base(sandbox: &Sandbox) -> u64 {
         crate::ledger::fees::reserve_base(sandbox)
     }
-
-    /// The ledger's per-object reserve increment (as `reserve_base`).
-    fn reserve_inc(sandbox: &Sandbox) -> u64 {
-        crate::ledger::fees::reserve_inc(sandbox)
-    }
 }
 
 /// rippled `isCanonical(STPathSet)` (STPathSet.h:682-692, 17d7dd302): no path
