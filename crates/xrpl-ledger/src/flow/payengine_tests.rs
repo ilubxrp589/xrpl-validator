@@ -164,11 +164,11 @@ fn iou(value: &str) -> IouAmount {
 }
 
 fn usd_asset() -> Asset {
-    Asset { currency: cur(b"USD"), issuer: Some(GW) }
+    Asset::iou(cur(b"USD"), GW)
 }
 
 fn eur_asset() -> Asset {
-    Asset { currency: cur(b"EUR"), issuer: Some(EGW) }
+    Asset::iou(cur(b"EUR"), EGW)
 }
 
 fn amt(v: &str) -> EitherAmount {

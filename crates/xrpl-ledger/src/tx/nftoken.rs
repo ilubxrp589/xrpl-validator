@@ -972,7 +972,7 @@ fn nft_trustline_authorized(sandbox: &Sandbox, id: &[u8; 20], amount: &serde_jso
 /// an NFT priced in an AMM's LPToken may be paid or received only by an account authorized for both pool assets
 /// (`checkLPTokenAuthorization`). Reached after the issuer's own early success, as in rippled.
 fn nft_lp_token_authorized(sandbox: &Sandbox, id: &[u8; 20], leg: &crate::tx::offer::Leg) -> TxResult {
-    if !crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+    if !crate::ledger::amendments::fix_cleanup_3_5_0_released(sandbox) {
         return TxResult::Success;
     }
     crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, id, &leg.cur, &leg.issuer)

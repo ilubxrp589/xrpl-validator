@@ -582,7 +582,7 @@ pub(super) fn trade(tx: &TxFields, sb: &mut Sandbox) -> Step {
             put_json(sb, *lk, &l);
         }
     }
-    let retry = matches!(r.ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth);
+    let retry = matches!(r.ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth | TxResult::TerLocked);
     step(if retry { TxResult::PathDry } else { r.ter })?;
     if let Some(least) = f.get("DeliverMin").and_then(amount_from_json) {
         no(r.out.lt(&least.amount), TxResult::PathPartial)?;

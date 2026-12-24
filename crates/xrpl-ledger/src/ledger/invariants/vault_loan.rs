@@ -287,6 +287,20 @@ struct VaultInfo {
     kind: Option<u8>,
     sub_date: Option<u32>,
     red_date: Option<u32>,
+    /// `sfLEVersion` 2 (3.5.0): counted by its parts.
+    by_parts: bool,
+    deployed: Number,
+    income: Number,
+    /// AlphaNet's classes of debt.
+    classes: Vec<Class>,
+}
+
+/// `ValidVault::Tranche` (AlphaNet, `StructuredCredit`).
+#[derive(Clone, Debug, PartialEq)]
+struct Class {
+    share: [u8; 24],
+    terms: (Option<u32>, Option<u32>),
+    owed: (Number, Number),
 }
 
 impl VaultInfo {
@@ -308,6 +322,14 @@ impl VaultInfo {
             kind: u32_field(v, "VaultKind").map(|k| k as u8),
             sub_date: u32_field(v, "SubscriptionDate"),
             red_date: u32_field(v, "RedemptionDate"),
+            by_parts: u32_field(v, "LEVersion") == Some(2),
+            deployed: num(v, "AssetsDeployed"),
+            income: num(v, "YieldUnrealized"),
+            classes: v["Tranches"].as_array().into_iter().flatten().map(|t| &t["Tranche"]).map(|t| Class {
+                share: mptid(t, "ShareMPTID").unwrap_or([0; 24]),
+                terms: (u32_field(t, "InterestRate"), u32_field(t, "SubordinationMinimum")),
+                owed: (num(t, "PrincipalOutstanding"), num(t, "InterestAccrued")),
+            }).collect(),
         })
     }
 
@@ -389,6 +411,14 @@ fn must_modify_vault(tt: &str) -> bool {
     )
 }
 
+/// The flags of AlphaNet's `LoanPay`: collateral added or taken back, and somebody repaying for it. No other network takes them.
+const COLLATERAL_MOVES: u32 = 0x0008_0000 | 0x0010_0000;
+const LIQUIDATE: u32 = 0x0020_0000;
+
+fn loan_pay_says(cx: &Ctx<'_>, any: u32) -> bool {
+    cx.tx.tx_type == "LoanPay" && flags(&cx.tx.fields) & any != 0
+}
+
 /// The balance a raw entry holds (VaultInvariant.cpp:105-191).
 fn raw_balance(v: &Value) -> Option<(Bal, i8)> {
     match entry_type(v)? {
@@ -447,8 +477,8 @@ impl ValidVault {
     }
 
     /// `ValidVault::deltaShares` (VaultInvariant.cpp:296-307).
-    fn delta_shares(&self, vault: &VaultInfo, id: &[u8; 20]) -> R<Option<DeltaInfo>> {
-        let issuance = keylet::mpt_issuance_key(&vault.share);
+    fn delta_shares(&self, vault: &VaultInfo, id: &[u8; 20], share: &[u8; 24]) -> R<Option<DeltaInfo>> {
+        let issuance = keylet::mpt_issuance_key(share);
         if *id == vault.pseudo {
             self.delta(&issuance)
         } else {
@@ -472,11 +502,19 @@ impl ValidVault {
         av: &VaultInfo,
         bv: &VaultInfo,
         vault_delta: Number,
+        exact: Number,
         min_scale: i32,
         fix340: bool,
         verb: &str,
     ) -> R<()> {
         let asset = av.asset;
+        // 3.5.0: a vault counted by its parts has its cash to the last digit, and its total from its parts.
+        if av.by_parts {
+            if sub(av.available, bv.available)? != exact {
+                errs.push(format!("{verb} and assets available must add up"));
+            }
+            return Ok(());
+        }
         let total_delta = round(asset, sub(av.total, bv.total)?, min_scale)?;
         let total_ok =
             if fix340 { agrees_within_one_unit(total_delta, vault_delta, asset, min_scale)? } else { total_delta == vault_delta };
@@ -506,7 +544,7 @@ impl ValidVault {
         let may_modify = tt == "LoanManage";
 
         if self.after_vaults.is_empty() && self.before_vaults.is_empty() {
-            if must_modify {
+            if must_modify && !loan_pay_says(cx, COLLATERAL_MOVES) {
                 return gated(format!("vault operation {tt} succeeded without modifying a vault"));
             }
             return Ok(());
@@ -543,6 +581,9 @@ impl ValidVault {
             if !bv.available.is_zero() {
                 errs.push("deleted vault must have no assets available".to_string());
             }
+            if bv.classes.iter().any(|c| view.read(&keylet::mpt_issuance_key(&c.share)).is_some()) {
+                errs.push("deleted vault must also delete every tranche issuance".to_string());
+            }
             // Not gated by `enforce` in rippled (:519).
             return if errs.is_empty() { Ok(()) } else { Err(Fail::Always(format!("vault {}: {}", hex_key(key), join(errs)))) };
         }
@@ -576,7 +617,39 @@ impl ValidVault {
             return gated(format!("updated vault {vkey} must have shares ({tt})"));
         };
 
-        if updated_shares.total == 0 {
+        // AlphaNet's classes: the share a deposit, a withdrawal or a clawback deals in, and nobody else's terms or sums.
+        let moves_shares = matches!(tt, "VaultDeposit" | "VaultWithdraw" | "VaultClawback");
+        let dealt = if av.classes.is_empty() || !moves_shares { None } else { crate::tx::alphanet::vaults::class_of(aval, tx) };
+        let dealt = dealt.map_or(av.share, |(share, _)| share);
+        let out = |share: &[u8; 24]| {
+            let touched = self.after_mpts.iter().find(|s| s.id == *share).copied();
+            touched.or_else(|| read_typed(view, &keylet::mpt_issuance_key(share), "MPTokenIssuance").map(|v| Shares::make(&v))).map_or(0, |s| s.total)
+        };
+        let all_shares = av.classes.iter().fold(updated_shares.total, |n, c| n.saturating_add(out(&c.share)));
+        if let Some(bv) = &bv {
+            let terms = |v: &VaultInfo| v.classes.iter().map(|c| (c.share, c.terms)).collect::<Vec<_>>();
+            if terms(&av) != terms(bv) {
+                errs.push("tranche terms are immutable".to_string());
+            } else if av.classes != bv.classes && !moves_shares {
+                errs.push("tranche balances may change only in a deposit, withdrawal or clawback".to_string());
+            }
+        }
+        if av.classes.iter().any(|c| c.owed.0 < Number::ZERO || c.owed.1 < Number::ZERO) {
+            errs.push("tranche balances must not be negative".to_string());
+        }
+        if tt != "VaultCreate" && !av.classes.is_empty() {
+            for share in av.classes.iter().map(|c| c.share).chain([av.share]) {
+                let moved = self.delta(&keylet::mpt_issuance_key(&share))?.is_some_and(|d| !d.delta.is_zero());
+                if moved && !(moves_shares && share == dealt) {
+                    errs.push("shares of another class must not change".to_string());
+                }
+            }
+        }
+
+        if all_shares == 0 {
+            if av.by_parts && !av.deployed.is_zero() {
+                errs.push("updated zero sized vault must have no AssetsDeployed".to_string());
+            }
             if !av.total.is_zero() {
                 errs.push("updated zero sized vault must have no assets outstanding".to_string());
             }
@@ -594,7 +667,9 @@ impl ValidVault {
             errs.push("assets available must not be greater than assets outstanding".to_string());
         } else {
             let gap = sub(av.total, av.available)?;
-            let exceeded = if !fix340 {
+            let exceeded = if av.by_parts {
+                av.loss > av.deployed
+            } else if !fix340 {
                 av.loss > gap
             } else {
                 let s = scale_of(av.total, av.asset)?;
@@ -602,6 +677,22 @@ impl ValidVault {
             };
             if exceeded {
                 errs.push("loss unrealized must not exceed the difference between assets outstanding and available".to_string());
+            }
+        }
+        // 3.5.0, of a vault counted by its parts.
+        if av.by_parts {
+            let whole = |n, how| Amount::from_number(av.asset, n, how).map(|a| a.number()).map_err(arith);
+            if av.deployed < Number::ZERO {
+                errs.push("AssetsDeployed must not be negative".to_string());
+            } else if whole(av.deployed, Rounding::ToNearest)? != av.deployed {
+                errs.push("AssetsDeployed must be exactly representable at the vault asset's precision".to_string());
+            }
+            let sum = av.available.add(av.deployed, Rounding::Downward).map_err(arith)?;
+            if av.total != whole(sum, Rounding::Downward)? {
+                errs.push("stored AssetsTotal must equal AssetsAvailable plus AssetsDeployed, rounded Downward".to_string());
+            }
+            if av.income < Number::ZERO {
+                errs.push("YieldUnrealized must not be negative".to_string());
             }
         }
         if fix340 && av.loss < Number::ZERO {
@@ -621,14 +712,22 @@ impl ValidVault {
             if av.loss != bv.loss && tt != "LoanManage" && tt != "LoanPay" {
                 errs.push("vault transaction must not change loss unrealized".to_string());
             }
+            if av.by_parts && !matches!(tt, "LoanSet" | "LoanPay" | "LoanManage") {
+                if av.deployed != bv.deployed {
+                    errs.push("vault transaction must not change AssetsDeployed".to_string());
+                }
+                if av.income != bv.income {
+                    errs.push("vault transaction must not change yield unrealized".to_string());
+                }
+            }
         }
 
-        let before_shares = bv.as_ref().and_then(|bv| self.before_mpts.iter().find(|s| s.id == bv.share).copied());
-        if before_shares.is_none() && matches!(tt, "VaultDeposit" | "VaultWithdraw" | "VaultClawback") {
+        let before_shares = bv.as_ref().and_then(|_| self.before_mpts.iter().find(|s| s.id == dealt).copied());
+        if before_shares.is_none() && moves_shares {
             return gated(format!("vault operation {tt} on {vkey} succeeded without updating shares"));
         }
 
-        self.judge_type(cx, tt, &av, bv.as_ref(), &updated_shares, before_shares.as_ref(), fix320, fix340, &mut errs)?;
+        self.judge_type(cx, tt, &dealt, &av, bv.as_ref(), &updated_shares, before_shares.as_ref(), fix320, fix340, &mut errs)?;
 
         if errs.is_empty() {
             Ok(())
@@ -644,6 +743,7 @@ impl ValidVault {
         &self,
         cx: &Ctx<'_>,
         tt: &str,
+        dealt: &[u8; 24],
         av: &VaultInfo,
         bv: Option<&VaultInfo>,
         updated_shares: &Shares,
@@ -734,7 +834,7 @@ impl ValidVault {
                 if vault_delta > tx_amount {
                     errs.push("deposit must not change vault balance by more than deposited amount".to_string());
                 }
-                if vault_delta <= Number::ZERO {
+                if (if av.by_parts { vd.delta } else { vault_delta }) <= Number::ZERO {
                     errs.push("deposit must increase vault balance".to_string());
                 }
                 let issuer_deposit = !matches!(asset, HeldAsset::Xrp) && tx.account == asset_issuer(&asset);
@@ -761,14 +861,14 @@ impl ValidVault {
                 if av.maximum > Number::ZERO && av.total > av.maximum {
                     errs.push("deposit assets outstanding must not exceed assets maximum".to_string());
                 }
-                let Some(account_shares) = self.delta_shares(av, &tx.account)? else {
+                let Some(account_shares) = self.delta_shares(av, &tx.account, dealt)? else {
                     errs.push("deposit must change depositor shares".to_string());
                     return Ok(());
                 };
                 if account_shares.delta <= Number::ZERO {
                     errs.push("deposit must increase depositor shares".to_string());
                 }
-                let vault_shares = self.delta_shares(av, &av.pseudo)?;
+                let vault_shares = self.delta_shares(av, &av.pseudo, dealt)?;
                 let Some(vault_shares) = vault_shares.filter(|d| !d.delta.is_zero()) else {
                     errs.push("deposit must change vault shares".to_string());
                     return Ok(());
@@ -776,7 +876,7 @@ impl ValidVault {
                 if vault_shares.delta.negated() != account_shares.delta {
                     errs.push("deposit must change depositor and vault shares by equal amount".to_string());
                 }
-                Self::totals_add_up(errs, av, bv, vault_delta, min_scale, fix340, "deposit")?;
+                Self::totals_add_up(errs, av, bv, vault_delta, vd.delta, min_scale, fix340, "deposit")?;
             }
             "VaultWithdraw" => {
                 let Some(bv) = bv else { return Ok(()) };
@@ -792,7 +892,7 @@ impl ValidVault {
                 let vd = maybe_vd.unwrap_or(DeltaInfo { delta: Number::ZERO, scale: None });
                 let min_scale = Self::min_scale(&vd, av, bv, fix320)?;
                 let vault_pseudo_delta = round(asset, vd.delta, min_scale)?;
-                if !zero_is_legit && vault_pseudo_delta >= Number::ZERO {
+                if !zero_is_legit && (if av.by_parts { vd.delta } else { vault_pseudo_delta }) >= Number::ZERO {
                     errs.push("withdrawal must decrease vault balance".to_string());
                 }
                 let destination_field = account(&tx.fields, "Destination");
@@ -821,16 +921,28 @@ impl ValidVault {
                                 errs.push("withdrawal must increase destination balance".to_string());
                             }
                             let local_pseudo_delta = round(asset, vault_pseudo_delta, local)?;
-                            let destroyed_is_sub_ulp = if tolerate_zero {
+                            // fixCleanup3_5_0 (3.5.0 :1301-1312): another holder gets it less the asset's transfer fee.
+                            let rate = crate::tx::holding::asset_transfer_rate(&crate::ledger::sandbox::Sandbox::new(view.base()), &asset);
+                            let with_fee = cx.view.enabled("fixCleanup3_5_0")
+                                && distinct
+                                && !matches!(asset, HeldAsset::Xrp)
+                                && tx.account != asset_issuer(&asset)
+                                && rate != crate::tx::holding::PARITY_RATE;
+                            let mut expected = local_pseudo_delta.negated();
+                            if with_fee {
+                                let gross = Amount::from_number(asset, expected, Rounding::ToNearest).map_err(arith)?;
+                                expected = crate::tx::holding::subtract_transfer_fee(&gross, rate).map_err(arith)?.number();
+                            }
+                            let destroyed_is_sub_ulp = if tolerate_zero && !with_fee {
                                 let destroyed = sub(vd.delta.negated(), dd.delta)?;
                                 round_to_asset(asset, destroyed, destination_scale, Rounding::Downward).map_err(arith)?.is_zero()
                             } else {
                                 false
                             };
                             let adds_up = if fix340 {
-                                agrees_within_one_unit(local_pseudo_delta.negated(), rounded_dd, asset, local)?
+                                agrees_within_one_unit(expected, rounded_dd, asset, local)?
                             } else {
-                                local_pseudo_delta.negated() == rounded_dd
+                                expected == rounded_dd
                             };
                             if !destroyed_is_sub_ulp && !adds_up {
                                 errs.push("withdrawal must change vault and destination balance by equal amount".to_string());
@@ -838,21 +950,21 @@ impl ValidVault {
                         }
                     }
                 }
-                let Some(account_shares) = self.delta_shares(av, &tx.account)? else {
+                let Some(account_shares) = self.delta_shares(av, &tx.account, dealt)? else {
                     errs.push("withdrawal must change depositor shares".to_string());
                     return Ok(());
                 };
                 if account_shares.delta >= Number::ZERO {
                     errs.push("withdrawal must decrease depositor shares".to_string());
                 }
-                let Some(vault_shares) = self.delta_shares(av, &av.pseudo)?.filter(|d| !d.delta.is_zero()) else {
+                let Some(vault_shares) = self.delta_shares(av, &av.pseudo, dealt)?.filter(|d| !d.delta.is_zero()) else {
                     errs.push("withdrawal must change vault shares".to_string());
                     return Ok(());
                 };
                 if vault_shares.delta.negated() != account_shares.delta {
                     errs.push("withdrawal must change depositor and vault shares by equal amount".to_string());
                 }
-                Self::totals_add_up(errs, av, bv, vault_pseudo_delta, min_scale, fix340, "withdrawal")?;
+                Self::totals_add_up(errs, av, bv, vault_pseudo_delta, vd.delta, min_scale, fix340, "withdrawal")?;
             }
             "VaultClawback" => {
                 let Some(bv) = bv else { return Ok(()) };
@@ -870,10 +982,10 @@ impl ValidVault {
                     Some(vd) => {
                         let min_scale = Self::min_scale(&vd, av, bv, fix320)?;
                         let vault_delta = round(asset, vd.delta, min_scale)?;
-                        if vault_delta >= Number::ZERO {
+                        if (if av.by_parts { vd.delta } else { vault_delta }) >= Number::ZERO {
                             errs.push("clawback must decrease vault balance".to_string());
                         }
-                        Self::totals_add_up(errs, av, bv, vault_delta, min_scale, fix340, "clawback")?;
+                        Self::totals_add_up(errs, av, bv, vault_delta, vd.delta, min_scale, fix340, "clawback")?;
                     }
                     None => {
                         if !bv.is_empty() {
@@ -883,14 +995,14 @@ impl ValidVault {
                     }
                 }
                 let holder = account(&tx.fields, "Holder").unwrap_or([0; 20]);
-                let Some(holder_shares) = self.delta_shares(av, &holder)? else {
+                let Some(holder_shares) = self.delta_shares(av, &holder, dealt)? else {
                     errs.push("clawback must change holder shares".to_string());
                     return Ok(());
                 };
                 if holder_shares.delta >= Number::ZERO {
                     errs.push("clawback must decrease holder shares".to_string());
                 }
-                let Some(vault_shares) = self.delta_shares(av, &av.pseudo)?.filter(|d| !d.delta.is_zero()) else {
+                let Some(vault_shares) = self.delta_shares(av, &av.pseudo, dealt)?.filter(|d| !d.delta.is_zero()) else {
                     errs.push("clawback must change vault shares".to_string());
                     return Ok(());
                 };
@@ -1040,15 +1152,15 @@ fn page_link(v: &Value, field: &str) -> u64 {
 }
 
 /// `ValidLoanBroker::goodZeroDirectory` (LoanBrokerInvariant.cpp:73-113).
-fn good_zero_directory(view: &View<'_>, dir: &Value, broker: &str) -> R<()> {
+fn good_zero_directory(view: &View<'_>, dir: &Value, most: usize, broker: &str) -> R<()> {
     if page_link(dir, "IndexPrevious") != 0 || page_link(dir, "IndexNext") != 0 {
         return Err(format!("Loan Broker {broker} with zero OwnerCount has multiple directory pages"));
     }
     let indexes: Vec<&Value> = dir.get("Indexes").and_then(|v| v.as_array()).map(|a| a.iter().collect()).unwrap_or_default();
-    if indexes.len() > 1 {
+    if indexes.len() > most {
         return Err(format!("Loan Broker {broker} with zero OwnerCount has multiple indexes in the Directory root"));
     }
-    if let Some(index) = indexes.first() {
+    for index in indexes {
         let key = index
             .as_str()
             .and_then(|s| hex::decode(s).ok())
@@ -1085,9 +1197,17 @@ impl ValidLoanBroker {
             }
         };
         let pseudo = account(after, "Account").unwrap_or([0; 20]);
+        let vault = hash(after, "VaultID").and_then(|k| read_typed(view, &k, "Vault"));
+        // AlphaNet's brokers may lend on collateral, which lies with their cover; if it is of the vault's asset, on the same holding.
+        // (`ValidLoanBroker` there also counts what a loan's collateral changed by, and what a liquidator got, which only a fault of
+        // the transactors could fail; those two are not here.)
+        let secured = after.get("CollateralAsset").and_then(parse_asset);
+        let same = secured.is_some() && secured == vault.as_ref().and_then(|v| v.get("Asset")).and_then(parse_asset);
+        let secured = secured.is_some();
         if u32_field(after, "OwnerCount").unwrap_or(0) == 0 {
             if let Some(dir) = read_typed(view, &keylet::owner_dir_key(&pseudo), "DirectoryNode") {
-                good_zero_directory(view, &dir, &name)?;
+                let most = 1 + usize::from(secured && !same);
+                good_zero_directory(view, &dir, most, &name)?;
             }
         }
         if let Some(before) = before {
@@ -1102,16 +1222,15 @@ impl ValidLoanBroker {
         if cover < Number::ZERO {
             return Err(format!("Loan Broker {name} cover available is negative"));
         }
-        let vault = hash(after, "VaultID").and_then(|k| read_typed(view, &k, "Vault"));
         let Some(vault) = vault else {
             return Err(format!("Loan Broker {name} vault ID is invalid"));
         };
         let asset = vault.get("Asset").and_then(parse_asset).ok_or_else(|| format!("Loan Broker {name}: vault Asset unreadable"))?;
         let pseudo_balance = account_holds_after(view, &pseudo, &asset)?;
-        if cover < pseudo_balance {
+        if cover < pseudo_balance && !same {
             return Err(format!("Loan Broker {name} cover available is less than pseudo-account asset balance"));
         }
-        if view.enabled("fixCleanup3_1_3") && cx.tx.tx_type != "LoanBrokerDelete" && cover > pseudo_balance {
+        if (view.enabled("fixCleanup3_1_3") || same) && cx.tx.tx_type != "LoanBrokerDelete" && cover > pseudo_balance {
             return Err(format!("Loan Broker {name} cover available is greater than pseudo-account asset balance"));
         }
         Ok(())
@@ -1224,9 +1343,58 @@ impl Invariant for ValidLoanBroker {
 pub struct ValidLoan {
     loans: Vec<(Option<Value>, Value)>,
     deleted: Vec<(Option<Value>, Value)>,
+    /// The vaults and brokers reached, for what AlphaNet asks of a loan's collateral.
+    lenders: BTreeMap<[u8; 32], (Option<Value>, Option<Value>)>,
 }
 
 impl ValidLoan {
+    /// AlphaNet's `finalizeCollateral`: a margin call is only on a loan that is running and secured; what a defaulted loan's vault and cover
+    /// may still recover only falls, the vault's first, and by what they got.
+    fn check_collateral(&self, cx: &Ctx<'_>, before: Option<&Value>, after: &Value) -> R<()> {
+        let held = |v: &Value| v.get("CollateralAmount").and_then(Amount::from_json).filter(|a| !a.is_zero() && !a.negative);
+        let is_lost = |v: &Value| flags(v) & LSF_LOAN_DEFAULT != 0;
+        let secured = held(after);
+        let running = u32_field(after, "PaymentRemaining").unwrap_or(0) != 0 && !is_lost(after);
+        if after.get("MarginCallTime").is_some() && (secured.is_none() || !running) {
+            return Err("margin call on a loan that is over or has no collateral".to_string());
+        }
+        let Some(before) = before else { return Ok(()) };
+        let broker_id = hash(after, "LoanBrokerID");
+        let broker = broker_id.and_then(|k| read_typed(cx.view, &k, "LoanBroker"));
+        let vault_id = broker.as_ref().and_then(|b| hash(b, "VaultID"));
+        let vault = vault_id.and_then(|k| read_typed(cx.view, &k, "Vault"));
+        let asset = vault.as_ref().and_then(|v| v.get("Asset")).and_then(parse_asset);
+        let (of_vault, of_cover) = (num(after, "RecoveryVault"), num(after, "RecoveryCover"));
+        if !is_lost(before) {
+            let other = secured.is_some_and(|a| asset.is_some() && Some(a.asset) != asset);
+            if is_lost(after) && other && add(of_vault, of_cover)? <= Number::ZERO {
+                return Err("defaulted loan with collateral has no recovery claims".to_string());
+            }
+            return Ok(());
+        }
+        let (was_vault, was_cover) = (num(before, "RecoveryVault"), num(before, "RecoveryCover"));
+        if of_vault > was_vault || of_cover > was_cover {
+            return Err("recovery claims increased".to_string());
+        }
+        if of_cover < was_cover && !of_vault.is_zero() {
+            return Err("the cover recovered before the vault".to_string());
+        }
+        let (Some(asset), Some(vault), Some(broker), true) = (asset, vault, broker, loan_pay_says(cx, LIQUIDATE)) else { return Ok(()) };
+        for (key, entry, field, was, is) in
+            [(vault_id, &vault, "AssetsAvailable", was_vault, of_vault), (broker_id, &broker, "CoverAvailable", was_cover, of_cover)]
+        {
+            let now = num(entry, field);
+            let old = key.and_then(|k| self.lenders.get(&k.0)).and_then(|(b, _)| b.as_ref()).map_or(now, |b| num(b, field));
+            let (credit, fall) = (sub(now, old)?, sub(was, is)?);
+            let one = if integral(&asset) { Number::ZERO } else { unit(1, scale_of(now, asset)?)? };
+            let fits = if is.is_zero() { credit >= Number::ZERO && credit <= fall } else { credit <= fall && sub(fall, credit)? <= one };
+            if !fits {
+                return Err(format!("{field} rose by other than what the loan's claim fell by"));
+            }
+        }
+        Ok(())
+    }
+
     fn check_loan(cx: &Ctx<'_>, before: Option<&Value>, after: &Value, v11: bool) -> R<()> {
         let view = cx.view;
         let tt = cx.tx.tx_type.as_str();
@@ -1311,7 +1479,9 @@ impl ValidLoan {
             return Err(format!("{name}: Loan interest due is negative"));
         }
 
-        if cx.is_tes() && tt == "LoanPay" {
+        if cx.is_tes() && tt == "LoanPay" && !loan_pay_says(cx, COLLATERAL_MOVES) {
+            // Who liquidates pays when and what they please.
+            let liquidation = loan_pay_says(cx, LIQUIDATE);
             if let Some(before) = before {
                 if remaining != 0 {
                     let (bpo, btvo) = (num(before, "PrincipalOutstanding"), num(before, "TotalValueOutstanding"));
@@ -1326,13 +1496,13 @@ impl ValidLoan {
                             "{name}: loan pay must decrease PrincipalOutstanding or TotalValueOutstanding on a non-full-repayment"
                         ));
                     }
-                    if remaining >= u32_field(before, "PaymentRemaining").unwrap_or(0) {
+                    if !liquidation && remaining >= u32_field(before, "PaymentRemaining").unwrap_or(0) {
                         return Err(format!("{name}: loan pay must decrease PaymentRemaining on a non-full-repayment"));
                     }
                     let before_due = u32_field(before, "NextPaymentDueDate").unwrap_or(0);
                     let after_due = u32_field(after, "NextPaymentDueDate").unwrap_or(0);
                     let interval = u32_field(after, "PaymentInterval").unwrap_or(0);
-                    if after_due <= before_due || interval == 0 || (after_due - before_due) % interval != 0 {
+                    if !liquidation && (after_due <= before_due || interval == 0 || (after_due - before_due) % interval != 0) {
                         return Err(format!(
                             "{name}: loan pay must advance NextPaymentDueDate by a positive multiple of PaymentInterval on a non-full-repayment"
                         ));
@@ -1357,6 +1527,11 @@ impl Invariant for ValidLoan {
         } else if let Some(after) = change.after.filter(|a| entry_type(a) == Some("Loan")) {
             self.loans.push((change.before.cloned(), after.clone()));
         }
+        let lends = |v: &&Value| matches!(entry_type(v), Some("Vault" | "LoanBroker"));
+        if change.before.or(change.after).filter(lends).is_some() {
+            let after = change.after.filter(|_| !change.is_delete).cloned();
+            self.lenders.insert(change.key.0, (change.before.cloned(), after));
+        }
     }
 
     fn finalize(&mut self, cx: &Ctx<'_>) -> Result<(), String> {
@@ -1369,7 +1544,11 @@ impl Invariant for ValidLoan {
         if !v11 {
             all.extend(self.deleted.iter());
         }
+        if loan_pay_says(cx, COLLATERAL_MOVES) && self.lenders.values().any(|(before, after)| before != after) {
+            return Err("collateral moved and changed a Vault or LoanBroker".to_string());
+        }
         for (before, after) in all {
+            self.check_collateral(cx, before.as_ref(), after)?;
             Self::check_loan(cx, before.as_ref(), after, v11)?;
         }
         if v11 && cx.tx.tx_type != "LoanDelete" && !self.deleted.is_empty() {

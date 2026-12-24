@@ -25,10 +25,10 @@ impl XrpEndpointStep {
     pub fn make(ctx: &StrandContext, sb: &PaymentSandbox, acc: [u8; 20]) -> Result<XrpEndpointStep, StepCheckError> {
         let reserve_reduction = if ctx.offer_crossing != OfferCrossing::No {
             let deliver: &Asset = &ctx.strand_deliver;
-            let has_line = deliver
+            let has_line = deliver.token_id().map(|id| json_at(sb.sandbox(), &keylet::mptoken_key(&keylet::mpt_issuance_key(&id), &acc)).is_some()).unwrap_or_else(|| deliver
                 .issuer
                 .map(|iss| json_at(sb.sandbox(), &keylet::ripple_state_key(&acc, &iss, &deliver.currency)).is_some())
-                .unwrap_or(true);
+                .unwrap_or(true));
             if ctx.is_first && !has_line { -1 } else { 0 }
         } else {
             0

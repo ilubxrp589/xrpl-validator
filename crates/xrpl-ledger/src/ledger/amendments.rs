@@ -172,6 +172,18 @@ pub fn fix_cleanup_3_5_0(sandbox: &Sandbox) -> bool {
     enabled(sandbox, FIX_CLEANUP_3_5_0)
 }
 
+/// VaultContinuousAccrual, on AlphaNet (XRPLF's test network) only: what tells its rules from the others'.
+pub const VAULT_CONTINUOUS_ACCRUAL: &str =
+    "BC55CCF23B3657D60197DB03AEECCA15F3576E448622717F21834A1FB7A25782";
+
+/// What fixCleanup3_5_0 got last, before 3.5.0 was released. AlphaNet has the amendment on, in a build from before: without strands that are
+/// ranked again when the tip of a book was no good (P6, P7), without asking who may hold a pool's token (P8), without the floor of a
+/// bid (P10), and without telling an issuer of a frozen currency from an account that only holds it. To be looked at again whenever
+/// AlphaNet gets a new build.
+pub fn fix_cleanup_3_5_0_released(sandbox: &Sandbox) -> bool {
+    fix_cleanup_3_5_0(sandbox) && !enabled(sandbox, VAULT_CONTINUOUS_ACCRUAL)
+}
+
 /// fixFrozenLPTokenTransfer — `XRPL_FIX(FrozenLPTokenTransfer, …)`, so the
 /// name hashed is "fixFrozenLPTokenTransfer". ON on mainnet (local xrpld 3.4.1
 /// `feature`, 2026-12-04: enabled). An AMM's LPToken is frozen for a holder

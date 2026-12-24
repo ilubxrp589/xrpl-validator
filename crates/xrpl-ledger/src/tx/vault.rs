@@ -66,7 +66,7 @@
 //! for the places where rippled's final result is the invariant's
 //! (tecINVARIANT_FAILED) rather than the transactor's.
 
-use crate::tx::alphanet::vaults;
+use crate::tx::alphanet::{payouts, vaults};
 use crate::flow::st_amount::StError;
 use crate::ledger::amendments::{self as am, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
@@ -823,7 +823,7 @@ pub struct VaultWithdrawTransactor;
 /// `shouldWaiveWithdrawal(view, account, issuance)` (VaultWithdraw.cpp:40-50):
 /// under fixCleanup3_2_0 a sole shareholder's withdrawal is struck against
 /// the whole sfAssetsTotal, the unrealized loss not subtracted.
-fn should_waive_withdrawal(sandbox: &Sandbox, account: &[u8; 20], issuance: &Value) -> WaiveUnrealizedLoss {
+pub(super) fn should_waive_withdrawal(sandbox: &Sandbox, account: &[u8; 20], issuance: &Value) -> WaiveUnrealizedLoss {
     if am::fix_cleanup_3_2_0(sandbox) && vh::is_sole_shareholder(sandbox, account, issuance) {
         WaiveUnrealizedLoss::Yes
     } else {
@@ -835,7 +835,7 @@ fn should_waive_withdrawal(sandbox: &Sandbox, account: &[u8; 20], issuance: &Val
 /// VaultWithdraw.cpp:55-73): before fixCleanup3_5_0 every withdrawal waives
 /// the asset's transfer fee; with it the fee applies when a holder other
 /// than the issuer withdraws to another such holder.
-fn withdrawal_transfer_rate(sandbox: &Sandbox, account: &[u8; 20], destination: &[u8; 20], asset: &HeldAsset) -> u64 {
+pub(super) fn withdrawal_transfer_rate(sandbox: &Sandbox, account: &[u8; 20], destination: &[u8; 20], asset: &HeldAsset) -> u64 {
     if !am::fix_cleanup_3_5_0(sandbox) {
         return holding::PARITY_RATE;
     }
@@ -912,6 +912,9 @@ impl Transactor for VaultWithdrawTransactor {
 
     /// `VaultWithdraw::preclaim` (VaultWithdraw.cpp:78-275).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return payouts::withdraw_preclaim(tx, sandbox);
+        }
         let fix313 = enabled(sandbox, am::FIX_CLEANUP_3_1_3);
         let fix320 = am::fix_cleanup_3_2_0(sandbox);
         let fix330 = am::fix_cleanup_3_3_0(sandbox);
@@ -1021,6 +1024,9 @@ impl Transactor for VaultWithdrawTransactor {
     /// `VaultWithdraw::doApply` (VaultWithdraw.cpp:277-589; the transfer-fee
     /// lines are 3.5.0-rc1's, inert at parity).
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return payouts::withdraw(tx, sandbox);
+        }
         let fix320 = am::fix_cleanup_3_2_0(sandbox);
         let fix330 = am::fix_cleanup_3_3_0(sandbox);
         let fix340 = am::fix_cleanup_3_4_0(sandbox);
@@ -1438,6 +1444,9 @@ impl Transactor for VaultClawbackTransactor {
     /// `VaultClawback::preclaim` (VaultClawback.cpp:78-231; the missing
     /// holder is 3.5.0-rc1's :100-106).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return payouts::clawback_preclaim(tx, sandbox);
+        }
         let Some((_, vault)) = read_vault(sandbox, tx) else { return TxResult::NoEntry };
         let (Some(asset), Some(holder)) = (vault_asset(&vault), account_of(&tx.fields, "Holder")) else {
             return TxResult::TefInternal;
@@ -1514,6 +1523,9 @@ impl Transactor for VaultClawbackTransactor {
 
     /// `VaultClawback::doApply` (VaultClawback.cpp:389-542).
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return payouts::clawback(tx, sandbox);
+        }
         let Some((vault_key, mut vault)) = read_vault(sandbox, tx) else { return TxResult::TefInternal };
         let Some((share_id, _, Some(share_issuance))) = read_share(sandbox, &vault) else { return TxResult::TefInternal };
         let share = HeldAsset::Mpt(share_id);
@@ -1627,7 +1639,7 @@ impl Transactor for VaultDeleteTransactor {
 
     /// `VaultDelete::preclaim` (VaultDelete.cpp:43-94).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
-        let Some((_, vault)) = read_vault(sandbox, tx) else { return TxResult::NoEntry };
+        let Some((vault_key, vault)) = read_vault(sandbox, tx) else { return TxResult::NoEntry };
         if account_of(&vault, "Owner") != Some(tx.account) {
             return TxResult::NoPermission;
         }
@@ -1641,6 +1653,9 @@ impl Transactor for VaultDeleteTransactor {
         }
         if mpt::dec_field(&share_issuance, "OutstandingAmount") != 0 || crate::tx::alphanet::coupons::has_schedule(&share_issuance) {
             return TxResult::HasObligations;
+        }
+        if vaults::here(sandbox) {
+            return payouts::may_delete(sandbox, &vault_key, &vault);
         }
         TxResult::Success
     }
@@ -1675,6 +1690,11 @@ impl Transactor for VaultDeleteTransactor {
         owner_dir_remove(sandbox, &pseudo, &share_key, hint(&share_issuance), false);
         holding::decrease_owner_count_for_object(sandbox, &pseudo, &share_issuance, 1);
         sandbox.delete(share_key);
+
+        let classes = payouts::delete_classes(sandbox, &vault, &tx.account, &pseudo);
+        if classes != TxResult::Success {
+            return classes;
+        }
 
         // The pseudo-account's directory should have gone with its last entry.
         if sandbox.exists(&keylet::owner_dir_key(&pseudo)) {

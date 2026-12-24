@@ -1,12 +1,13 @@
 //! The mathematics of a pool that is not `x · y = k` (amendment `AMMCurves`): `AMMCurve.cpp`, `AMMTickMath.cpp`. Curve 1 keeps each
 //! provider's money between two prices (ticks), curve 2 is for two assets worth the same (`Amplification`), curve 3 sells at fixed
-//! prices, bin by bin.
+//! prices, bin by bin. Curve 0, `x · y = k`, is here only for pools with a token in them (`MPTokensV2`); the others are `tx::amm_swap`.
 
 use super::*;
 use crate::tx::number::Rounding;
 use crate::tx::protocol::Soe;
 use crate::tx::st_number::{number_field, set_number_field};
 
+pub(crate) const PRODUCT: u32 = 0;
 pub(crate) const RANGES: u32 = 1;
 pub(crate) const STABLE: u32 = 2;
 pub(crate) const BINS: u32 = 3;
@@ -31,6 +32,11 @@ pub(super) fn square_root(n: Number) -> Said<Number> {
 /// `toSTAmount(asset, n, mode)`.
 pub(super) fn sum(asset: HeldAsset, n: Number, how: Math) -> Said<Amount> {
     Amount::from_number(asset, n, how.0).map_err(|_| TxResult::TefException)
+}
+
+/// `getRoundedAsset(rules, balance, part, deposit)`.
+pub(super) fn part_of(a: &Amount, part: Number, how: Math) -> Said<Amount> {
+    sum(a.asset, how.mul(a.number(), part)?, how)
 }
 
 /// `floorToInt64`, above zero.
@@ -145,6 +151,13 @@ fn bits(word: &Value) -> [u8; 32] {
 
 fn is_set(bits: &[u8; 32], at: u8) -> bool {
     bits[usize::from(at / 8)] >> (at % 8) & 1 != 0
+}
+
+/// The ticks from `low` to `high` that somebody's range ends at.
+pub(super) fn marked(read: &dyn Fn(&Hash256) -> Option<Value>, pool: &Hash256, low: i32, high: i32) -> Vec<i32> {
+    let words = place(low).0..=place(high).0;
+    let ticks = words.filter_map(|w| read(&word_key(pool, w)).map(|e| (w, bits(&e))));
+    ticks.flat_map(|(w, all)| (0..=255).filter(move |b| is_set(&all, *b)).map(move |b| tick_at(w, b))).filter(|t| (low..=high).contains(t)).collect()
 }
 
 /// `setTickBitmap`, `clearTickBitmap`: which ticks somebody's range ends at.
@@ -398,9 +411,79 @@ pub(crate) struct Pool<'a> {
 
 const FAILED: TxResult = TxResult::AmmFailed;
 
+/// `getFee`.
+fn product_fee(fee: u32, how: Math) -> Said<Number> {
+    how.div(int(i64::from(fee)), int(UNITY))
+}
+
+/// `swapAssetIn`, every step rounded the pool's way.
+fn product_in(fee: u32, held: (&Amount, &Amount), n: Number) -> Said<Amount> {
+    let (x, y) = (held.0.number(), held.1.number());
+    let product = UP.mul(x, y)?;
+    let fee = product_fee(fee, UP)?;
+    let then = DOWN.add(x, DOWN.mul(n, DOWN.sub(int(1), fee)?)?)?;
+    no(then <= ZERO, FAILED)?;
+    let out = DOWN.sub(y, UP.div(product, then)?)?;
+    no(out < ZERO, FAILED)?;
+    sum(held.1.asset, out, DOWN)
+}
+
+/// `swapAssetOut`.
+fn product_out(fee: u32, held: (&Amount, &Amount), n: Number) -> Said<Amount> {
+    let (x, y) = (held.0.number(), held.1.number());
+    let product = UP.mul(x, y)?;
+    let mut then = DOWN.sub(y, n)?;
+    if !held.1.integral() {
+        // One amount less another is an amount: sixteen digits.
+        then = then.iou_rounded(Rounding::Downward).map_err(|_| TxResult::TefException)?;
+    }
+    no(then <= ZERO, FAILED)?;
+    let gross = UP.sub(UP.div(product, then)?, x)?;
+    let keep = DOWN.sub(int(1), product_fee(fee, UP)?)?;
+    let into = UP.div(gross, keep)?;
+    if into < ZERO {
+        return Ok(Amount::zero(held.0.asset));
+    }
+    sum(held.0.asset, into, UP)
+}
+
+/// `solveQuadraticEqSmallest`.
+fn smallest_root(a: Number, b: Number, c: Number) -> Said<Option<Number>> {
+    let d = NEAR.sub(NEAR.mul(b, b)?, NEAR.mul(NEAR.mul(int(4), a)?, c)?)?;
+    if d < ZERO {
+        return Ok(None);
+    }
+    let (minus, root) = (b.negated(), square_root(d)?);
+    let under = if b > ZERO { NEAR.sub(minus, root)? } else { NEAR.add(minus, root)? };
+    NEAR.div(NEAR.mul(int(2), c)?, under).map(Some)
+}
+
+/// The first of the two amounts of an offer that leaves the pool's price at `target` (`getAMMOfferStartWithTakerGets`,
+/// `getAMMOfferStartWithTakerPays`), before it is rounded: what the pool gives, or what it takes.
+pub(crate) fn to_target(held: (Number, Number), target: Number, fee: u32, gives: bool) -> Said<Option<Number>> {
+    if target.is_zero() {
+        return Ok(None);
+    }
+    let (x, y) = held;
+    let f = after_fee(fee)?;
+    let (root, cap) = if gives {
+        let b = NEAR.sub(NEAR.div(NEAR.mul(x, NEAR.sub(int(1), NEAR.div(int(1), f)?)?)?, target)?, NEAR.mul(int(2), y)?)?;
+        let c = NEAR.sub(NEAR.mul(y, y)?, NEAR.div(NEAR.mul(x, y)?, target)?)?;
+        (smallest_root(int(1), b, c)?, NEAR.sub(y, NEAR.div(x, NEAR.mul(target, f)?)?)?)
+    } else {
+        let b = NEAR.mul(x, NEAR.add(int(1), f)?)?;
+        let c = NEAR.sub(NEAR.mul(x, x)?, NEAR.mul(NEAR.mul(x, y)?, target)?)?;
+        (smallest_root(f, b, c)?, NEAR.sub(NEAR.mul(y, target)?, NEAR.div(x, f)?)?)
+    };
+    Ok(root.filter(|n| *n > ZERO && cap > ZERO).map(|n| least(n, cap)))
+}
+
 /// `swapIn`: what comes out for so much. `held`: the pool's own two balances, in and out. Without a ledger to look at, at the price
 /// range the pool is in, as if it had no end.
 pub(crate) fn swap_in(sb: Option<&Sandbox>, p: &Pool, held: (&Amount, &Amount), n: Number, capped: &mut bool) -> Said<Amount> {
+    if u32_of(p.entry, "CurveType").unwrap_or(PRODUCT) == PRODUCT {
+        return product_in(p.fee, held, n);
+    }
     let net = NEAR.mul(n, after_fee(p.fee)?)?;
     let down = p.first_in;
     let out = match (u32_of(p.entry, "CurveType"), sb) {
@@ -461,6 +544,9 @@ pub(crate) fn swap_in(sb: Option<&Sandbox>, p: &Pool, held: (&Amount, &Amount), 
 
 /// `swapOut`: what must go in for so much.
 pub(crate) fn swap_out(sb: Option<&Sandbox>, p: &Pool, held: (&Amount, &Amount), n: Number, capped: &mut bool) -> Said<Amount> {
+    if u32_of(p.entry, "CurveType").unwrap_or(PRODUCT) == PRODUCT {
+        return product_out(p.fee, held, n);
+    }
     let keep = after_fee(p.fee)?;
     let down = p.first_in;
     let into = match (u32_of(p.entry, "CurveType"), sb) {

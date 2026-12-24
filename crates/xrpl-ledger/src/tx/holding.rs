@@ -75,7 +75,7 @@ fn node_hint(v: Option<&serde_json::Value>) -> Option<u64> {
 }
 
 fn iou_asset(currency: &[u8; 20], issuer: &[u8; 20]) -> IouAsset {
-    IouAsset { currency: *currency, issuer: Some(*issuer) }
+    IouAsset::iou(*currency, *issuer)
 }
 
 /// The issuer of an asset (`Asset::getIssuer`): the zero account for XRP,

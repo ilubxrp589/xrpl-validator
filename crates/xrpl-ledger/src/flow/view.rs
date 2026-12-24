@@ -50,6 +50,9 @@ pub fn is_global_frozen(sb: &Sandbox, issuer: &[u8; 20]) -> bool {
 /// `isFrozen(view, account, currency, issuer)` (RippleStateHelpers.cpp):
 /// the issuer's global freeze, or the ISSUER's side of the line frozen.
 pub fn is_frozen(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> bool {
+    if let Some(id) = asset.token_id() {
+        return super::tokens::locked(sb, account, &id);
+    }
     let Some(issuer) = asset.issuer else { return false };
     if is_global_frozen(sb, &issuer) || crate::tx::alphanet::tokens::locked(sb, &issuer, &asset.currency) {
         return true;
@@ -62,6 +65,10 @@ pub fn is_frozen(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> bool {
 /// `isDeepFrozen(view, account, currency, issuer)`: either side's deep
 /// freeze on the line (the holder may neither send nor receive).
 pub fn is_deep_frozen(sb: &Sandbox, account: &[u8; 20], asset: &Asset) -> bool {
+    if let Some(id) = asset.token_id() {
+        // Who has a token locked can neither send nor get it.
+        return super::tokens::locked(sb, account, &id);
+    }
     let Some(issuer) = asset.issuer else { return false };
     let Some(line) = json_at(sb, &keylet::ripple_state_key(account, &issuer, &asset.currency)) else { return false };
     line["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0
@@ -133,6 +140,10 @@ pub fn lp_token_line_unusable(sb: &Sandbox, account: &[u8; 20], issuer: &[u8; 20
 /// `requireAuth(view, issue, account)` as a boolean: true when the holder
 /// is authorised (or the issuer requires none, or IS the holder).
 pub fn is_authorized(sb: &Sandbox, asset: &Asset, account: &[u8; 20]) -> bool {
+    if let Some(id) = asset.token_id() {
+        // An offer's owner needs no place for it yet.
+        return super::tokens::may_hold(sb, &id, account, crate::tx::mpt::AuthType::WeakAuth).is_success();
+    }
     let Some(issuer) = asset.issuer else { return true };
     if *account == issuer {
         return true;
@@ -366,7 +377,7 @@ pub fn is_authorized_line_flag(line: &serde_json::Value, src: &[u8; 20], dst: &[
 pub fn mul_ratio_iou(a: IouAmount, num: u32, den: u32, round_up: bool) -> IouAmount {
     match mul_ratio_either(EitherAmount::Iou(a), num, den, round_up) {
         EitherAmount::Iou(v) => v,
-        EitherAmount::Xrp(_) => a,
+        _ => a,
     }
 }
 
@@ -435,8 +446,20 @@ pub fn transfer_rate(sb: &Sandbox, issuer: &[u8; 20], currency: &[u8; 20]) -> u3
         .unwrap_or(QUALITY_ONE)
 }
 
+/// `transferRate(view, asset)`.
+pub fn asset_rate(sb: &Sandbox, asset: &Asset) -> u32 {
+    match (asset.token_id(), asset.issuer) {
+        (Some(id), _) => super::tokens::fee_rate(sb, &id),
+        (None, Some(issuer)) => transfer_rate(sb, &issuer, &asset.currency),
+        (None, None) => QUALITY_ONE,
+    }
+}
+
 /// `getBookBase(book)`: the 24-byte prefix every page of a book shares.
 pub fn book_base(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Hash256 {
+    if input.mpt.is_some() || output.mpt.is_some() {
+        return token_book(input, output, domain);
+    }
     let (pi, gi) = (input.issuer.unwrap_or([0; 20]), output.issuer.unwrap_or([0; 20]));
     let mut k = match domain {
         Some(d) => keylet::book_base_domain(&input.currency, &output.currency, &pi, &gi, d),
@@ -446,6 +469,34 @@ pub fn book_base(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Has
     // quality — zeroed, so `succ(base, next)` starts BEFORE the best page.
     k.0[24..32].copy_from_slice(&[0u8; 8]);
     k
+}
+
+/// A book with a token on one side or on both: a mark says which.
+fn token_book(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Hash256 {
+    let mut b = vec![0x00, 0x42];
+    match (input.token_id(), output.token_id()) {
+        (None, Some(o)) => {
+            b.push(1);
+            b.extend(input.currency);
+            b.extend(o);
+            b.extend(input.issuer.unwrap_or([0; 20]));
+        }
+        (Some(i), None) => {
+            b.push(2);
+            b.extend(i);
+            b.extend(output.currency);
+            b.extend(output.issuer.unwrap_or([0; 20]));
+        }
+        (i, o) => {
+            b.push(3);
+            b.extend(i.unwrap_or([0; 24]));
+            b.extend(o.unwrap_or([0; 24]));
+        }
+    }
+    b.extend(domain.iter().flat_map(|d| d.0));
+    let mut k = xrpl_core::crypto::signing::sha512_half(&b);
+    k[24..].fill(0);
+    Hash256(k)
 }
 
 /// `view.succ(key, last)`: the first existing key strictly greater than
@@ -532,6 +583,9 @@ fn amount_asset(v: &serde_json::Value) -> Option<Asset> {
     if v.is_string() {
         return Some(Asset::XRP);
     }
+    if v.get("mpt_issuance_id").is_some() {
+        return crate::tx::mpt::parse_asset(v).map(|a| Asset::from(&a));
+    }
     let cur = v.get("currency").and_then(|c| c.as_str()).and_then(|s| {
         if s.len() == 40 {
             let raw = hex::decode(s).ok()?;
@@ -546,7 +600,15 @@ fn amount_asset(v: &serde_json::Value) -> Option<Asset> {
         }
     })?;
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
-    Some(Asset { currency: cur, issuer: Some(issuer) })
+    Some(Asset::iou(cur, issuer))
+}
+
+/// An offer's amount: of a token every digit, of an issued currency its sixteen.
+pub(super) fn offer_amount(v: &serde_json::Value) -> (bool, (u128, i32)) {
+    match crate::tx::mpt::parse_mpt_amount(v) {
+        Some((_, n)) => (false, (u128::from(n), 0)),
+        None => signed_value(v),
+    }
 }
 
 /// Read an Offer ledger entry (None when the key holds anything else).
@@ -560,8 +622,8 @@ pub fn read_offer(sb: &Sandbox, key: &Hash256) -> Option<OfferEntry> {
     let tg = json.get("TakerGets")?;
     let asset_in = amount_asset(tp)?;
     let asset_out = amount_asset(tg)?;
-    let taker_pays = signed_value(tp);
-    let taker_gets = signed_value(tg);
+    let taker_pays = offer_amount(tp);
+    let taker_gets = offer_amount(tg);
     let expiration = json.get("Expiration").and_then(|v| v.as_u64());
     let domain = json.get("DomainID").and_then(|v| v.as_str()).and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()).map(Hash256);
     Some(OfferEntry { key: *key, owner, asset_in, asset_out, taker_pays, taker_gets, expiration, domain, json })
@@ -587,6 +649,10 @@ pub fn mul_ratio_either(amt: EitherAmount, num: u32, den: u32, round_up: bool) -
             }
             EitherAmount::Xrp(r)
         }
+        EitherAmount::Mpt(v) => EitherAmount::Mpt(super::tokens::try_ratio(v, num, den, round_up).unwrap_or_else(|| {
+            super::exception::throw_overflow();
+            0
+        })),
         EitherAmount::Iou(a) => {
             if a.mantissa == 0 {
                 return EitherAmount::Iou(IouAmount::ZERO);
@@ -675,6 +741,13 @@ pub fn account_send_fee(ps: &mut PaymentSandbox, from: &[u8; 20], to: &[u8; 20],
     }
     match amount {
         EitherAmount::Xrp(d) => xrp_send(ps, from, to, d),
+        EitherAmount::Mpt(v) => {
+            let Some(id) = asset.token_id() else { return Err(crate::ledger::transactor::TxResult::TecInternal) };
+            match super::tokens::send(ps, from, to, &id, v, waive_fee, true) {
+                crate::ledger::transactor::TxResult::Success => Ok(()),
+                no => Err(no),
+            }
+        }
         EitherAmount::Iou(a) => {
             let issuer = asset.issuer.unwrap_or([0; 20]);
             use crate::tx::alphanet::tokens;

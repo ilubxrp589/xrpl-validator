@@ -13,7 +13,7 @@ const ROLLING: u32 = 2;
 const TRUNCATED: Math = Math(Rounding::TowardsZero);
 
 type Id = [u8; 20];
-type Token = [u8; 24];
+pub(super) type Token = [u8; 24];
 
 /// Whether vaults are as AlphaNet's here: only its amendment gives them windows, fees and classes.
 pub(crate) fn here(rules: &Sandbox) -> bool {
@@ -97,14 +97,18 @@ pub(super) fn keep(sb: &mut Sandbox, k: Hash256, e: &mut Value, asset: HeldAsset
 }
 
 pub(crate) fn fit(e: &mut Value, asset: HeldAsset) -> Step {
-    const KEPT: [&str; 18] = [
+    const KEPT: [&str; 20] = [
         "AssetsTotal", "AssetsAvailable", "AssetsMaximum", "LossUnrealized", "YieldUnrealized", "AssetsDeployed", "UnearnedInterest", "CoverAvailable",
         "HighWaterMark", "CostBasis", "DebtTotal", "DebtMaximum", "PrincipalOutstanding", "TotalValueOutstanding", "ManagementFeeOutstanding",
-        "AccruedInterest", "InterestAccrued", "DeployedMaximum",
+        "AccruedInterest", "InterestAccrued", "DeployedMaximum", "RecoveryVault", "RecoveryCover",
     ];
     for f in KEPT.iter().filter(|f| has(e, f)).collect::<Vec<_>>() {
         let n = round_number_to_asset(asset, number_field(e, f), Rounding::ToNearest).map_err(|_| TxResult::TefException)?;
-        set_number_field(e, f, n, if **f == *"DeployedMaximum" { Soe::Required } else { Soe::Default });
+        set_number_field(e, f, n, if ["DeployedMaximum", "RecoveryVault", "RecoveryCover"].contains(f) { Soe::Required } else { Soe::Default });
+    }
+    // The sums of its classes too.
+    for t in e.get_mut("Tranches").and_then(|t| t.as_array_mut()).into_iter().flatten() {
+        fit(&mut t["Tranche"], asset)?;
     }
     Ok(())
 }
@@ -132,7 +136,7 @@ fn earned(sb: &Sandbox, v: &Value) -> Said<Number> {
 }
 
 /// `netAssetsTotal`.
-fn net(sb: &Sandbox, k: &Hash256, v: &Value) -> Said<Number> {
+pub(super) fn net(sb: &Sandbox, k: &Hash256, v: &Value) -> Said<Number> {
     let all = total(v)?;
     if !enabled(sb, "LendingProtocolV1_1") {
         return Ok(all);
@@ -150,7 +154,7 @@ pub(crate) fn base(v: &Value) -> Said<i32> {
     Ok(if integral(&asset(v)?) { 0 } else { -(u32_of(v, "Scale").unwrap_or(0) as i32) })
 }
 
-fn scale_of(n: Number, asset: HeldAsset, how: Math) -> Said<i32> {
+pub(super) fn scale_of(n: Number, asset: HeldAsset, how: Math) -> Said<i32> {
     scale(n, asset, how.0).map_err(|_| TxResult::TefException)
 }
 
@@ -165,7 +169,7 @@ pub(crate) fn grid(v: &Value) -> Said<i32> {
 }
 
 /// `posteriorScale`.
-fn grid_after(v: &Value, was: Number, by: Number) -> Said<i32> {
+pub(super) fn grid_after(v: &Value, was: Number, by: Number) -> Said<i32> {
     let (then, asset) = (NEAR.add(was, by)?, asset(v)?);
     if version(v) == 2 { live(then, asset, base(v)?) } else { scale_of(then, asset, NEAR) }
 }
@@ -208,7 +212,7 @@ fn may_grow(v: &Value, a: &Amount) -> Step {
 }
 
 /// `isOnVaultBaseGrid`.
-fn fits_grid(asset: HeldAsset, n: Number, base: i32) -> bool {
+pub(super) fn fits_grid(asset: HeldAsset, n: Number, base: i32) -> bool {
     let same = |m: Said<Number>| m == Ok(n);
     holding::is_representable(&asset, n)
         && same(sum(asset, n, NEAR).map(|a| a.number()))
@@ -270,7 +274,7 @@ fn since(sb: &Sandbox, v: &Value) -> Option<(u64, u64, u64)> {
 }
 
 /// `inDealingWindow`.
-fn deals_now(sb: &Sandbox, v: &Value) -> bool {
+pub(super) fn deals_now(sb: &Sandbox, v: &Value) -> bool {
     let window = u64::from(u32_of(v, "DealingWindow").unwrap_or(0));
     !rolls(v) || since(sb, v).is_some_and(|(ran, _, every)| ran % every < window)
 }
@@ -281,14 +285,14 @@ fn window_end(sb: &Sandbox, v: &Value) -> u32 {
     since(sb, v).map_or(0, |(ran, start, every)| (start + ran - ran % every + window) as u32)
 }
 
-/// `struckPriceInForce`, for a deposit.
-fn struck(sb: &Sandbox, v: &Value) -> Option<Number> {
+/// `struckPriceInForce`: for a deposit `StruckDepositPrice`, for a withdrawal `StruckPrice`.
+pub(super) fn struck(sb: &Sandbox, v: &Value, price: &str) -> Option<Number> {
     let holds = rolls(v) && deals_now(sb, v) && u32_of(v, "StruckUntil").unwrap_or(0) == window_end(sb, v);
-    Some(number_field(v, "StruckDepositPrice")).filter(|p| holds && *p > ZERO)
+    Some(number_field(v, price)).filter(|p| holds && *p > ZERO)
 }
 
 /// `strikeWindowPrice`: the first who deals in a window sets its price.
-fn strike(sb: &Sandbox, k: &Hash256, v: &mut Value, shares: u64) -> Step {
+pub(super) fn strike(sb: &Sandbox, k: &Hash256, v: &mut Value, shares: u64) -> Step {
     let end = window_end(sb, v);
     if !rolls(v) || !deals_now(sb, v) || u32_of(v, "StruckUntil").unwrap_or(0) == end || shares == 0 {
         return Ok(());
@@ -305,13 +309,13 @@ fn strike(sb: &Sandbox, k: &Hash256, v: &mut Value, shares: u64) -> Step {
     Ok(())
 }
 
-fn whole(n: u64) -> Number {
+pub(super) fn whole(n: u64) -> Number {
     Number::from_parts(false, u128::from(n), 0, Rounding::ToNearest).unwrap_or(ZERO)
 }
 
 // ---- classes --------------------------------------------------------------------------------------------------------
 
-fn token_of(v: &Value, f: &str) -> Option<Token> {
+pub(super) fn token_of(v: &Value, f: &str) -> Option<Token> {
     hex::decode(v[f].as_str()?).ok()?.try_into().ok()
 }
 
@@ -320,11 +324,11 @@ pub(crate) fn share_of_class(t: &Value) -> Option<Token> {
     token_of(&t["Tranche"], "ShareMPTID")
 }
 
-fn tranches(v: &Value) -> Vec<Value> {
+pub(super) fn tranches(v: &Value) -> Vec<Value> {
     v["Tranches"].as_array().into_iter().flatten().map(|t| t["Tranche"].clone()).collect()
 }
 
-fn put_tranches(v: &mut Value, all: &[Value]) {
+pub(super) fn put_tranches(v: &mut Value, all: &[Value]) {
     v["Tranches"] = json!(all.iter().map(|t| json!({"Tranche": t})).collect::<Vec<_>>());
 }
 
@@ -341,7 +345,7 @@ fn claim(sb: &Sandbox, v: &Value, t: &Value) -> Said<Number> {
 }
 
 /// `vaultClassValue`: of `gross`, the classes in their order, the equity what is left.
-fn class_worth(sb: &Sandbox, v: &Value, class: Option<usize>, gross: Number) -> Said<Number> {
+pub(super) fn class_worth(sb: &Sandbox, v: &Value, class: Option<usize>, gross: Number) -> Said<Number> {
     let mut left = most(gross, ZERO);
     for (i, t) in tranches(v).iter().enumerate() {
         let n = least(claim(sb, v, t)?, left);
@@ -354,7 +358,7 @@ fn class_worth(sb: &Sandbox, v: &Value, class: Option<usize>, gross: Number) -> 
 }
 
 /// `settleTranches`.
-fn settle_classes(sb: &Sandbox, v: &mut Value) -> Step {
+pub(super) fn settle_classes(sb: &Sandbox, v: &mut Value) -> Step {
     let mut all = tranches(v);
     for t in &mut all {
         let interest = NEAR.sub(claim(sb, v, t)?, number_field(t, "PrincipalOutstanding"))?;
@@ -367,7 +371,7 @@ fn settle_classes(sb: &Sandbox, v: &mut Value) -> Step {
 }
 
 /// `trancheMargins`: how much more each class could be owed with the equity it needs behind it.
-fn margins(sb: &Sandbox, v: &Value) -> Said<Vec<Number>> {
+pub(super) fn margins(sb: &Sandbox, v: &Value) -> Said<Vec<Number>> {
     let gross = NEAR.sub(total(v)?, number_field(v, "LossUnrealized"))?;
     let mut claims = ZERO;
     let mut all = Vec::new();
@@ -379,8 +383,13 @@ fn margins(sb: &Sandbox, v: &Value) -> Said<Vec<Number>> {
     Ok(all)
 }
 
+/// `trancheCoverageBreached`: with money lent, a class has less behind it than it needs, and less than it had.
+pub(super) fn uncovered(sb: &Sandbox, v: &Value, before: &[Number]) -> Said<bool> {
+    Ok(total(v)? > number_field(v, "AssetsAvailable") && margins(sb, v)?.iter().zip(before).any(|(now, was)| *now < ZERO && now < was))
+}
+
 /// `vaultClassForTx`: the class a transaction deals in: its share, and which tranche (None: the equity).
-fn class_of(v: &Value, tx: &TxFields) -> Option<(Token, Option<usize>)> {
+pub(crate) fn class_of(v: &Value, tx: &TxFields) -> Option<(Token, Option<usize>)> {
     let equity = token_of(v, "ShareMPTID")?;
     let find = |share: Token| {
         if share == equity {
@@ -531,7 +540,7 @@ fn changed(tx: &TxFields, sb: &mut Sandbox) -> Step {
 
 // ---- money into it --------------------------------------------------------------------------------------------------
 
-const COVERAGE: TxResult = TxResult::Own("tecTRANCHE_COVERAGE");
+pub(super) const COVERAGE: TxResult = TxResult::Own("tecTRANCHE_COVERAGE");
 
 pub(crate) fn deposit_preclaim(tx: &TxFields, sb: &Sandbox) -> TxResult {
     told(may_deposit(tx, sb))
@@ -630,7 +639,7 @@ fn deposited(tx: &TxFields, sb: &mut Sandbox) -> Step {
     no(net_paid.is_zero() || net_paid.negative, TxResult::PrecisionLoss)?;
     // What overflows here is `tecPATH_DRY`.
     let dry = |r: TxResult| if r == TxResult::TefException { TxResult::PathDry } else { r };
-    let price = if classes { None } else { struck(sb, &v) };
+    let price = if classes { None } else { struck(sb, &v, "StruckDepositPrice") };
     let worth = if classes { worth } else { net(sb, &k, &v)? };
     let digits = u32_of(&v, "Scale").unwrap_or(0) as i32;
     let priced = || -> Said<(u64, Amount)> {
@@ -668,10 +677,7 @@ fn deposited(tx: &TxFields, sb: &mut Sandbox) -> Step {
     }
     let limit = number_field(&v, "AssetsMaximum");
     no(!limit.is_zero() && total(&v)? > limit, TxResult::LimitExceeded)?;
-    if classes && total(&v)? > number_field(&v, "AssetsAvailable") {
-        let worse = margins(sb, &v)?.iter().zip(&before).any(|(now, was)| *now < ZERO && now < was);
-        no(worse, COVERAGE)?;
-    }
+    no(classes && uncovered(sb, &v, &before)?, COVERAGE)?;
     keep(sb, k, &mut v, asset)?;
     step(holding::account_send(sb, &me, &pool, &all, true))?;
     let given = Amount { asset: HeldAsset::Mpt(share), negative: false, mantissa: shares, exponent: 0 };

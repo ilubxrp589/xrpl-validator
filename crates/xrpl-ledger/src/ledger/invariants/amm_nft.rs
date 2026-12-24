@@ -239,6 +239,8 @@ pub struct ValidAMM {
     amm_deleted: bool,
     /// The pool as it ends, when it is one of AlphaNet's with another curve (`CurveType`).
     curved: Option<Value>,
+    /// AlphaNet's pools of ranges and of bins the transaction reached, with their ticks.
+    touched: crate::tx::alphanet::pool_checks::Touched,
 }
 
 impl ValidAMM {
@@ -379,6 +381,7 @@ impl Invariant for ValidAMM {
     const ABOUT: &'static str = "AMM pools stay backed by assets for all their LP tokens";
 
     fn visit(&mut self, c: &Change<'_>) {
+        self.touched.visit(c.key, c.before, c.after, c.is_delete);
         if c.is_delete {
             if let Some(b) = c.before {
                 if entry_type(b) == Some("AMM") {
@@ -413,6 +416,16 @@ impl Invariant for ValidAMM {
         if !cx.is_tes() && cx.result != "tecINCOMPLETE" {
             return Ok(());
         }
+        self.finalize_type(cx)?;
+        match self.touched.fault(&|k| cx.view.read(k)) {
+            Some(why) if cx.view.enabled("fixAMMv1_3") => Err(why),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl ValidAMM {
+    fn finalize_type(&self, cx: &Ctx<'_>) -> Result<(), String> {
         let tx_type = cx.tx.tx_type.as_str();
         // Only AMMWithdraw, AMMClawback and AMMDelete may delete an AMM (fixCleanup3_3_0).
         if self.amm_deleted
@@ -472,7 +485,7 @@ impl Invariant for ValidAMM {
                 // fixCleanup3_5_0 (rippled 3.5.0 AMMInvariant.cpp:128-137): the burn can't leave the LP balance below
                 // sqrt(pool1 x pool2) / 10000. Reached only when neither arm above fired (rippled's `else if`), and
                 // it fails whatever `enforce` (fixAMMv1_3) is.
-                if cx.view.enabled("fixCleanup3_5_0") {
+                if cx.view.enabled("fixCleanup3_5_0") && !cx.view.enabled("VaultContinuousAccrual") {
                     if let (Some(amm), Some(lpt)) = (self.amm_account, self.lpt_after.as_ref()) {
                         match lp_token_floor_holds(cx, &amm, lpt) {
                             Found::Holds => {}

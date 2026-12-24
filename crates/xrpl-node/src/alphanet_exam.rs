@@ -133,6 +133,8 @@ pub struct Report {
     pub ledgers: usize,
     pub same: usize,
     pub said: Vec<String>,
+    /// How often each type came with these flags to this result: what the ledgers try, and what they do not.
+    pub seen: BTreeMap<String, usize>,
 }
 
 /// Apply every ledger of these files; tell up to `show` differences, of one type if `only` names it.
@@ -145,6 +147,7 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
     let mut said = Vec::new();
     let mut marks: BTreeMap<String, Mark> = BTreeMap::new();
     let (mut ledgers, mut same) = (0, 0);
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
     for path in paths {
         let mut text = String::new();
         let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -163,6 +166,10 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
         for l in chain["ledgers"].as_array().unwrap().iter().skip(1) {
             let number = |f: &str| l[f].as_u64().or_else(|| l[f].as_str()?.parse().ok()).unwrap_or(0);
             let seq = number("seq") as u32;
+            // `EXAM_TRACE=<ledger>`: how the payment engine gets there, for one of them.
+            if let Ok(only) = std::env::var("EXAM_TRACE") {
+                if only == seq.to_string() { std::env::set_var("XRPL_FLOW_TRACE", "1") } else { std::env::remove_var("XRPL_FLOW_TRACE") }
+            }
             state.header.sequence = seq - 1;
             state.header.total_coins = number("total_coins");
             state.header.parent_hash = key(l["parent_hash"].as_str().unwrap());
@@ -178,6 +185,8 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
             for (i, tx) in txs.iter().enumerate() {
                 let m = marks.entry(tx.kind.clone()).or_default();
                 m.all += 1;
+                let flags = tx.json["Flags"].as_u64().unwrap_or(0) & 0x3FFF_FFFF;
+                *seen.entry(format!("{} {flags:#x} {}", tx.kind, tx.want)).or_default() += 1;
                 // Applied with the one that sent it, which told what it came to.
                 if tx.parent.is_some() {
                     match inner.pop_front() {
@@ -192,12 +201,16 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
                 let Some(fields) = build_txfields(&tx.json) else { continue };
                 // With the checks a ledger ends with (`checkInvariants`), as xrpld runs them.
                 let _ = take_fuel();
-                let (code, mut mods) = with_mode(Mode::Enforce, || native_apply_one(&state, &fields));
+                let (code, mut mods) = with_mode(if std::env::var("EXAM_UNCHECKED").is_ok() { Mode::Watch } else { Mode::Enforce }, || native_apply_one(&state, &fields));
                 let code = match (take_fuel(), tx.fuel) {
                     (ours, theirs) if ours == theirs => code,
                     (ours, theirs) => format!("{code} for {ours:?} fuel, not {theirs:?}"),
                 };
                 let broken: Vec<String> = take_enforced().iter().flat_map(|e| &e.failures).map(|f| format!("{f:?}")).collect();
+                // `EXAM_BROKEN`: also why a result is refused that both refuse.
+                if tx.want == "tecINVARIANT_FAILED" && code == tx.want && std::env::var("EXAM_BROKEN").is_ok() {
+                    said.push(format!("{net} #{seq} {} {}: refused by both: {}", tx.kind, &tx.hash[..12], broken.join("; ")));
+                }
                 let mut touched = take_inner_touched();
                 inner = take_inner_results().into();
                 let ids: Vec<String> = txs.iter().filter(|t| t.parent.as_ref() == Some(&tx.hash)).map(|t| t.hash.clone()).collect();
@@ -230,7 +243,13 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
             update_skip_list(&mut state, &mut dirty, seq, l["parent_hash"].as_str().unwrap());
             // Every entry that changed here or there.
             let changed = l["changed"].as_object().unwrap();
-            let keys: BTreeSet<[u8; 32]> = changed.keys().map(|k| key(k).0).chain(dirty.iter().map(|k| k.0)).collect();
+            let mut keys: BTreeSet<[u8; 32]> = changed.keys().map(|k| key(k).0).chain(dirty.iter().map(|k| k.0)).collect();
+            // From a public server only what the metadata name is known (`by_meta`); that nothing else changed, the state's hash tells.
+            let by_meta = l["by_meta"].as_bool().unwrap_or(false);
+            let lists = [xrpl_ledger::ledger::keylet::skip_list_key(), crate::native_apply::skip_every_key(seq - 1)];
+            if by_meta {
+                lists.iter().for_each(|k| drop(keys.remove(&k.0)));
+            }
             let mut wrong = false;
             for k in keys {
                 let name = hex::encode_upper(k);
@@ -268,6 +287,18 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
                     None => state.state_map.delete(&Hash256(k)).map(|_| ()),
                 };
             }
+            if by_meta {
+                for k in lists {
+                    let ours = state.state_map.lookup(&k).filter(|b| b.first() == Some(&b'{')).and_then(|b| encode_leaf(b).ok());
+                    if let Some(b) = ours {
+                        let _ = state.state_map.insert(k, b);
+                    }
+                }
+                if state.state_map.root_hash() != key(l["account_hash"].as_str().unwrap()) {
+                    said.push(format!("{net} #{seq}: the state's hash is another"));
+                    wrong = true;
+                }
+            }
             for (i, tx) in txs.iter().enumerate() {
                 if !blamed.contains(&i) {
                     marks.entry(tx.kind.clone()).or_default().entries += 1;
@@ -278,5 +309,5 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize)
             same += usize::from(!wrong);
         }
     }
-    Report { marks, ledgers, same, said }
+    Report { marks, ledgers, same, said, seen }
 }

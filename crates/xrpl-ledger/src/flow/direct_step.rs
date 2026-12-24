@@ -106,7 +106,7 @@ impl DirectStep {
     /// its positive balance (redeems) or the destination's limit plus the
     /// (non-positive) balance (issues).
     fn max_payment_flow(&self, sb: &PaymentSandbox) -> (IouAmount, DebtDirection) {
-        let asset = Asset { currency: self.currency, issuer: Some(self.dst) };
+        let asset = Asset::iou(self.currency, self.dst);
         let src_owed = account_holds_signed_iou(sb, &self.src, &asset, FreezeHandling::IgnoreFreeze);
         if src_owed.signum() > 0 {
             return (src_owed, DebtDirection::Redeems);
@@ -164,7 +164,7 @@ impl DirectStep {
     /// The issuer `rippleCredit` moves the amount in: the destination when
     /// the source redeems, the source when it issues.
     fn src_to_dst_asset(&self, src_debt_dir: DebtDirection) -> Asset {
-        Asset { currency: self.currency, issuer: Some(if redeems(src_debt_dir) { self.dst } else { self.src }) }
+        Asset::iou(self.currency, if redeems(src_debt_dir) { self.dst } else { self.src })
     }
 
     fn set_cache_limiting(&mut self, fwd_in: IouAmount, fwd_src_to_dst: IouAmount, fwd_out: IouAmount, src_debt_dir: DebtDirection) {
@@ -275,7 +275,7 @@ impl DirectStep {
         // by the hop's other end. Every hop, a one-step strand included; a hop
         // in a pool asset of the AMM account is not its LPToken and passes.
         // The tec stands as the payment's result (StepCheckError::Code).
-        if crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) {
+        if crate::ledger::amendments::fix_cleanup_3_5_0_released(sb.sandbox()) {
             let from_amm = sle_src.get("AMMID").is_some();
             let (holder, lpt_issuer) = if from_amm { (self.dst, self.src) } else { (self.src, self.dst) };
             let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sb.sandbox(), &holder, &self.currency, &lpt_issuer);
@@ -350,7 +350,7 @@ impl Step for DirectStep {
                 return c.src_debt_dir;
             }
         }
-        let asset = Asset { currency: self.currency, issuer: Some(self.dst) };
+        let asset = Asset::iou(self.currency, self.dst);
         let src_owed = account_holds_signed_iou(sb, &self.src, &asset, FreezeHandling::IgnoreFreeze);
         if src_owed.signum() > 0 { DebtDirection::Redeems } else { DebtDirection::Issues }
     }

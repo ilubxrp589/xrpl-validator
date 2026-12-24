@@ -104,6 +104,13 @@ impl QualityFunction {
         Ok(Some(out))
     }
 
+    /// `satisfiesAvgQ`: whether so much goes at this quality or better.
+    pub fn satisfies_avg_q(&self, quality: Quality, out: Number) -> Result<bool, NumberError> {
+        let r = Rounding::ToNearest;
+        let one = Number::new(1, 0, r)?;
+        Ok(self.m.mul(out, r)?.add(self.b, r)? >= one.div(quality.rate(), r)?)
+    }
+
     pub fn m_parts(&self) -> (bool, u64, i32) {
         (self.m.negative, self.m.mantissa, self.m.exponent)
     }

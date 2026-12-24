@@ -149,7 +149,7 @@ fn alice_offer() -> TxFields {
 }
 
 fn usd_asset() -> Asset {
-    Asset { currency: usd(), issuer: Some(GW) }
+    Asset::iou(usd(), GW)
 }
 
 #[test]

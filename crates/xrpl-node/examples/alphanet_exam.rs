@@ -1,6 +1,6 @@
 //! Feature `pq`: the engine sits the exam (`xrpl_node::alphanet_exam`) and shows its marks.
 //!
-//!   alphanet_exam <chain.json.gz …> [--type T] [--show N]
+//!   alphanet_exam <chain.json.gz …> [--type T] [--show N] [--seen]
 //!
 //! Exit 0: every ledger is the same to the byte.
 
@@ -20,5 +20,8 @@ fn main() {
     }
     println!("{:<28}{:>6}{:>10}{:>12}{:>10}", "ALL", total.all, total.code, total.entries, total.no_code);
     println!("{} of {} ledgers the same to the byte", r.same, r.ledgers);
+    if args.iter().any(|a| a == "--seen") {
+        r.seen.iter().for_each(|(what, n)| println!("seen {what} {n}"));
+    }
     std::process::exit(i32::from(r.same != r.ledgers));
 }

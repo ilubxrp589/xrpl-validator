@@ -191,31 +191,78 @@ impl Ord for IouAmount {
 /// engine's u128 budgets convert without a bounds check at every site).
 pub type XrpAmount = i128;
 
+/// What an amount is counted in. `true` is XRP and `false` an issued currency, as most callers ask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unit {
+    Xrp,
+    Iou,
+    /// A token (MPT): whole units up to int64's largest.
+    Mpt,
+}
+
+impl From<bool> for Unit {
+    fn from(xrp: bool) -> Unit {
+        if xrp { Unit::Xrp } else { Unit::Iou }
+    }
+}
+
+impl Unit {
+    /// `Asset::integral()`: whole units only.
+    pub fn whole(self) -> bool {
+        self != Unit::Iou
+    }
+}
+
 /// `EitherAmount` (EitherAmount.h): the one currency-agnostic amount a Step
-/// hands up and down a strand. MPT arrives with the MPTEndpointStep slice.
+/// hands up and down a strand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EitherAmount {
     Xrp(XrpAmount),
     Iou(IouAmount),
+    /// `MPTAmount`, an int64 there (amendment MPTokensV2).
+    Mpt(i128),
 }
 
 impl EitherAmount {
     pub fn is_zero(&self) -> bool {
         match self {
-            EitherAmount::Xrp(d) => *d == 0,
+            EitherAmount::Xrp(d) | EitherAmount::Mpt(d) => *d == 0,
             EitherAmount::Iou(a) => a.is_zero(),
         }
     }
     pub fn xrp(&self) -> XrpAmount {
         match self {
             EitherAmount::Xrp(d) => *d,
-            EitherAmount::Iou(_) => panic!("EitherAmount: XRP expected, IOU held"),
+            _ => panic!("EitherAmount: XRP expected, IOU held"),
         }
     }
     pub fn iou(&self) -> IouAmount {
         match self {
             EitherAmount::Iou(a) => *a,
-            EitherAmount::Xrp(_) => panic!("EitherAmount: IOU expected, XRP held"),
+            _ => panic!("EitherAmount: IOU expected, XRP held"),
+        }
+    }
+    pub fn mpt(&self) -> i128 {
+        match self {
+            EitherAmount::Mpt(v) => *v,
+            _ => panic!("EitherAmount: a token expected"),
+        }
+    }
+    pub fn unit(&self) -> Unit {
+        match self {
+            EitherAmount::Xrp(_) => Unit::Xrp,
+            EitherAmount::Iou(_) => Unit::Iou,
+            EitherAmount::Mpt(_) => Unit::Mpt,
+        }
+    }
+    pub fn is_mpt(&self) -> bool {
+        self.unit() == Unit::Mpt
+    }
+    /// `Number{amount}`.
+    pub fn number(&self) -> Number {
+        match self {
+            EitherAmount::Iou(a) => a.number(),
+            EitherAmount::Xrp(d) | EitherAmount::Mpt(d) => Number::from_parts(*d < 0, d.unsigned_abs(), 0, Rounding::ToNearest).unwrap_or(Number::ZERO),
         }
     }
     pub fn is_xrp(&self) -> bool {
@@ -223,7 +270,7 @@ impl EitherAmount {
     }
     pub fn negative(&self) -> bool {
         match self {
-            EitherAmount::Xrp(d) => *d < 0,
+            EitherAmount::Xrp(d) | EitherAmount::Mpt(d) => *d < 0,
             EitherAmount::Iou(a) => a.negative && a.mantissa != 0,
         }
     }
@@ -235,6 +282,7 @@ impl EitherAmount {
     pub fn sub(self, other: EitherAmount) -> EitherAmount {
         match (self, other) {
             (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => EitherAmount::Xrp(a - b),
+            (EitherAmount::Mpt(a), EitherAmount::Mpt(b)) => EitherAmount::Mpt(a - b),
             (EitherAmount::Iou(a), EitherAmount::Iou(b)) => EitherAmount::Iou(a.sub(b)),
             _ => panic!("EitherAmount: mixed XRP/IOU subtraction"),
         }
@@ -242,6 +290,7 @@ impl EitherAmount {
     pub fn add(self, other: EitherAmount) -> EitherAmount {
         match (self, other) {
             (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => EitherAmount::Xrp(a + b),
+            (EitherAmount::Mpt(a), EitherAmount::Mpt(b)) => EitherAmount::Mpt(a + b),
             (EitherAmount::Iou(a), EitherAmount::Iou(b)) => EitherAmount::Iou(a.add(b)),
             _ => panic!("EitherAmount: mixed XRP/IOU addition"),
         }
@@ -251,9 +300,7 @@ impl EitherAmount {
     /// int64 drops (`checkedAdd`, MathUtilities.h): None when the exact sum
     /// is outside that range. The engine holds drops in i128, where such a
     /// sum does not wrap at all, so the bound is checked explicitly: without
-    /// it the engine carried on where rippled now stops. MPT has no variant
-    /// here (MPT strands are not ported), so rippled's MPT arm has nothing to
-    /// mirror.
+    /// it the engine carried on where rippled now stops. MPT is the same.
     ///
     /// An IOU adds through `Number`. A sum past the IOU range (P1, 3.5.0
     /// Steps.h:527-540, commit 5bdfe6329): under fixCleanup3_5_0 it is None
@@ -269,6 +316,9 @@ impl EitherAmount {
                 .checked_add(b)
                 .filter(|s| (i64::MIN as i128..=i64::MAX as i128).contains(s))
                 .map(EitherAmount::Xrp),
+            (EitherAmount::Mpt(a), EitherAmount::Mpt(b)) => {
+                a.checked_add(b).filter(|s| (i64::MIN as i128..=i64::MAX as i128).contains(s)).map(EitherAmount::Mpt)
+            }
             (EitherAmount::Iou(a), EitherAmount::Iou(b)) => match a.checked_add(b) {
                 Some(s) => Some(EitherAmount::Iou(s)),
                 None => {
@@ -283,7 +333,7 @@ impl EitherAmount {
     }
     pub fn cmp_like(&self, other: &EitherAmount) -> core::cmp::Ordering {
         match (self, other) {
-            (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => a.cmp(b),
+            (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) | (EitherAmount::Mpt(a), EitherAmount::Mpt(b)) => a.cmp(b),
             (EitherAmount::Iou(a), EitherAmount::Iou(b)) => a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal),
             _ => panic!("EitherAmount: mixed XRP/IOU comparison"),
         }
@@ -301,22 +351,42 @@ impl EitherAmount {
         self.cmp_like(other).is_ge()
     }
     /// `minPositiveAmount()`: one drop, or `IOUAmount{1, -81}`.
-    pub fn min_positive(xrp: bool) -> EitherAmount {
-        if xrp {
-            EitherAmount::Xrp(1)
-        } else {
-            EitherAmount::Iou(IouAmount { negative: false, mantissa: 1_000_000_000_000_000, exponent: K_MIN_OFFSET })
+    pub fn min_positive(unit: impl Into<Unit>) -> EitherAmount {
+        match unit.into() {
+            Unit::Xrp => EitherAmount::Xrp(1),
+            Unit::Iou => EitherAmount::Iou(IouAmount { negative: false, mantissa: 1_000_000_000_000_000, exponent: K_MIN_OFFSET }),
+            Unit::Mpt => EitherAmount::Mpt(1),
+        }
+    }
+    /// `toMaxAmount`: the most there can be of it.
+    pub fn most(unit: Unit) -> EitherAmount {
+        match unit {
+            Unit::Xrp => EitherAmount::Xrp(100_000_000_000_000_000),
+            Unit::Iou => EitherAmount::Iou(IouAmount { negative: false, mantissa: 9_999_999_999_999_999, exponent: K_MAX_OFFSET }),
+            Unit::Mpt => EitherAmount::Mpt(i64::MAX as i128),
         }
     }
     /// The (mantissa, exponent) pair as the engine's `Me` (magnitude only).
     pub fn mantissa_exp(&self) -> (u128, i32) {
         match self {
-            EitherAmount::Xrp(d) => (d.unsigned_abs(), 0),
+            EitherAmount::Xrp(d) | EitherAmount::Mpt(d) => (d.unsigned_abs(), 0),
             EitherAmount::Iou(a) => (a.mantissa as u128, a.exponent),
         }
     }
-    pub fn zero(xrp: bool) -> EitherAmount {
-        if xrp { EitherAmount::Xrp(0) } else { EitherAmount::Iou(IouAmount::ZERO) }
+    pub fn zero(unit: impl Into<Unit>) -> EitherAmount {
+        match unit.into() {
+            Unit::Xrp => EitherAmount::Xrp(0),
+            Unit::Iou => EitherAmount::Iou(IouAmount::ZERO),
+            Unit::Mpt => EitherAmount::Mpt(0),
+        }
+    }
+    /// `getRate(out, in)`: the price `in / out` as a book files it; None where getRate answers 0.
+    pub fn rate(input: EitherAmount, out: EitherAmount) -> Option<u64> {
+        if input.is_mpt() || out.is_mpt() {
+            return super::tokens::rate(input, out);
+        }
+        let ((im, ie), (om, oe)) = (input.mantissa_exp(), out.mantissa_exp());
+        crate::ledger::keylet::rate_encode_native(im, ie, input.is_xrp(), om, oe, out.is_xrp())
     }
 }
 
@@ -412,6 +482,7 @@ impl core::fmt::Display for EitherAmount {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             EitherAmount::Xrp(d) => write!(f, "{d}drops"),
+            EitherAmount::Mpt(d) => write!(f, "{d}units"),
             EitherAmount::Iou(a) => write!(f, "{}{}e{}", if a.negative { "-" } else { "" }, a.mantissa, a.exponent),
         }
     }

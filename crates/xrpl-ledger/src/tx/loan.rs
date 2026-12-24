@@ -118,7 +118,7 @@
 //!   balance. LoanPay adds the fee to the cover and to the pseudo-account
 //!   together, LoanManage's default takes both down together.
 
-use crate::tx::alphanet::vaults;
+use crate::tx::alphanet::{lending, vaults};
 use crate::flow::st_amount::StError;
 use crate::ledger::amendments::{self as am, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
@@ -247,7 +247,7 @@ pub fn ledger_close_time(sandbox: &Sandbox) -> u32 {
 /// asset)` (STTakesAsset.cpp:13-50) first: the object's asset-valued Number
 /// fields rounded to the asset's precision at the thread's mode. SoeDefault
 /// fields at their default are dropped and the template checked.
-fn store(sandbox: &mut Sandbox, key: Hash256, obj: &mut Value, format: &LedgerFormat, asset: Option<HeldAsset>) -> M<TxResult> {
+pub(crate) fn store(sandbox: &mut Sandbox, key: Hash256, obj: &mut Value, format: &LedgerFormat, asset: Option<HeldAsset>) -> M<TxResult> {
     if let Some(asset) = asset {
         associate_asset(obj, asset, AMBIENT)?;
     }
@@ -367,7 +367,7 @@ pub fn loan_pay_base_fee(sandbox: &Sandbox, tx: &TxFields, base_fee: u64) -> M<u
         return Ok(normal);
     }
     let flags = tx_flags(tx);
-    if flags & (TF_LOAN_FULL_PAYMENT | TF_LOAN_LATE_PAYMENT) != 0 {
+    if flags & (TF_LOAN_FULL_PAYMENT | TF_LOAN_LATE_PAYMENT) != 0 || flags & u64::from(lending::ADD | lending::TAKE) != 0 {
         return Ok(normal);
     }
     let Some(loan) = loan_id(tx).and_then(|id| read_loan(sandbox, &id)) else { return Ok(normal) };
@@ -571,6 +571,12 @@ impl LoanSetTransactor {
             return Ok(TxResult::TefBadLedger);
         }
         let Some(principal) = tx_number(tx, "PrincipalRequested") else { return Ok(TxResult::TefBadLedger) };
+        let alphanet = vaults::here(sandbox);
+        if alphanet {
+            if let Err(refused) = lending::is_member(sandbox, &broker, &borrower) {
+                return Ok(refused);
+            }
+        }
 
         let vault_available = number_field(&vault, "AssetsAvailable");
         let vault_total = number_field(&vault, "AssetsTotal");
@@ -638,7 +644,12 @@ impl LoanSetTransactor {
         crate::tx::offer::owner_count_add(sandbox, &borrower, 1);
         let Some(borrower_root) = root_of(sandbox, &borrower) else { return Ok(TxResult::TefBadLedger) };
         let balance = if tx.account == borrower { prior_balance(sandbox, tx) } else { xrp_balance(&borrower_root) };
-        if balance < crate::ledger::fees::account_reserve(sandbox, uint(&borrower_root, "OwnerCount")) {
+        let mut needed = crate::ledger::fees::account_reserve(sandbox, uint(&borrower_root, "OwnerCount"));
+        if alphanet {
+            let fee = if tx.account == borrower { tx.account_fee() } else { 0 };
+            needed = needed.max(fee).saturating_add(lending::xrp_given(tx));
+        }
+        if balance < needed {
             return Ok(TxResult::InsufficientReserve);
         }
 
@@ -703,6 +714,12 @@ impl LoanSetTransactor {
         set_number_field(&mut loan, "PeriodicPayment", properties.periodic_payment, Soe::Required);
         set_number_field(&mut loan, "TotalValueOutstanding", properties.loan_state.value_outstanding, Soe::Default);
         set_number_field(&mut loan, "ManagementFeeOutstanding", properties.loan_state.management_fee_due, Soe::Default);
+
+        if alphanet {
+            if let Err(refused) = lending::secure(tx, sandbox, &mut loan, &broker, &borrower, asset) {
+                return Ok(refused);
+            }
+        }
 
         // The vault lends the principal.
         if on_grid {
@@ -794,6 +811,11 @@ impl Transactor for LoanSetTransactor {
         let Some(broker_pseudo) = account_of(&broker, "Account") else { return TxResult::TefInternal };
         if root_of(sandbox, &borrower).is_none() {
             return TxResult::NoAccount;
+        }
+        if vaults::here(sandbox) {
+            if let Err(refused) = lending::may_borrow(tx, sandbox, &broker, &borrower) {
+                return refused;
+            }
         }
         let Some((_, vault)) = vault_of(sandbox, &broker) else { return TxResult::TefBadLedger };
 
@@ -897,7 +919,7 @@ pub struct LoanManageTransactor;
 /// fixCleanup3_4_0 the next due date is put back: the normal one
 /// (`max(previous, start) + interval`) while that has not passed, else one
 /// interval from now.
-fn unimpair_loan(sandbox: &Sandbox, loan: &mut Value, vault: &mut Value, asset: HeldAsset) -> M<TxResult> {
+pub(crate) fn unimpair_loan(sandbox: &Sandbox, loan: &mut Value, vault: &mut Value, asset: HeldAsset) -> M<TxResult> {
     let vault_scale = lh::assets_total_scale(vault, AMBIENT)?;
     let loss_unrealized = number_field(vault, "LossUnrealized");
     let loss_reversed = lm::loan_vault_exposure(vault, loan)?;
@@ -928,7 +950,7 @@ impl LoanManageTransactor {
     /// (`AssetsTotal − AssetsAvailable`). fixCleanup3_4_0: only a late loan
     /// (tecTOO_SOON otherwise); before it a loan not yet late has its due
     /// date pulled to now.
-    fn impair_loan(sandbox: &Sandbox, loan: &mut Value, vault: &mut Value, asset: HeldAsset) -> M<TxResult> {
+    pub(crate) fn impair_loan(sandbox: &Sandbox, loan: &mut Value, vault: &mut Value, asset: HeldAsset) -> M<TxResult> {
         let rules = LoanRules::of(sandbox);
         let now = parent_close_time(sandbox);
         if rules.fix_cleanup_3_4_0 && !lm::is_payment_late(&rules, now, loan) {
@@ -1116,6 +1138,9 @@ impl Transactor for LoanManageTransactor {
 
     /// `LoanManage::preclaim` (LoanManage.cpp:64-132).
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return lending::manage_preclaim(tx, sandbox);
+        }
         let Some(loan) = loan_id(tx).and_then(|id| read_loan(sandbox, &id)) else { return TxResult::NoEntry };
         let loan_flags = obj_flags(&loan);
         let flags = tx_flags(tx);
@@ -1153,6 +1178,9 @@ impl Transactor for LoanManageTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return lending::manage(tx, sandbox);
+        }
         applied(sandbox, |sb| Self::apply(tx, sb))
     }
 }
@@ -1217,7 +1245,7 @@ fn conservation_balance(sandbox: &Sandbox, id: &[u8; 20], asset: &HeldAsset, mod
 /// The three balances of the check (LoanPay.cpp:634-640, :704-710): the
 /// submitter's, the vault pseudo-account's and the fee payee's — the last
 /// two zero when they are the submitter.
-fn conservation_balances(
+pub(crate) fn conservation_balances(
     sandbox: &Sandbox,
     account: &[u8; 20],
     vault_pseudo: &[u8; 20],
@@ -1239,7 +1267,7 @@ fn conservation_balances(
 /// The arithmetic of the check (LoanPay.cpp:711-786), for what it can
 /// throw: the scale the balances are compared at, each balance rounded to
 /// it, the two totals, the three changes and their total.
-fn conservation_arithmetic(before: &[Amount; 3], after: &[Amount; 3]) -> M<()> {
+pub(crate) fn conservation_arithmetic(before: &[Amount; 3], after: &[Amount; 3]) -> M<()> {
     const MAX_OFFSET: i32 = 80;
     let exponents: Vec<i32> = before.iter().chain(after.iter()).filter(|a| !a.is_zero()).map(|a| a.exponent).collect();
     let balance_scale = match (exponents.iter().min(), exponents.iter().max()) {
@@ -1329,7 +1357,6 @@ impl LoanPayTransactor {
         } else {
             LoanPaymentType::Regular
         };
-        let scheduled_before = vaults::scheduled(&loan);
         let parts = match lm::loan_make_payment(&rules, parent_close_time(sandbox), asset, &mut loan, &broker, &amount, payment_type)? {
             Ok(parts) => parts,
             Err(refused) => return Ok(refused),
@@ -1342,38 +1369,13 @@ impl LoanPayTransactor {
         let assets_available_before = number_field(&vault, "AssetsAvailable");
         let assets_total_before = number_field(&vault, "AssetsTotal");
         let paid_to_vault_raw = arith(parts.principal_paid.add(parts.interest_paid, AMBIENT))?;
-        let on_grid = vaults::on_grid_now(&vault);
-        let mut paid_to_vault = round_to_asset(asset, paid_to_vault_raw, vault_scale, Rounding::Downward)?;
-        let mut paid_to_broker = parts.fee_paid;
-        if on_grid {
-            let credit = |was, more| vaults::credit(&vault, was, more);
-            paid_to_vault = match credit(assets_available_before, paid_to_vault_raw) {
-                Ok(n) => n,
-                Err(refused) => return Ok(refused),
-            };
-            if !send_fee_to_owner {
-                paid_to_broker = match credit(cover_available, paid_to_broker) {
-                    Ok(n) => n,
-                    Err(refused) => return Ok(refused),
-                };
-            }
-        }
+        let paid_to_vault = round_to_asset(asset, paid_to_vault_raw, vault_scale, Rounding::Downward)?;
+        let paid_to_broker = parts.fee_paid;
 
-        let debt_total = debt_after(on_grid, debt_total, deltas.debt_total_delta.negated(), asset, vault_scale)?;
+        let debt_total = lm::adjust_imprecise_number(debt_total, deltas.debt_total_delta.negated(), asset, vault_scale)?;
         set_number_field(&mut broker, "DebtTotal", debt_total, Soe::Default);
-        if on_grid {
-            let income = scheduled_before.and_then(|was| arith(vaults::scheduled(&loan)?.sub(was, AMBIENT)).map_err(|_| TxResult::TefException));
-            let changed = income.and_then(|income| {
-                let by = vaults::Change { cash: Some(paid_to_vault), deployed: Some(parts.principal_paid.negated()), income: Some(income), ..Default::default() };
-                vaults::change(&mut vault, &by)
-            });
-            if let Err(refused) = changed {
-                return Ok(refused);
-            }
-        } else {
-            set_number_field(&mut vault, "AssetsAvailable", arith(assets_available_before.add(paid_to_vault, AMBIENT))?, Soe::Default);
-            set_number_field(&mut vault, "AssetsTotal", arith(assets_total_before.add(deltas.assets_total_delta, AMBIENT))?, Soe::Default);
-        }
+        set_number_field(&mut vault, "AssetsAvailable", arith(assets_available_before.add(paid_to_vault, AMBIENT))?, Soe::Default);
+        set_number_field(&mut vault, "AssetsTotal", arith(assets_total_before.add(deltas.assets_total_delta, AMBIENT))?, Soe::Default);
         if !send_fee_to_owner {
             set_number_field(&mut broker, "CoverAvailable", arith(cover_available.add(paid_to_broker, AMBIENT))?, Soe::Default);
         }
@@ -1389,18 +1391,13 @@ impl LoanPayTransactor {
         let assets_available_after = number_field(&vault, "AssetsAvailable");
         let assets_total_after = number_field(&vault, "AssetsTotal");
         if assets_available_after == assets_available_before {
-            // Too small a payment to move the vault's balance. Of a loan's last payment to a vault on a grid, the rest is forgiven.
-            if !on_grid || uint(&loan, "PaymentRemaining") != 0 {
-                return Ok(TxResult::PrecisionLoss);
-            }
-            if paid_to_vault.is_zero() && (paid_to_broker.is_zero() || broker_payee == account) {
-                return Ok(TxResult::Success);
-            }
-        }
-        if !on_grid && !deltas.assets_total_delta.is_zero() && assets_total_after == assets_total_before {
+            // Too small a payment to move the vault's balance.
             return Ok(TxResult::PrecisionLoss);
         }
-        if !on_grid && deltas.assets_total_delta.is_zero() && assets_total_after != assets_total_before {
+        if !deltas.assets_total_delta.is_zero() && assets_total_after == assets_total_before {
+            return Ok(TxResult::PrecisionLoss);
+        }
+        if deltas.assets_total_delta.is_zero() && assets_total_after != assets_total_before {
             return Ok(TxResult::TecInternal);
         }
         if assets_total_after < assets_available_after {
@@ -1489,6 +1486,9 @@ impl Transactor for LoanPayTransactor {
         if loan_pay_base_fee(sandbox, tx, 10).is_err() {
             return TxResult::TefException;
         }
+        if vaults::here(sandbox) {
+            return lending::pay_preclaim(tx, sandbox);
+        }
         let account = tx.account;
         let Some(amount) = tx.fields.get("Amount").and_then(tx_amount) else { return TxResult::TefInternal };
         let Some(loan) = loan_id(tx).and_then(|id| read_loan(sandbox, &id)) else { return TxResult::NoEntry };
@@ -1532,6 +1532,9 @@ impl Transactor for LoanPayTransactor {
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+        if vaults::here(sandbox) {
+            return lending::pay(tx, sandbox);
+        }
         applied(sandbox, |sb| Self::apply(tx, sb))
     }
 }
@@ -1554,7 +1557,7 @@ impl LoanDeleteTransactor {
     /// `LoanDelete::doApply` (LoanDelete.cpp:72-136).
     fn apply(tx: &TxFields, sandbox: &mut Sandbox) -> M<TxResult> {
         let Some(loan_key) = loan_id(tx) else { return Ok(TxResult::TefBadLedger) };
-        let Some(loan) = read_loan(sandbox, &loan_key) else { return Ok(TxResult::TefBadLedger) };
+        let Some(mut loan) = read_loan(sandbox, &loan_key) else { return Ok(TxResult::TefBadLedger) };
         let Some(borrower) = account_of(&loan, "Borrower") else { return Ok(TxResult::TefBadLedger) };
         if root_of(sandbox, &borrower).is_none() {
             return Ok(TxResult::TefBadLedger);
@@ -1566,6 +1569,11 @@ impl LoanDeleteTransactor {
             return Ok(TxResult::TefBadLedger);
         }
 
+        if vaults::here(sandbox) {
+            if let Err(refused) = lending::release_collateral(sandbox, &mut loan, &broker) {
+                return Ok(refused);
+            }
+        }
         owner_dir_remove(sandbox, &broker_pseudo, &loan_key, node_hint(&loan, "LoanBrokerNode"), false);
         owner_dir_remove(sandbox, &borrower, &loan_key, node_hint(&loan, "OwnerNode"), false);
         sandbox.delete(loan_key);
@@ -1613,6 +1621,11 @@ impl Transactor for LoanDeleteTransactor {
         };
         if account_of(&broker, "Owner") != Some(tx.account) && account_of(&loan, "Borrower") != Some(tx.account) {
             return TxResult::NoPermission;
+        }
+        if vaults::here(sandbox) {
+            if let Err(refused) = lending::may_delete_loan(tx, sandbox) {
+                return refused;
+            }
         }
         TxResult::Success
     }

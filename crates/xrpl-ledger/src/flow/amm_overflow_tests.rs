@@ -213,7 +213,7 @@ fn check_invariant_on_the_int64_edge() {
     let edge = i64::MAX as i128 - pool;
     let usd_out = IouAmount { negative: false, mantissa: 9_999_998_915_797_886, exponent: -10 };
     let offer = |amount_in: i128| AmmOffer {
-        owner: AMM, asset_in: Asset::XRP, asset_out: Asset { currency: usd(), issuer: Some(GW) },
+        owner: AMM, asset_in: Asset::XRP, asset_out: Asset::iou(usd(), GW),
         amount_in: EitherAmount::Xrp(amount_in), amount_out: EitherAmount::Iou(usd_out),
         balances_in: EitherAmount::Xrp(pool),
         balances_out: EitherAmount::Iou(IouAmount { negative: false, mantissa: 1_000_000_000_000_000, exponent: -9 }),
@@ -394,8 +394,8 @@ mod q0_amm {
 
     #[test]
     fn an_iou_crossing_ranks_the_pool_in_multi_path_and_finds_no_offer() {
-        let foo = Asset { currency: cur(b"FOO"), issuer: Some(GW) };
-        let bar = Asset { currency: cur(b"BAR"), issuer: Some(GW) };
+        let foo = Asset::iou(cur(b"FOO"), GW);
+        let bar = Asset::iou(cur(b"BAR"), GW);
         let iou = |v: &str| {
             let (m, e) = crate::ledger::keylet::amount_mant_exp(&json!({"currency": "FOO", "issuer": hex::encode(GW), "value": v})).unwrap();
             EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, (m, e)))
@@ -471,7 +471,7 @@ mod amm_max_offer {
     }
 
     fn usd_asset() -> Asset {
-        Asset { currency: usd(), issuer: Some(GW) }
+        Asset::iou(usd(), GW)
     }
 
     fn iou(v: &Value) -> EitherAmount {
@@ -558,7 +558,7 @@ mod amm_max_offer {
 
     #[test]
     fn a_bridged_crossing_takes_the_pool_through_the_fallback() {
-        let eur_asset = Asset { currency: eur(), issuer: Some(EGW) };
+        let eur_asset = Asset::iou(eur(), EGW);
         for (pool, crosses) in [(FALLBACK, true), (WHOLE_POOL, false)] {
             let st = state(pool);
             let mut sb = Sandbox::new(&st);

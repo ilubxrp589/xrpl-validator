@@ -130,7 +130,7 @@ pub(crate) fn key_field(obj: &serde_json::Value, field: &str) -> Option<Hash256>
 /// the asset a vault pseudo-account's holding is of — an MPToken's issuance,
 /// or for a trust line its currency with the limit issuer that is not the
 /// share's issuer (the pseudo-account).
-fn asset_of_holding(share_issuance: &serde_json::Value, holding: &serde_json::Value) -> Option<HeldAsset> {
+pub(crate) fn asset_of_holding(share_issuance: &serde_json::Value, holding: &serde_json::Value) -> Option<HeldAsset> {
     if holding.get("LedgerEntryType").and_then(|t| t.as_str()) == Some("MPToken") {
         let id = hex::decode(holding.get("MPTokenIssuanceID")?.as_str()?).ok()?;
         return Some(HeldAsset::Mpt(id.as_slice().try_into().ok()?));
@@ -363,7 +363,7 @@ fn asset_any_frozen(sandbox: &Sandbox, accounts: &[&[u8; 20]], asset: HeldAsset,
     match asset {
         HeldAsset::Xrp => false,
         HeldAsset::Iou { currency, issuer } => {
-            let asset = crate::flow::steps::Asset { currency, issuer: Some(issuer) };
+            let asset = crate::flow::steps::Asset::iou(currency, issuer);
             accounts.iter().any(|a| crate::flow::view::is_frozen(sandbox, a, &asset))
         }
         HeldAsset::Mpt(id) => {

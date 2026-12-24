@@ -4,13 +4,13 @@
 use serde_json::{json, Value};
 use xrpl_core::types::Hash256;
 
-use super::amm::{quality_of_me, within_relative_distance_q, AmmContext};
-use super::amounts::{EitherAmount, IouAmount};
+use super::amm::{within_relative_distance_q, AmmContext};
+use super::amounts::EitherAmount;
 use super::quality_function::Quality;
 use super::steps::Asset;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::TxResult;
-use crate::tx::alphanet::curves::{self, Pool, Room, BINS, RANGES, STABLE};
+use crate::tx::alphanet::curves::{self, Pool, Room, BINS, PRODUCT, RANGES, STABLE};
 use crate::tx::alphanet::pools;
 use crate::tx::amm_swap::{self, Amm};
 use crate::tx::mpt::HeldAsset;
@@ -26,10 +26,7 @@ const FIB: [i64; 30] = [
 ];
 
 pub(super) fn held(asset: &Asset) -> HeldAsset {
-    match asset.issuer {
-        Some(issuer) if !asset.is_xrp() => HeldAsset::Iou { currency: asset.currency, issuer },
-        _ => HeldAsset::Xrp,
-    }
+    asset.held()
 }
 
 fn amount(asset: &Asset, a: EitherAmount) -> Amount {
@@ -41,7 +38,8 @@ fn amount(asset: &Asset, a: EitherAmount) -> Amount {
 fn either(a: &Amount) -> EitherAmount {
     match a.asset {
         HeldAsset::Xrp => EitherAmount::Xrp(i128::from(a.mantissa) * if a.negative { -1 } else { 1 }),
-        _ => EitherAmount::Iou(IouAmount { negative: a.negative, mantissa: a.mantissa, exponent: a.exponent }),
+        HeldAsset::Mpt(_) => EitherAmount::Mpt(i128::from(a.mantissa) * if a.negative { -1 } else { 1 }),
+        _ => EitherAmount::Iou(super::amounts::IouAmount { negative: a.negative, mantissa: a.mantissa, exponent: a.exponent }),
     }
 }
 
@@ -49,25 +47,39 @@ fn of(asset: &Asset, n: Number, mode: Rounding) -> Option<EitherAmount> {
     Amount::from_number(held(asset), n, mode).ok().map(|a| either(&a))
 }
 
+/// `toAmount(asset, n, mode)`: the mode counts for whole units only; an issued currency is rounded to the nearest.
+fn to(asset: &Asset, n: Number, mode: Rounding) -> Option<EitherAmount> {
+    of(asset, n, if asset.unit().whole() { mode } else { Rounding::ToNearest })
+}
+
 /// `toMaxAmount`: what an offer that cannot be filled asks for.
 fn most(asset: &Asset) -> EitherAmount {
-    if asset.is_xrp() { EitherAmount::Xrp(100_000_000_000_000_000) } else { EitherAmount::Iou(IouAmount { negative: false, mantissa: 9_999_999_999_999_999, exponent: 80 }) }
+    EitherAmount::most(asset.unit())
 }
 
 fn n(a: EitherAmount) -> Number {
-    match a {
-        EitherAmount::Xrp(d) => Number::from_parts(d < 0, d.unsigned_abs(), 0, Rounding::ToNearest).unwrap_or(Number::ZERO),
-        EitherAmount::Iou(a) => a.number(),
-    }
+    a.number()
 }
 
 fn quality(into: EitherAmount, out: EitherAmount) -> Quality {
-    let (i, o) = (into.mantissa_exp(), out.mantissa_exp());
-    quality_of_me(i, o, into.is_xrp(), out.is_xrp()).unwrap_or(Quality(0))
+    EitherAmount::rate(into, out).map_or(Quality(0), Quality)
 }
 
 fn better(a: Quality, b: Quality) -> bool {
     a.0 < b.0
+}
+
+/// `ammAccountHolds` of both sides: what a pool has, and nothing of what is frozen or locked for it.
+pub(super) fn balances(sb: &Sandbox, amm: &Amm, input: &Asset, output: &Asset) -> Pair {
+    let one = |asset: &Asset| match asset.token_id() {
+        Some(_) if super::view::is_frozen(sb, &amm.account, asset) => EitherAmount::Mpt(0),
+        Some(id) => EitherAmount::Mpt(i128::from(crate::tx::mpt::account_holds(sb, &id, &amm.account, false, false))),
+        None => {
+            let leg = super::amm::leg(asset);
+            super::offer_stream::either(asset.unit(), (false, amm_swap::pool_balances(sb, amm, &leg, &leg).0))
+        }
+    };
+    (one(input), one(output))
 }
 
 /// A pool with a curve, between two assets.
@@ -86,18 +98,24 @@ pub struct Stand {
 
 /// Every pool with a curve that could sell `output` for `input` (BookStep's constructor).
 pub(super) fn all(sb: &Sandbox, input: &Asset, output: &Asset) -> Vec<(Curved, Value)> {
-    if !pools::may_be_curved(sb) {
+    // Pools of `x · y = k` are `flow::amm`'s, but not with a token in them.
+    let tokens = input.mpt.is_some() || output.mpt.is_some();
+    let curved = pools::may_be_curved(sb);
+    if !tokens && !curved {
         return Vec::new();
     }
     let (a, b) = (held(input), held(output));
     let mut found = Vec::new();
-    for kind in [RANGES, STABLE, BINS] {
+    for kind in [PRODUCT, RANGES, STABLE, BINS] {
+        if !(if kind == PRODUCT { tokens } else { curved }) {
+            continue;
+        }
         let key = pools::pool_key(&a, &b, kind);
         let Some(entry) = json_at(sb, &key).filter(|e| e["LedgerEntryType"] == "AMM") else { continue };
         let p = Pool { key, entry: &entry, first_in: pools::before(&a, &b), fee: 0 };
         let empty = match kind {
             RANGES => curves::range_room(sb, &p).map_or(true, |r| r.out <= Number::ZERO),
-            STABLE => Amount::from_json(&entry["LPTokenBalance"]).is_none_or(|a| a.is_zero()),
+            PRODUCT | STABLE => Amount::from_json(&entry["LPTokenBalance"]).is_none_or(|a| a.is_zero()),
             _ => false,
         };
         if !empty {
@@ -129,7 +147,7 @@ pub(super) struct Offered {
 impl Asked<'_> {
     fn sides(&self, m: (Me, Me)) -> Pair {
         let one = |asset: &Asset, m: Me| {
-            if asset.is_xrp() { EitherAmount::Xrp(crate::tx::offer::me_rescale(m, 0, false) as i128) } else { EitherAmount::Iou(IouAmount::from_me(false, m)) }
+            super::offer_stream::either(asset.unit(), (false, m))
         };
         (one(&self.input, m.0), one(&self.output, m.1))
     }
@@ -154,7 +172,7 @@ impl Asked<'_> {
             let held = (amount(&self.input, balances.0), amount(&self.output, balances.1));
             let free = Pool { fee: 0, ..self.pool(entry) };
             let price = curves::spot(&free, (&held.0, &held.1)).ok().filter(|p| *p > Number::ZERO);
-            let plain = Asset { currency: [1; 20], issuer: Some([1; 20]) };
+            let plain = Asset::iou([1; 20], [1; 20]);
             let one = curves::cost_of_fee(u32::from(self.amm.tfee)).ok();
             if let Some((i, o)) = one.zip(price).and_then(|(i, o)| of(&plain, i, Rounding::ToNearest).zip(of(&plain, o, Rounding::ToNearest))) {
                 return quality(i, o);
@@ -178,7 +196,7 @@ impl Asked<'_> {
     /// `maxOut`: all but a hundredth of what the pool has.
     fn nearly_all(&self, out: EitherAmount) -> Option<EitherAmount> {
         let part = Number::new(99, -2, Rounding::ToNearest).ok()?;
-        of(&self.output, n(out).mul(part, Rounding::ToNearest).ok()?, Rounding::Downward)
+        to(&self.output, n(out).mul(part, Rounding::ToNearest).ok()?, Rounding::Downward)
     }
 
     /// `maxOffer`.
@@ -224,20 +242,53 @@ impl Asked<'_> {
     fn slice(&self, entry: &Value, balances: Pair) -> Option<Pair> {
         let start = self.sides(self.initial);
         let part = Number::new(25, -5, Rounding::ToNearest).ok()?;
-        let into = of(&self.input, part.mul(n(start.0), Rounding::ToNearest).ok()?, Rounding::Upward)?;
+        let into = to(&self.input, part.mul(n(start.0), Rounding::ToNearest).ok()?, Rounding::Upward)?;
         let held = (amount(&self.input, start.0), amount(&self.output, start.1));
         let out = curves::swap_in(Some(self.sb), &self.pool(entry), (&held.0, &held.1), n(into), &mut false);
-        let out = out.map_or(EitherAmount::zero(self.output.is_xrp()), |a| either(&a));
+        let out = out.map_or(EitherAmount::zero(self.output.unit()), |a| either(&a));
         let turn = usize::from(self.ctx.cur_iters());
         if turn == 0 {
             return Some((into, out));
         }
         let times = Number::new(*FIB.get(turn - 1)?, 0, Rounding::ToNearest).ok()?;
-        let out = of(&self.output, n(out).mul(times, Rounding::ToNearest).ok()?, Rounding::Downward)?;
+        let out = to(&self.output, n(out).mul(times, Rounding::ToNearest).ok()?, Rounding::Downward)?;
         if out.ge(&balances.1) {
             return None;
         }
         Some((self.cost(entry, balances, out), out))
+    }
+
+    /// `changeSpotPriceQuality`: the offer that brings the pool to the book's price; one of nothing where it rounds to nothing.
+    fn to_price(&self, pool: Pair, book: Quality) -> Option<Pair> {
+        if !pool.0.is_mpt() && !pool.1.is_mpt() {
+            let xrp = (self.input.is_xrp(), self.output.is_xrp());
+            return amm_swap::change_spot_price(pool.0.mantissa_exp(), pool.1.mantissa_exp(), xrp.0, xrp.1, book.0, self.amm.tfee).map(|s| self.sides(s));
+        }
+        let (target, fee) = (book.rate(), u32::from(self.amm.tfee));
+        // Of two assets of whole units, the one whose unit is worth more is rounded.
+        let whole = (self.input.unit().whole(), self.output.unit().whole());
+        let gives = whole.1 && (!whole.0 || target >= Number::one());
+        let first = curves::to_target((n(pool.0), n(pool.1)), target, fee, gives).ok()??;
+        let bare = json!({});
+        let p = Pool { key: self.curve.key, entry: &bare, first_in: false, fee };
+        let had = (amount(&self.input, pool.0), amount(&self.output, pool.1));
+        let of_first = |first: Number| -> Option<Pair> {
+            if gives {
+                let out = to(&self.output, first, Rounding::Downward)?;
+                let into = curves::swap_out(None, &p, (&had.0, &had.1), n(out), &mut false);
+                return Some((into.map_or(most(&self.input), |a| either(&a)), out));
+            }
+            let into = to(&self.input, first, Rounding::Downward)?;
+            let out = curves::swap_in(None, &p, (&had.0, &had.1), n(into), &mut false);
+            Some((into, out.map_or(EitherAmount::zero(self.output.unit()), |a| either(&a))))
+        };
+        let mut s = of_first(first)?;
+        if better(book, quality(s.0, s.1)) {
+            let less = Number::new(9999, -4, Rounding::ToNearest).ok()?;
+            let of = n(if gives { s.1 } else { s.0 });
+            s = of_first(of.mul(less, Rounding::TowardsZero).ok()?)?;
+        }
+        Some(s).filter(|s| !better(book, quality(s.0, s.1)))
     }
 
     /// `sizeToQuality`: as much as leaves the price no worse than the book's.
@@ -275,8 +326,7 @@ impl Asked<'_> {
         if self.ctx.max_iters_reached() {
             return None;
         }
-        let legs = (super::amm::leg(&self.output), super::amm::leg(&self.input));
-        let balances = self.sides(amm_swap::pool_balances(self.sb, self.amm, &legs.0, &legs.1));
+        let balances = balances(self.sb, self.amm, &self.input, &self.output);
         let one_sided = matches!(self.curve.kind, RANGES | BINS);
         let shut = if one_sided { super::view::is_frozen(self.sb, &self.amm.account, &self.input) } else { balances.0.is_zero() };
         if balances.1.is_zero() || shut {
@@ -318,12 +368,15 @@ impl Asked<'_> {
             let s = self.sized(entry, balances, book)?;
             return Some(self.offer(s, balances, self.spot(entry, balances, None), entry));
         }
+        if self.curve.kind == PRODUCT {
+            if let Some(s) = self.to_price(balances, book) {
+                return Some(self.offer(s, balances, quality(s.0, s.1), entry));
+            }
+            return self.largest(entry, balances, None, None).filter(|o| better(quality(o.amounts.0, o.amounts.1), book));
+        }
         let room = room.filter(|r| r.out > Number::ZERO)?;
         if let Some(r) = reserves {
-            let (i, o) = (r.0.mantissa_exp(), r.1.mantissa_exp());
-            let xrp = (self.input.is_xrp(), self.output.is_xrp());
-            if let Some(s) = amm_swap::change_spot_price(i, o, xrp.0, xrp.1, book.0, self.amm.tfee) {
-                let s = self.sides(s);
+            if let Some(s) = self.to_price(r, book) {
                 if n(s.1) <= room.out {
                     return Some(self.offer(s, r, quality(s.0, s.1), entry));
                 }
@@ -345,7 +398,7 @@ impl Stand {
         if of_out {
             curves::swap_out(None, &p, (&held.0, &held.1), n(limit), &mut false).map_or(most(sides.0), |a| either(&a))
         } else {
-            curves::swap_in(None, &p, (&held.0, &held.1), n(limit), &mut false).map_or(EitherAmount::zero(sides.1.is_xrp()), |a| either(&a))
+            curves::swap_in(None, &p, (&held.0, &held.1), n(limit), &mut false).map_or(EitherAmount::zero(sides.1.unit()), |a| either(&a))
         }
     }
 
@@ -357,10 +410,15 @@ impl Stand {
         }
         let then = (balances.0.add(consumed.0), balances.1.sub(consumed.1));
         if self.curve.kind == RANGES {
-            let same = (consumed.0.is_zero(), consumed.1.is_zero());
-            return same.0 == same.1 && !consumed.0.negative() && !consumed.1.negative();
+            // Both sides move, or neither, as the pool's balances can tell: a dust fill may be too little for one of them.
+            let same = (then.0 == balances.0, then.1 == balances.1);
+            return same.0 == same.1 && !then.0.lt(&balances.0) && !balances.1.lt(&then.1);
         }
-        let sum = |p: Pair| curves::stable_worth(&self.entry, n(p.0), n(p.1));
+        let product = self.curve.kind == PRODUCT;
+        let sum = |p: Pair| match product {
+            true => n(p.0).mul(n(p.1), Rounding::ToNearest).map_err(|_| TxResult::TecInternal),
+            false => curves::stable_worth(&self.entry, n(p.0), n(p.1)),
+        };
         match (sum(balances), sum(then)) {
             (Ok(was), Ok(now)) => {
                 let near = || {
@@ -375,6 +433,9 @@ impl Stand {
 
     /// `applySwap`: the pool's entry, its ticks or its bins after a fill.
     pub(super) fn consumed(&self, sb: &mut Sandbox, sides: (&Asset, &Asset), fee: u16, consumed: Pair) -> Result<(), TxResult> {
+        if self.curve.kind == PRODUCT {
+            return Ok(());
+        }
         let first_in = pools::before(&held(sides.0), &held(sides.1));
         curves::swapped(sb, &self.curve.key, u32::from(fee), &amount(sides.0, consumed.0), &amount(sides.1, consumed.1), first_in)
     }

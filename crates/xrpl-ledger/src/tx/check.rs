@@ -109,6 +109,14 @@ impl Transactor for CheckCreateTransactor {
         TxResult::Success
     }
 
+    /// A check for a token, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if crate::tx::alphanet::token_checks::names_one(tx) && !crate::flow::tokens::enabled(rules) {
+            return TxResult::Disabled;
+        }
+        self.preflight(tx)
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) {
@@ -152,6 +160,12 @@ impl Transactor for CheckCreateTransactor {
         // #106708057 CEDC31F6: an XAU check from rsonARFc… where mainnet
         // returns tecFROZEN; we created the Check and its directory entries.
         // (finding 92)
+        if let Some(most) = tx.fields.get("SendMax").filter(|m| m.get("mpt_issuance_id").is_some()) {
+            let r = crate::tx::alphanet::token_checks::may_be_written(sandbox, &tx.account, &dest, most);
+            if r != TxResult::Success {
+                return r;
+            }
+        }
         if let Some(leg) = tx.fields.get("SendMax").and_then(crate::tx::offer::leg_of) {
             if !leg.xrp {
                 const LSF_GLOBAL_FREEZE: u64 = 0x0040_0000;
@@ -269,6 +283,17 @@ impl Transactor for CheckCreateTransactor {
 // CheckCash
 // ---------------------------------------------------------------------------
 
+/// A check that is cashed: gone, from both directories and from its writer's count.
+fn take_away(sandbox: &mut Sandbox, creator: &[u8; 20], dest: &[u8; 20], key: &xrpl_core::types::Hash256, check: &serde_json::Value) {
+    let owner_hint = check.get("OwnerNode").map(|v| crate::tx::offer::dirnum(v));
+    let dest_hint = check.get("DestinationNode").map(|v| crate::tx::offer::dirnum(v));
+    sandbox.delete(*key);
+    crate::ledger::directory::owner_dir_remove(sandbox, creator, key, owner_hint, true);
+    crate::ledger::directory::owner_dir_remove(sandbox, dest, key, dest_hint, true);
+    // Only the check WRITER ever paid the reserve.
+    crate::tx::offer::owner_count_add(sandbox, creator, -1);
+}
+
 /// CheckCash transactor — cash a Check, transferring funds from the Check
 /// creator to the destination.
 pub struct CheckCashTransactor;
@@ -295,6 +320,14 @@ impl Transactor for CheckCashTransactor {
             return TxResult::Malformed;
         }
         TxResult::Success
+    }
+
+    /// A check for a token, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if crate::tx::alphanet::token_checks::names_one(tx) && !crate::flow::tokens::enabled(rules) {
+            return TxResult::Disabled;
+        }
+        self.preflight(tx)
     }
 
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
@@ -414,6 +447,13 @@ impl Transactor for CheckCashTransactor {
         // Writer shortfall fails the rippled way: tecPATH_PARTIAL, fee-only.
         use crate::tx::offer as ox;
         let sm_json = check.get("SendMax").cloned().unwrap_or_default();
+        if sm_json.get("mpt_issuance_id").is_some() {
+            let r = crate::tx::alphanet::token_checks::cash(tx, sandbox, &creator, &check);
+            if r == TxResult::Success {
+                take_away(sandbox, &creator, &dest, &check_key, &check);
+            }
+            return r;
+        }
         let deliver_min = tx.fields.get("DeliverMin").cloned();
         let value_json = tx
             .fields
@@ -617,7 +657,7 @@ impl Transactor for CheckCashTransactor {
                 // limit) go.
                 {
                     use crate::flow::{amm, pay_steps, payment_sandbox::PaymentSandbox, steps};
-                    let issue = steps::Asset { currency: leg.cur, issuer: Some(leg.issuer) };
+                    let issue = steps::Asset::iou(leg.cur, leg.issuer);
                     let amm_ctx: amm::SharedAmmContext = std::rc::Rc::new(std::cell::RefCell::new(amm::AmmContext::new(creator, false)));
                     let inputs = pay_steps::StrandInputs {
                         src: creator,
@@ -669,13 +709,7 @@ impl Transactor for CheckCashTransactor {
 
         // Delete the Check and unlink it from BOTH owner directories
         // (writer via OwnerNode, casher/destination via DestinationNode).
-        let owner_hint = check.get("OwnerNode").map(|v| ox::dirnum(v));
-        let dest_hint = check.get("DestinationNode").map(|v| ox::dirnum(v));
-        sandbox.delete(check_key);
-        crate::ledger::directory::owner_dir_remove(sandbox, &creator, &check_key, owner_hint, true);
-        crate::ledger::directory::owner_dir_remove(sandbox, &tx.account, &check_key, dest_hint, true);
-        // Only the check WRITER ever paid the reserve.
-        ox::owner_count_add(sandbox, &creator, -1);
+        take_away(sandbox, &creator, &dest, &check_key, &check);
 
         TxResult::Success
     }

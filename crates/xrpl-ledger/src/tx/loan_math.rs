@@ -1134,6 +1134,15 @@ fn compute_late_payment(
     if !is_payment_late(rules, now, loan) {
         return Ok(Err(TxResult::TooSoon));
     }
+    let late = late_payment_due(now, asset, loan, periodic, management_fee_rate)?;
+    if amount < late.total_due {
+        return Ok(Err(TxResult::InsufficientPayment));
+    }
+    Ok(Ok(late))
+}
+
+/// What a late payment comes to.
+fn late_payment_due(now: u32, asset: HeldAsset, loan: &Value, periodic: &ExtendedPaymentComponents, management_fee_rate: u32) -> M<ExtendedPaymentComponents> {
     let late_interest = loan_late_payment_interest(
         number_field(loan, "PrincipalOutstanding"),
         uint(loan, "LateInterestRate") as u32,
@@ -1142,15 +1151,11 @@ fn compute_late_payment(
     )?;
     let (rounded_late_interest, rounded_late_management_fee) =
         round_and_split_interest(asset, late_interest, management_fee_rate, loan_scale_of(loan), A)?;
-    let late = ExtendedPaymentComponents::new(
+    ExtendedPaymentComponents::new(
         periodic.tracked,
         add(add(periodic.untracked_management_fee, number_field(loan, "LatePaymentFee"))?, rounded_late_management_fee)?,
         add(periodic.untracked_interest, rounded_late_interest)?,
-    )?;
-    if amount < late.total_due {
-        return Ok(Err(TxResult::InsufficientPayment));
-    }
-    Ok(Ok(late))
+    )
 }
 
 /// `computeFullPayment` (:1141-1245): paying the loan off early — every
@@ -1168,11 +1173,31 @@ fn compute_full_payment(
     amount: Number,
     management_fee_rate: u32,
 ) -> M<Result<ExtendedPaymentComponents, TxResult>> {
-    let payment_remaining = uint(loan, "PaymentRemaining") as u32;
-    let loan_scale = loan_scale_of(loan);
-    if payment_remaining <= 1 {
+    if uint(loan, "PaymentRemaining") <= 1 {
         return Ok(Err(TxResult::Killed));
     }
+    let close_rate = uint(loan, "CloseInterestRate") as u32;
+    let full = full_payment_due(rules, now, asset, loan, periodic_rate, management_fee_rate, close_rate, number_field(loan, "ClosePaymentFee"))?;
+    if amount < full.total_due {
+        return Ok(Err(TxResult::InsufficientPayment));
+    }
+    Ok(Ok(full))
+}
+
+/// What paying the loan off comes to, at this interest and this fee for closing it early.
+#[allow(clippy::too_many_arguments)]
+fn full_payment_due(
+    rules: &LoanRules,
+    now: u32,
+    asset: HeldAsset,
+    loan: &Value,
+    periodic_rate: Number,
+    management_fee_rate: u32,
+    close_rate: u32,
+    close_fee: Number,
+) -> M<ExtendedPaymentComponents> {
+    let payment_remaining = uint(loan, "PaymentRemaining") as u32;
+    let loan_scale = loan_scale_of(loan);
     let theoretical_principal =
         loan_principal_from_periodic_payment(rules, number_field(loan, "PeriodicPayment"), periodic_rate, payment_remaining)?;
     let full_payment_interest = compute_full_payment_interest(
@@ -1182,14 +1207,14 @@ fn compute_full_payment(
         uint(loan, "PaymentInterval") as u32,
         uint(loan, "PreviousPaymentDueDate") as u32,
         uint(loan, "StartDate") as u32,
-        uint(loan, "CloseInterestRate") as u32,
+        close_rate,
     )?;
     let (rounded_full_interest, rounded_full_management_fee) =
         round_and_split_interest(asset, full_payment_interest, management_fee_rate, loan_scale, Rounding::Downward)?;
 
     let state = loan_state_of(loan)?;
-    let close_payment_fee = round_to_asset(asset, number_field(loan, "ClosePaymentFee"), loan_scale, A)?;
-    let full = ExtendedPaymentComponents::new(
+    let close_payment_fee = round_to_asset(asset, close_fee, loan_scale, A)?;
+    ExtendedPaymentComponents::new(
         PaymentComponents {
             tracked_value_delta: add(add(state.principal_outstanding, state.interest_due)?, state.management_fee_due)?,
             tracked_principal_delta: state.principal_outstanding,
@@ -1201,11 +1226,7 @@ fn compute_full_payment(
         sub(add(close_payment_fee, rounded_full_management_fee)?, state.management_fee_due)?,
         // What the loan earns now against what it was scheduled to earn.
         sub(rounded_full_interest, state.interest_due)?,
-    )?;
-    if amount < full.total_due {
-        return Ok(Err(TxResult::InsufficientPayment));
-    }
-    Ok(Ok(full))
+    )
 }
 
 /// `loanRatesFor(loan, brokerSle)` (:1588-1596): the broker's management
@@ -1349,6 +1370,100 @@ pub fn loan_make_payment(
         }
         LoanPaymentType::Regular | LoanPaymentType::Overpayment => make_regular_payment(rules, asset, loan, broker, amount, payment_type),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Loans with collateral (AlphaNet, amendment LoanCollateral)
+// ---------------------------------------------------------------------------
+
+/// `loanCollateralDebt`: what closes the loan now, with no fee for closing it and no interest for what is not due.
+pub(crate) fn collateral_debt(rules: &LoanRules, now: u32, asset: HeldAsset, loan: &Value, broker: &Value) -> M<Number> {
+    Ok(closing(rules, now, asset, loan, broker)?.total_due)
+}
+
+fn closing(rules: &LoanRules, now: u32, asset: HeldAsset, loan: &Value, broker: &Value) -> M<ExtendedPaymentComponents> {
+    let (management_fee_rate, periodic_rate) = loan_rates_for(loan, broker)?;
+    full_payment_due(rules, now, asset, loan, periodic_rate, management_fee_rate, 0, Number::ZERO)
+}
+
+/// `LoanSettlement`: what the collateral of a loan is held against.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Settlement {
+    pub debt: Number,
+    /// What closes it, its late payment first.
+    pub amount: Number,
+    pub late_due: Number,
+    pub past_due: bool,
+}
+
+/// The late payment of a loan, whatever is there to pay it with.
+fn late(rules: &LoanRules, now: u32, asset: HeldAsset, loan: &Value, broker: &Value) -> M<ExtendedPaymentComponents> {
+    let (management_fee_rate, periodic_rate) = loan_rates_for(loan, broker)?;
+    let periodic = ExtendedPaymentComponents::new(
+        compute_payment_components_of(rules, asset, loan, periodic_rate, management_fee_rate)?,
+        number_field(loan, "LoanServiceFee"),
+        Number::ZERO,
+    )?;
+    late_payment_due(now, asset, loan, &periodic, management_fee_rate)
+}
+
+/// `loanSettlement`.
+pub(crate) fn settlement(rules: &LoanRules, now: u32, asset: HeldAsset, loan: &Value, broker: &Value) -> M<Settlement> {
+    let debt = collateral_debt(rules, now, asset, loan, broker)?;
+    if !is_payment_late(rules, now, loan) {
+        return Ok(Settlement { debt, amount: debt, late_due: Number::ZERO, past_due: false });
+    }
+    let due = late(rules, now, asset, loan, broker)?;
+    let mut then = loan.clone();
+    do_payment(&due, &mut then)?;
+    let mut amount = due.total_due;
+    if uint(&then, "PaymentRemaining") != 0 {
+        amount = add(amount, collateral_debt(rules, now, asset, &then, broker)?)?;
+    }
+    Ok(Settlement { debt, amount, late_due: due.total_due, past_due: true })
+}
+
+/// `loanMakeLiquidationPayment`: of `repay` the late payment, then all of the loan or as much of its principal as it is enough for.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn loan_make_liquidation_payment(
+    rules: &LoanRules,
+    now: u32,
+    asset: HeldAsset,
+    loan: &mut Value,
+    broker: &Value,
+    repay: Number,
+    past_due: bool,
+) -> M<Result<LoanPaymentParts, TxResult>> {
+    if uint(loan, "PaymentRemaining") == 0 || number_field(loan, "PrincipalOutstanding").is_zero() {
+        return Ok(Err(TxResult::Killed));
+    }
+    let mut parts = LoanPaymentParts::ZERO;
+    let mut remaining = repay;
+    if past_due {
+        let due = late(rules, now, asset, loan, broker)?;
+        if Amount::from_number(asset, repay, A)?.number() < due.total_due {
+            return Ok(Err(TxResult::InsufficientPayment));
+        }
+        let paid = do_payment(&due, loan)?;
+        parts.accumulate(&paid)?;
+        remaining = sub(remaining, add(add(paid.principal_paid, paid.interest_paid)?, paid.fee_paid)?)?;
+        if !is_positive(&remaining) || uint(loan, "PaymentRemaining") == 0 {
+            return Ok(Ok(parts));
+        }
+    }
+    let all = closing(rules, now, asset, loan, broker)?;
+    if remaining >= all.total_due {
+        parts.accumulate(&do_payment(&all, loan)?)?;
+        return Ok(Ok(parts));
+    }
+    let (management_fee_rate, periodic_rate) = loan_rates_for(loan, broker)?;
+    let loan_scale = loan_scale_of(loan);
+    let part = compute_overpayment_components(asset, loan_scale, remaining, 0, 0, management_fee_rate)?;
+    let Some(paid) = do_overpayment(rules, asset, loan_scale, &part, loan, periodic_rate, management_fee_rate)? else {
+        return Ok(Err(TxResult::Killed));
+    };
+    parts.accumulate(&paid)?;
+    Ok(Ok(parts))
 }
 
 #[cfg(test)]

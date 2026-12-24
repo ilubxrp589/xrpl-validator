@@ -101,6 +101,7 @@ use crate::flow::st_amount::StError;
 use crate::ledger::amendments::{self as am, enabled};
 use crate::ledger::directory::{owner_dir_insert, owner_dir_remove};
 use crate::ledger::keylet;
+use crate::tx::alphanet::{lending, vaults};
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{Transactor, TxFields, TxResult};
 use crate::tx::holding;
@@ -171,7 +172,8 @@ fn store_broker(sandbox: &mut Sandbox, key: Hash256, broker: &mut Value, asset: 
     if associate_asset(broker, asset, AMBIENT).is_err() {
         return TxResult::TefException;
     }
-    if LOAN_BROKER.finish(broker).is_err() {
+    let finished = if vaults::here(sandbox) { LOAN_BROKER.finish_with_more(broker) } else { LOAN_BROKER.finish(broker) };
+    if finished.is_err() {
         return TxResult::TefInternal;
     }
     put_json(sandbox, key, broker);
@@ -287,6 +289,9 @@ impl Transactor for LoanBrokerSetTransactor {
     }
 
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if vaults::new_in(tx, rules, &lending::BROKER_TERMS, lending::PRIVATE_BROKER) {
+            return TxResult::Success;
+        }
         // 3.5.0-rc1's `getFlagsMask` (:123-132) is tfLoanBrokerSetMask only
         // under LendingProtocolV1_2; otherwise the universal mask, as 3.4.1.
         gate(tx, rules, Self::extra_features(tx, rules), TF_UNIVERSAL_MASK).unwrap_or_else(|| self.preflight(tx))
@@ -300,6 +305,12 @@ impl Transactor for LoanBrokerSetTransactor {
         let Some(asset) = vault_asset(&vault) else { return TxResult::TefInternal };
         if account_of(&vault, "Owner") != Some(account) {
             return TxResult::NoPermission;
+        }
+        let alphanet = vaults::here(sandbox);
+        if alphanet {
+            if let Err(refused) = lending::may_be_broker(sandbox, &vault_id, &account) {
+                return refused;
+            }
         }
         if let Some(id) = broker_id(tx) {
             // Changing an existing broker.
@@ -317,6 +328,11 @@ impl Transactor for LoanBrokerSetTransactor {
                     return TxResult::LimitExceeded;
                 }
             }
+            if alphanet {
+                if let Err(refused) = lending::may_change_broker(tx, sandbox, &broker, asset) {
+                    return refused;
+                }
+            }
         } else {
             // LendingProtocolV1_1: only a closed-ended vault may host a
             // broker — the lending protocol relies on its Subscription /
@@ -332,6 +348,16 @@ impl Transactor for LoanBrokerSetTransactor {
             let frozen = holding::check_frozen(sandbox, &vault_account, &asset);
             if frozen != TxResult::Success {
                 return frozen;
+            }
+            if alphanet {
+                if let Err(refused) = lending::may_secure(tx, sandbox, asset) {
+                    return refused;
+                }
+            }
+        }
+        if alphanet {
+            if let Err(refused) = lending::broker_fits(tx, sandbox, &vault) {
+                return refused;
             }
         }
         Self::check_value_fields(tx, sandbox, asset)
@@ -353,6 +379,9 @@ impl Transactor for LoanBrokerSetTransactor {
             }
             if let Some(maximum) = maximum {
                 set_number_field(&mut broker, "DebtMaximum", maximum, Soe::Default);
+            }
+            if vaults::here(sandbox) {
+                lending::change_broker(tx, &mut broker);
             }
             return store_broker(sandbox, id, &mut broker, asset);
         }
@@ -413,6 +442,11 @@ impl Transactor for LoanBrokerSetTransactor {
         if let Some(maximum) = maximum {
             set_number_field(&mut broker, "DebtMaximum", maximum, Soe::Default);
         }
+        if vaults::here(sandbox) {
+            if let Err(refused) = lending::new_broker(tx, sandbox, &mut broker, prior, asset) {
+                return refused;
+            }
+        }
         store_broker(sandbox, broker_key, &mut broker, asset)
     }
 }
@@ -433,7 +467,10 @@ pub struct LoanBrokerCoverDepositTransactor;
 /// :157-165): under fixCleanup3_2_0 sfAmount floored (Downward) to the scale
 /// of sfCoverAvailable, so that `sfCoverAvailable += amount` cannot round to
 /// more than the depositor paid; before the fix sfAmount as it is.
-fn cover_deposit_amount(sandbox: &Sandbox, broker: &Value, asset: HeldAsset, amount: Amount) -> Result<Amount, StError> {
+fn cover_deposit_amount(sandbox: &Sandbox, broker: &Value, vault: &Value, asset: HeldAsset, amount: Amount) -> Result<Amount, StError> {
+    if vaults::on_grid_now(vault) {
+        return lending::cover_in(vault, broker, &amount).map_err(|_| StError::Overflow);
+    }
     if !am::fix_cleanup_3_2_0(sandbox) {
         return Ok(amount);
     }
@@ -503,9 +540,12 @@ impl Transactor for LoanBrokerCoverDepositTransactor {
             return authorized;
         }
         // Dust below the cover's scale is refused here rather than in do_apply.
-        let Ok(rounded) = cover_deposit_amount(sandbox, &broker, asset, amount) else { return TxResult::TefException };
+        let Ok(rounded) = cover_deposit_amount(sandbox, &broker, &vault, asset, amount) else { return TxResult::TefException };
         if fix320 && rounded.is_zero() {
             return TxResult::PrecisionLoss;
+        }
+        if let Err(refused) = lending::cover_may_grow(&vault, &broker, &rounded) {
+            return refused;
         }
         let Ok(balance) = holding::account_holds_full(sandbox, &account, &asset, true, true) else {
             return TxResult::TefException;
@@ -528,10 +568,16 @@ impl Transactor for LoanBrokerCoverDepositTransactor {
         };
         // Rounded as in preclaim: the same amount drives the transfer and
         // the cover.
-        let Ok(amount) = cover_deposit_amount(sandbox, &broker, asset, requested) else { return TxResult::TefException };
+        let Ok(amount) = cover_deposit_amount(sandbox, &broker, &vault, asset, requested) else { return TxResult::TefException };
         // Preclaim refused a zero; one here is tecINTERNAL.
         if amount.is_zero() {
             return TxResult::TecInternal;
+        }
+        if vaults::here(sandbox) {
+            return match lending::cover_deposited(sandbox, &mut broker, &tx.account, &amount) {
+                Ok(()) => store_broker(sandbox, id, &mut broker, asset),
+                Err(refused) => refused,
+            };
         }
         let paid = holding::account_send(sandbox, &tx.account, &pseudo, &amount, true);
         if paid != TxResult::Success {
@@ -633,10 +679,17 @@ impl Transactor for LoanBrokerCoverWithdrawTransactor {
         if amount.asset != asset {
             return TxResult::WrongAsset;
         }
-        match lh::can_apply_to_broker_cover(sandbox, &broker, asset, &amount) {
-            Ok(TxResult::Success) => {}
-            Ok(refused) => return refused,
-            Err(_) => return TxResult::TefException,
+        let amount = match lending::cover_out(&vault, &broker, &amount) {
+            Ok(amount) if !amount.is_zero() => amount,
+            Ok(_) => return TxResult::PrecisionLoss,
+            Err(refused) => return refused,
+        };
+        if !vaults::on_grid_now(&vault) {
+            match lh::can_apply_to_broker_cover(sandbox, &broker, asset, &amount) {
+                Ok(TxResult::Success) => {}
+                Ok(refused) => return refused,
+                Err(_) => return TxResult::TefException,
+            }
         }
         // The broker's pseudo-account is the source of funds.
         let Some(pseudo) = account_of(&broker, "Account") else { return TxResult::TefInternal };
@@ -658,7 +711,8 @@ impl Transactor for LoanBrokerCoverWithdrawTransactor {
         // the asset's line or MPToken.
         let mut auth = AuthType::WeakAuth;
         if account != dst {
-            let allowed = holding::can_withdraw_tx(sandbox, tx);
+            let ids = holding::credential_ids(tx);
+            let allowed = holding::can_withdraw(sandbox, &account, &dst, &amount, has(tx, "DestinationTag"), ids.as_deref());
             if allowed != TxResult::Success {
                 return allowed;
             }
@@ -723,6 +777,13 @@ impl Transactor for LoanBrokerCoverWithdrawTransactor {
         let (Some(asset), Some(pseudo)) = (vault_asset(&vault), account_of(&broker, "Account")) else {
             return TxResult::TecInternal;
         };
+        if vaults::here(sandbox) {
+            let done = lending::cover_out(&vault, &broker, &amount).and_then(|amount| lending::cover_withdrawn(tx, sandbox, &mut broker, &amount));
+            return match done {
+                Ok(()) => store_broker(sandbox, id, &mut broker, asset),
+                Err(refused) => refused,
+            };
+        }
         let prior = prior_balance(sandbox, tx);
         let Ok(cover) = number_field(&broker, "CoverAvailable").sub(amount.number(), AMBIENT) else {
             return TxResult::TefException;
@@ -819,7 +880,12 @@ fn determine_claw_amount(
         Some(amount) if !amount.is_zero() && amount.number() <= max_claw => amount.number(),
         _ => max_claw,
     };
-    Ok(Ok(amount_of(asset, claw)?))
+    let claw = amount_of(asset, claw)?;
+    // Off a cover counted by a grid, what the grid can say.
+    Ok(match lending::cover_out(vault, broker, &claw) {
+        Ok(out) if out.is_zero() && vaults::on_grid_now(vault) => Err(TxResult::PrecisionLoss),
+        out => out,
+    })
 }
 
 impl Transactor for LoanBrokerCoverClawbackTransactor {
@@ -894,10 +960,12 @@ impl Transactor for LoanBrokerCoverClawbackTransactor {
             Ok(Ok(claw)) => claw,
             Err(_) => return TxResult::TefException,
         };
-        match lh::can_apply_to_broker_cover(sandbox, &broker, asset, &claw) {
-            Ok(TxResult::Success) => {}
-            Ok(refused) => return refused,
-            Err(_) => return TxResult::TefException,
+        if !vaults::on_grid_now(&vault) {
+            match lh::can_apply_to_broker_cover(sandbox, &broker, asset, &claw) {
+                Ok(TxResult::Success) => {}
+                Ok(refused) => return refused,
+                Err(_) => return TxResult::TefException,
+            }
         }
         // The balance must really be there; it always equals sfCoverAvailable.
         if less(&holding::account_holds(sandbox, &pseudo, &asset, false, false), &claw) {
@@ -1097,6 +1165,10 @@ impl Transactor for LoanBrokerDeleteTransactor {
             return paid;
         }
         let released = holding::remove_empty_holding(sandbox, &pseudo, &asset);
+        if released != TxResult::Success {
+            return released;
+        }
+        let released = lending::unsecured(sandbox, &broker, asset);
         if released != TxResult::Success {
             return released;
         }

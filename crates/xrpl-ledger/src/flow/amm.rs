@@ -103,6 +103,9 @@ impl AmmLiquidity {
     /// with a non-zero LPTokenBalance → `AMMLiquidity(view, ammAccount,
     /// getTradingFee(view, amm, ctx.account()), in, out, ctx)`.
     pub fn discover(sb: &Sandbox, ctx: &SharedAmmContext, asset_in: &Asset, asset_out: &Asset) -> Option<AmmLiquidity> {
+        if asset_in.mpt.is_some() || asset_out.mpt.is_some() {
+            return None; // `amm_curves::all` finds it.
+        }
         let (li, lo) = (leg(asset_in), leg(asset_out));
         let key = keylet::amm_key(&li.cur, &li.issuer, &lo.cur, &lo.issuer);
         let obj = json_at(sb, &key);
@@ -136,7 +139,7 @@ impl AmmLiquidity {
                 AmmLiquidity { ctx: ctx.clone(), amm, asset_in: *asset_in, asset_out: *asset_out, initial_balances: ((0, 0), (0, 0)), curve: Some(curve) };
             l.initial_balances = l.fetch_balances(sb);
             // A pool of ranges or of bins may have but one of the two.
-            let shut = if curve.kind == crate::tx::alphanet::curves::STABLE {
+            let shut = if matches!(curve.kind, crate::tx::alphanet::curves::STABLE | crate::tx::alphanet::curves::PRODUCT) {
                 l.initial_balances.0 .0 == 0
             } else {
                 super::view::is_frozen(sb, &account, asset_in)
@@ -192,6 +195,10 @@ impl AmmLiquidity {
     /// `fetchBalances(view)`: `ammAccountHolds` of each side — the pool's
     /// balances, zero when frozen.
     pub fn fetch_balances(&self, sb: &Sandbox) -> (Me, Me) {
+        if self.curve.is_some() {
+            let b = super::amm_curves::balances(sb, &self.amm, &self.asset_in, &self.asset_out);
+            return (me(b.0), me(b.1));
+        }
         // `pool_balances(sb, amm, pays_leg, gets_leg)` = (holds(gets_leg),
         // holds(pays_leg)): our "pays" is the pool's OUT, "gets" its IN.
         amm_swap::pool_balances(sb, &self.amm, &leg(&self.asset_out), &leg(&self.asset_in))
@@ -359,7 +366,7 @@ pub struct AmmOffer {
 impl AmmOffer {
     /// The quality of the amounts themselves, by which the best of several pools is picked (`Quality{offer->amount()}`).
     pub fn realized(&self) -> Quality {
-        quality_of_me(me(self.amount_in), me(self.amount_out), self.asset_in.is_xrp(), self.asset_out.is_xrp()).unwrap_or(Quality(0))
+        EitherAmount::rate(self.amount_in, self.amount_out).map_or(Quality(0), Quality)
     }
 
     fn of_bins(&self) -> bool {
@@ -378,7 +385,7 @@ impl AmmOffer {
             return super::offer_stream::ceil_out_strict(self.quality, amt_in, amt_out, limit, round_up);
         }
         if self.of_bins() {
-            let q = quality_of_me(me(amt_in), me(amt_out), amt_in.is_xrp(), amt_out.is_xrp()).unwrap_or(Quality(0));
+            let q = EitherAmount::rate(amt_in, amt_out).map_or(Quality(0), Quality);
             return super::offer_stream::ceil_out_strict(q, amt_in, amt_out, limit, round_up);
         }
         if let Some(inp) = self.by_curve(limit, true) {
@@ -397,7 +404,7 @@ impl AmmOffer {
             return super::offer_stream::ceil_in_strict(self.quality, amt_in, amt_out, limit, round_up);
         }
         if self.of_bins() {
-            let q = quality_of_me(me(amt_in), me(amt_out), amt_in.is_xrp(), amt_out.is_xrp()).unwrap_or(Quality(0));
+            let q = EitherAmount::rate(amt_in, amt_out).map_or(Quality(0), Quality);
             return super::offer_stream::ceil_in_strict(q, amt_in, amt_out, limit, round_up);
         }
         if let Some(out) = self.by_curve(limit, false) {
@@ -413,8 +420,7 @@ impl AmmOffer {
         if self.multi_path || self.of_bins() {
             return QualityFunction::clob_like(self.quality).ok();
         }
-        let n = |m: Me| crate::tx::number::Number::from_parts(false, m.0, m.1, crate::tx::number::Rounding::ToNearest).ok();
-        QualityFunction::amm(n(me(self.balances_in))?, n(me(self.balances_out))?, self.tfee as u32).ok()
+        QualityFunction::amm(self.balances_in.number(), self.balances_out.number(), self.tfee as u32).ok()
     }
 
     /// `checkInvariant(consumed)` (fixAMMv1_3 is live): the product must

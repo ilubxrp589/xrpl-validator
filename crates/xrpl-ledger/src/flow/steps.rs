@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use xrpl_core::types::Hash256;
 
-use super::amounts::{EitherAmount, IouAmount};
+use super::amounts::{EitherAmount, IouAmount, Unit};
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::{Quality, QualityFunction};
 use crate::ledger::transactor::TxResult;
@@ -53,15 +53,60 @@ pub enum OfferCrossing {
 /// `Book`: an order book's (in, out) assets. XRP is `issuer == None`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Asset {
+    /// Zeros for XRP and for a token.
     pub currency: [u8; 20],
     /// None for XRP.
     pub issuer: Option<[u8; 20]>,
+    /// A token (MPT): the sequence number its id starts with.
+    pub mpt: Option<[u8; 4]>,
 }
 
 impl Asset {
-    pub const XRP: Asset = Asset { currency: [0; 20], issuer: None };
+    pub const XRP: Asset = Asset { currency: [0; 20], issuer: None, mpt: None };
+    pub fn iou(currency: [u8; 20], issuer: [u8; 20]) -> Asset {
+        Asset { currency, issuer: Some(issuer), mpt: None }
+    }
+    /// The token of this id: its sequence number and its issuer.
+    pub fn token(id: &[u8; 24]) -> Asset {
+        let (mut n, mut issuer) = ([0; 4], [0; 20]);
+        n.copy_from_slice(&id[..4]);
+        issuer.copy_from_slice(&id[4..]);
+        Asset { currency: [0; 20], issuer: Some(issuer), mpt: Some(n) }
+    }
     pub fn is_xrp(&self) -> bool {
         self.issuer.is_none()
+    }
+    /// `MPTID`, of a token.
+    pub fn token_id(&self) -> Option<[u8; 24]> {
+        let mut id = [0; 24];
+        id[..4].copy_from_slice(&self.mpt?);
+        id[4..].copy_from_slice(&self.issuer?);
+        Some(id)
+    }
+    pub fn unit(&self) -> Unit {
+        match self.mpt {
+            Some(_) => Unit::Mpt,
+            None => Unit::from(self.is_xrp()),
+        }
+    }
+    pub fn held(&self) -> crate::tx::mpt::HeldAsset {
+        use crate::tx::mpt::HeldAsset;
+        match (self.token_id(), self.issuer) {
+            (Some(id), _) => HeldAsset::Mpt(id),
+            (None, Some(issuer)) => HeldAsset::Iou { currency: self.currency, issuer },
+            (None, None) => HeldAsset::Xrp,
+        }
+    }
+}
+
+impl From<&crate::tx::mpt::HeldAsset> for Asset {
+    fn from(a: &crate::tx::mpt::HeldAsset) -> Asset {
+        use crate::tx::mpt::HeldAsset;
+        match a {
+            HeldAsset::Xrp => Asset::XRP,
+            HeldAsset::Iou { currency, issuer } => Asset::iou(*currency, *issuer),
+            HeldAsset::Mpt(id) => Asset::token(id),
+        }
     }
 }
 
@@ -120,6 +165,11 @@ pub trait Step {
 
     /// A DirectStep's currency (for `equal`).
     fn direct_step_currency(&self) -> Option<[u8; 20]> {
+        None
+    }
+
+    /// The token of an MPTEndpointStep (for `equal`).
+    fn token(&self) -> Option<[u8; 24]> {
         None
     }
 
@@ -190,11 +240,11 @@ pub fn strands_equal(lhs: &Strand, rhs: &Strand) -> bool {
     lhs.len() == rhs.len() && lhs.iter().zip(rhs).all(|(a, b)| a.equal(b.as_ref()))
 }
 
-/// `checkNear(expected, actual)` (Steps.h): exact on XRP; the IOU form
+/// `checkNear(expected, actual)` (Steps.h): exact on XRP and tokens; the IOU form
 /// below.
 pub fn check_near(expected: &EitherAmount, actual: &EitherAmount) -> bool {
     match (expected, actual) {
-        (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) => a == b,
+        (EitherAmount::Xrp(a), EitherAmount::Xrp(b)) | (EitherAmount::Mpt(a), EitherAmount::Mpt(b)) => a == b,
         (EitherAmount::Iou(a), EitherAmount::Iou(b)) => check_near_iou(*a, *b),
         _ => false,
     }

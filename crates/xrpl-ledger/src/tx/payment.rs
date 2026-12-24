@@ -1867,6 +1867,50 @@ fn paths_canonical(paths: &[serde_json::Value]) -> bool {
     paths.iter().all(|path| path.as_array().is_none_or(|els| !els.iter().any(&is_none)))
 }
 
+/// Whether a payment names a token on a ledger where tokens trade (`MPTokensV2`): then it is a payment like any other in the engine.
+fn tokens_trade(tx: &TxFields, rules: &Sandbox) -> bool {
+    let token = |f: &str| tx.fields.get(f).is_some_and(|a| a.get("mpt_issuance_id").is_some());
+    let paths = || tx.fields.get("Paths").is_some_and(|p| p.to_string().contains("mpt_issuance_id"));
+    (token("Amount") || token("SendMax") || paths()) && crate::flow::tokens::enabled(rules)
+}
+
+/// `Payment::preflight` for such a payment.
+fn preflight_with_tokens(tx: &TxFields) -> TxResult {
+    use crate::flow::payment_flow::amount_from_json;
+    const PARTIAL: u64 = 0x0002_0000;
+    if tx.fee_missing() {
+        return TxResult::BadFee;
+    }
+    let Some(dest) = PaymentTransactor::destination(tx) else { return TxResult::Malformed };
+    let flags = tx.fields.get("Flags").and_then(|f| f.as_u64()).unwrap_or(0);
+    let read = |f: &str| tx.fields.get(f).map(amount_from_json);
+    let Some(Some(amount)) = read("Amount") else { return TxResult::BadAmount };
+    let max = match read("SendMax") {
+        None => None,
+        Some(None) => return TxResult::BadAmount,
+        Some(m) => m,
+    };
+    let most = crate::flow::amounts::EitherAmount::most;
+    let bad = |a: &crate::flow::payment_flow::StAmountJson| a.amount.signum() <= 0 || a.amount.gt(&most(a.asset.unit()));
+    if bad(&amount) || max.as_ref().is_some_and(bad) {
+        return TxResult::BadAmount;
+    }
+    let paths = tx.fields.get("Paths").is_some();
+    if amount.asset.is_xrp() && max.as_ref().is_none_or(|m| m.asset.is_xrp()) {
+        return if max.is_some() { TxResult::BadSendXrpMax } else { TxResult::BadSendXrpPaths };
+    }
+    if dest == tx.account && max.as_ref().is_none_or(|m| m.asset == amount.asset) && !paths {
+        return TxResult::Redundant;
+    }
+    if let Some(least) = read("DeliverMin") {
+        let fits = |l: crate::flow::payment_flow::StAmountJson| !bad(&l) && l.asset == amount.asset && !l.amount.gt(&amount.amount);
+        if flags & PARTIAL == 0 || !least.is_some_and(fits) {
+            return TxResult::BadAmount;
+        }
+    }
+    TxResult::Success
+}
+
 impl Transactor for PaymentTransactor {
     /// val-060: Format validation — no state access.
     fn preflight(&self, tx: &TxFields) -> TxResult {
@@ -2037,11 +2081,14 @@ impl Transactor for PaymentTransactor {
     /// a `Paths` element that is not canonical is temBAD_PATH. rippled runs it
     /// after the DeliverMin rules, the last of ours, so it follows them.
     fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if tokens_trade(tx, rules) {
+            return preflight_with_tokens(tx);
+        }
         let basic = self.preflight(tx);
         if !basic.is_success() {
             return basic;
         }
-        if crate::ledger::amendments::fix_cleanup_3_5_0(rules)
+        if crate::ledger::amendments::fix_cleanup_3_5_0_released(rules)
             && tx.fields.get("Paths").and_then(|p| p.as_array()).is_some_and(|paths| !paths_canonical(paths))
         {
             return TxResult::BadPath;
@@ -2270,7 +2317,8 @@ impl Transactor for PaymentTransactor {
         // whole payment is the direct arm in tx::mpt. Deposit auth is applied
         // UNCONDITIONALLY inside it (:533), unlike the reserve-gated XRP form
         // below, which is why this dispatch sits before that block.
-        if let Some((mptid, value)) = crate::tx::mpt::parse_mpt_amount(&amt_json) {
+        let v2 = crate::flow::tokens::enabled(sandbox);
+        if let Some((mptid, value)) = crate::tx::mpt::parse_mpt_amount(&amt_json).filter(|_| !v2) {
             return crate::tx::mpt::apply_mpt_payment(tx, sandbox, &dest_id, mptid, value, partial);
         }
         // Finding 300 (differential fuzz, tfNoRippleDirect on pathless
@@ -2380,7 +2428,7 @@ impl Transactor for PaymentTransactor {
         // Track 2: the structural port of rippled's flow engine takes every
         // "ripple" payment (paths, a SendMax, or a non-XRP Amount —
         // Payment.cpp's `ripple` condition) when XRPL_FLOW_ENGINE=port.
-        if crate::flow::payment_flow::port_enabled() && (cross_currency || !amt_json.is_string() || sendmax.is_some()) {
+        if (v2 || crate::flow::payment_flow::port_enabled()) && (cross_currency || !amt_json.is_string() || sendmax.is_some()) {
             return crate::flow::payment_flow::apply_ripple_payment(tx, sandbox);
         }
         if cross_currency {

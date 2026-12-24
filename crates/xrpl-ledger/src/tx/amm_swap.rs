@@ -1240,7 +1240,8 @@ fn anchored_offer(
 pub(crate) fn change_spot_price(pool_in: Me, pool_out: Me, in_xrp: bool, out_xrp: bool, target: u64, tfee: u16) -> Option<(Me, Me)> {
     match anchored(pool_in, pool_out, in_xrp, out_xrp, target, tfee) {
         Anchored::Offer(i, o) => Some((i, o)),
-        _ => None,
+        Anchored::Empty => Some(((0, 0), (0, 0))),
+        Anchored::Failed => None,
     }
 }
 

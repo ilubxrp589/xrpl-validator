@@ -9,15 +9,16 @@
 //! tfFillOrKill. `result.removableOffers` are deleted in the view (and the
 //! cancel view) whatever the result; the rest of the offer (`afterCross`)
 //! is re-derived from what the flow actually moved.
-use super::amounts::{EitherAmount, IouAmount};
+use super::amounts::{EitherAmount, IouAmount, Unit};
+use super::offer_stream::{over, times};
 use super::pay_steps::PathElement;
 use super::payment_flow::{flow, StAmountJson};
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::Quality;
 use super::st_amount::{div_round_strict, mul_round, StAmount};
 use super::steps::{Asset, OfferCrossing};
-use super::view::{account_holds_iou, transfer_rate, xrp_liquid, AuthHandling, FreezeHandling, QUALITY_ONE};
-use crate::ledger::keylet;
+use super::tokens;
+use super::view::{account_holds_iou, asset_rate, xrp_liquid, AuthHandling, FreezeHandling, QUALITY_ONE};
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::TxResult;
 use xrpl_core::types::Hash256;
@@ -35,27 +36,15 @@ pub struct CrossResult {
     pub removed: Vec<Hash256>,
 }
 
-fn st(v: EitherAmount) -> StAmount {
-    match v {
-        EitherAmount::Xrp(d) => StAmount { native: true, negative: d < 0, mantissa: d.unsigned_abs() as u64, exponent: 0 },
-        EitherAmount::Iou(a) => StAmount::iou(a.negative, a.mantissa, a.exponent),
-    }
-}
-
-fn un_st(a: StAmount) -> EitherAmount {
-    if a.native {
-        let d = a.mantissa as i128;
-        EitherAmount::Xrp(if a.negative { -d } else { d })
-    } else {
-        EitherAmount::Iou(IouAmount { negative: a.negative, mantissa: a.mantissa, exponent: a.exponent })
-    }
-}
-
 /// `accountFunds(psb, account, takerAmount.in, fhZERO_IF_FROZEN)`: the
 /// issuer of an IOU has unlimited funds; XRP is `xrpLiquid`.
 fn account_funds(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset, amount: EitherAmount) -> EitherAmount {
     match amount {
         EitherAmount::Xrp(_) => EitherAmount::Xrp(xrp_liquid(ps, account, 0)),
+        EitherAmount::Mpt(_) => {
+            let id = asset.token_id().unwrap_or([0; 24]);
+            EitherAmount::Mpt(tokens::funds(ps, account, &id, FreezeHandling::ZeroIfFrozen, AuthHandling::ZeroIfUnauthorized, false))
+        }
         EitherAmount::Iou(_) => {
             if asset.issuer == Some(*account) {
                 // `STAmount{issue, cMaxValue, cMaxOffset}`.
@@ -69,8 +58,7 @@ fn account_funds(ps: &PaymentSandbox, account: &[u8; 20], asset: &Asset, amount:
 
 /// `Quality{out, in}` = in / out.
 fn quality(out: EitherAmount, input: EitherAmount) -> Option<Quality> {
-    let (im, om) = (input.mantissa_exp(), out.mantissa_exp());
-    keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
+    EitherAmount::rate(input, out).map(Quality)
 }
 
 /// `Quality::rate() == beast::kZero`: `amountFromQuality` of a value whose
@@ -112,16 +100,22 @@ pub(crate) fn cross_prelude(ps: &PaymentSandbox, fix350: bool, account: &[u8; 20
     let mut threshold_in = send_max;
     // Set when the grossed-up input is not representable (P4).
     let mut fee_adjusted_threshold: Option<Quality> = None;
-    if let (EitherAmount::Iou(_), Some(iss)) = (taker_in, asset_in.issuer) {
+    if let (false, Some(iss)) = (taker_in.is_xrp(), asset_in.issuer) {
         if *account != iss {
-            gateway_rate = transfer_rate(ps.sandbox(), &iss, &asset_in.currency);
+            gateway_rate = asset_rate(ps.sandbox(), asset_in);
             if gateway_rate != QUALITY_ONE {
                 // `multiplyRound(takerAmount.in, rate, issue, true)`.
                 let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
-                match mul_round(&st(taker_in), &rate_st, false, true) {
+                match times(taker_in, &rate_st, taker_in.unit(), true, mul_round) {
                     Ok(v) => {
-                        send_max = un_st(v);
+                        send_max = v;
                         threshold_in = send_max;
+                    }
+                    // What a token would cost with its fee is more than there can be of it: by the price alone.
+                    Err(super::st_amount::StError::Overflow) if taker_in.is_mpt() => {
+                        send_max = in_start_balance;
+                        let plain = EitherAmount::Iou(IouAmount::from_me(false, taker_in.mantissa_exp()));
+                        threshold_in = times(plain, &rate_st, Unit::Iou, true, mul_round).ok()?;
                     }
                     // `catch (std::overflow_error const&)` — 3.5.0 :453; the
                     // legacy rethrow at :475-476 (G1).
@@ -159,7 +153,7 @@ pub(crate) fn cross_prelude(ps: &PaymentSandbox, fix350: bool, account: &[u8; 20
 #[allow(clippy::too_many_arguments)]
 pub fn throws_before_flow(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, taker_out: EitherAmount, flags: u64) -> bool {
     let ps = PaymentSandbox::new(sandbox);
-    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0_released(ps.sandbox());
     let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
     in_start_balance.signum() > 0 && cross_prelude(&ps, fix350, account, &asset_in, taker_in, taker_out, in_start_balance, flags & 0x0001_0000 != 0).is_none()
 }
@@ -179,10 +173,12 @@ pub fn taker_unfunded(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset
 #[allow(clippy::too_many_arguments)]
 pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, taker_in: EitherAmount, asset_out: Asset, taker_out: EitherAmount, flags: u64, domain: Option<Hash256>) -> CrossResult {
     let mut ps = PaymentSandbox::new(sandbox);
-    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox());
-    let unchanged = |ter: TxResult| CrossResult { ter, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.is_xrp()), actual_out: EitherAmount::zero(taker_out.is_xrp()), removed: Vec::new() };
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0_released(ps.sandbox());
+    let unchanged = |ter: TxResult| CrossResult { ter, after_in: taker_in, after_out: taker_out, actual_in: EitherAmount::zero(taker_in.unit()), actual_out: EitherAmount::zero(taker_out.unit()), removed: Vec::new() };
     let in_start_balance = account_funds(&ps, account, &asset_in, taker_in);
-    if in_start_balance.signum() <= 0 {
+    // An issuer of the token it gives is never without.
+    let own_token = asset_in.mpt.is_some() && asset_in.issuer == Some(*account);
+    if !own_token && in_start_balance.signum() <= 0 {
         return unchanged(TxResult::UnfundedOffer);
     }
     let tf_passive = flags & 0x0001_0000 != 0;
@@ -204,6 +200,7 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
     let offer_crossing = if tf_sell {
         deliver = match taker_out {
             EitherAmount::Xrp(_) => EitherAmount::Xrp(100_000_000_000_000_000),
+            EitherAmount::Mpt(_) => EitherAmount::Mpt(i64::MAX as i128 / 2),
             EitherAmount::Iou(_) => EitherAmount::Iou(IouAmount { negative: false, mantissa: 9_999_999_999_999_999 / 2, exponent: 80 }),
         };
         OfferCrossing::Sell
@@ -243,9 +240,9 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
         let ((ai, ao), thrown) = super::exception::catching(|| {
             let (mut after_in, mut after_out) = (after_in, after_out);
             let taker_in_balance = account_funds(&ps, account, &asset_in, taker_in);
-            if taker_in_balance.signum() <= 0 {
-                after_in = EitherAmount::zero(taker_in.is_xrp());
-                after_out = EitherAmount::zero(taker_out.is_xrp());
+            if !own_token && taker_in_balance.signum() <= 0 {
+                after_in = EitherAmount::zero(taker_in.unit());
+                after_out = EitherAmount::zero(taker_out.unit());
             } else {
                 // `STAmount const rate{Quality{takerAmount.out, takerAmount.in}.rate()}`
                 let q = quality(taker_out, taker_in).unwrap_or(Quality(0));
@@ -259,20 +256,20 @@ pub fn flow_cross(sandbox: &mut Sandbox, account: &[u8; 20], asset_in: Asset, ta
                     if gateway_rate != QUALITY_ONE {
                         // `divideRound(actualAmountIn, gatewayXferRate, issue, true)`
                         let rate_st = StAmount::iou(false, gateway_rate as u64, -9);
-                        non_gateway_in = super::st_amount::div_round(&st(result.input), &rate_st, result.input.is_xrp(), true).map(un_st).unwrap_or_else(|e| threw(e, result.input));
+                        non_gateway_in = over(result.input, &rate_st, result.input.unit(), true, super::st_amount::div_round).unwrap_or_else(|e| threw(e, result.input));
                     }
                     after_in = after_in.sub(non_gateway_in);
                     if after_in.signum() < 0 {
-                        after_in = EitherAmount::zero(taker_in.is_xrp());
+                        after_in = EitherAmount::zero(taker_in.unit());
                     }
                     // fixReducedOffersV1: `divRoundStrict(afterCross.in, rate, out issue, false)`.
-                    after_out = div_round_strict(&st(after_in), &rate, taker_out.is_xrp(), false).map(un_st).unwrap_or_else(|e| threw(e, after_out));
+                    after_out = over(after_in, &rate, taker_out.unit(), false, div_round_strict).unwrap_or_else(|e| threw(e, after_out));
                 } else {
                     after_out = after_out.sub(result.out);
                     if after_out.signum() < 0 {
-                        after_out = EitherAmount::zero(taker_out.is_xrp());
+                        after_out = EitherAmount::zero(taker_out.unit());
                     }
-                    after_in = mul_round(&st(after_out), &rate, taker_in.is_xrp(), true).map(un_st).unwrap_or_else(|e| threw(e, after_in));
+                    after_in = times(after_out, &rate, taker_in.unit(), true, mul_round).unwrap_or_else(|e| threw(e, after_in));
                 }
             }
             (after_in, after_out)

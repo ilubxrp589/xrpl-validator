@@ -1,6 +1,6 @@
-//! Feature `pq`: the exam. The engine applies 981 ledgers of XRPLF's code for AlphaNet (nine private networks of 23 December
-//! 2026, and one server alone for what code may ask, `vectors/alphanet_exam`), and leaves every entry as that code left it, byte for byte; where code ran, it used the same
-//! fuel. `docs/post-quantum/alphanet-apply-2026-12-23.md`.
+//! Feature `pq`: the exam. The engine applies 4,087 ledgers of XRPLF's code for AlphaNet (`vectors/alphanet_exam`: nine private networks
+//! of 23 December 2026, and one server alone for what code may ask, `CO`, for vaults and loans, `VA`, loans in trouble, `LT`, and the same on
+//! vaults of before, `LO`, for trades through every kind of pool and through books, `PO`, `PB`, and the same with tokens, `TK`, `TP`, `TQ`), and leaves every entry as that code left it, byte for byte; where code ran, it used the same fuel. `docs/post-quantum/alphanet-apply-2026-12-23.md`.
 //!   cargo test -p xrpl-node --features pq --test alphanet_apply -- --nocapture
 #![cfg(feature = "pq")]
 
@@ -17,5 +17,5 @@ fn as_xrpld_left_them() {
     let bad: Vec<String> = r.marks.iter().filter_map(bad).collect();
     assert!(bad.is_empty() && r.same == r.ledgers, "{bad:?}\n{}", r.said.join("\n"));
     // Every ledger and every transaction was there to be sat for.
-    assert_eq!((r.ledgers, r.marks.values().map(|m| m.all).sum::<usize>()), (981, 3086));
+    assert_eq!((r.ledgers, r.marks.values().map(|m| m.all).sum::<usize>()), (4087, 6938));
 }

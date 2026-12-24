@@ -13,7 +13,7 @@
 //! discarded otherwise — with `ofrsToRm` kept either way ("rm bad offers
 //! even if the strand fails").
 use super::amm::{AmmContext, SharedAmmContext};
-use super::amounts::EitherAmount;
+use super::amounts::{EitherAmount, Unit};
 use super::offer_stream::offer_delete;
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::{Quality, QualityFunction};
@@ -32,8 +32,8 @@ pub struct StrandResult {
 }
 
 /// `isDirectXrpToXrp`: a one-step strand from XRP to XRP.
-fn is_direct_xrp_to_xrp(strand: &Strand, in_xrp: bool, out_xrp: bool) -> bool {
-    in_xrp && out_xrp && strand.len() == 1
+fn is_direct_xrp_to_xrp(strand: &Strand, in_unit: Unit, out_unit: Unit) -> bool {
+    (in_unit, out_unit) == (Unit::Xrp, Unit::Xrp) && strand.len() == 1
 }
 
 fn is_zero(a: &EitherAmount) -> bool {
@@ -43,7 +43,7 @@ fn is_zero(a: &EitherAmount) -> bool {
 /// `flow(baseView, strand, maxIn, out)`: runs the strand inside a pushed
 /// layer of `sb`. On success the layer is LEFT OPEN for the caller to
 /// apply or discard; on failure it is discarded here.
-pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<EitherAmount>, out: EitherAmount, in_xrp: bool, out_xrp: bool) -> StrandResult {
+pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<EitherAmount>, out: EitherAmount, in_unit: Unit, out_unit: Unit) -> StrandResult {
     let mut ofrs_to_rm = OffersToRemove::new();
     // `StrandResult(strand, ofrsToRm)`, the failure constructor. 3.5.0
     // (StrandFlow.h:85-96, 7307ec804) reports the steps' `inactive()` here too,
@@ -53,8 +53,8 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
     // without the amendment.
     let fail = |strand: &Strand, ofrs_to_rm: OffersToRemove| StrandResult {
         success: false,
-        input: EitherAmount::zero(in_xrp),
-        out: EitherAmount::zero(out_xrp),
+        input: EitherAmount::zero(in_unit),
+        out: EitherAmount::zero(out_unit),
         ofrs_to_rm,
         ofrs_used: super::steps::offers_used(strand),
         inactive: strand.iter().any(|st| st.inactive()),
@@ -62,13 +62,13 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
     if strand.is_empty() {
         return fail(strand, ofrs_to_rm);
     }
-    if is_direct_xrp_to_xrp(strand, in_xrp, out_xrp) {
+    if is_direct_xrp_to_xrp(strand, in_unit, out_unit) {
         return fail(strand, ofrs_to_rm);
     }
     let s = strand.len();
     let mut limiting_step = s;
     sb.push();
-    let mut limit_step_out = EitherAmount::zero(out_xrp);
+    let mut limit_step_out = EitherAmount::zero(out_unit);
     // Reverse pass.
     {
         let mut step_out = out;
@@ -250,7 +250,18 @@ pub fn limit_out(sb: &PaymentSandbox, strand: &Strand, remaining_out: EitherAmou
         eprintln!("FLOW limitOut: outFromAvgQ={:?}", (out.negative, out.mantissa, out.exponent));
     }
     let out = match remaining_out {
-        EitherAmount::Xrp(_) => EitherAmount::Xrp(out.to_drops(crate::tx::number::Rounding::ToNearest).unwrap_or(0) as i128),
+        EitherAmount::Xrp(_) | EitherAmount::Mpt(_) => {
+            use crate::tx::number::{Number, Rounding};
+            let mut drops = out.to_drops(Rounding::ToNearest).unwrap_or(0);
+            // MPTokensV2: a drop too many can be worse than the limit, and is left.
+            if crate::ledger::amendments::enabled(sb.sandbox(), crate::ledger::amendments::MPTOKENS_V2) {
+                let whole = Number::new(drops, 0, Rounding::ToNearest).unwrap_or(out);
+                if whole > out && !qf.satisfies_avg_q(limit_quality, whole).unwrap_or(true) {
+                    drops = out.to_drops(Rounding::Downward).unwrap_or(0);
+                }
+            }
+            if remaining_out.is_mpt() { EitherAmount::Mpt(drops as i128) } else { EitherAmount::Xrp(drops as i128) }
+        }
         EitherAmount::Iou(_) => EitherAmount::Iou(super::amounts::IouAmount::from_number(out)),
     };
     // A tiny difference could be round-off.
@@ -266,6 +277,12 @@ fn within_relative_distance_amt(a: EitherAmount, b: EitherAmount) -> bool {
         return true;
     }
     use crate::tx::amm_swap::{n_cmp, n_div, n_sub, Rnd};
+    if a.is_mpt() {
+        use crate::tx::number::{Number, Rounding::ToNearest};
+        let (least, most) = if a.lt(&b) { (a, b) } else { (b, a) };
+        let part = most.sub(least).number().div(most.number(), ToNearest);
+        return part.is_ok_and(|p| Number::new(1, -9, ToNearest).is_ok_and(|near| p < near));
+    }
     let (mn, mx) = if a.lt(&b) { (a, b) } else { (b, a) };
     let (mnm, mxm) = (mn.mantissa_exp(), mx.mantissa_exp());
     if mxm.0 == 0 {
@@ -293,7 +310,7 @@ fn within_relative_distance_amt(a: EitherAmount, b: EitherAmount) -> bool {
 pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: &Hash256) -> bool {
     // "The only caller is already gated, but the check is cheap and makes the
     // gate obvious without tracing every caller."
-    if !crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()) {
+    if !crate::ledger::amendments::fix_cleanup_3_5_0_released(ps.sandbox()) {
         return false;
     }
     // `baseView.read(keylet::offer(offerKey))`.
@@ -305,10 +322,7 @@ pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: 
         return false;
     }
     // `offerOwnerFunds(baseView, …) != offerOwnerFunds(view, …)`.
-    let gets = match offer.asset_out.is_xrp() {
-        true => EitherAmount::Xrp(crate::tx::offer::me_rescale(offer.taker_gets.1, 0, false) as i128),
-        false => EitherAmount::Iou(super::amounts::IouAmount::from_me(offer.taker_gets.0, offer.taker_gets.1)),
-    };
+    let gets = super::offer_stream::either(offer.asset_out.unit(), offer.taker_gets);
     let funds = |original: bool| super::offer_stream::offer_owner_funds(ps, &offer.owner, &offer.asset_out, gets, original);
     if funds(true) != funds(false) {
         return true;
@@ -318,7 +332,7 @@ pub(crate) fn is_removal_caused_by_prior_passes(ps: &PaymentSandbox, offer_key: 
     // (`!amount.holds<Issue>() || isXRP(amount)`); so does an IOU that is no
     // AMM's LPToken (`checkLPTokenAuthorization`, View.cpp:237-246).
     let authorized = |v: &crate::ledger::sandbox::Sandbox, asset: &super::steps::Asset| match asset.issuer {
-        Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::check_lp_token_authorization(v, &offer.owner, &asset.currency, &issuer).is_success(),
+        Some(issuer) if asset.mpt.is_none() => crate::tx::lptoken_auth::check_lp_token_authorization(v, &offer.owner, &asset.currency, &issuer).is_success(),
         _ => true,
     };
     let lost_auth = |asset: &super::steps::Asset| authorized(base, asset) && !authorized(ps.sandbox(), asset);
@@ -388,9 +402,9 @@ pub struct FlowResult {
 /// `sum(col)` (rippled 3.4.1 StrandFlow.h:648-663): the ascending fold of a
 /// `flat_multiset` through `checkedStepAddOpt`, None when an XRP aggregate
 /// leaves rippled's int64 range. Callers treat that as a dry path.
-fn sum(col: &[EitherAmount], xrp: bool) -> Option<EitherAmount> {
+fn sum(col: &[EitherAmount], unit: Unit) -> Option<EitherAmount> {
     if col.is_empty() {
-        return Some(EitherAmount::zero(xrp));
+        return Some(EitherAmount::zero(unit));
     }
     let mut v = col.to_vec();
     v.sort_by(|a, b| a.cmp_like(b));
@@ -403,15 +417,14 @@ fn sum(col: &[EitherAmount], xrp: bool) -> Option<EitherAmount> {
 
 /// `{tecPATH_DRY, std::move(ofrsToRmOnFail)}`: no amounts, the offers found
 /// dead so far.
-fn path_dry(in_xrp: bool, out_xrp: bool, removable_offers: OffersToRemove) -> FlowResult {
-    FlowResult { input: EitherAmount::zero(in_xrp), out: EitherAmount::zero(out_xrp), removable_offers, ter: TxResult::PathDry }
+fn path_dry(in_unit: Unit, out_unit: Unit, removable_offers: OffersToRemove) -> FlowResult {
+    FlowResult { input: EitherAmount::zero(in_unit), out: EitherAmount::zero(out_unit), removable_offers, ter: TxResult::PathDry }
 }
 
 /// `Quality{out, in}` of a strand's realised amounts.
 /// `Quality{Amounts{in, out}}`'s getRate, None where getRate answers 0.
 fn quality_of(out: EitherAmount, input: EitherAmount) -> Option<Quality> {
-    let (om, im) = (out.mantissa_exp(), input.mantissa_exp());
-    crate::ledger::keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
+    EitherAmount::rate(input, out).map(Quality)
 }
 
 /// `flow(baseView, strands, outReq, partialPayment, offerCrossing,
@@ -429,8 +442,8 @@ pub fn flow_strands(
     send_max: Option<EitherAmount>,
     amm_ctx: &SharedAmmContext,
 ) -> FlowResult {
-    let in_xrp = send_max.map(|m| m.is_xrp()).unwrap_or(false);
-    let out_xrp = out_req.is_xrp();
+    let in_unit = send_max.map_or(Unit::Iou, |m| m.unit());
+    let out_unit = out_req.unit();
     let max_tries = 1000usize;
     let mut cur_try = 0usize;
     let max_offers_to_consider = 1500u32;
@@ -443,12 +456,12 @@ pub fn flow_strands(
     let mut saved_outs: Vec<EitherAmount> = Vec::new();
     let mut ofrs_to_rm_on_fail = OffersToRemove::new();
     // `fix350Enabled` (3.5.0 StrandFlow.h:709): the ledger's fixCleanup3_5_0.
-    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox());
+    let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0_released(sb.sandbox());
 
     while remaining_out.signum() > 0 && remaining_in.is_none_or(|r| r.signum() > 0) {
         cur_try += 1;
         if cur_try >= max_tries {
-            return FlowResult { input: EitherAmount::zero(in_xrp), out: EitherAmount::zero(out_xrp), removable_offers: ofrs_to_rm_on_fail, ter: TxResult::FailedProcessing };
+            return FlowResult { input: EitherAmount::zero(in_unit), out: EitherAmount::zero(out_unit), removable_offers: ofrs_to_rm_on_fail, ter: TxResult::FailedProcessing };
         }
         active.activate_next(sb, strands, limit_quality);
         amm_ctx.borrow_mut().set_multi_path(active.size() > 1);
@@ -489,7 +502,7 @@ pub fn flow_strands(
                     }
                 }
             }
-            let f = flow_strand(sb, &mut strands[si], remaining_in, limit_remaining_out, in_xrp, out_xrp);
+            let f = flow_strand(sb, &mut strands[si], remaining_in, limit_remaining_out, in_unit, out_unit);
             if std::env::var("XRPL_FLOW_TRACE").is_ok() {
                 eprintln!("FLOW iter {} strand {} -> success={} in={:?} out={:?} inactive={} rm={}", cur_try - 1, si, f.success, f.input, f.out, f.inactive, f.ofrs_to_rm.len());
             }
@@ -500,7 +513,7 @@ pub fn flow_strands(
                 if f.success {
                     sb.discard();
                 }
-                return FlowResult { input: EitherAmount::zero(in_xrp), out: EitherAmount::zero(out_xrp), removable_offers: OffersToRemove::new(), ter: TxResult::TecInternal };
+                return FlowResult { input: EitherAmount::zero(in_unit), out: EitherAmount::zero(out_unit), removable_offers: OffersToRemove::new(), ter: TxResult::TecInternal };
             }
             // rm bad offers even if the strand fails
             ofrs_to_rm.extend(f.ofrs_to_rm.iter().copied());
@@ -570,15 +583,15 @@ pub fn flow_strands(
             // `best` with its sandbox; here the winner's layer is still open
             // on `sb`, so it is discarded and the caller's flow layer is
             // back on top.
-            let Some(sum_out) = sum(&saved_outs, out_xrp) else {
+            let Some(sum_out) = sum(&saved_outs, out_unit) else {
                 sb.discard();
-                return path_dry(in_xrp, out_xrp, ofrs_to_rm_on_fail);
+                return path_dry(in_unit, out_unit, ofrs_to_rm_on_fail);
             };
             remaining_out = out_req.sub(sum_out);
             if let Some(m) = send_max {
-                let Some(sum_in) = sum(&saved_ins, in_xrp) else {
+                let Some(sum_in) = sum(&saved_ins, in_unit) else {
                     sb.discard();
-                    return path_dry(in_xrp, out_xrp, ofrs_to_rm_on_fail);
+                    return path_dry(in_unit, out_unit, ofrs_to_rm_on_fail);
                 };
                 remaining_in = Some(m.sub(sum_in));
             }
@@ -608,8 +621,8 @@ pub fn flow_strands(
     }
     // Both totals, then the check (rippled 3.4.1): savedIns is first summed
     // here when there is no sendMax.
-    let (Some(actual_out), Some(actual_in)) = (sum(&saved_outs, out_xrp), sum(&saved_ins, in_xrp)) else {
-        return path_dry(in_xrp, out_xrp, ofrs_to_rm_on_fail);
+    let (Some(actual_out), Some(actual_in)) = (sum(&saved_outs, out_unit), sum(&saved_ins, in_unit)) else {
+        return path_dry(in_unit, out_unit, ofrs_to_rm_on_fail);
     };
     // fixFillOrKill is live.
     if actual_out != out_req {

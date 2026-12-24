@@ -21,7 +21,7 @@ use crate::ledger::keylet;
 use crate::tx::offer::{decode20, json_at, signed_value};
 use xrpl_core::types::Hash256;
 
-use super::amounts::{EitherAmount, IouAmount};
+use super::amounts::{EitherAmount, IouAmount, Unit};
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::Quality;
 use super::st_amount::{mul_round, mul_round_strict, StAmount};
@@ -240,11 +240,11 @@ impl Offer {
             quality,
             asset_in: e.asset_in,
             asset_out: e.asset_out,
-            amount_in: either(e.asset_in.is_xrp(), e.taker_pays),
-            amount_out: either(e.asset_out.is_xrp(), e.taker_gets),
+            amount_in: either(e.asset_in.unit(), e.taker_pays),
+            amount_out: either(e.asset_out.unit(), e.taker_gets),
             amm: None,
             whole: e.json["Flags"].as_u64().unwrap_or(0) & 0x0008_0000 != 0,
-            at_least: e.json.get("MinQuantity").and_then(keylet::amount_mant_exp).map(|m| either(e.asset_out.is_xrp(), (false, m))),
+            at_least: e.json.get("MinQuantity").map(|m| either(e.asset_out.unit(), super::view::offer_amount(m))),
         }
     }
 
@@ -280,10 +280,10 @@ impl Offer {
         }
     }
 
-    /// `isFunded`: the owner is the OUT issuer — unlimited funds; the
+    /// `isFunded`: the owner is the OUT issuer — unlimited funds, but not of a token; the
     /// pool's offer is always funded (its amounts are its balances).
     pub fn is_funded(&self) -> bool {
-        self.amm.is_some() || self.asset_out.issuer == Some(self.owner)
+        self.amm.is_some() || (self.asset_out.issuer == Some(self.owner) && self.asset_out.mpt.is_none())
     }
 
     /// `fully_consumed`: nothing more can flow through this offer.
@@ -308,7 +308,14 @@ impl Offer {
                 a.consume(ctx, consumed_in, consumed_out);
             }
             if let Some(stand) = &a.stand {
-                stand.consumed(ps.view(), (&a.asset_in, &a.asset_out), a.tfee, (consumed_in, consumed_out))?;
+                let r = stand.consumed(ps.view(), (&a.asset_in, &a.asset_out), a.tfee, (consumed_in, consumed_out));
+                if let Err(why) = r {
+                    // Too many ticks fail the strand; anything else a pool cannot do ends the whole payment (`logic_error`).
+                    if why != crate::ledger::transactor::TxResult::Own("tecAMM_TICK_CAP_HIT") {
+                        super::exception::throw();
+                    }
+                    return Err(why);
+                }
             }
             return Ok(());
         }
@@ -343,14 +350,14 @@ impl Offer {
     }
 }
 
-fn either(xrp: bool, v: (bool, (u128, i32))) -> EitherAmount {
+pub(super) fn either(unit: Unit, v: (bool, (u128, i32))) -> EitherAmount {
     let (neg, (m, e)) = v;
-    if xrp {
-        let d = crate::tx::offer::me_rescale(m_e(m, e), 0, false) as i128;
-        EitherAmount::Xrp(if neg { -d } else { d })
-    } else {
-        EitherAmount::Iou(IouAmount::from_me(neg, (m, e)))
+    if unit == Unit::Iou {
+        return EitherAmount::Iou(IouAmount::from_me(neg, (m, e)));
     }
+    let d = crate::tx::offer::me_rescale(m_e(m, e), 0, false) as i128;
+    let d = if neg { -d } else { d };
+    if unit == Unit::Mpt { EitherAmount::Mpt(d) } else { EitherAmount::Xrp(d) }
 }
 
 fn m_e(m: u128, e: i32) -> (u128, i32) {
@@ -362,6 +369,9 @@ fn set_amount(offer: &mut serde_json::Value, field: &str, v: &EitherAmount) {
         EitherAmount::Xrp(d) => {
             offer[field] = serde_json::Value::String(d.to_string());
         }
+        EitherAmount::Mpt(d) => {
+            offer[field]["value"] = serde_json::Value::String(d.to_string());
+        }
         EitherAmount::Iou(a) => {
             if let Some(obj) = offer.get_mut(field).and_then(|x| x.as_object_mut()) {
                 obj.insert("value".to_string(), serde_json::Value::String(format!("{}{}", if a.negative && a.mantissa != 0 { "-" } else { "" }, crate::tx::offer::me_to_value_string((a.mantissa as u128, a.exponent)))));
@@ -372,18 +382,37 @@ fn set_amount(offer: &mut serde_json::Value, field: &str, v: &EitherAmount) {
 
 fn st(v: EitherAmount) -> StAmount {
     match v {
+        EitherAmount::Mpt(_) => unreachable!("a token's amount is not multiplied this way"),
         EitherAmount::Xrp(d) => StAmount { native: true, negative: d < 0, mantissa: d.unsigned_abs() as u64, exponent: 0 },
         EitherAmount::Iou(a) => StAmount::iou(a.negative, a.mantissa, a.exponent),
     }
 }
 
-fn un_st(a: StAmount) -> EitherAmount {
+pub(super) fn un_st(a: StAmount) -> EitherAmount {
     if a.native {
         let d = a.mantissa as i128;
         EitherAmount::Xrp(if a.negative { -d } else { d })
     } else {
         EitherAmount::Iou(IouAmount { negative: a.negative, mantissa: a.mantissa, exponent: a.exponent })
     }
+}
+
+type Rounded = fn(&StAmount, &StAmount, bool, bool) -> Result<StAmount, super::st_amount::StError>;
+
+/// `limit · rate` in this asset. Where a token takes part the arithmetic is another ([`super::tokens`]).
+pub(super) fn times(limit: EitherAmount, rate: &StAmount, unit: Unit, up: bool, old: Rounded) -> Result<EitherAmount, super::st_amount::StError> {
+    if limit.is_mpt() || unit == Unit::Mpt {
+        return super::tokens::mul(limit, rate, unit, up);
+    }
+    old(&st(limit), rate, unit == Unit::Xrp, up).map(un_st)
+}
+
+/// `limit / rate`, the same way.
+pub(super) fn over(limit: EitherAmount, rate: &StAmount, unit: Unit, up: bool, old: Rounded) -> Result<EitherAmount, super::st_amount::StError> {
+    if limit.is_mpt() || unit == Unit::Mpt {
+        return super::tokens::div(limit, rate, unit, up);
+    }
+    old(&st(limit), rate, unit == Unit::Xrp, up).map(un_st)
 }
 
 /// `ceilOutImpl`'s product (Quality.cpp:88-127): `limit · rate` in the IN
@@ -393,9 +422,9 @@ fn un_st(a: StAmount) -> EitherAmount {
 /// a `std::runtime_error` that is not a `std::overflow_error`, only for an
 /// XRP in side, and only under fixCleanup3_5_0: an XRP product past
 /// STAmount's range is `amount.in` — what the clamp returns anyway.
-fn ceil_out_product(product: Result<StAmount, super::st_amount::StError>, amt_in: EitherAmount) -> EitherAmount {
+fn ceil_out_product(product: Result<EitherAmount, super::st_amount::StError>, amt_in: EitherAmount) -> EitherAmount {
     match product {
-        Ok(p) => un_st(p),
+        Ok(p) => p,
         Err(super::st_amount::StError::OutOfRange) if amt_in.is_xrp() && super::exception::fix_cleanup_3_5_0() => amt_in,
         Err(e) => {
             // Typed: an IOU overflow here is the `std::overflow_error` 3.5.0's
@@ -408,8 +437,8 @@ fn ceil_out_product(product: Result<StAmount, super::st_amount::StError>, amt_in
 
 /// `ceilInImpl`'s quotient (Quality.cpp:60-73): `limit / rate` in the OUT
 /// asset. Never caught, under either rule: a throw leaves the flow.
-fn ceil_in_quotient(quotient: Result<StAmount, super::st_amount::StError>, amt_out: EitherAmount) -> EitherAmount {
-    quotient.map(un_st).unwrap_or_else(|e| {
+fn ceil_in_quotient(quotient: Result<EitherAmount, super::st_amount::StError>, amt_out: EitherAmount) -> EitherAmount {
+    quotient.unwrap_or_else(|e| {
         super::exception::throw_st(e);
         amt_out
     })
@@ -421,7 +450,7 @@ fn ceil_in_quotient(quotient: Result<StAmount, super::st_amount::StError>, amt_o
 pub fn ceil_out_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount, round_up: bool) -> (EitherAmount, EitherAmount) {
     if amt_out.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_in = ceil_out_product(mul_round_strict(&st(limit), &rate, amt_in.is_xrp(), round_up), amt_in);
+        let mut r_in = ceil_out_product(times(limit, &rate, amt_in.unit(), round_up, mul_round_strict), amt_in);
         if r_in.gt(&amt_in) {
             r_in = amt_in;
         }
@@ -434,7 +463,7 @@ pub fn ceil_out_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAm
 pub fn ceil_out(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount) -> (EitherAmount, EitherAmount) {
     if amt_out.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_in = ceil_out_product(mul_round(&st(limit), &rate, amt_in.is_xrp(), true), amt_in);
+        let mut r_in = ceil_out_product(times(limit, &rate, amt_in.unit(), true, mul_round), amt_in);
         if r_in.gt(&amt_in) {
             r_in = amt_in;
         }
@@ -449,7 +478,7 @@ pub fn ceil_out(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, l
 pub fn ceil_in(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount) -> (EitherAmount, EitherAmount) {
     if amt_in.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_out = ceil_in_quotient(super::st_amount::div_round(&st(limit), &rate, amt_out.is_xrp(), true), amt_out);
+        let mut r_out = ceil_in_quotient(over(limit, &rate, amt_out.unit(), true, super::st_amount::div_round), amt_out);
         if r_out.gt(&amt_out) {
             r_out = amt_out;
         }
@@ -462,7 +491,7 @@ pub fn ceil_in(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, li
 pub fn ceil_in_strict(quality: Quality, amt_in: EitherAmount, amt_out: EitherAmount, limit: EitherAmount, round_up: bool) -> (EitherAmount, EitherAmount) {
     if amt_in.gt(&limit) {
         let rate = super::st_amount::rate_amount(quality.0);
-        let mut r_out = ceil_in_quotient(super::st_amount::div_round_strict(&st(limit), &rate, amt_out.is_xrp(), round_up), amt_out);
+        let mut r_out = ceil_in_quotient(over(limit, &rate, amt_out.unit(), round_up, super::st_amount::div_round_strict), amt_out);
         if r_out.gt(&amt_out) {
             r_out = amt_out;
         }
@@ -499,7 +528,7 @@ type LpTokenSide = Result<Option<crate::tx::lptoken_auth::PoolAssets>, crate::le
 
 fn lp_token_side(sb: &crate::ledger::sandbox::Sandbox, asset: &Asset) -> LpTokenSide {
     match asset.issuer {
-        Some(issuer) if !asset.is_xrp() => crate::tx::lptoken_auth::lp_token_pool_assets(sb, &asset.currency, &issuer),
+        Some(issuer) if asset.mpt.is_none() => crate::tx::lptoken_auth::lp_token_pool_assets(sb, &asset.currency, &issuer),
         _ => Ok(None),
     }
 }
@@ -518,7 +547,7 @@ impl FlowOfferStream {
     /// afView ([`PaymentSandbox::af_sandbox`]).
     fn lp_token_owner_authorized(&mut self, ps: &PaymentSandbox, owner: &[u8; 20]) -> bool {
         if self.lp_tokens.is_none() {
-            let sides = if crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()) {
+            let sides = if crate::ledger::amendments::fix_cleanup_3_5_0_released(ps.sandbox()) {
                 (lp_token_side(ps.sandbox(), &self.book_in), lp_token_side(ps.sandbox(), &self.book_out))
             } else {
                 (Ok(None), Ok(None))
@@ -676,7 +705,17 @@ impl FlowOfferStream {
                 continue;
             }
             // `shouldRmSmallIncreasedQOffer`.
-            if should_rm_small_increased_q_offer(&offer, funds) {
+            let (small, thrown) = super::exception::catching(|| should_rm_small_increased_q_offer(&offer, funds));
+            if let Some(kind) = thrown {
+                // MPTokensV2: an offer whose price cannot be worked out goes.
+                if kind == super::exception::Thrown::Overflow && super::tokens::enabled(ps.sandbox()) {
+                    self.perm_rm_offer(index);
+                    self.offer = None;
+                    continue;
+                }
+                super::exception::rethrow(kind);
+            }
+            if small {
                 let original = self.funds(ps, &offer, true);
                 if tr { eprintln!("FLOW   stream: {} small increased-q offer funds={funds}", hex::encode(&index.0[..6])); }
                 if original == funds {
@@ -711,6 +750,7 @@ pub(crate) fn offer_owner_funds(ps: &PaymentSandbox, owner: &[u8; 20], asset_out
                 EitherAmount::Xrp(xrp_liquid(ps, owner, 0))
             }
         }
+        EitherAmount::Mpt(_) => EitherAmount::Mpt(asset_out.token_id().map_or(0, |id| super::tokens::offer_funds(ps, owner, &id, original))),
         EitherAmount::Iou(amt) => {
             if original {
                 EitherAmount::Iou(account_funds_iou_original(ps, owner, asset_out, amt))
@@ -827,17 +867,19 @@ fn erase_dir_entry(ps: &mut PaymentSandbox, dir: &Hash256, index: &Hash256) {
 /// `shouldRmSmallIncreasedQOffer` (fixRmSmallIncreasedQOffers on): an offer
 /// whose effective in — after the owner's funds shrink its out — is at most
 /// one minimum unit and whose effective quality is worse than filed.
-/// Considered only when TakerPays is XRP, or both sides are IOU with
-/// TakerPays < TakerGets; never when TakerGets is XRP.
+/// Considered only when TakerPays is of whole units (XRP, a token), or both sides are IOU with
+/// TakerPays < TakerGets; never when TakerGets alone is of whole units.
 pub fn should_rm_small_increased_q_offer(offer: &Offer, owner_funds: EitherAmount) -> bool {
-    if offer.amount_out.is_xrp() {
+    // `inIsIntegral`, `outIsIntegral`.
+    let whole = (offer.amount_in.unit().whole(), offer.amount_out.unit().whole());
+    if !whole.0 && whole.1 {
         return false;
     }
-    if !offer.amount_in.is_xrp() && !offer.amount_out.is_xrp() && !offer.amount_in.lt(&offer.amount_out) {
+    if whole == (false, false) && !offer.amount_in.lt(&offer.amount_out) {
         return false;
     }
     // fixReducedOffersV1: `ceil_out_strict(ofrAmts, ownerFunds, false)`.
-    let (eff_in, eff_out) = if offer.asset_out.issuer != Some(offer.owner) && owner_funds.lt(&offer.amount_out) {
+    let (eff_in, eff_out) = if (offer.asset_out.issuer != Some(offer.owner) || offer.asset_out.mpt.is_some()) && owner_funds.lt(&offer.amount_out) {
         ceil_out_strict(offer.quality, offer.amount_in, offer.amount_out, owner_funds, false)
     } else {
         (offer.amount_in, offer.amount_out)
@@ -845,7 +887,7 @@ pub fn should_rm_small_increased_q_offer(offer: &Offer, owner_funds: EitherAmoun
     if eff_in.signum() <= 0 || eff_out.signum() <= 0 {
         return true;
     }
-    if eff_in.gt(&EitherAmount::min_positive(eff_in.is_xrp())) {
+    if eff_in.gt(&EitherAmount::min_positive(eff_in.unit())) {
         return false;
     }
     // `Quality{effectiveAmounts} < offer.quality()`: a WORSE quality.
@@ -855,8 +897,7 @@ pub fn should_rm_small_increased_q_offer(offer: &Offer, owner_funds: EitherAmoun
 
 /// `Quality{amounts}` = `getRate(out, in)`.
 pub fn quality_of(amt_in: EitherAmount, amt_out: EitherAmount) -> Option<Quality> {
-    let ((im, ie), (om, oe)) = (amt_in.mantissa_exp(), amt_out.mantissa_exp());
-    crate::ledger::keylet::rate_encode_native(im, ie, amt_in.is_xrp(), om, oe, amt_out.is_xrp()).map(Quality)
+    EitherAmount::rate(amt_in, amt_out).map(Quality)
 }
 
 #[cfg(test)]

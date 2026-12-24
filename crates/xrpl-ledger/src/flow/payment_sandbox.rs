@@ -110,9 +110,44 @@ pub struct DeferredCredits {
     /// `xrpAccount()` (all zero) as the other party.
     credits_xrp: BTreeMap<([u8; 20], [u8; 20]), ValueXrp>,
     owner_counts: BTreeMap<[u8; 20], OwnerCounts>,
+    credits_mpt: BTreeMap<[u8; 24], ValueMpt>,
+}
+
+/// `IssuerValueMPT`: what moved of one token. Holders by what they gave and what they had; the issuer by what was issued, and by what
+/// its own offers gave to itself.
+#[derive(Clone, Debug, Default)]
+struct ValueMpt {
+    credit: i128,
+    self_debit: i128,
+    orig_balance: i128,
+    holders: BTreeMap<[u8; 20], HolderMpt>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HolderMpt {
+    debit: i128,
+    orig_balance: i128,
 }
 
 impl DeferredCredits {
+    /// `creditMPT`: one of the two is the issuer.
+    fn credit_mpt(&mut self, sender: &[u8; 20], receiver: &[u8; 20], id: &[u8; 24], amount: i128, holder_had: i128, issuer_had: i128) {
+        let v = self.credits_mpt.entry(*id).or_insert_with(|| ValueMpt { orig_balance: issuer_had, ..ValueMpt::default() });
+        let from_issuer = id[4..] == sender[..];
+        let first = HolderMpt { debit: 0, orig_balance: holder_had };
+        let holder = v.holders.entry(if from_issuer { *receiver } else { *sender }).or_insert(first);
+        if from_issuer {
+            v.credit += amount;
+        } else {
+            holder.debit += amount;
+        }
+    }
+
+    /// `issuerSelfDebitMPT`.
+    fn self_debit_mpt(&mut self, id: &[u8; 24], amount: i128, orig_balance: i128) {
+        self.credits_mpt.entry(*id).or_insert_with(|| ValueMpt { orig_balance, ..ValueMpt::default() }).self_debit += amount;
+    }
+
     /// `makeKeyIOU`: the two accounts in address order.
     fn key(a1: &[u8; 20], a2: &[u8; 20], currency: &[u8; 20]) -> ([u8; 20], [u8; 20], [u8; 20]) {
         if a1 < a2 { (*a1, *a2, *currency) } else { (*a2, *a1, *currency) }
@@ -241,6 +276,20 @@ impl DeferredCredits {
                 Some(t) => {
                     t.low_acct_debits += v.low_acct_debits;
                     t.high_acct_debits += v.high_acct_debits;
+                }
+            }
+        }
+        for (id, v) in &self.credits_mpt {
+            match to.credits_mpt.get_mut(id) {
+                None => {
+                    to.credits_mpt.insert(*id, v.clone());
+                }
+                Some(t) => {
+                    t.credit += v.credit;
+                    t.self_debit += v.self_debit;
+                    for (who, h) in &v.holders {
+                        t.holders.entry(*who).and_modify(|was| was.debit += h.debit).or_insert(*h);
+                    }
                 }
             }
         }
@@ -432,6 +481,44 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// `creditHook` for XRP.
     pub fn credit_hook_xrp(&mut self, from: &[u8; 20], to: &[u8; 20], amount: i128, pre_credit_balance: i128) {
         self.tab_mut().credit_xrp(from, to, amount, pre_credit_balance);
+    }
+
+    /// `creditHookMPT`: what the holder had, and what the issuer could still issue, before it.
+    pub fn credit_hook_mpt(&mut self, from: &[u8; 20], to: &[u8; 20], id: &[u8; 24], amount: i128, holder_had: i128, issuer_had: i128) {
+        self.tab_mut().credit_mpt(from, to, id, amount, holder_had, issuer_had);
+    }
+
+    /// `issuerSelfDebitHookMPT`.
+    pub fn self_debit_hook_mpt(&mut self, id: &[u8; 24], amount: i128, issuer_had: i128) {
+        self.tab_mut().self_debit_mpt(id, amount, issuer_had);
+    }
+
+    /// `balanceHookMPT`: what an account may spend of `amount`; `original` is the strand's `afView`.
+    pub fn balance_hook_mpt(&self, account: &[u8; 20], id: &[u8; 24], amount: i128, original: bool) -> i128 {
+        let tabs: Vec<&DeferredCredits> = if original { self.af_tabs().collect() } else { self.tabs().collect() };
+        let (mut delta, mut last, mut least) = (0, amount, amount);
+        for v in tabs.into_iter().filter_map(|t| t.credits_mpt.get(id)) {
+            if id[4..] == account[..] {
+                delta += v.credit;
+                last = v.orig_balance;
+            } else if let Some(h) = v.holders.get(account) {
+                delta += h.debit;
+                last = h.orig_balance;
+            }
+            least = least.min(last);
+        }
+        amount.min(last - delta).min(least).max(0)
+    }
+
+    /// `balanceHookSelfIssueMPT`: what an issuer's own offers may still give.
+    pub fn self_issue_hook_mpt(&self, id: &[u8; 24], amount: i128, original: bool) -> i128 {
+        let tabs: Vec<&DeferredCredits> = if original { self.af_tabs().collect() } else { self.tabs().collect() };
+        let (mut gave, mut last) = (0, amount);
+        for v in tabs.into_iter().filter_map(|t| t.credits_mpt.get(id)) {
+            gave += v.self_debit;
+            last = v.orig_balance;
+        }
+        (last - gave).max(0)
     }
 
     /// `adjustOwnerCountHook(account, cur, next)`.

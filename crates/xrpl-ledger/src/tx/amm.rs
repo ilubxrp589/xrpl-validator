@@ -30,6 +30,9 @@ fn amm_key(tx: &TxFields) -> Option<[u8; 32]> {
     }
     let asset1 = tx.fields.get("Asset")?;
     let asset2 = tx.fields.get("Asset2")?;
+    if has_token(tx) {
+        return crate::tx::alphanet::pools::key_of(tx, 0).map(|k| k.0);
+    }
     // rippled keylet::amm orders the issues and serializes account-first —
     // delegate to the verified keylet implementation.
     let mut b1 = Vec::with_capacity(40);
@@ -84,6 +87,17 @@ fn encode_asset_to_buf(buf: &mut Vec<u8>, asset: &serde_json::Value) {
     }
 }
 
+/// Whether a transaction names a token where tokens do not trade (`checkExtraFeatures`).
+fn token_but_no_trade(tx: &TxFields, rules: &Sandbox) -> bool {
+    let token = |f: &str| tx.fields[f].get("mpt_issuance_id").is_some();
+    ["Asset", "Asset2", "Amount", "Amount2"].into_iter().any(token) && !crate::flow::tokens::enabled(rules)
+}
+
+/// Whether one of the pool's two assets is a token (`MPTokensV2`).
+fn has_token(tx: &TxFields) -> bool {
+    ["Asset", "Asset2"].iter().any(|f| tx.fields[*f].get("mpt_issuance_id").is_some())
+}
+
 fn read_amm_key_from_fields(tx: &TxFields) -> Option<xrpl_core::types::Hash256> {
     let key_bytes = amm_key(tx)?;
     Some(xrpl_core::types::Hash256(key_bytes))
@@ -120,9 +134,14 @@ impl Transactor for AMMCreateTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
-        if curve != 0 {
+        if curve != 0 || crate::tx::alphanet::token_pools::ours(tx, curve) {
             return crate::tx::alphanet::pools::create_preclaim(tx, sandbox, curve);
         }
         use crate::tx::offer as ox;
@@ -248,7 +267,7 @@ impl Transactor for AMMCreateTransactor {
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
-        if curve != 0 {
+        if curve != 0 || crate::tx::alphanet::token_pools::ours(tx, curve) {
             return crate::tx::alphanet::pools::create(tx, sandbox, curve);
         }
         // Compute AMM key from the asset pair
@@ -446,7 +465,11 @@ fn amm_ctx(
     let acct = <[u8; 20]>::try_from(acct_b.as_slice()).ok()?;
     let cur_a = asset_currency20(tx.fields.get("Asset")?);
     let cur_b = asset_currency20(tx.fields.get("Asset2")?);
-    let lpt = keylet::amm_lpt_currency(&cur_a, &cur_b);
+    let mut lpt = keylet::amm_lpt_currency(&cur_a, &cur_b);
+    if obj.get("CurveType").is_some() || has_token(tx) {
+        // AlphaNet: a pool with another curve, or with a token in it, has a token of its own.
+        lpt = obj.get("LPTokenBalance").and_then(crate::tx::offer::amount_currency20)?;
+    }
     Some((key, acct, crate::tx::offer::Leg { xrp: false, cur: lpt, issuer: acct }))
 }
 
@@ -494,7 +517,7 @@ fn round16_nearest(m: crate::tx::offer::Me) -> crate::tx::offer::Me {
 /// DOWN — lands one ulp off (…392 for …394 tokens, …620 for …619
 /// SCRATCH) and the object and line end 5 ulps apart (…578 / …583);
 /// snapped first, both end at mainnet's …581.
-fn verify_and_adjust_lp_token_balance(
+pub(crate) fn verify_and_adjust_lp_token_balance(
     sandbox: &mut Sandbox,
     amm_key: &xrpl_core::types::Hash256,
     amm_acct: &[u8; 20],
@@ -1284,11 +1307,19 @@ impl Transactor for AMMDepositTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
         // Of a range or of a bin; two assets of one worth go the way of every pool.
         if curve == 1 || curve == 3 {
             return crate::tx::alphanet::pools::deposit_preclaim(tx, sandbox, curve);
+        }
+        if crate::tx::alphanet::token_pools::ours(tx, curve) {
+            return crate::tx::alphanet::token_pools::deposit_preclaim(tx, sandbox, curve);
         }
         use crate::tx::offer as ox;
         let acct_key = keylet::account_root_key(&tx.account);
@@ -1504,6 +1535,25 @@ impl Transactor for AMMDepositTransactor {
         if curve == 1 || curve == 3 {
             return crate::tx::alphanet::pools::deposit(tx, sandbox, curve);
         }
+        if crate::tx::alphanet::token_pools::ours(tx, curve) {
+            return crate::tx::alphanet::token_pools::deposit(tx, sandbox, curve);
+        }
+        if curve == 0 {
+            return Self::pay_in(tx, sandbox);
+        }
+        // `checkAMMPrecisionLoss`, which only a deposit on another curve than x * y = k can fail.
+        let entry = sandbox.snapshot();
+        let said = Self::pay_in(tx, sandbox);
+        if said == TxResult::Success && lp_tokens_uncovered(tx, sandbox) {
+            sandbox.restore_snapshot(entry);
+            return TxResult::PrecisionLoss;
+        }
+        said
+    }
+}
+
+impl AMMDepositTransactor {
+    fn pay_in(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         use crate::tx::offer as ox;
         let Some((amm_key, amm_acct, lp_leg)) = amm_ctx(tx, sandbox) else {
             return TxResult::NoEntry;
@@ -1989,7 +2039,7 @@ fn tear_down_lp_line(
 /// the two asset lines left a holder's LP-token line, its OwnerCount and the
 /// pool's root page standing. rippled's 512-line cap (tecINCOMPLETE beyond,
 /// Finding 347's sibling) is not modeled.
-fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20]) {
+pub(crate) fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_acct: &[u8; 20]) {
     use crate::tx::offer as ox;
     let dir_root = keylet::owner_dir_key(amm_acct);
     let mut lines = Vec::new();
@@ -2005,7 +2055,7 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
                 continue;
             };
             let k = xrpl_core::types::Hash256(k);
-            if ox::json_at(sandbox, &k).is_some_and(|o| o["LedgerEntryType"].as_str() == Some("RippleState")) {
+            if ox::json_at(sandbox, &k).is_some_and(|o| matches!(o["LedgerEntryType"].as_str(), Some("RippleState" | "MPToken"))) {
                 lines.push(k);
             }
         }
@@ -2017,6 +2067,13 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
     }
     for lkey in lines {
         let Some(line) = ox::json_at(sandbox, &lkey) else { continue };
+        if line["LedgerEntryType"] == "MPToken" {
+            // A pool's own holding: gone with it, and never counted for its owner count.
+            let page = line.get("OwnerNode").map(ox::dirnum);
+            sandbox.delete(lkey);
+            crate::ledger::directory::owner_dir_remove(sandbox, amm_acct, &lkey, page, false);
+            continue;
+        }
         let flags = line["Flags"].as_u64().unwrap_or(0);
         let node = |field: &str| {
             line.get(field).and_then(|v| v.as_str()).and_then(|s| u64::from_str_radix(s, 16).ok())
@@ -2064,6 +2121,7 @@ fn delete_amm(sandbox: &mut Sandbox, amm_key: &xrpl_core::types::Hash256, amm_ac
 /// 13839233.81652656 LP tokens of the Sketch/YAGA pool and asks for the whole
 /// Sketch side with tfOneAssetWithdrawAll — mainnet tecAMM_BALANCE, we paid
 /// the side out and tore the pool down: twelve objects mainnet never wrote).
+#[allow(clippy::too_many_arguments)]
 fn withdraw_pool_guards(
     out1: crate::tx::offer::Me,
     cur1: crate::tx::offer::Me,
@@ -2071,6 +2129,7 @@ fn withdraw_pool_guards(
     cur2: crate::tx::offer::Me,
     burn: crate::tx::offer::Me,
     lpt_total: crate::tx::offer::Me,
+    tokens_v2: bool,
 ) -> Option<TxResult> {
     use crate::tx::offer as ox;
     let eq = |a: ox::Me, b: ox::Me| ox::me_cmp(a, b).is_eq();
@@ -2084,7 +2143,35 @@ fn withdraw_pool_guards(
     if ox::me_cmp(out1, cur1).is_gt() || out2.is_some_and(|o| ox::me_cmp(o, cur2).is_gt()) {
         return Some(TxResult::AmmBalance);
     }
+    // MPTokensV2: nor may both sides go while some of the pool's token stays.
+    if tokens_v2 && eq(out1, cur1) && !eq(burn, lpt_total) {
+        return Some(TxResult::AmmBalance);
+    }
     None
+}
+
+/// Whether what the pool holds no longer stands for its LP tokens (`checkAMMPrecisionLoss(view, ammSle, newLPTokenBalance)`).
+///
+/// Finding 259 — fixCleanup3_3_0 with fixAMMv1_3 (AMMWithdraw.cpp:440, AMMHelpers.cpp): once the payout and the burn are settled,
+/// sqrt(pool1·pool2) must still cover the LPToken balance of record; a shortfall past the invariant's 1e-11 relative tolerance is
+/// tecPRECISION_LOSS and nothing moves. A pool that is gone needs to cover nothing.
+fn lp_tokens_uncovered(tx: &TxFields, sandbox: &Sandbox) -> bool {
+    use crate::tx::amm_swap::{holds, n_mul, n_sqrt, Rnd};
+    let legs = |f: &str| tx.fields.get(f).and_then(asset_leg);
+    let (Some((amm_key, amm_acct, _)), Some(l1), Some(l2)) = (amm_ctx(tx, sandbox), legs("Asset"), legs("Asset2")) else { return false };
+    let Some(pool) = crate::tx::offer::json_at(sandbox, &amm_key) else { return false };
+    let Some(lpt) = pool.get("LPTokenBalance").and_then(keylet::amount_mant_exp) else { return false };
+    let (p1, p2) = (holds(sandbox, &amm_acct, &l1), holds(sandbox, &amm_acct, &l2));
+    let mean = match crate::tx::alphanet::pools::amplification(&pool) {
+        Some(_) => crate::tx::alphanet::curves::stable_mean(&pool, p1, p2),
+        None => n_sqrt(n_mul(p1, p2, Rnd::Near)),
+    };
+    amm_precision_lost(mean, lpt)
+}
+
+/// MPTokensV2, on no network but AlphaNet: it also changes a little of what pools of XRP and issued currencies do.
+fn tokens_v2(sandbox: &Sandbox) -> bool {
+    crate::ledger::amendments::enabled(sandbox, crate::ledger::amendments::MPTOKENS_V2)
 }
 
 pub(crate) fn initialize_fee_auction_vote(
@@ -2344,6 +2431,11 @@ impl Transactor for AMMWithdrawTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     /// rippled `AMMWithdraw::preclaim` (AMMWithdraw.cpp:184-317), line for
     /// line. The balances come from `ammHolds` under IgnoreFreeze — a frozen
     /// asset is refused by the freeze test, not read as an empty pool.
@@ -2352,6 +2444,9 @@ impl Transactor for AMMWithdrawTransactor {
         // Of a range or of a bin; two assets of one worth go the way of every pool.
         if curve == 1 || curve == 3 {
             return crate::tx::alphanet::pools::withdraw_preclaim(tx, sandbox, curve);
+        }
+        if crate::tx::alphanet::token_pools::ours(tx, curve) {
+            return crate::tx::alphanet::token_pools::withdraw_preclaim(tx, sandbox, curve);
         }
         use crate::tx::offer as ox;
         let acct_key = keylet::account_root_key(&tx.account);
@@ -2455,6 +2550,22 @@ impl Transactor for AMMWithdrawTransactor {
         if curve == 1 || curve == 3 {
             return crate::tx::alphanet::pools::withdraw(tx, sandbox, curve);
         }
+        if crate::tx::alphanet::token_pools::ours(tx, curve) {
+            return crate::tx::alphanet::token_pools::withdraw(tx, sandbox, curve);
+        }
+        // `checkAMMPrecisionLoss`, whichever way it is taken out: what is left must stand for the LP tokens that are left.
+        let entry = sandbox.snapshot();
+        let said = Self::pay_out(tx, sandbox);
+        if said == TxResult::Success && crate::ledger::amendments::fix_cleanup_3_3_0(sandbox) && lp_tokens_uncovered(tx, sandbox) {
+            sandbox.restore_snapshot(entry);
+            return TxResult::PrecisionLoss;
+        }
+        said
+    }
+}
+
+impl AMMWithdrawTransactor {
+    fn pay_out(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         use crate::tx::offer as ox;
         // Taken up front so a refusal discovered mid-payout leaves nothing
         // behind: tecAMM_FAILED on a rounded-away side is decided after the
@@ -2542,7 +2653,7 @@ impl Transactor for AMMWithdrawTransactor {
                                 .find(|l| l.cur != leg.cur || l.issuer != leg.issuer)
                                 .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
                                 .unwrap_or((0, 0));
-                            if let Some(t) = withdraw_pool_guards(out, bal, None, other_bal, lp_bal, total_lp) {
+                            if let Some(t) = withdraw_pool_guards(out, bal, None, other_bal, lp_bal, total_lp, tokens_v2(sandbox)) {
                                 sandbox.restore_snapshot(snap);
                                 return t;
                             }
@@ -2889,7 +3000,7 @@ impl Transactor for AMMWithdrawTransactor {
                     .and_then(|o| o["LPTokenBalance"]["value"].as_str().map(str::to_string))
                     .and_then(|s| keylet::amount_mant_exp(&serde_json::Value::String(s)));
                 if let (Some(burn), Some(lpt_total)) = (burn, lpt_total) {
-                    if let Some(t) = withdraw_pool_guards(amt1, cur1, second.map(|(_, a)| a), cur2, burn, lpt_total) {
+                    if let Some(t) = withdraw_pool_guards(amt1, cur1, second.map(|(_, a)| a), cur2, burn, lpt_total, tokens_v2(sandbox)) {
                         sandbox.restore_snapshot(snap);
                         return t;
                     }
@@ -2961,25 +3072,6 @@ impl Transactor for AMMWithdrawTransactor {
                 tear_down_lp_line(sandbox, &tx.account, &amm_acct, lp_key, &line);
             }
         }
-        // Finding 259 — fixCleanup3_3_0 with fixAMMv1_3 (AMMWithdraw.cpp:440,
-        // AMMHelpers.cpp checkAMMPrecisionLoss): once the payout and the burn
-        // are settled, sqrt(pool1·pool2) must still cover the LPToken balance
-        // of record; a shortfall past the invariant's 1e-11 relative tolerance
-        // is tecPRECISION_LOSS and nothing moves.
-        if crate::ledger::amendments::fix_cleanup_3_3_0(sandbox) {
-            use crate::tx::amm_swap::{n_mul, n_sqrt, Rnd};
-            let pools: Vec<ox::Me> = ["Asset", "Asset2"]
-                .iter()
-                .filter_map(|f| tx.fields.get(*f).and_then(asset_leg))
-                .map(|l| crate::tx::amm_swap::holds(sandbox, &amm_acct, &l))
-                .collect();
-            if let (Some(new_lpt), [p1, p2]) = (pool_lpt(sandbox), pools.as_slice()) {
-                if amm_precision_lost(n_sqrt(n_mul(*p1, *p2, Rnd::Near)), new_lpt) {
-                    sandbox.restore_snapshot(snap);
-                    return TxResult::PrecisionLoss;
-                }
-            }
-        }
         // Finding 256: LAST LP OUT by tfLPToken. `LPTokenIn == lptAMMBalance`
         // is rippled's full withdrawal (AMMWithdraw.cpp:852, both balances
         // paid out whole) and `deleteAMMAccountIfEmpty` (:800-820) then tears
@@ -3019,6 +3111,11 @@ impl Transactor for AMMVoteTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) { return TxResult::NoAccount; }
@@ -3044,6 +3141,9 @@ impl Transactor for AMMVoteTransactor {
         }
         if let Some((amm_key, _amm_acct, lp_leg)) = amm_ctx(tx, sandbox) {
             if let Some(obj) = crate::tx::offer::json_at(sandbox, &amm_key) {
+                if crate::tx::alphanet::pools::no_votes(&obj) {
+                    return TxResult::AmmFailed;
+                }
                 if matches!(obj["LPTokenBalance"]["value"].as_str(), Some("0") | Some("-0")) {
                     return TxResult::AmmEmpty;
                 }
@@ -3059,6 +3159,13 @@ impl Transactor for AMMVoteTransactor {
                 .unwrap_or(false);
             if !holds {
                 return TxResult::AmmInvalidTokens;
+            }
+        }
+        // AlphaNet: only two assets of one worth have an amplification to vote on.
+        if tx.fields.get("Amplification").is_some() {
+            let pool = amm_key_from_asset_fields(tx).and_then(|k| crate::tx::offer::json_at(sandbox, &k));
+            if pool.is_some_and(|p| crate::tx::alphanet::pools::amplification(&p).is_none()) {
+                return TxResult::AmmFailed;
             }
         }
         TxResult::Success
@@ -3090,6 +3197,10 @@ impl Transactor for AMMVoteTransactor {
         if lpt_amm.0 == 0 {
             return TxResult::AmmEmpty;
         }
+        // AlphaNet: the lenders of a pool of two assets of one worth vote on its amplification too.
+        let amp_now = crate::tx::alphanet::pools::amplification(&amm);
+        let amp_new = tx.fields.get("Amplification").and_then(|a| a.as_u64()).filter(|_| amp_now.is_some());
+        let mut amp_num: crate::tx::offer::Me = (0, 0);
         // Holder-side LP balance as (mant, exp).
         let lp_of = |sandbox: &Sandbox, acct: &[u8; 20]| -> crate::tx::offer::Me {
             let lkey = keylet::ripple_state_key(acct, &lp_leg.issuer, &lp_leg.cur);
@@ -3126,13 +3237,14 @@ impl Transactor for AMMVoteTransactor {
             .and_then(|s| s.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut updated: Vec<(String, u64, u64)> = Vec::new(); // (acct_hex, fee, weight)
+        let mut updated: Vec<(String, u64, u64, Option<u64>)> = Vec::new(); // (acct_hex, fee, weight, amplification)
+        let amp_of = |amp: Option<u64>, lp: Me| (lp.0 * u128::from(amp.or(amp_now).unwrap_or(0)), lp.1);
         let mut num: Me = (0, 0);
         let mut den: Me = (0, 0);
         let mut found = false;
         // Least entry: (position, lpTokens, fee, account bytes) — rippled's
         // comparator is lp <, then fee <, then AccountID <.
-        let mut min: Option<(usize, Me, u64, [u8; 20])> = None;
+        let mut min: Option<(usize, Me, u64, [u8; 20], Option<u64>)> = None;
         for e in &existing {
             let Some(ve) = e.get("VoteEntry") else { continue };
             let Some(acct) = ve.get("Account").and_then(|a| a.as_str()) else { continue };
@@ -3148,28 +3260,36 @@ impl Transactor for AMMVoteTransactor {
             } else {
                 ve.get("TradingFee").and_then(|f| f.as_u64()).unwrap_or(0)
             };
+            let amp = ve.get("Amplification").and_then(|a| a.as_u64());
+            let amp = amp_new.filter(|_| is_voter).or(amp);
             num = n_add(num, (lp.0 * fee as u128, lp.1), Rnd::Near);
             den = n_add(den, lp, Rnd::Near);
+            if amp_now.is_some() {
+                amp_num = n_add(amp_num, amp_of(amp, lp), Rnd::Near);
+            }
             let better = match &min {
                 None => true,
-                Some((_, mlp, mfee, maid)) => match crate::tx::offer::me_cmp(lp, *mlp) {
+                Some((_, mlp, mfee, maid, _)) => match crate::tx::offer::me_cmp(lp, *mlp) {
                     std::cmp::Ordering::Less => true,
                     std::cmp::Ordering::Equal => fee < *mfee || (fee == *mfee && aid < *maid),
                     std::cmp::Ordering::Greater => false,
                 },
             };
             if better {
-                min = Some((updated.len(), lp, fee, aid));
+                min = Some((updated.len(), lp, fee, aid, amp));
             }
-            updated.push((acct.to_string(), fee, weight_of(lp)));
+            updated.push((acct.to_string(), fee, weight_of(lp), amp));
         }
         if !found {
             let new_weight = weight_of(voter_lp);
             if updated.len() < 8 {
                 num = n_add(num, (voter_lp.0 * new_fee as u128, voter_lp.1), Rnd::Near);
                 den = n_add(den, voter_lp, Rnd::Near);
-                updated.push((voter_hex, new_fee, new_weight));
-            } else if let Some((mi, mlp, mfee, _)) = min {
+                if amp_now.is_some() {
+                    amp_num = n_add(amp_num, amp_of(amp_new, voter_lp), Rnd::Near);
+                }
+                updated.push((voter_hex, new_fee, new_weight, amp_new));
+            } else if let Some((mi, mlp, mfee, _, mamp)) = min {
                 let outweighs = match crate::tx::offer::me_cmp(voter_lp, mlp) {
                     std::cmp::Ordering::Greater => true,
                     std::cmp::Ordering::Equal => new_fee > mfee,
@@ -3180,14 +3300,17 @@ impl Transactor for AMMVoteTransactor {
                     den = n_sub(den, mlp, Rnd::Near);
                     num = n_add(num, (voter_lp.0 * new_fee as u128, voter_lp.1), Rnd::Near);
                     den = n_add(den, voter_lp, Rnd::Near);
-                    updated[mi] = (voter_hex, new_fee, new_weight);
+                    if amp_now.is_some() {
+                        amp_num = n_add(n_sub(amp_num, amp_of(mamp, mlp), Rnd::Near), amp_of(amp_new, voter_lp), Rnd::Near);
+                    }
+                    updated[mi] = (voter_hex, new_fee, new_weight, amp_new);
                 }
                 // else: full slate, not outweighed — the vote still succeeds
                 // and merely refreshes the surviving slots ("Update anyway").
             }
         }
         // TradingFee = Σ(fee·lp) / Σlp, Number arithmetic, nearest to integer.
-        let fee_avg: u64 = if den.0 == 0 {
+        let average = |num: Me| -> u64 { if den.0 == 0 {
             0
         } else {
             // F71 — `Number::operator rep()` (Number.cpp:845-875) rounds on the
@@ -3206,22 +3329,27 @@ impl Transactor for AMMVoteTransactor {
                 let half = div / 2;
                 (if rem > half || (rem == half && ip % 2 == 1) { ip + 1 } else { ip }) as u64
             }
-        };
+        } };
+        let fee_avg = average(num);
 
         amm["VoteSlots"] = serde_json::Value::Array(
             updated
                 .iter()
-                .map(|(a, f, w)| {
+                .map(|(a, f, w, amp)| {
                     // Finding 33 (#106629215 AC9BA657): sfTradingFee is
                     // SoeDefault in VoteEntry — a ZERO fee is OMITTED from the
                     // serialization (r4eqGMgL votes fee 0; truth's object is
                     // 3 bytes shorter than ours per omitted entry). Same rule
                     // for the AMM root's own TradingFee below.
-                    if *f == 0 {
+                    let mut slot = if *f == 0 {
                         serde_json::json!({"VoteEntry": {"Account": a, "VoteWeight": w}})
                     } else {
                         serde_json::json!({"VoteEntry": {"Account": a, "TradingFee": f, "VoteWeight": w}})
+                    };
+                    if let Some(amp) = amp {
+                        slot["VoteEntry"]["Amplification"] = serde_json::json!(amp);
                     }
+                    slot
                 })
                 .collect(),
         );
@@ -3246,6 +3374,9 @@ impl Transactor for AMMVoteTransactor {
             }
         }
         let _ = amm_acct;
+        if let Some(was) = amp_now {
+            crate::tx::alphanet::pools::amplify(sandbox, &mut amm, was, average(amp_num));
+        }
         crate::tx::offer::put_json(sandbox, amm_key, &amm);
         TxResult::Success
     }
@@ -3400,6 +3531,11 @@ impl Transactor for AMMBidTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     // rippled AMMBid::preclaim, tec paths only (tem/ter shapes never reach a
     // validated ledger): empty pool → tecAMM_EMPTY; bidder holding no LP →
     // tecAMM_INVALID_TOKENS; BidMin/BidMax above the bidder's LP or at/past
@@ -3416,6 +3552,9 @@ impl Transactor for AMMBidTransactor {
         let Some(amm) = ox::json_at(sandbox, &amm_key) else {
             return TxResult::Success;
         };
+        if crate::tx::alphanet::pools::no_votes(&amm) {
+            return TxResult::AmmFailed;
+        }
         let Some(lpt_amm) = amm.get("LPTokenBalance").and_then(keylet::amount_mant_exp) else {
             return TxResult::Success;
         };
@@ -3449,7 +3588,7 @@ impl Transactor for AMMBidTransactor {
         // ── fixCleanup3_5_0, P8 (AMMBid.cpp:139-150; 9660c6069) ── "An account not authorized for both pool assets
         // may not spend its LPTokens": `checkLPTokenAuthorization(view, account, lpTokensBalance.issue())` — the
         // pool's LPToken, `lp_leg` (its currency and the AMM account).
-        if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) {
+        if crate::ledger::amendments::fix_cleanup_3_5_0_released(sandbox) {
             let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &lp_leg.cur, &lp_leg.issuer);
             if ter != TxResult::Success {
                 return ter;
@@ -3482,7 +3621,7 @@ impl Transactor for AMMBidTransactor {
         let Some((amm_key, amm_acct, lp_leg)) = amm_ctx(tx, sandbox) else {
             return TxResult::Success;
         };
-        let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0(sandbox);
+        let fix350 = crate::ledger::amendments::fix_cleanup_3_5_0_released(sandbox);
         let Some(mut amm) = ox::json_at(sandbox, &amm_key) else {
             return TxResult::Success;
         };
@@ -3703,6 +3842,11 @@ impl Transactor for AMMDeleteTransactor {
         TxResult::Success
     }
 
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) { return TxResult::NoAccount; }
@@ -3716,6 +3860,9 @@ impl Transactor for AMMDeleteTransactor {
         let lpt_zero = amm["LPTokenBalance"]["value"].as_str().map(|v| v == "0").unwrap_or(false);
         if !lpt_zero {
             return TxResult::AmmNotEmpty;
+        }
+        if crate::tx::alphanet::pools::still_used(sandbox, &amm) {
+            return TxResult::HasObligations;
         }
         TxResult::Success
     }
@@ -3734,6 +3881,9 @@ impl Transactor for AMMDeleteTransactor {
         else {
             return TxResult::Malformed;
         };
+        if crate::tx::alphanet::pools::dust_left(sandbox, &amm) {
+            return TxResult::TecInternal;
+        }
         delete_amm(sandbox, &key, &amm_acct);
         TxResult::Success
     }
@@ -4701,13 +4851,8 @@ impl Transactor for AMMClawbackTransactor {
         // both must be (preflight in rippled; Amount, when present, must
         // match Asset — ported as the same issuer test).
         let issued_by_us = |f: &str| {
-            tx.fields
-                .get(f)
-                .and_then(|v| v.get("issuer"))
-                .and_then(|i| i.as_str())
-                .and_then(crate::tx::offer::decode20)
-                .map(|i| i == tx.account)
-                .unwrap_or(false)
+            let of = tx.fields.get(f).and_then(crate::tx::mpt::parse_asset);
+            of.is_some_and(|a| a != crate::tx::mpt::HeldAsset::Xrp && crate::tx::holding::asset_issuer(&a) == tx.account)
         };
         if !issued_by_us("Asset") {
             return TxResult::Malformed;
@@ -4717,6 +4862,11 @@ impl Transactor for AMMClawbackTransactor {
             return TxResult::Malformed;
         }
         TxResult::Success
+    }
+
+    /// With a token in the pool, only where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if token_but_no_trade(tx, rules) { TxResult::Disabled } else { self.preflight(tx) }
     }
 
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
@@ -4746,6 +4896,14 @@ impl Transactor for AMMClawbackTransactor {
             .unwrap_or(0)
             + u128::from(tx.account_fee());
         let snap = sandbox.snapshot();
+        if has_token(tx) {
+            let curve = crate::tx::alphanet::pools::curve(tx, sandbox);
+            if curve != 3 {
+                return crate::tx::alphanet::token_pools::claw_back(tx, sandbox, curve);
+            }
+            let may = crate::tx::alphanet::token_pools::claw_preclaim(tx, sandbox);
+            return if may == TxResult::Success { crate::tx::alphanet::pools::claw_bins(tx, sandbox) } else { may };
+        }
         let Some((amm_key, amm_acct, _lp_leg)) = amm_ctx(tx, sandbox) else {
             // Complete state: terNO_AMM (AMMClawback.cpp:116). Partial: NoEntry, the stand-in we used
             // before the state could say it was whole.
@@ -4758,6 +4916,13 @@ impl Transactor for AMMClawbackTransactor {
             .unwrap_or(0);
         if iflags & 0x8000_0000 == 0 || iflags & 0x0020_0000 != 0 {
             return TxResult::NoPermission;
+        }
+        if crate::tx::alphanet::pools::curve(tx, sandbox) == 3 {
+            let said = crate::tx::alphanet::pools::claw_bins(tx, sandbox);
+            if said != TxResult::Success {
+                sandbox.restore_snapshot(snap);
+            }
+            return said;
         }
 
         // The holder's LP token line against this pool.
@@ -4951,7 +5116,11 @@ impl Transactor for AMMClawbackTransactor {
             // Finding 259's precision test, as AMMWithdraw runs it.
             let p1 = crate::tx::amm_swap::holds(sandbox, &amm_acct, &a1);
             let p2 = crate::tx::amm_swap::holds(sandbox, &amm_acct, &a2);
-            if amm_precision_lost(n_sqrt(n_mul(p1, p2, Rnd::Near)), new_lpt) {
+            let mean = match amm_before.as_ref().filter(|p| crate::tx::alphanet::pools::amplification(p).is_some()) {
+                Some(pool) => crate::tx::alphanet::curves::stable_mean(pool, p1, p2),
+                None => n_sqrt(n_mul(p1, p2, Rnd::Near)),
+            };
+            if amm_precision_lost(mean, new_lpt) {
                 sandbox.restore_snapshot(snap);
                 return TxResult::PrecisionLoss;
             }

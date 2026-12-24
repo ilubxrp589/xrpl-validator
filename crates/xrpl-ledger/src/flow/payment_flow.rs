@@ -22,7 +22,6 @@ use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::Quality;
 use super::steps::{Asset, OfferCrossing};
 use super::strand_flow::{flow_strands, FlowResult};
-use crate::ledger::keylet;
 use crate::ledger::sandbox::Sandbox;
 use crate::ledger::transactor::{TxFields, TxResult};
 use crate::tx::offer::{decode20, Me};
@@ -52,6 +51,10 @@ pub fn amount_from_json(v: &serde_json::Value) -> Option<StAmountJson> {
         let d: i128 = s.parse().ok()?;
         return Some(StAmountJson { asset: Asset::XRP, amount: EitherAmount::Xrp(d) });
     }
+    if v.get("mpt_issuance_id").is_some() {
+        let (id, value) = crate::tx::mpt::parse_mpt_amount(v)?;
+        return Some(StAmountJson { asset: Asset::token(&id), amount: EitherAmount::Mpt(value as i128) });
+    }
     let cur = v.get("currency").and_then(|c| c.as_str())?;
     let currency: [u8; 20] = if cur == "XRP" {
         [0; 20]
@@ -69,7 +72,7 @@ pub fn amount_from_json(v: &serde_json::Value) -> Option<StAmountJson> {
     };
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
     let (neg, me): (bool, Me) = crate::tx::offer::signed_value(v);
-    Some(StAmountJson { asset: Asset { currency, issuer: Some(issuer) }, amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })
+    Some(StAmountJson { asset: Asset::iou(currency, issuer), amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })
 }
 
 /// `getMaxSourceAmount(account, dstAmount, sendMax)`.
@@ -77,16 +80,15 @@ fn max_source_amount(account: &[u8; 20], dst: &StAmountJson, send_max: Option<&S
     if let Some(sm) = send_max {
         return *sm;
     }
-    if dst.asset.is_xrp() {
+    if dst.asset.is_xrp() || dst.asset.mpt.is_some() {
         return *dst;
     }
-    StAmountJson { asset: Asset { currency: dst.asset.currency, issuer: Some(*account) }, amount: dst.amount }
+    StAmountJson { asset: Asset::iou(dst.asset.currency, *account), amount: dst.amount }
 }
 
 /// `Quality{Amounts(in, out)}` = `getRate(out, in)`.
 fn quality_of(input: EitherAmount, out: EitherAmount) -> Option<Quality> {
-    let (im, om) = (input.mantissa_exp(), out.mantissa_exp());
-    keylet::rate_encode_native(im.0, im.1, input.is_xrp(), om.0, om.1, out.is_xrp()).map(Quality)
+    EitherAmount::rate(input, out).map(Quality)
 }
 
 /// `flow(sb, deliver, src, dst, paths, defaultPaths, partialPayment,
@@ -111,8 +113,10 @@ pub fn flow(
     let src_issue: Asset = match send_max {
         Some(sm) => sm.asset,
         None => {
-            if !deliver.asset.is_xrp() {
-                Asset { currency: deliver.asset.currency, issuer: Some(src) }
+            if deliver.asset.mpt.is_some() {
+                deliver.asset
+            } else if !deliver.asset.is_xrp() {
+                Asset::iou(deliver.asset.currency, src)
             } else {
                 Asset::XRP
             }
@@ -133,7 +137,7 @@ pub fn flow(
     let mut strands = match to_strands(ps, &inputs, paths, default_paths) {
         Ok(s) => s,
         Err(t) => {
-            return FlowResult { input: EitherAmount::zero(src_issue.is_xrp()), out: EitherAmount::zero(deliver.asset.is_xrp()), removable_offers: Default::default(), ter: t };
+            return FlowResult { input: EitherAmount::zero(src_issue.unit()), out: EitherAmount::zero(deliver.asset.unit()), removable_offers: Default::default(), ter: t };
         }
     };
     amm_ctx.borrow_mut().set_multi_path(strands.len() > 1);
@@ -144,7 +148,7 @@ pub fn flow(
     let guard = super::exception::FlowGuard::enter(crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()));
     let mut r = flow_strands(ps, &mut strands, deliver.amount, partial_payment, offer_crossing, limit_quality, send_max.map(|s| s.amount), &amm_ctx);
     if super::exception::thrown() {
-        r = FlowResult { input: EitherAmount::zero(src_issue.is_xrp()), out: EitherAmount::zero(deliver.asset.is_xrp()), removable_offers: Default::default(), ter: TxResult::TecInternal };
+        r = FlowResult { input: EitherAmount::zero(src_issue.unit()), out: EitherAmount::zero(deliver.asset.unit()), removable_offers: Default::default(), ter: TxResult::TecInternal };
     }
     drop(guard);
     if r.ter == TxResult::Success {
@@ -159,6 +163,11 @@ pub fn flow(
 pub fn delivered_json(like: &serde_json::Value, out: &EitherAmount) -> serde_json::Value {
     match out {
         EitherAmount::Xrp(d) => serde_json::Value::String(d.to_string()),
+        EitherAmount::Mpt(d) => {
+            let mut a = like.clone();
+            a["value"] = serde_json::Value::String(d.to_string());
+            a
+        }
         EitherAmount::Iou(v) => {
             let mut a = like.clone();
             if a.is_object() {
@@ -222,7 +231,7 @@ pub fn apply_ripple_payment(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
     // (Payment.cpp `isTerRetry`). A tec stays: fixCleanup3_5_0's LPToken
     // authorization fails a DirectStep with tecNO_LINE / tecNO_AUTH
     // (DirectStep.cpp:906-922), and those are the payment's result.
-    if matches!(ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth) {
+    if matches!(ter, TxResult::TerNoLine | TxResult::NoRipple | TxResult::NoAccount | TxResult::TerNoAuth | TxResult::TerLocked) {
         ter = TxResult::PathDry;
     }
     ter

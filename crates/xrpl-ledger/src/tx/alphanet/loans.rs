@@ -23,7 +23,7 @@ fn accrues(vault: &Value) -> bool {
 }
 
 /// `loanVaultExposure`: what a loan is worth in its vault's books.
-fn carried(vault: &Value, loan: &Value) -> Said<Number> {
+pub(super) fn carried(vault: &Value, loan: &Value) -> Said<Number> {
     let n = |f| number_field(loan, f);
     if accrues(vault) {
         let scale = loan["LoanScale"].as_i64().unwrap_or(0) as i32;

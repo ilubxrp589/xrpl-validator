@@ -2027,7 +2027,7 @@ pub(crate) fn tick_size_for(sandbox: &Sandbox, a: &Leg, b: &Leg) -> u32 {
 
 /// rippled Quality::round(digits): round the rate mantissa UP to `digits`
 /// significant decimal digits.
-fn quality_round_up(rate: u64, digits: u32) -> u64 {
+pub(crate) fn quality_round_up(rate: u64, digits: u32) -> u64 {
     if digits >= 16 {
         return rate;
     }
@@ -9575,6 +9575,110 @@ pub(crate) fn cross_engine(
     cross_engine_to(taker, taker, rem_pays, rem_gets, pays_leg, gets_leg, threshold, threshold_self, sell, true, false, None, domain, sandbox, stale)
 }
 
+/// `checkAcceptAsset` of an issued currency (the comment above its call in `preclaim`): whether `account` may take it.
+pub(crate) fn accepts(sandbox: &Sandbox, account: &[u8; 20], pays: &Leg) -> TxResult {
+    if pays.xrp || pays.issuer == *account {
+        return TxResult::Success;
+    }
+    const LSF_REQUIRE_AUTH: u64 = 0x0004_0000; // AccountRoot
+    const LSF_LOW_AUTH: u64 = 0x0004_0000; // RippleState
+    const LSF_HIGH_AUTH: u64 = 0x0008_0000; // RippleState
+    let Some(iss) = json_at(sandbox, &keylet::account_root_key(&pays.issuer)) else {
+        return TxResult::NoIssuer;
+    };
+    // fixCleanup3_4_0 (OfferCreate.cpp:314-322): an issuer with
+    // lsfDisallowIncomingTrustline can only pay a taker who already
+    // holds a line — tecNO_LINE.
+    const LSF_DISALLOW_INCOMING_TRUSTLINE: u64 = 0x2000_0000;
+    if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox)
+        && iss["Flags"].as_u64().unwrap_or(0) & LSF_DISALLOW_INCOMING_TRUSTLINE != 0
+        && !sandbox.exists(&keylet::ripple_state_key(account, &pays.issuer, &pays.cur))
+    {
+        return TxResult::NoLine;
+    }
+    if iss["Flags"].as_u64().unwrap_or(0) & LSF_REQUIRE_AUTH != 0 {
+        let lkey = keylet::ripple_state_key(account, &pays.issuer, &pays.cur);
+        let Some(line) = json_at(sandbox, &lkey) else {
+            return TxResult::NoLine;
+        };
+        let auth_bit = if pays.issuer < (*account) { LSF_LOW_AUTH } else { LSF_HIGH_AUTH };
+        if line["Flags"].as_u64().unwrap_or(0) & auth_bit == 0 {
+            return TxResult::NoAuth;
+        }
+    }
+    // ── fixCleanup3_5_0, P8 (OfferCreate.cpp:351-367; 9660c6069) ──
+    // "can't acquire an LPToken without authorization for the AMM's
+    // assets": an issuer with sfAMMID, and the taker must pass
+    // `checkLPTokenAuthorization`. rippled answers terNO_LINE /
+    // terNO_AUTH under tapRETRY and the tec otherwise; the passes
+    // retry a preclaim tec under tapRETRY all the same
+    // (`ledger::close::apply_in_passes`), so the tec is returned here,
+    // as for the RequireAuth refusals above.
+    if crate::ledger::amendments::fix_cleanup_3_5_0_released(sandbox) && iss.get("AMMID").is_some() {
+        let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, account, &pays.cur, &pays.issuer);
+        if ter != TxResult::Success {
+            return ter;
+        }
+    }
+    // Finding 381 (campaign 17 7-14 / 8b-6): checkAcceptAsset's
+    // last test — a line deep-frozen by EITHER side refuses the
+    // asset, tecFROZEN (OfferCreate.cpp:349-356).
+    const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
+    const LSF_HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
+    if json_at(sandbox, &keylet::ripple_state_key(account, &pays.issuer, &pays.cur))
+        .is_some_and(|l| l["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0)
+    {
+        return TxResult::Frozen;
+    }
+    TxResult::Success
+}
+
+/// Whether who creates an offer belongs to the domain it names.
+pub(crate) fn in_domain(tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+    // Finding 333 (CreateOffer.cpp:221-227): a DomainID names a domain the
+    // creator must belong to — owner, or holder of an accepted unexpired
+    // credential the domain lists — else tecNO_PERMISSION, judged LAST.
+    if let Some(d) = tx_domain(tx) {
+        if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) {
+            // fixCleanup3_4_0 (OfferCreate.cpp:245-262): the domain must
+            // exist (tecNO_PERMISSION); its owner is always in it; anyone
+            // else passes `validDomain`, tecEXPIRED suppressed here so
+            // do_apply can delete the expired credentials, tecNO_AUTH
+            // mapped to tecNO_PERMISSION.
+            match crate::tx::misc::domain_owner(sandbox, &d) {
+                None => return TxResult::NoPermission,
+                Some(o) if o == tx.account => {}
+                Some(_) => match crate::tx::misc::valid_domain(sandbox, &d, &tx.account) {
+                    TxResult::Success | TxResult::Expired => {}
+                    _ => return TxResult::NoPermission,
+                },
+            }
+        } else if !crate::tx::misc::account_in_domain(sandbox, &tx.account, &d) {
+            return TxResult::NoPermission;
+        }
+    }
+    TxResult::Success
+}
+
+/// The domain once more, when the offer is placed.
+pub(crate) fn verified_domain(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+    // fixCleanup3_4_0 (OfferCreate.cpp:1032-1045): re-verify the domain on
+    // the mutable view and delete the creator's expired credentials —
+    // tecEXPIRED when only expired ones were found (the deletions stand),
+    // tecNO_PERMISSION when none. The owner needs no credential.
+    if let Some(d) = tx_domain(tx) {
+        if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox)
+            && crate::tx::misc::domain_owner(sandbox, &d) != Some(tx.account)
+        {
+            let r = crate::tx::misc::verify_valid_domain(sandbox, &tx.account, &d);
+            if r != TxResult::Success {
+                return r;
+            }
+        }
+    }
+    TxResult::Success
+}
+
 pub struct OfferCreateTransactor;
 
 impl Transactor for OfferCreateTransactor {
@@ -9605,7 +9709,18 @@ impl Transactor for OfferCreateTransactor {
         TxResult::Success
     }
 
+    /// An offer with a token is another matter where tokens trade.
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if !crate::tx::alphanet::token_offers::names_one(tx) {
+            return self.preflight(tx);
+        }
+        if crate::flow::tokens::enabled(rules) { crate::tx::alphanet::token_offers::preflight(tx) } else { TxResult::Disabled }
+    }
+
     fn preclaim(&self, tx: &TxFields, sandbox: &Sandbox) -> TxResult {
+        if crate::tx::alphanet::token_offers::names_one(tx) {
+            return crate::tx::alphanet::token_offers::preclaim(tx, sandbox);
+        }
         let acct_key = keylet::account_root_key(&tx.account);
         if !sandbox.exists(&acct_key) {
             return TxResult::NoAccount;
@@ -9671,101 +9786,24 @@ impl Transactor for OfferCreateTransactor {
         // buying GTA6 from a RequireAuth issuer with an unauthorized line
         // crossed here where mainnet refused with tecNO_AUTH.
         if let Some(pays) = leg_of(&tx.fields["TakerPays"]) {
-            if !pays.xrp && pays.issuer != tx.account {
-                const LSF_REQUIRE_AUTH: u64 = 0x0004_0000; // AccountRoot
-                const LSF_LOW_AUTH: u64 = 0x0004_0000; // RippleState
-                const LSF_HIGH_AUTH: u64 = 0x0008_0000; // RippleState
-                let Some(iss) = json_at(sandbox, &keylet::account_root_key(&pays.issuer)) else {
-                    return TxResult::NoIssuer;
-                };
-                // fixCleanup3_4_0 (OfferCreate.cpp:314-322): an issuer with
-                // lsfDisallowIncomingTrustline can only pay a taker who already
-                // holds a line — tecNO_LINE.
-                const LSF_DISALLOW_INCOMING_TRUSTLINE: u64 = 0x2000_0000;
-                if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox)
-                    && iss["Flags"].as_u64().unwrap_or(0) & LSF_DISALLOW_INCOMING_TRUSTLINE != 0
-                    && !sandbox.exists(&keylet::ripple_state_key(&tx.account, &pays.issuer, &pays.cur))
-                {
-                    return TxResult::NoLine;
-                }
-                if iss["Flags"].as_u64().unwrap_or(0) & LSF_REQUIRE_AUTH != 0 {
-                    let lkey = keylet::ripple_state_key(&tx.account, &pays.issuer, &pays.cur);
-                    let Some(line) = json_at(sandbox, &lkey) else {
-                        return TxResult::NoLine;
-                    };
-                    let auth_bit = if pays.issuer < tx.account { LSF_LOW_AUTH } else { LSF_HIGH_AUTH };
-                    if line["Flags"].as_u64().unwrap_or(0) & auth_bit == 0 {
-                        return TxResult::NoAuth;
-                    }
-                }
-                // ── fixCleanup3_5_0, P8 (OfferCreate.cpp:351-367; 9660c6069) ──
-                // "can't acquire an LPToken without authorization for the AMM's
-                // assets": an issuer with sfAMMID, and the taker must pass
-                // `checkLPTokenAuthorization`. rippled answers terNO_LINE /
-                // terNO_AUTH under tapRETRY and the tec otherwise; the passes
-                // retry a preclaim tec under tapRETRY all the same
-                // (`ledger::close::apply_in_passes`), so the tec is returned here,
-                // as for the RequireAuth refusals above.
-                if crate::ledger::amendments::fix_cleanup_3_5_0(sandbox) && iss.get("AMMID").is_some() {
-                    let ter = crate::tx::lptoken_auth::check_lp_token_authorization(sandbox, &tx.account, &pays.cur, &pays.issuer);
-                    if ter != TxResult::Success {
-                        return ter;
-                    }
-                }
-                // Finding 381 (campaign 17 7-14 / 8b-6): checkAcceptAsset's
-                // last test — a line deep-frozen by EITHER side refuses the
-                // asset, tecFROZEN (OfferCreate.cpp:349-356).
-                const LSF_LOW_DEEP_FREEZE: u64 = 0x0200_0000;
-                const LSF_HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
-                if json_at(sandbox, &keylet::ripple_state_key(&tx.account, &pays.issuer, &pays.cur))
-                    .is_some_and(|l| l["Flags"].as_u64().unwrap_or(0) & (LSF_LOW_DEEP_FREEZE | LSF_HIGH_DEEP_FREEZE) != 0)
-                {
-                    return TxResult::Frozen;
-                }
+            let taken = accepts(sandbox, &tx.account, &pays);
+            if taken != TxResult::Success {
+                return taken;
             }
         }
-        // Finding 333 (CreateOffer.cpp:221-227): a DomainID names a domain the
-        // creator must belong to — owner, or holder of an accepted unexpired
-        // credential the domain lists — else tecNO_PERMISSION, judged LAST.
-        if let Some(d) = tx_domain(tx) {
-            if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox) {
-                // fixCleanup3_4_0 (OfferCreate.cpp:245-262): the domain must
-                // exist (tecNO_PERMISSION); its owner is always in it; anyone
-                // else passes `validDomain`, tecEXPIRED suppressed here so
-                // do_apply can delete the expired credentials, tecNO_AUTH
-                // mapped to tecNO_PERMISSION.
-                match crate::tx::misc::domain_owner(sandbox, &d) {
-                    None => return TxResult::NoPermission,
-                    Some(o) if o == tx.account => {}
-                    Some(_) => match crate::tx::misc::valid_domain(sandbox, &d, &tx.account) {
-                        TxResult::Success | TxResult::Expired => {}
-                        _ => return TxResult::NoPermission,
-                    },
-                }
-            } else if !crate::tx::misc::account_in_domain(sandbox, &tx.account, &d) {
-                return TxResult::NoPermission;
-            }
-        }
-        TxResult::Success
+        in_domain(tx, sandbox)
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         // rippled's AMMContext lives for the whole flow of ONE transaction.
         let _amm_ctx = crate::tx::amm_swap::AmmCtxGuard::new();
         soft_stale_clear();
-        // fixCleanup3_4_0 (OfferCreate.cpp:1032-1045): re-verify the domain on
-        // the mutable view and delete the creator's expired credentials —
-        // tecEXPIRED when only expired ones were found (the deletions stand),
-        // tecNO_PERMISSION when none. The owner needs no credential.
-        if let Some(d) = tx_domain(tx) {
-            if crate::ledger::amendments::fix_cleanup_3_4_0(sandbox)
-                && crate::tx::misc::domain_owner(sandbox, &d) != Some(tx.account)
-            {
-                let r = crate::tx::misc::verify_valid_domain(sandbox, &tx.account, &d);
-                if r != TxResult::Success {
-                    return r;
-                }
-            }
+        if crate::tx::alphanet::token_offers::names_one(tx) {
+            return crate::tx::alphanet::token_offers::do_apply(tx, sandbox);
+        }
+        let verified = verified_domain(tx, sandbox);
+        if verified != TxResult::Success {
+            return verified;
         }
         // rippled's `preFeeBalance_` (Transactor.cpp:896): the creator's XRP
         // balance as of BEFORE this transaction's fee was taken. Captured here,
@@ -10067,7 +10105,7 @@ impl Transactor for OfferCreateTransactor {
         // Track 2: the ported flow engine crosses the books when
         // XRPL_FLOW_ENGINE=port (CreateOffer::flowCross, flow/offer_cross.rs).
         let mut port_after_in: Option<Me> = None;
-        let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) } };
+        let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) }, mpt: None };
         let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
         // flowCross's first test (3.4.1 OfferCreate.cpp:388-409): a taker
         // whose `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive is
@@ -13630,7 +13668,7 @@ mod tests {
         // doors — the model's `require_auth_known` (an AMM pool, amm_swap.rs)
         // and the port's `is_authorized` (BookStep.cpp:768, book_step.rs) —
         // and both must answer as `requireAuth` does at every stage.
-        let asset = crate::flow::steps::Asset { currency: cur, issuer: Some(issuer) };
+        let asset = crate::flow::steps::Asset::iou(cur, issuer);
         let all = |sb: &Sandbox| {
             (require_auth_ter(sb, &leg, &pool, false), require_auth_known(sb, &leg, &pool), crate::flow::view::is_authorized(sb, &asset, &pool))
         };

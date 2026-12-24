@@ -622,6 +622,10 @@ fn is_owned_by_pseudo_account(cx: &Ctx<'_>, pseudo: &Value, entry: &Value, key: 
             return id(entry, "LoanBrokerID") == broker_id;
         }
         let Some(broker) = broker_id.and_then(|k| read_typed(cx, &k, "LoanBroker")) else { return false };
+        // AlphaNet's brokers may lend on collateral, which lies with them.
+        if is_holding(entry, key, broker.get("CollateralAsset"), &pseudo_acct) {
+            return true;
+        }
         let vault = id(&broker, "VaultID").and_then(|k| read_typed(cx, &k, "Vault"));
         return vault.is_some_and(|v| is_holding(entry, key, v.get("Asset"), &pseudo_acct));
     }

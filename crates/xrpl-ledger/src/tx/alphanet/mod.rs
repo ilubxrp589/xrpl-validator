@@ -25,16 +25,23 @@ pub(crate) mod channels;
 pub mod code;
 #[cfg(feature = "code")]
 mod contracts;
+mod collateral;
 pub(crate) mod coupons;
 mod keys;
+pub(crate) mod lending;
 pub(crate) mod loans;
 pub(crate) mod managers;
 mod options;
 pub(crate) mod curves;
 mod perps;
+pub(crate) mod payouts;
+pub(crate) mod pool_checks;
 pub(crate) mod pools;
 mod repo;
 mod subscription;
+pub(crate) mod token_checks;
+pub(crate) mod token_offers;
+pub(crate) mod token_pools;
 pub(crate) mod tokens;
 pub(crate) mod vaults;
 

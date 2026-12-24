@@ -452,7 +452,7 @@ impl Invariant for TransfersNotFrozen {
         let enforce = cx.view.enabled("DeepFreeze");
         let fix_override_freeze = cx.view.enabled("fixCleanup3_4_0");
         // rippled 3.5.0 FreezeInvariant.cpp:81.
-        let fix_issuer_grouping = cx.view.enabled("fixCleanup3_5_0");
+        let fix_issuer_grouping = cx.view.enabled("fixCleanup3_5_0") && !cx.view.enabled("VaultContinuousAccrual");
         let loan = if self.balance_changes.is_empty() { None } else { loan_default_exempt(cx) };
 
         for ((currency, issuer_id), changes) in &self.balance_changes {

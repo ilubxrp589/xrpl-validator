@@ -75,7 +75,7 @@ fn line(state: &mut LedgerState, holder: &[u8; 20], held: &str) {
 }
 
 fn usd_asset() -> Asset {
-    Asset { currency: usd(), issuer: Some(GW) }
+    Asset::iou(usd(), GW)
 }
 
 fn offer_create(account: [u8; 20], sequence: u32, taker_pays: Value, taker_gets: Value) -> TxFields {

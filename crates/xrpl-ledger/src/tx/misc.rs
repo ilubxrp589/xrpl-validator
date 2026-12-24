@@ -851,7 +851,7 @@ impl Transactor for ClawbackTransactor {
         // amounts, and `rippleCredit`'s line mechanics. The engine subtracted in f64 and wrote
         // 0.00000000049476… where 200,000.0000000005 − 200,000 is 0.0000000005. The sign checks above can
         // stay in f64: parsing keeps the sign and the non-zero-ness of every IOU value.
-        let asset = crate::flow::steps::Asset { currency, issuer: Some(tx.account) };
+        let asset = crate::flow::steps::Asset::iou(currency, tx.account);
         let (claw_negative, claw_me) = crate::tx::offer::signed_value(amount);
         let claw = crate::flow::amounts::IouAmount::from_me(claw_negative, claw_me);
         let mut ps = crate::flow::payment_sandbox::PaymentSandbox::new(sandbox);

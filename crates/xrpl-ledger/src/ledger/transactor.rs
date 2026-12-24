@@ -345,6 +345,8 @@ pub enum TxResult {
     TerNoLine,
     /// terNO_AUTH — a payment-engine step's check, as [`TxResult::TerNoLine`]; tecNO_AUTH is [`TxResult::NoAuth`].
     TerNoAuth,
+    /// terLOCKED: a token locked for who should pay or get it (MPTokensV2).
+    TerLocked,
     /// Pseudo-transaction internal failure (tefFAILURE).
     Failure,
 
@@ -574,6 +576,7 @@ impl TxResult {
             TxResult::NoAccount => "terNO_ACCOUNT",
             TxResult::TerNoLine => "terNO_LINE",
             TxResult::TerNoAuth => "terNO_AUTH",
+            TxResult::TerLocked => "terLOCKED",
             TxResult::Failure => "tefFAILURE",
             TxResult::FailedProcessing => "telFAILED_PROCESSING",
             TxResult::Unsupported => "tecUNSUPPORTED",

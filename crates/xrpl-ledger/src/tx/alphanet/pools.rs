@@ -24,6 +24,51 @@ pub(crate) fn curve(tx: &TxFields, rules: &Sandbox) -> u32 {
     u32_of(&tx.fields, "CurveType").filter(|c| *c != 0 && may_be_curved(rules)).unwrap_or(0)
 }
 
+/// How flat the curve of a pool of two assets of one worth is.
+pub(crate) fn amplification(pool: &Value) -> Option<u64> {
+    if u32_of(pool, "CurveType") == Some(STABLE) { pool.get("Amplification").and_then(|a| a.as_u64()) } else { None }
+}
+
+/// `applyVote`, of the amplification: a tenth nearer to what the lenders want, once a day.
+pub(crate) fn amplify(sb: &Sandbox, pool: &mut Value, was: u64, wanted: u64) {
+    const DAY: u32 = 86_400;
+    if wanted == was || now(sb) < u32_of(pool, "AmplificationTime").unwrap_or(0) {
+        return;
+    }
+    let most = (was / 10).max(1);
+    let then = if wanted > was { wanted.min(was + most) } else { wanted.max(if was > most { was - most } else { 1 }) };
+    pool["Amplification"] = json!(then);
+    pool["AmplificationTime"] = json!(now(sb) + DAY);
+}
+
+/// Why nobody votes or bids on this pool: one of bins has no token of its own (`AMMVote.cpp`, `AMMBid.cpp`).
+pub(crate) fn no_votes(pool: &Value) -> bool {
+    u32_of(pool, "CurveType") == Some(BINS)
+}
+
+/// `AMMDelete::preclaim`: what is still in a pool that has no token out.
+pub(crate) fn still_used(sb: &Sandbox, pool: &Value) -> bool {
+    match u32_of(pool, "CurveType") {
+        Some(RANGES) => u32_of(pool, "PositionCount").unwrap_or(0) > 0,
+        Some(BINS) => account(pool, "Account").is_some_and(|id| {
+            crate::ledger::directory::dir_items(sb, &keylet::owner_dir_key(&id)).iter().any(|k| read(sb, k, BIN).is_some())
+        }),
+        _ => false,
+    }
+}
+
+/// `deleteAMMTrustLines`, `deleteAMMMPTokens`: whether the pool's account still owns more than emptied lines and holdings. A pool of ranges
+/// that everybody left keeps the dust of its rounding, and cannot be deleted for it (`tecINTERNAL`, as xrpld says).
+pub(crate) fn dust_left(sb: &Sandbox, pool: &Value) -> bool {
+    let Some(id) = account(pool, "Account").filter(|_| has(pool, "CurveType")) else { return false };
+    crate::ledger::directory::dir_items(sb, &keylet::owner_dir_key(&id)).iter().filter_map(|k| json_at(sb, k)).any(|e| match e["LedgerEntryType"].as_str() {
+        Some("AMM") => false,
+        Some("RippleState") => amount(&e, "Balance").is_none_or(|a| !a.is_zero()),
+        Some("MPToken") => dec_field(&e, "MPTAmount") != 0 || dec_field(&e, "LockedAmount") != 0,
+        _ => true,
+    })
+}
+
 /// Whether pools with other curves can be here at all.
 pub(crate) fn may_be_curved(sb: &Sandbox) -> bool {
     amendments::enabled(sb, CURVES)
@@ -64,12 +109,12 @@ fn share_code(a: &HeldAsset, b: &HeldAsset, curve: u32) -> Id {
     code
 }
 
-fn asset_of(v: &Value, f: &str) -> Said<HeldAsset> {
+pub(super) fn asset_of(v: &Value, f: &str) -> Said<HeldAsset> {
     crate::tx::mpt::parse_asset(&v[f]).ok_or(TxResult::Malformed)
 }
 
 /// The pool a transaction names by its two assets.
-fn named(tx: &TxFields, sb: &Sandbox, curve: u32) -> Said<(Hash256, Value)> {
+pub(super) fn named(tx: &TxFields, sb: &Sandbox, curve: u32) -> Said<(Hash256, Value)> {
     let k = pool_key(&asset_of(&tx.fields, "Asset")?, &asset_of(&tx.fields, "Asset2")?, curve);
     Ok((k, read(sb, &k, "AMM").ok_or(TxResult::NoAmm)?))
 }
@@ -84,25 +129,27 @@ fn holder(pool: &Value) -> Said<Id> {
 }
 
 /// `xrpLiquid(view, id, more)`.
-fn spare(sb: &Sandbox, id: &Id, more: u64) -> u64 {
+pub(super) fn spare(sb: &Sandbox, id: &Id, more: u64) -> u64 {
     balance(sb, id).saturating_sub(reserve(sb, id, more))
 }
 
 /// `canMPTTradeAndTransfer`, of a token.
-fn may_trade(sb: &Sandbox, asset: &HeldAsset, id: &Id) -> Step {
-    const CAN_TRADE: u32 = 0x10;
-    let HeldAsset::Mpt(token) = asset else { return Ok(()) };
-    let e = json_at(sb, &keylet::mpt_issuance_key(token)).ok_or(TxResult::ObjectNotFound)?;
-    no(flags(&e) & CAN_TRADE == 0 && issuer(asset) != *id, TxResult::NoPermission)?;
+pub(super) fn may_trade(sb: &Sandbox, asset: &HeldAsset, id: &Id) -> Step {
+    let HeldAsset::Mpt(_) = asset else { return Ok(()) };
+    step(crate::flow::tokens::can_trade(sb, asset))?;
     step(holding::can_transfer(sb, asset, id, id))
 }
 
-/// Enough of it, whatever is frozen (`accountFunds`): of its own issue, anybody has enough.
-fn has_enough(sb: &Sandbox, id: &Id, a: &Amount, if_frozen: bool) -> bool {
-    issuer(&a.asset) == *id || {
-        let held = holding::account_holds(sb, id, &a.asset, !if_frozen, !if_frozen);
-        !held.negative && held.number() >= a.number()
+/// Enough of it, whatever is frozen (`accountFunds`): of the currency it issues anybody has enough, of a token what may still be issued.
+pub(super) fn has_enough(sb: &Sandbox, id: &Id, a: &Amount, if_frozen: bool) -> bool {
+    if issuer(&a.asset) == *id {
+        return match &a.asset {
+            HeldAsset::Mpt(token) => crate::flow::tokens::can_issue(sb, token) >= i128::from(a.mantissa),
+            _ => true,
+        };
     }
+    let held = holding::account_holds(sb, id, &a.asset, !if_frozen, !if_frozen);
+    !held.negative && held.number() >= a.number()
 }
 
 // ---- money in and out -----------------------------------------------------------------------------------------------
@@ -216,6 +263,11 @@ fn created(tx: &TxFields, sb: &mut Sandbox, curve: u32) -> Step {
                        "Asset2": crate::tx::st_number::asset_to_json(&high.asset), "CurveType": curve, "TradingFee": 0, "AuctionSlot": {}, "VoteSlots": []});
     let (mut minted, mut fee) = (Amount::zero(shares), u32_of(f, "TradingFee").unwrap_or(0));
     match curve {
+        PRODUCT => {
+            gone(&mut e, "CurveType");
+            let n = DOWN.mul(a.number(), b.number())?.root2(Rounding::Downward).map_err(|_| TxResult::TefException)?;
+            minted = sum(shares, n, DOWN)?;
+        }
         RANGES => {
             let tier = u32_of(f, "FeeTier").filter(|t| *t < 4).ok_or(TxResult::Malformed)?;
             fee = [10, 50, 300, 1_000][tier as usize];
@@ -243,7 +295,7 @@ fn created(tx: &TxFields, sb: &mut Sandbox, curve: u32) -> Step {
     put_json(sb, k, &e);
     let leg = crate::tx::offer::Leg { xrp: false, cur: code, issuer: pool };
     crate::tx::amm::initialize_fee_auction_vote(sb, &k, &tx.account, fee as u16, &leg);
-    if curve == STABLE {
+    if matches!(curve, PRODUCT | STABLE) {
         step(holding::account_send(sb, &pool, &tx.account, &minted, false))?;
         pay_in(sb, &tx.account, &pool, &a)?;
         pay_in(sb, &tx.account, &pool, &b)?;
@@ -292,11 +344,6 @@ pub(crate) fn deposit(tx: &TxFields, sb: &mut Sandbox, curve: u32) -> TxResult {
         BINS => into_bin(tx, sb),
         _ => Err(TxResult::TecInternal),
     })
-}
-
-/// `getRoundedAsset(rules, balance, part, deposit)`.
-fn part_of(a: &Amount, part: Number, how: Math) -> Said<Amount> {
-    sum(a.asset, how.mul(a.number(), part)?, how)
 }
 
 fn into_range(tx: &TxFields, sb: &mut Sandbox) -> Step {
@@ -715,6 +762,98 @@ fn out_of_bin(tx: &TxFields, sb: &mut Sandbox) -> Step {
         }
     }
     put_json(sb, k, &e);
+    Ok(())
+}
+
+/// `AMMClawback::applyGuts`, of a pool of bins: an issuer takes a lender's part of every bin the lender has shares of, up to an amount in all.
+/// The lender's `AMMBinHolding` stays as it was, and so does the bin the pool's price is in, though it may be empty then; xrpld's own check
+/// refuses the latter while other bins hold shares (`pool_checks.rs`).
+pub(crate) fn claw_bins(tx: &TxFields, sb: &mut Sandbox) -> TxResult {
+    told(bins_clawed(tx, sb))
+}
+
+fn bins_clawed(tx: &TxFields, sb: &mut Sandbox) -> Step {
+    const BOTH: u32 = 1;
+    let f = &tx.fields;
+    let me = tx.account;
+    let lender = account(f, "Holder").ok_or(TxResult::Malformed)?;
+    let (k, e) = named(tx, sb, BINS)?;
+    let pool = holder(&e)?;
+    let first = asset_of(f, "Asset")? == asset_of(&e, "Asset")?;
+    let (reserves, owed) = if first { (["Reserve0", "Reserve1"], ["TokensOwed0", "TokensOwed1"]) } else { (["Reserve1", "Reserve0"], ["TokensOwed1", "TokensOwed0"]) };
+    let kept = |e: &Value, f: &str| amount(e, f).ok_or(TxResult::TefBadLedger);
+    let share = |part: u64, all: u64| NEAR.div(whole(part), whole(all));
+
+    let mut parts = Vec::new();
+    let mut claim = ZERO;
+    for bk in crate::ledger::directory::dir_items(sb, &keylet::owner_dir_key(&pool)) {
+        let Some(bin) = read(sb, &bk, BIN).filter(|b| hash(b, "AMMID") == Some(k)) else { continue };
+        let token = keylet::mpt_issuance_key(&shares_of(&bin)?);
+        let held = keylet::mptoken_key(&token, &lender);
+        let (has, all) = (json_at(sb, &held).map_or(0, |h| dec_field(&h, "MPTAmount")), dec_field(&bin, "OutstandingAmount"));
+        if has == 0 || all == 0 {
+            continue;
+        }
+        claim = NEAR.add(claim, NEAR.mul(kept(&bin, reserves[0])?.number(), share(has, all)?)?)?;
+        parts.push((bk, bin, token, held, has, all));
+    }
+    no(parts.is_empty() || claim <= ZERO, TxResult::AmmBalance)?;
+    let wanted = amount(f, "Amount").map_or(claim, |a| least(a.number(), claim));
+    let other = if flags(f) & BOTH != 0 { me } else { lender };
+    let give = |sb: &mut Sandbox, to: &Id, a: &Amount| -> Step {
+        if *to == lender {
+            return pay_out(sb, &pool, to, a, u64::MAX);
+        }
+        if a.is_zero() || a.negative { Ok(()) } else { step(holding::account_send(sb, &pool, to, a, true)) }
+    };
+    let real = |sb: &Sandbox, last: bool, a: Amount| -> Amount {
+        let has = holding::account_holds(sb, &pool, &a.asset, false, false);
+        if last && !a.integral() && has.number() < a.number() { has } else { a }
+    };
+    for (bk, mut bin, token, held, has, all) in parts {
+        let sides = [kept(&bin, reserves[0])?, kept(&bin, reserves[1])?];
+        let here = NEAR.mul(sides[0].number(), share(has, all)?)?;
+        let part = if here > ZERO { NEAR.div(NEAR.mul(wanted, NEAR.div(here, claim)?)?, here)? } else { ZERO };
+        if part <= ZERO {
+            continue;
+        }
+        let burnt = NEAR.mul(whole(has), part)?.to_drops(Rounding::ToNearest).map_err(|_| TxResult::TefException)? as u64;
+        if burnt == 0 {
+            continue;
+        }
+        let last = burnt == all;
+        let of_bin = DOWN.div(whole(burnt), whole(all))?;
+        let out = [part_of(&sides[0], of_bin, DOWN)?, part_of(&sides[1], of_bin, DOWN)?];
+        for (a, to) in out.iter().zip([me, other]) {
+            let a = real(sb, last, *a);
+            give(sb, &to, &a)?;
+        }
+        for i in 0..2 {
+            bin[reserves[i]] = if last { Amount::zero(sides[i].asset) } else { less(&sides[i], &out[i])? }.to_json();
+        }
+        set_dec_field(&mut bin, "OutstandingAmount", all - burnt, true);
+        for (f, to) in owed.iter().zip([me, other]).filter(|_| last) {
+            if let Some(a) = amount(&bin, f) {
+                let a = real(sb, last, a);
+                give(sb, &to, &a)?;
+                bin[*f] = Amount::zero(a.asset).to_json();
+            }
+        }
+        put_json(sb, bk, &bin);
+        let (mut mine, mut issuance) = json_at(sb, &held).zip(json_at(sb, &token)).ok_or(TxResult::TecInternal)?;
+        set_dec_field(&mut mine, "MPTAmount", has - burnt, false);
+        put_json(sb, held, &mine);
+        let left = dec_field(&issuance, "OutstandingAmount").saturating_sub(burnt);
+        set_dec_field(&mut issuance, "OutstandingAmount", left, true);
+        put_json(sb, token, &issuance);
+    }
+    if empty_besides(sb, &k, i32::MAX) {
+        let assets = [asset_of(f, "Asset")?, asset_of(&e, if first { "Asset2" } else { "Asset" })?];
+        for (a, to) in assets.iter().zip([me, other]).filter(|(a, _)| matches!(a, HeldAsset::Iou { .. })) {
+            let rest = holding::account_holds(sb, &pool, a, false, false);
+            give(sb, &to, &rest)?;
+        }
+    }
     Ok(())
 }
 

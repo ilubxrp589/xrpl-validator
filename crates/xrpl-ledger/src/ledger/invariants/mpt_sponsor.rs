@@ -202,6 +202,7 @@ pub struct ValidMPTIssuance {
     issuances_created: u32,
     issuances_deleted: u32,
     mptokens_created: u32,
+    mptokens_created_for: Vec<(AccountId, MptId)>,
     mptokens_deleted: u32,
     /// An MPToken was created for the issuance's own issuer.
     created_by_issuer: Option<Hash256>,
@@ -248,6 +249,7 @@ impl Invariant for ValidMPTIssuance {
             } else if c.before.is_none() {
                 self.mptokens_created += 1;
                 let id = mpt_id_field(after, "MPTokenIssuanceID");
+                self.mptokens_created_for.extend(account(after, "Account").zip(id));
                 if id.is_some_and(|id| Some(issuer_of(&id)) == account(after, "Account")) {
                     self.created_by_issuer = Some(*c.key);
                 }
@@ -384,7 +386,15 @@ impl Invariant for ValidMPTIssuance {
                         ));
                     }
                 } else {
-                    let exceeds_cap = if !lending {
+                    let exceeds_cap = if txn == "AMMDeposit" {
+                        // AlphaNet: both of a pool's tokens can be new to it, and the depositor may get a bin's shares.
+                        let most = match tx.fields.get("CurveType").and_then(Value::as_u64) {
+                            None | Some(0) => 0,
+                            Some(3) => 3,
+                            _ => 2,
+                        };
+                        td != 0 || tc > most
+                    } else if !lending {
                         false
                     } else if cx.view.enabled("fixCleanup3_4_0") && txn == "LoanSet" {
                         td != 0 || tc > 2
@@ -393,6 +403,8 @@ impl Invariant for ValidMPTIssuance {
                     } else if fix350 && txn == "LoanBrokerDelete" {
                         // rippled 3.5.0 MPTInvariant.cpp:353-358: the cover payout may create the owner's MPToken
                         // while the pseudo-account's MPToken is deleted.
+                        tc > 1 || td > 1
+                    } else if txn == "PerpExchangeDelete" {
                         tc > 1 || td > 1
                     } else {
                         tc + td > 1
@@ -434,11 +446,27 @@ impl Invariant for ValidMPTIssuance {
                 if by_issuer {
                     return Err(format!("MPT authorize ({txn}) submitted by issuer succeeded but created mptokens"));
                 }
+                if txn == "AMMCollectFees" {
+                    let of_pool = |id: &MptId| {
+                        ["Asset", "Asset2"].iter().any(|f| tx.fields.get(*f).and_then(mptx::parse_asset) == Some(HeldAsset::Mpt(*id)))
+                    };
+                    if self.mptokens_created_for.iter().any(|(who, id)| *who != tx.account || !of_pool(id)) {
+                        return Err("fees collected, and a MPToken created that is not the collector's for one of the pool's assets".to_string());
+                    }
+                }
                 return Ok(());
             }
 
             if txn == "EscrowFinish" {
                 return Ok(());
+            }
+
+            // AlphaNet: who claims a channel's tokens may need a place for them.
+            if txn == "PaymentChannelClaim" && cx.view.enabled("TokenPaychan") && ic == 0 && id == 0 && td == 0 {
+                let own = self.mptokens_created_for.last().is_some_and(|(who, _)| *who == tx.account);
+                if tc == 0 || (tc == 1 && own) {
+                    return Ok(());
+                }
             }
 
             if has_privilege(tx, privilege::MAY_DELETE_MPT)

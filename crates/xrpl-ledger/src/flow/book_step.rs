@@ -27,14 +27,16 @@
 use xrpl_core::types::Hash256;
 
 use super::amm::{AmmLiquidity, SharedAmmContext};
-use super::amounts::{EitherAmount, IouAmount};
+use super::amounts::{EitherAmount, IouAmount, Unit};
 use super::offer_stream::{BookTip, FlowOfferStream, Offer, StepCounter};
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::{Quality, QualityFunction};
 use super::steps::{
     check_near, redeems, Asset, Book, DebtDirection, FlowError, OffersToRemove, Step, StrandContext, StrandDirection,
 };
-use super::view::{account_send, is_authorized, mul_ratio_either, transfer_rate, QUALITY_ONE};
+use super::tokens;
+use super::view::{account_send_fee, asset_rate, is_authorized, mul_ratio_either, transfer_rate, QUALITY_ONE};
+use crate::ledger::transactor::TxResult;
 
 /// `OfferType`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,8 +62,8 @@ pub struct StepAmounts {
 }
 
 /// The callback `forEachOffer` invokes per offer:
-/// `(offer, ofrAmt, stpAmt, ownerGives, ofrInRate, ofrOutRate) -> continue?`
-pub type OfferCallback<'c> = dyn FnMut(&mut PaymentSandbox, &mut Offer, StepAmounts, StepAmounts, EitherAmount, u32, u32) -> Result<bool, FlowError> + 'c;
+/// `(offer, ofrAmt, stpAmt, ownerGives, (ofrInRate, ofrOutRate), inLimited) -> continue?`
+pub type OfferCallback<'c> = dyn FnMut(&mut PaymentSandbox, &mut Offer, StepAmounts, StepAmounts, EitherAmount, (u32, u32), bool) -> Result<bool, FlowError> + 'c;
 
 pub struct BookStep {
     pub book: Book,
@@ -73,6 +75,10 @@ pub struct BookStep {
     /// captured at construction (the strand is immutable once built).
     prev_direct_src: Option<[u8; 20]>,
     prev_is_book: bool,
+    is_first: bool,
+    strand_deliver: Asset,
+    /// `maxIn_`: the most there may be of the token that comes in.
+    max_in: Option<EitherAmount>,
     /// `prevStep_->debtDirection(sb, dir)` for each pass, captured too.
     prev_debt_dir: Option<fn(StrandDirection) -> DebtDirection>,
     prev_dir_reverse: DebtDirection,
@@ -115,6 +121,9 @@ impl BookStep {
             strand_dst: ctx.strand_dst,
             prev_direct_src,
             prev_is_book,
+            is_first: prev.is_none(),
+            strand_deliver: ctx.strand_deliver,
+            max_in: input.token_id().and_then(|id| tokens::issuance(sb.sandbox(), &id)).map(|i| EitherAmount::Mpt(tokens::most(&i))),
             prev_debt_dir: None,
             prev_dir_reverse,
             prev_dir_forward,
@@ -133,16 +142,22 @@ impl BookStep {
         !self.amm.is_empty() && self.amm_ctx.borrow().multi_path()
     }
 
-    fn in_is_xrp(&self) -> bool {
-        self.book.input.is_xrp()
+    fn in_unit(&self) -> Unit {
+        self.book.input.unit()
     }
-    fn out_is_xrp(&self) -> bool {
-        self.book.output.is_xrp()
+    fn out_unit(&self) -> Unit {
+        self.book.output.unit()
     }
 
     /// The `rate` lambda: parity for XRP and for the strand's destination,
     /// else the issuer's TransferRate.
+    ///
+    /// A token goes without its fee only where the strand delivers it to its issuer.
     fn rate(&self, sb: &PaymentSandbox, asset: &Asset) -> u32 {
+        if asset.mpt.is_some() {
+            let home = *asset == self.strand_deliver && asset.issuer == Some(self.strand_dst);
+            return if home { QUALITY_ONE } else { asset_rate(sb.sandbox(), asset) };
+        }
         match asset.issuer {
             None => QUALITY_ONE,
             Some(id) if id == self.strand_dst => QUALITY_ONE,
@@ -301,9 +316,33 @@ impl BookStep {
         lob_quality.map(|q| (q, OfferType::Clob))
     }
 
+    /// `checkMPTDEX`: whether this owner's offer may trade the tokens of the book.
+    fn tokens_allow(&self, sb: &PaymentSandbox, owner: &[u8; 20]) -> bool {
+        let sb = sb.sandbox();
+        let (input, output) = (&self.book.input, &self.book.output);
+        if input.mpt.is_none() && output.mpt.is_none() {
+            return true;
+        }
+        if [input, output].iter().any(|a| tokens::can_trade(sb, &a.held()) != TxResult::Success) {
+            return false;
+        }
+        let passes = |id: &[u8; 24]| tokens::can_transfer(sb, id, owner, owner) == TxResult::Success;
+        if let Some(id) = input.token_id() {
+            // The issuer that pays, or a book before this one, has settled it.
+            let settled = self.is_first || input.issuer == Some(*owner) || self.prev_is_book;
+            if !settled && !passes(&id) {
+                return false;
+            }
+        }
+        match output.token_id() {
+            Some(id) => (self.strand_deliver == *output && output.issuer == Some(self.strand_dst)) || output.issuer == Some(*owner) || passes(&id),
+            None => true,
+        }
+    }
+
     /// `tokenIssuanceHeadroom` for an offer that is always funded, less what such offers gave before it.
     fn left_of_cap(&self, sb: &PaymentSandbox, offer: &Offer, gave: IouAmount) -> Option<EitherAmount> {
-        let issuer = self.book.output.issuer.filter(|_| offer.is_funded())?;
+        let issuer = self.book.output.issuer.filter(|_| offer.is_funded() && self.book.output.mpt.is_none())?;
         let left = crate::tx::alphanet::tokens::headroom(sb.sandbox(), &issuer, &self.book.output.currency, &|k| sb.af_json(k))?;
         let left = left.sub(gave);
         Some(EitherAmount::Iou(if left.signum() < 0 { IouAmount::ZERO } else { left }))
@@ -329,7 +368,7 @@ impl BookStep {
         // [...] A single strand is not ranked and runs as before."
         // `ammContext_.multiPath()` is the flow's, whether or not this book has
         // a pool.
-        let strands_ranked = self.amm_ctx.borrow().multi_path() && crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox());
+        let strands_ranked = self.amm_ctx.borrow().multi_path() && crate::ledger::amendments::fix_cleanup_3_5_0_released(sb.sandbox());
         let mut offer_attempted = false;
         let mut ofr_q: Option<Quality> = None;
         // `rankedQ` (:809-811): "The quality of the first offer seen, which is
@@ -356,8 +395,9 @@ impl BookStep {
                 return Ok(true);
             }
             // Owner authorisation to hold the IN asset from its issuer.
-            if !offer.asset_in.is_xrp() && Some(offer.owner) != offer.asset_in.issuer {
-                if !is_authorized(sb.base_view(), &offer.asset_in, &offer.owner) {
+            let trades = this.tokens_allow(sb, &offer.owner);
+            if !trades || (!offer.asset_in.is_xrp() && Some(offer.owner) != offer.asset_in.issuer) {
+                if !trades || !is_authorized(sb.base_view(), &offer.asset_in, &offer.owner) {
                     if let Some(key) = offer.key {
                         offers.perm_rm_offer_pub(key);
                     }
@@ -373,12 +413,21 @@ impl BookStep {
             let (ofr_in_rate, ofr_out_rate) = offer.adjust_rates(this.ofr_in_rate(&offer.owner, tr_in), this.ofr_out_rate(&offer.owner, tr_out));
             // The `try` of 3.5.0 BookStep.cpp:892-1046 (3.4.1 :788-866), up to
             // the callback: the transfer-rate gross-ups and the funds clamp.
-            let (mut none_left, mut short) = (false, false);
-            let ((ofr_amt, stp_amt, owner_gives), thrown) = super::exception::catching(|| {
+            let (mut none_left, mut short, mut clipped) = (false, false, false);
+            // A bid above all there may be of a token is grossed up from that.
+            let cap = this.max_in.filter(|_| !this.is_first && offer.asset_in.issuer != Some(offer.owner));
+            let bid = |i: EitherAmount| cap.filter(|c| c.lt(&i)).unwrap_or(i);
+            let of_tokens = offer.asset_out.mpt.is_some();
+            let out_amount = offer.amount_out;
+            let ((mut ofr_amt, mut stp_amt, mut owner_gives), thrown) = super::exception::catching(|| {
                 let mut ofr_amt = StepAmounts { input: offer.amount_in, output: offer.amount_out };
-                let mut stp_amt = StepAmounts { input: mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true), output: ofr_amt.output };
-                // The owner pays the transfer fee.
-                let mut owner_gives = mul_ratio_either(ofr_amt.output, ofr_out_rate, QUALITY_ONE, false);
+                let mut stp_amt = StepAmounts { input: mul_ratio_either(bid(ofr_amt.input), ofr_in_rate, QUALITY_ONE, true), output: ofr_amt.output };
+                // The owner pays the transfer fee. Of a token, all of it: and more than there can be is more than any owner has.
+                let gross = match out_amount {
+                    EitherAmount::Mpt(v) => tokens::try_ratio(v, ofr_out_rate, QUALITY_ONE, true).map(EitherAmount::Mpt),
+                    out => Some(mul_ratio_either(out, ofr_out_rate, QUALITY_ONE, false)),
+                };
+                let mut owner_gives = gross.unwrap_or(out_amount);
                 let mut funds = if offer.is_funded() { owner_gives } else { offers.owner_funds().unwrap_or(owner_gives) };
                 // AlphaNet: an issuer with a cap gives no more than it leaves, by the ledger as the strand found it.
                 if let Some(left) = this.left_of_cap(sb, offer, issuer_gave.get()) {
@@ -390,13 +439,17 @@ impl BookStep {
                         }
                     }
                 }
-                if funds.lt(&owner_gives) {
+                if gross.is_none() || funds.lt(&owner_gives) {
                     short = true;
                     owner_gives = funds;
                     stp_amt.output = mul_ratio_either(owner_gives, QUALITY_ONE, ofr_out_rate, false);
                     let (i, o) = offer.limit_out(ofr_amt.input, ofr_amt.output, stp_amt.output, false);
                     ofr_amt = StepAmounts { input: i, output: o };
-                    stp_amt.input = mul_ratio_either(ofr_amt.input, ofr_in_rate, QUALITY_ONE, true);
+                    stp_amt.input = mul_ratio_either(bid(ofr_amt.input), ofr_in_rate, QUALITY_ONE, true);
+                    clipped = stp_amt.output.signum() <= 0 || ofr_amt.input.signum() <= 0;
+                    if of_tokens && !clipped {
+                        owner_gives = mul_ratio_either(stp_amt.output, ofr_out_rate, QUALITY_ONE, true);
+                    }
                 }
                 (ofr_amt, stp_amt, owner_gives)
             });
@@ -406,7 +459,8 @@ impl BookStep {
                 // range, a fee on the book's in issuer) is removed before the
                 // callback ever runs, and the walk goes on — `removeOffer`
                 // (:836-850), as for an unauthorised owner above.
-                if kind == super::exception::Thrown::Overflow && crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) {
+                let caught = crate::ledger::amendments::fix_cleanup_3_5_0(sb.sandbox()) || tokens::enabled(sb.sandbox());
+                if kind == super::exception::Thrown::Overflow && caught {
                     if let Some(key) = offer.key {
                         offers.perm_rm_offer_pub(key);
                     }
@@ -420,6 +474,50 @@ impl BookStep {
                 // without MPTokensV2). Unwind: the strand stops here.
                 super::exception::rethrow(kind);
                 return Err(FlowError(crate::ledger::transactor::TxResult::TecInternal));
+            }
+            // MPTokensV2: an offer whose owner has so little that nothing is left of it, or it costs nothing, goes.
+            if clipped && crate::ledger::amendments::enabled(sb.sandbox(), crate::ledger::amendments::MPTOKENS_V2) {
+                if let Some(key) = offer.key {
+                    offers.perm_rm_offer_pub(key);
+                }
+                if !*offer_attempted {
+                    *ofr_q = None;
+                }
+                return Ok(true);
+            }
+            // What may still be there of a token that comes in: the taker gets less, and the offer stays.
+            let (funded_out, mut limited, mut none_to_issue) = (stp_amt.output, false, false);
+            let ((), thrown) = super::exception::catching(|| {
+                let Some(id) = offer.asset_in.token_id().filter(|_| offer.asset_in.issuer != Some(offer.owner)) else { return };
+                if this.is_first {
+                    let mut issuer = [0; 20];
+                    issuer.copy_from_slice(&id[4..]);
+                    let left = tokens::funds(sb, &issuer, &id, super::view::FreezeHandling::IgnoreFreeze, super::view::AuthHandling::IgnoreAuth, false);
+                    none_to_issue = left <= 0;
+                    if left > 0 && stp_amt.input.gt(&EitherAmount::Mpt(left)) {
+                        limited = true;
+                        (ofr_amt, stp_amt, owner_gives) = limit_step_in(offer, ofr_amt, stp_amt, owner_gives, ofr_in_rate, ofr_out_rate, EitherAmount::Mpt(left));
+                    }
+                } else if let Some(most) = this.max_in.filter(|m| ofr_amt.input.gt(m)) {
+                    limited = true;
+                    (ofr_amt, stp_amt, owner_gives) = limit_offer_in(offer, ofr_amt, stp_amt, ofr_out_rate, most);
+                }
+            });
+            if none_to_issue {
+                return Ok(false);
+            }
+            if let Some(kind) = thrown {
+                if kind != super::exception::Thrown::Overflow {
+                    super::exception::rethrow(kind);
+                    return Err(FlowError(TxResult::TecInternal));
+                }
+                if let Some(key) = offer.key {
+                    offers.perm_rm_offer_pub(key);
+                }
+                if !*offer_attempted {
+                    *ofr_q = None;
+                }
+                return Ok(true);
             }
             // P6 (3.5.0 BookStep.cpp:1013-1020), the last thing inside the
             // `try` before the callback: "A ranked strand fills only at the
@@ -459,12 +557,15 @@ impl BookStep {
                 match offer.at_least {
                     // Its owner cannot give it whole, or this taker does not want all of it.
                     None if short => return pass(offers, true),
-                    None if !wanted(stp_amt) => return pass(offers, false),
+                    None if limited || !wanted(stp_amt) => return pass(offers, false),
                     None => {}
                     Some(least) => {
                         let least = if least.lt(&offer.amount_out) { least } else { offer.amount_out };
-                        if stp_amt.output.lt(&least) {
+                        if funded_out.lt(&least) {
                             return pass(offers, true);
+                        }
+                        if stp_amt.output.lt(&least) {
+                            return pass(offers, false);
                         }
                         let floor = offer.limit_out(ofr_amt.input, ofr_amt.output, least, true).0;
                         let floor = StepAmounts { input: mul_ratio_either(floor, ofr_in_rate, QUALITY_ONE, true), output: least };
@@ -480,7 +581,24 @@ impl BookStep {
                     issuer_gave.set(issuer_gave.get().add(a));
                 }
             }
-            callback(sb, offer, ofr_amt, stp_amt, owner_gives, ofr_in_rate, ofr_out_rate)
+            if !tokens::enabled(sb.sandbox()) {
+                return callback(sb, offer, ofr_amt, stp_amt, owner_gives, (ofr_in_rate, ofr_out_rate), limited);
+            }
+            // MPTokensV2: an offer that overflows where it is cut to what is wanted goes too.
+            let (r, thrown) = super::exception::catching(|| callback(sb, offer, ofr_amt, stp_amt, owner_gives, (ofr_in_rate, ofr_out_rate), limited));
+            match thrown {
+                Some(super::exception::Thrown::Overflow) => {
+                    if let Some(key) = offer.key {
+                        offers.perm_rm_offer_pub(key);
+                    }
+                    Ok(true)
+                }
+                Some(kind) => {
+                    super::exception::rethrow(kind);
+                    r
+                }
+                None => r,
+            }
         };
 
         // `tryAMM(lobQuality)`: slice 3 fills `amm_offer`; a domain book
@@ -554,28 +672,53 @@ impl BookStep {
     /// `consumeOffer`: the owner receives `ofrAmt.in` from the IN issuer
     /// and pays `ownerGives` to the OUT issuer; the offer is reduced.
     fn consume_offer(&self, sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, _stp_amt: StepAmounts, owner_gives: EitherAmount) -> Result<(), FlowError> {
+        if !tokens::enabled(sb.sandbox()) {
+            return self.consume(sb, offer, ofr_amt, owner_gives);
+        }
+        // `tryConsumeOffer`: under MPTokensV2 an overflow here fails the strand, not the offer.
+        let (r, thrown) = super::exception::catching(|| self.consume(sb, offer, ofr_amt, owner_gives));
+        match thrown {
+            Some(super::exception::Thrown::Overflow) => Err(FlowError(TxResult::TecInternal)),
+            Some(kind) => {
+                super::exception::rethrow(kind);
+                r
+            }
+            None => r,
+        }
+    }
+
+    fn consume(&self, sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, owner_gives: EitherAmount) -> Result<(), FlowError> {
         let in_issuer = self.book.input.issuer.unwrap_or([0; 20]);
         let out_issuer = self.book.output.issuer.unwrap_or([0; 20]);
         if !offer.check_invariant(ofr_amt.input, ofr_amt.output) {
             // fixAMMOverflowOffer: tecINVARIANT_FAILED.
             return Err(FlowError(crate::ledger::transactor::TxResult::InvariantFailed));
         }
-        account_send(sb, &in_issuer, &offer.owner, &self.book.input, ofr_amt.input).map_err(FlowError)?;
-        account_send(sb, &offer.owner, &out_issuer, &self.book.output, owner_gives).map_err(FlowError)?;
+        if let Some(id) = self.book.input.token_id() {
+            let r = tokens::make_place(sb, &id, &offer.owner);
+            if r != TxResult::Success {
+                return Err(FlowError(r));
+            }
+        }
+        account_send_fee(sb, &in_issuer, &offer.owner, &self.book.input, ofr_amt.input, false).map_err(FlowError)?;
+        account_send_fee(sb, &offer.owner, &out_issuer, &self.book.output, owner_gives, false).map_err(FlowError)?;
+        if let Some(id) = self.book.output.token_id().filter(|_| offer.owner == out_issuer) {
+            tokens::issuer_gave(sb, &id, ofr_amt.output.mpt());
+        }
         offer.consume(sb, Some(&self.amm_ctx), ofr_amt.input, ofr_amt.output).map_err(FlowError)
     }
 
     /// `revImp(sb, afView, ofrsToRm, out)`.
     pub fn rev_imp(&mut self, sb: &mut PaymentSandbox, ofrs_to_rm: &mut OffersToRemove, out: EitherAmount) -> Result<(EitherAmount, EitherAmount), FlowError> {
         self.cache = None;
-        let out_xrp = self.out_is_xrp();
-        let in_xrp = self.in_is_xrp();
-        let mut result = (EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp));
+        let out_unit = self.out_unit();
+        let in_unit = self.in_unit();
+        let mut result = (EitherAmount::zero(in_unit), EitherAmount::zero(out_unit));
         let left_out = std::cell::Cell::new(out);
         let mut saved_ins: Vec<EitherAmount> = Vec::new();
         let mut saved_outs: Vec<EitherAmount> = Vec::new();
         let this: *const BookStep = self;
-        let mut each_offer = |sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, stp_amt: StepAmounts, owner_gives: EitherAmount, tr_in: u32, tr_out: u32| -> Result<bool, FlowError> {
+        let mut each_offer = |sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, stp_amt: StepAmounts, owner_gives: EitherAmount, (tr_in, tr_out): (u32, u32), limited: bool| -> Result<bool, FlowError> {
             // SAFETY: `self` outlives the closure and is not mutated while
             // the callback runs (only `cache`/`offers_used` after).
             let this = unsafe { &*this };
@@ -585,18 +728,21 @@ impl BookStep {
             if stp_amt.output.le(&left_out.get()) {
                 saved_ins.push(stp_amt.input);
                 saved_outs.push(stp_amt.output);
-                result = (sum(&saved_ins, in_xrp)?, sum(&saved_outs, out_xrp)?);
+                result = (sum(&saved_ins, in_unit)?, sum(&saved_outs, out_unit)?);
                 left_out.set(out.sub(result.1));
                 this.consume_offer(sb, offer, ofr_amt, stp_amt, owner_gives)?;
                 // Even if the payment is satisfied, we need to consume the
-                // offer.
-                Ok(true)
+                // offer; but not one cut to what an issuer can still issue.
+                Ok(!limited)
             } else {
                 let (ofr_adj, stp_adj, owner_gives_adj) = limit_step_out(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, left_out.get());
-                left_out.set(EitherAmount::zero(out_xrp));
+                if super::exception::thrown() {
+                    return Err(FlowError(TxResult::TecInternal));
+                }
+                left_out.set(EitherAmount::zero(out_unit));
                 saved_ins.push(stp_adj.input);
                 saved_outs.push(left_out.get());
-                result = (sum(&saved_ins, in_xrp)?, out);
+                result = (sum(&saved_ins, in_unit)?, out);
                 this.consume_offer(sb, offer, ofr_adj, stp_adj, owner_gives_adj)?;
                 // Given stpAmt.out > remainingOut the offer is usually still
                 // funded — but two IOU mantissas within ten of each other
@@ -614,8 +760,8 @@ impl BookStep {
         }
         match left_out.get().signum() {
             -1 => {
-                self.cache = Some((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
-                return Ok((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
+                self.cache = Some((EitherAmount::zero(in_unit), EitherAmount::zero(out_unit)));
+                return Ok((EitherAmount::zero(in_unit), EitherAmount::zero(out_unit)));
             }
             0 => {
                 // Normalisation can zero remainingOut without result.out ==
@@ -631,19 +777,20 @@ impl BookStep {
     /// `fwdImp(sb, afView, ofrsToRm, in)`.
     pub fn fwd_imp(&mut self, sb: &mut PaymentSandbox, ofrs_to_rm: &mut OffersToRemove, input: EitherAmount) -> Result<(EitherAmount, EitherAmount), FlowError> {
         let cache = self.cache.expect("fwdImp: cache is set");
-        let out_xrp = self.out_is_xrp();
-        let in_xrp = self.in_is_xrp();
-        let mut result = (EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp));
+        let out_unit = self.out_unit();
+        let in_unit = self.in_unit();
+        let mut result = (EitherAmount::zero(in_unit), EitherAmount::zero(out_unit));
         let left_in = std::cell::Cell::new(input);
         let mut saved_ins: Vec<EitherAmount> = Vec::new();
         let mut saved_outs: Vec<EitherAmount> = Vec::new();
         let this: *const BookStep = self;
-        let mut each_offer = |sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, stp_amt: StepAmounts, owner_gives: EitherAmount, tr_in: u32, tr_out: u32| -> Result<bool, FlowError> {
+        let mut each_offer = |sb: &mut PaymentSandbox, offer: &mut Offer, ofr_amt: StepAmounts, stp_amt: StepAmounts, owner_gives: EitherAmount, (tr_in, tr_out): (u32, u32), limited: bool| -> Result<bool, FlowError> {
             let this = unsafe { &*this };
             if left_in.get().signum() <= 0 {
                 return Ok(false);
             }
             let process_more;
+            let before = result;
             let mut ofr_adj = ofr_amt;
             let mut stp_adj = stp_amt;
             let mut owner_gives_adj = owner_gives;
@@ -652,18 +799,21 @@ impl BookStep {
                 saved_ins.push(stp_amt.input);
                 saved_outs.push(stp_amt.output);
                 last_out_idx = saved_outs.len() - 1;
-                result = (sum(&saved_ins, in_xrp)?, sum(&saved_outs, out_xrp)?);
+                result = (sum(&saved_ins, in_unit)?, sum(&saved_outs, out_unit)?);
                 // Consume the offer even if stepAmt.in == remainingIn.
-                process_more = true;
+                process_more = !limited;
             } else {
                 let (a, s, g) = limit_step_in(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, left_in.get());
+                if super::exception::thrown() {
+                    return Err(FlowError(TxResult::TecInternal));
+                }
                 ofr_adj = a;
                 stp_adj = s;
                 owner_gives_adj = g;
                 saved_ins.push(left_in.get());
                 saved_outs.push(stp_adj.output);
                 last_out_idx = saved_outs.len() - 1;
-                result.1 = sum(&saved_outs, out_xrp)?;
+                result.1 = sum(&saved_outs, out_unit)?;
                 result.0 = input;
                 process_more = false;
             }
@@ -673,8 +823,14 @@ impl BookStep {
                 // reverse output needs and, when it equals what is left,
                 // deliver exactly the cached output.
                 let last_out_amt = saved_outs.remove(last_out_idx);
-                let remaining_out = cache.1.sub(sum(&saved_outs, out_xrp)?);
+                let remaining_out = cache.1.sub(sum(&saved_outs, out_unit)?);
                 let (ofr_rev, stp_rev, gives_rev) = limit_step_out(offer, ofr_amt, stp_amt, owner_gives, tr_in, tr_out, remaining_out);
+                if super::exception::thrown() {
+                    // Nothing of this offer is counted.
+                    saved_ins.pop();
+                    result = before;
+                    return Err(FlowError(TxResult::TecInternal));
+                }
                 if stp_rev.input == left_in.get() {
                     result = (input, cache.1);
                     saved_ins.clear();
@@ -703,8 +859,8 @@ impl BookStep {
         }
         match left_in.get().signum() {
             -1 => {
-                self.cache = Some((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
-                return Ok((EitherAmount::zero(in_xrp), EitherAmount::zero(out_xrp)));
+                self.cache = Some((EitherAmount::zero(in_unit), EitherAmount::zero(out_unit)));
+                return Ok((EitherAmount::zero(in_unit), EitherAmount::zero(out_unit)));
             }
             0 => {
                 result.0 = input;
@@ -737,9 +893,9 @@ impl BookStep {
 /// before it, `std::overflow_error`, which `checked_step_add` throws — the
 /// `FlowError` then only carries the unwinding to the strand boundary, and
 /// the flow ends tecINTERNAL.
-fn sum(col: &[EitherAmount], xrp: bool) -> Result<EitherAmount, FlowError> {
+fn sum(col: &[EitherAmount], unit: Unit) -> Result<EitherAmount, FlowError> {
     if col.is_empty() {
-        return Ok(EitherAmount::zero(xrp));
+        return Ok(EitherAmount::zero(unit));
     }
     let mut v = col.to_vec();
     v.sort_by(|a, b| a.cmp_like(b));
@@ -757,19 +913,25 @@ pub fn limit_step_in(offer: &Offer, mut ofr_amt: StepAmounts, mut stp_amt: StepA
         let in_lmt = mul_ratio_either(stp_amt.input, QUALITY_ONE, tr_in, false);
         // `offer.limitIn(ofrAmt, inLmt, roundUp = false)` — fixReducedOffersV2
         // is live: `ceil_in_strict` rounding DOWN (the pool's offer re-prices).
-        let (i, o) = offer.limit_in(ofr_amt.input, ofr_amt.output, in_lmt, false);
-        ofr_amt = StepAmounts { input: i, output: o };
-        stp_amt.output = ofr_amt.output;
-        owner_gives = mul_ratio_either(ofr_amt.output, tr_out, QUALITY_ONE, false);
+        (ofr_amt, stp_amt, owner_gives) = limit_offer_in(offer, ofr_amt, stp_amt, tr_out, in_lmt);
     }
     (ofr_amt, stp_amt, owner_gives)
+}
+
+/// `limitOfferIn`: the offer cut to this input; the caller has set what the step takes.
+fn limit_offer_in(offer: &Offer, ofr_amt: StepAmounts, mut stp_amt: StepAmounts, tr_out: u32, limit: EitherAmount) -> (StepAmounts, StepAmounts, EitherAmount) {
+    let (i, o) = offer.limit_in(ofr_amt.input, ofr_amt.output, limit, false);
+    stp_amt.output = o;
+    // Of a token the owner pays the whole fee.
+    let gives = mul_ratio_either(o, tr_out, QUALITY_ONE, o.is_mpt());
+    (StepAmounts { input: i, output: o }, stp_amt, gives)
 }
 
 /// `limitStepOut(offer, ofrAmt, stpAmt, ownerGives, trIn, trOut, limit)`.
 pub fn limit_step_out(offer: &Offer, mut ofr_amt: StepAmounts, mut stp_amt: StepAmounts, mut owner_gives: EitherAmount, tr_in: u32, tr_out: u32, limit: EitherAmount) -> (StepAmounts, StepAmounts, EitherAmount) {
     if limit.lt(&stp_amt.output) {
         stp_amt.output = limit;
-        owner_gives = mul_ratio_either(stp_amt.output, tr_out, QUALITY_ONE, false);
+        owner_gives = mul_ratio_either(stp_amt.output, tr_out, QUALITY_ONE, limit.is_mpt());
         // fixReducedOffersV1 is live: `ceil_out_strict(.., roundUp = true)`
         // (`offer.limitOut`; the pool's offer re-prices).
         let (i, o) = offer.limit_out(ofr_amt.input, ofr_amt.output, stp_amt.output, true);
@@ -852,8 +1014,10 @@ impl Step for BookStep {
         match amm {
             Some(a) => {
                 let Some(res) = a.amm.as_ref().and_then(|x| x.get_quality_func()) else { return (None, dir) };
-                if res.is_const() {
-                    return (Some(res), dir);
+                if let Some(q) = res.quality().filter(|_| res.is_const()) {
+                    // At one price, as an offer in the book, and with the fees of one.
+                    let Some(q) = self.adjusted_tip_quality(sb, q, prev_step_dir, false, OfferType::Clob, self.amm_multi_path()) else { return (None, dir) };
+                    return (QualityFunction::clob_like(q).ok(), dir);
                 }
                 // `adjustQualityWithFees(qOne, …, WaiveTransferFee::Yes, AMM)`
                 let q_one = Quality(crate::ledger::keylet::rate_encode_native(1, 0, false, 1, 0, false).unwrap_or(0));
@@ -894,12 +1058,12 @@ impl Step for BookStep {
 
     fn valid_fwd(&mut self, sb: &mut PaymentSandbox, input: &EitherAmount) -> Result<(bool, EitherAmount), FlowError> {
         let Some(sav) = self.cache else {
-            return Ok((false, EitherAmount::zero(self.out_is_xrp())));
+            return Ok((false, EitherAmount::zero(self.out_unit())));
         };
         let mut dummy = OffersToRemove::new();
         match self.fwd_imp(sb, &mut dummy, *input) {
             Ok(_) => {}
-            Err(_) => return Ok((false, EitherAmount::zero(self.out_is_xrp()))),
+            Err(_) => return Ok((false, EitherAmount::zero(self.out_unit()))),
         }
         let cache = self.cache.expect("fwdImp sets the cache");
         if !(check_near(&sav.0, &cache.0) && check_near(&sav.1, &cache.1)) {
