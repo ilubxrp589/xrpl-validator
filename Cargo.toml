@@ -5,6 +5,9 @@ members = [
     "crates/xrpl-node",
     "crates/xrpl-ffi",
 ]
+# AlphaNet's WebAssembly machine for escrow code and contracts, XRPLF's own crates as they are (vendor/xrplf-wasm/README.md);
+# a workspace of its own, built with feature `pq` only.
+exclude = ["vendor/xrplf-wasm"]
 
 [workspace.dependencies]
 # Core types, codec, and crypto, and the post-quantum algorithms: the XRPL Rust SDK (github.com/ilubxrp589/xrpl-sdk),
@@ -20,7 +23,9 @@ members = [
 # - `halcyon-xrpl-uov` (feature `pq` only): UOV (OV-Ip, compressed public key), a safe-Rust, no_std port of pqov
 #   fac2ec1, the code xrpld builds.
 # All three from the same commit, so one `rev` pins them; Cargo.lock (not tracked) records it again.
-xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
+# Since 2026-12-23 (late) xrpl-core comes from the branch `pq/contract-parameters` (its codec, on top of a5cd7d7, also
+# reads and writes a contract's parameters (`Data`, `DataType`) and what it keeps (`Json`)), without which its transactions and entries cannot be read.
+xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "8b14d3a221d11c1e504158130490cbe30761f289" }
 xrpl-falcon = { package = "halcyon-xrpl-falcon", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 xrpl-uov = { package = "halcyon-xrpl-uov", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 # - `halcyon-xrpl-shrincs` (feature `pq` only, 2026-12-14): SHRINCS as xrpld 5f17c29 verifies it, AppliedPQC's
@@ -110,6 +115,20 @@ opt-level = 3
 
 [profile.dev.package.halcyon-xrpl-shrincs]
 opt-level = 3
+
+# Feature `pq` (2026-12-23): the WebAssembly machine; its fuel does not depend on how it is built. An overflow in its host side
+# stops a run, as in xrpld's build.
+[profile.dev.package.wasmi]
+opt-level = 3
+
+[profile.release.package.xrpl-wasm-vm]
+overflow-checks = true
+
+# AlphaNet's xrpld is built with wasmi 2.0.0. Later versions count fuel differently (2.0.1 charges for a function's locals) and
+# 2.0.0 to 2.0.2 are yanked from crates.io, so 2.0.0 comes from its own repository, at the tag. It has faults the later ones
+# fixed; to give AlphaNet's results the engine has to share them, on this test branch only (vendor/xrplf-wasm/README.md).
+[patch.crates-io]
+wasmi = { git = "https://github.com/wasmi-labs/wasmi", rev = "2970aa871cc1001b57b267ccecdcd1e42306199e" }
 
 # Feature `pq` (2026-12-15): a lattice proof's verification is millions of multiplications modulo q; built optimised in
 # the debug and test profiles too. `pq` only, so the default build is untouched; it changes no result, only the time.

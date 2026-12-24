@@ -1,0 +1,18 @@
+# XRPLF's workspace (crates/Cargo.toml) without the members that are only xrpld's bridge to C++.
+[workspace]
+members = ["xrpl-wasm-vm", "xrpl-host-functions", "xrpl-host-functions-macros"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)', 'cfg(coverage_nightly)'] }
+
+[profile.release]
+opt-level = 3
+overflow-checks = true
+
+# wasmi 2.0.0 is yanked from crates.io: from its own repository, at the tag, as in our workspace.
+[patch.crates-io]
+wasmi = { git = "https://github.com/wasmi-labs/wasmi", rev = "2970aa871cc1001b57b267ccecdcd1e42306199e" }

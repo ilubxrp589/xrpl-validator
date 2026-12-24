@@ -293,7 +293,7 @@ pub fn is_sole_shareholder(sandbox: &Sandbox, account: &[u8; 20], issuance: &Val
 }
 
 /// `getVaultVersion(vault)` (:220-236): `sfLEVersion`; absent is Legacy, and
-/// so (rippled's unreachable arm) is a value above CashBasis.
+/// so (rippled's unreachable arm) is a value above FixedPrecision.
 pub fn vault_version(vault: &Value) -> VaultVersion {
     match vault.get("LEVersion").and_then(|v| v.as_u64()) {
         Some(1) => VaultVersion::CashBasis,
@@ -768,7 +768,9 @@ mod tests {
         assert_eq!(vault_version(&json!({})), VaultVersion::Legacy);
         assert_eq!(vault_version(&json!({"LEVersion": 0})), VaultVersion::Legacy);
         assert_eq!(vault_version(&json!({"LEVersion": 1})), VaultVersion::CashBasis);
-        assert_eq!(vault_version(&json!({"LEVersion": 2})), VaultVersion::Legacy);
+        // 3.5.0 knows it too (Protocol.h:342-346); only LendingProtocolV1_2 makes a vault with it, and the main network has none.
+        assert_eq!(vault_version(&json!({"LEVersion": 2})), VaultVersion::FixedPrecision);
+        assert_eq!(vault_version(&json!({"LEVersion": 3})), VaultVersion::Legacy);
         assert_eq!(vault_kind(&json!({})), VaultKind::OpenEnded);
         assert_eq!(vault_kind(&json!({"VaultKind": 0})), VaultKind::OpenEnded);
         assert_eq!(vault_kind(&json!({"VaultKind": 1})), VaultKind::ClosedEnded);

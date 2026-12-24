@@ -72,7 +72,10 @@ fn aufs_numbering_is_alphanets_less_the_other_branches() {
     let an: Value = serde_json::from_str(xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_JSON).unwrap();
     let (n_auf, n_an) = (r["FIELDS"].as_array().unwrap().len(), an["FIELDS"].as_array().unwrap().len());
     println!("AUF {n_auf} fields, AlphaNet {n_an}: {} more", n_an - n_auf);
-    assert_eq!(n_an - n_auf, 241, "the fields of AlphaNet's 24 other branches");
+    // The SDK's copy is AlphaNet's build c755b98 since its commit 8b14d3a (2026-12-23): the same fields as the engine's own.
+    assert_eq!(n_an - n_auf, 244, "the fields of AlphaNet's 24 other branches");
+    let own: Value = serde_json::from_str(numbering::ALPHANET_C755B98_JSON).unwrap();
+    assert_eq!(own.get("result").unwrap_or(&own)["FIELDS"].as_array().unwrap().len(), n_an);
     // The two the soak found, in both; AlphaNet's other branches' field in AlphaNet's only.
     for defs in [&auf, alphanet] {
         assert_eq!(defs.field_by_id(7, 35).map(|f| f.name.as_str()), Some("IssuerEncryptionKey"));

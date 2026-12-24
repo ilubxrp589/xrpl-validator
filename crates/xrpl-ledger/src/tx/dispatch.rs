@@ -296,11 +296,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         }
         (TxResult::Success, true)
     } else if applied.is_claimed() {
-        if applied == TxResult::Expired {
-            crate::ledger::apply::settle_expired(sb, post_common);
-        } else if applied != TxResult::Killed {
-            sb.restore_snapshot(post_common);
-        }
+        crate::ledger::apply::settle(sb, post_common, applied);
         (applied, true)
     } else {
         sb.restore_snapshot(entry.clone());

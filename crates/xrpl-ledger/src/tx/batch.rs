@@ -243,6 +243,19 @@ fn touched_keys(
 /// and the inner's AccountTxnID stamp was silently skipped. None when the
 /// inner cannot be serialized.
 fn inner_txn_id(inner: &Value) -> Option<String> {
+    if let Some(id) = inner.get(FILED_AS) {
+        return id.as_str().map(str::to_string);
+    }
+    txn_id(inner)
+}
+
+/// The id under which a contract's transaction is filed, where that is not the hash of what is filed: `emit_txn` adds the inner
+/// flag to a transaction that comes without it, and xrpld's copy keeps the id of the one that came (`ContractHostFuncImpl.cpp`
+/// `emitTxn`, `STTx::tid_`). No field of a transaction has this name.
+pub(crate) const FILED_AS: &str = "filed as";
+
+/// The hash of a transaction's bytes.
+pub(crate) fn txn_id(inner: &Value) -> Option<String> {
     let mut v = inner.clone();
     crate::ledger::canon::canon_for_encode(&mut v);
     let blob = xrpl_core::codec::encode::encode_transaction_json(&v).ok()?;
@@ -631,122 +644,146 @@ impl Transactor for BatchTransactor {
     /// rollback; AllOrNothing's `return false` is a restore to the entry
     /// snapshot. The outer's own result is always tesSUCCESS.
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
-        // Clear any previous batch's results up front: `take_inner_results`
-        // must never expose a stale read from an earlier `Batch` on this
-        // thread if this one turns out not to reach the loop below (it
-        // always does today — `do_apply` only runs after preflight and
-        // preclaim both succeed — but this keeps the invariant local rather
-        // than relying on that).
-        INNER_RESULTS.with(|r| r.borrow_mut().clear());
-        INNER_TOUCHED.with(|r| r.borrow_mut().clear());
-        let flags = flags_of(&tx.fields);
-        let batch_snap = sandbox.snapshot();
-        let mut views = BatchViews { outer: batch_snap.clone(), inners: Vec::new() };
-        let mut results: Vec<String> = Vec::new();
-        // Per inner, the keys it changed — rippled threads each of those
-        // objects with the INNER's transaction id, so the caller needs to
-        // know which inner touched what (`take_inner_touched`).
-        let mut touched: Vec<Vec<InnerTouch>> = Vec::new();
-        // The inner ids, index-aligned with `results` and `views.inners`, for the record bound below.
-        let mut ids: Vec<String> = Vec::new();
-        let outer_hash = tx.fields.get("hash").and_then(Value::as_str).map_or_else(|| "0".repeat(64), str::to_uppercase);
-        let ledger_seq = sandbox.base().header.sequence.saturating_add(1);
-        for (position, inner) in inner_jsons(&tx.fields).into_iter().enumerate() {
-            // rippled gives every inner its own `perTxBatchView` over the
-            // batch view, and the deferred-credits table lives IN that view —
-            // so each inner starts with an empty one. Our inners share this
-            // sandbox, so the table must be cleared by hand; leaving it in
-            // place makes the second inner read the first's "original
-            // holding" for a party and cap it there (`offer::deferred_cap`
-            // = min(live, orig − debits)), so an account paid by inner 1
-            // could not spend that credit in inner 2. Ledger keys are
-            // untouched — only the reserved AUX slot is dropped.
-            sandbox.aux_clear();
-            let Some(mut f) = TxFields::from_json(inner) else {
-                results.push(TxResult::Malformed.code_str().to_string());
-                touched.push(Vec::new()); // never applied
-                views.inners.push(InnerView::default());
-                ids.push(format!("UNENCODABLE#{position}"));
-                if flags & TF_ALL_OR_NOTHING != 0 {
-                    // An AllOrNothing revert files NO inner: rippled discards
-                    // the batch view and records no inner metadata at all
-                    // (campaign 8, devnet #5489428 7B08C19A — the outer alone).
-                    sandbox.restore_snapshot(batch_snap.clone());
-                    results.clear();
-                    touched.clear();
-                    views.inners.clear();
-                    break;
-                }
-                if flags & TF_UNTIL_FAILURE != 0 {
-                    break;
-                }
-                continue;
-            };
-            f.inner_batch = true;
-            // Finding 390 (campaign 23 6-8 / 6-9): an applied inner stamps its
-            // OWN id into an armed AccountTxnID (Transactor::apply), which
-            // `stamp_account_txn_id` reads from the fields' "hash".
-            let id = inner_txn_id(inner);
-            if let Some(id) = &id {
-                f.fields["hash"] = Value::String(id.clone());
-            }
-            ids.push(id.map_or_else(|| format!("UNENCODABLE#{position}"), |i| i.to_uppercase()));
-            let before = sandbox.snapshot();
-            sandbox.erased_begin();
-            let _ = crate::tx::take_delivered();
-            // Each inner is its own transaction to rippled: the 5,200 cap and the invariant step run on its own
-            // table (dispatch::apply_on_sandbox_at, ledger::post_apply).
-            let (mut r, applied) = apply_on_sandbox_at(&f, sandbox, Some(position));
-            let delivered = crate::tx::take_delivered().filter(|_| r.is_success());
-            let (t, view) = inner_view(sandbox, before, delivered);
-            touched.push(t);
-            views.inners.push(view);
-            // rippled 3.5.0: the inner's record is bounded on its own (apply.cpp:214-232: each inner runs its own
-            // Transactor::operator(), whose ctx_.apply refuses metadata over 918,744 bytes, Transactor.cpp:1802-1828).
-            if applied {
-                results.push(r.code_str().to_string());
-                if let Some(bounded) = bound_inner_record(sandbox, &f, &outer_hash, ledger_seq, &views, &ids, &results, position) {
-                    r = bounded;
-                    let before = views.inners.pop().map(|v| v.before).unwrap_or_default();
-                    touched.pop();
-                    if r.is_claimed() {
-                        let (t, view) = inner_view(sandbox, before, None);
-                        touched.push(t);
-                        views.inners.push(view);
-                    } else {
-                        // Nothing applied: the inner has no view, as one that failed its preclaim.
-                        touched.push(Vec::new());
-                        views.inners.push(InnerView { before: before.clone(), after: before, ..InnerView::default() });
-                    }
-                }
-                results.pop();
-            }
-            // An AllOrNothing revert clears `results`, so the inner that sank
-            // the batch is otherwise invisible to every caller.
-            if std::env::var("DX_BATCH").is_ok() {
-                eprintln!("DX_BATCH inner[{}] {} {}", results.len(), f.tx_type, r.code_str());
-            }
-            results.push(r.code_str().to_string());
-            if !r.is_success() {
-                if flags & TF_ALL_OR_NOTHING != 0 {
-                    sandbox.restore_snapshot(batch_snap.clone());
-                    results.clear();
-                    touched.clear();
-                    views.inners.clear();
-                    break;
-                }
-                if flags & TF_UNTIL_FAILURE != 0 {
-                    break;
-                }
-            } else if flags & TF_ONLY_ONE != 0 {
-                break;
-            }
-        }
-        INNER_RESULTS.with(|r| *r.borrow_mut() = results);
-        INNER_TOUCHED.with(|r| *r.borrow_mut() = touched);
-        VIEWS.with(|v| *v.borrow_mut() = Some(views));
+        apply_inners(tx, inner_jsons(&tx.fields), flags_of(&tx.fields), sandbox);
         TxResult::Success
     }
+}
+
+/// What a contract sent (AlphaNet, `Transactor.cpp` after the call's own `apply`): applied in turn on the ledger the call leaves,
+/// all of them or none. False: one failed, and the call with it.
+pub(crate) fn apply_sent(tx: &TxFields, sent: &[Value], sandbox: &mut Sandbox) -> bool {
+    apply_inners(tx, sent.iter().collect(), TF_ALL_OR_NOTHING, sandbox);
+    INNER_RESULTS.with(|r| r.borrow().len()) == sent.len()
+}
+
+/// A transaction a contract tries while its code runs: its result, and whether it was applied.
+pub(crate) fn try_inner(inner: &Value, sandbox: &mut Sandbox) -> (TxResult, bool) {
+    sandbox.aux_clear();
+    let Some(mut f) = TxFields::from_json(inner) else { return (TxResult::Malformed, false) };
+    f.inner_batch = true;
+    if let Some(id) = inner_txn_id(inner) {
+        f.fields["hash"] = Value::String(id);
+    }
+    let answer = apply_on_sandbox_at(&f, sandbox, Some(0));
+    let _ = crate::tx::take_delivered();
+    answer
+}
+
+/// The inner transactions of a Batch, or those a contract sent, each in a view of its own over what the outer one left.
+fn apply_inners(tx: &TxFields, inners: Vec<&Value>, flags: u64, sandbox: &mut Sandbox) {
+    // Clear any previous batch's results up front: `take_inner_results`
+    // must never expose a stale read from an earlier `Batch` on this
+    // thread if this one turns out not to reach the loop below (it
+    // always does today — `do_apply` only runs after preflight and
+    // preclaim both succeed — but this keeps the invariant local rather
+    // than relying on that).
+    INNER_RESULTS.with(|r| r.borrow_mut().clear());
+    INNER_TOUCHED.with(|r| r.borrow_mut().clear());
+    let batch_snap = sandbox.snapshot();
+    let mut views = BatchViews { outer: batch_snap.clone(), inners: Vec::new() };
+    let mut results: Vec<String> = Vec::new();
+    // Per inner, the keys it changed — rippled threads each of those
+    // objects with the INNER's transaction id, so the caller needs to
+    // know which inner touched what (`take_inner_touched`).
+    let mut touched: Vec<Vec<InnerTouch>> = Vec::new();
+    // The inner ids, index-aligned with `results` and `views.inners`, for the record bound below.
+    let mut ids: Vec<String> = Vec::new();
+    let outer_hash = tx.fields.get("hash").and_then(Value::as_str).map_or_else(|| "0".repeat(64), str::to_uppercase);
+    let ledger_seq = sandbox.base().header.sequence.saturating_add(1);
+    for (position, inner) in inners.into_iter().enumerate() {
+        // rippled gives every inner its own `perTxBatchView` over the
+        // batch view, and the deferred-credits table lives IN that view —
+        // so each inner starts with an empty one. Our inners share this
+        // sandbox, so the table must be cleared by hand; leaving it in
+        // place makes the second inner read the first's "original
+        // holding" for a party and cap it there (`offer::deferred_cap`
+        // = min(live, orig − debits)), so an account paid by inner 1
+        // could not spend that credit in inner 2. Ledger keys are
+        // untouched — only the reserved AUX slot is dropped.
+        sandbox.aux_clear();
+        let Some(mut f) = TxFields::from_json(inner) else {
+            results.push(TxResult::Malformed.code_str().to_string());
+            touched.push(Vec::new()); // never applied
+            views.inners.push(InnerView::default());
+            ids.push(format!("UNENCODABLE#{position}"));
+            if flags & TF_ALL_OR_NOTHING != 0 {
+                // An AllOrNothing revert files NO inner: rippled discards
+                // the batch view and records no inner metadata at all
+                // (campaign 8, devnet #5489428 7B08C19A — the outer alone).
+                sandbox.restore_snapshot(batch_snap.clone());
+                results.clear();
+                touched.clear();
+                views.inners.clear();
+                break;
+            }
+            if flags & TF_UNTIL_FAILURE != 0 {
+                break;
+            }
+            continue;
+        };
+        f.inner_batch = true;
+        // Finding 390 (campaign 23 6-8 / 6-9): an applied inner stamps its
+        // OWN id into an armed AccountTxnID (Transactor::apply), which
+        // `stamp_account_txn_id` reads from the fields' "hash".
+        let id = inner_txn_id(inner);
+        if let Some(id) = &id {
+            f.fields["hash"] = Value::String(id.clone());
+        }
+        ids.push(id.map_or_else(|| format!("UNENCODABLE#{position}"), |i| i.to_uppercase()));
+        let before = sandbox.snapshot();
+        sandbox.erased_begin();
+        let _ = crate::tx::take_delivered();
+        // Each inner is its own transaction to rippled: the 5,200 cap and the invariant step run on its own
+        // table (dispatch::apply_on_sandbox_at, ledger::post_apply).
+        let (mut r, applied) = apply_on_sandbox_at(&f, sandbox, Some(position));
+        let delivered = crate::tx::take_delivered().filter(|_| r.is_success());
+        let (t, view) = inner_view(sandbox, before, delivered);
+        touched.push(t);
+        views.inners.push(view);
+        // rippled 3.5.0: the inner's record is bounded on its own (apply.cpp:214-232: each inner runs its own
+        // Transactor::operator(), whose ctx_.apply refuses metadata over 918,744 bytes, Transactor.cpp:1802-1828).
+        if applied {
+            results.push(r.code_str().to_string());
+            if let Some(bounded) = bound_inner_record(sandbox, &f, &outer_hash, ledger_seq, &views, &ids, &results, position) {
+                r = bounded;
+                let before = views.inners.pop().map(|v| v.before).unwrap_or_default();
+                touched.pop();
+                if r.is_claimed() {
+                    let (t, view) = inner_view(sandbox, before, None);
+                    touched.push(t);
+                    views.inners.push(view);
+                } else {
+                    // Nothing applied: the inner has no view, as one that failed its preclaim.
+                    touched.push(Vec::new());
+                    views.inners.push(InnerView { before: before.clone(), after: before, ..InnerView::default() });
+                }
+            }
+            results.pop();
+        }
+        // An AllOrNothing revert clears `results`, so the inner that sank
+        // the batch is otherwise invisible to every caller.
+        if std::env::var("DX_BATCH").is_ok() {
+            eprintln!("DX_BATCH inner[{}] {} {}", results.len(), f.tx_type, r.code_str());
+        }
+        results.push(r.code_str().to_string());
+        if !r.is_success() {
+            if flags & TF_ALL_OR_NOTHING != 0 {
+                sandbox.restore_snapshot(batch_snap.clone());
+                results.clear();
+                touched.clear();
+                views.inners.clear();
+                break;
+            }
+            if flags & TF_UNTIL_FAILURE != 0 {
+                break;
+            }
+        } else if flags & TF_ONLY_ONE != 0 {
+            break;
+        }
+    }
+    INNER_RESULTS.with(|r| *r.borrow_mut() = results);
+    INNER_TOUCHED.with(|r| *r.borrow_mut() = touched);
+    VIEWS.with(|v| *v.borrow_mut() = Some(views));
 }
 
 /// One inner's touched keys and view, from the sandbox as it now is over `before` (what it held when the inner

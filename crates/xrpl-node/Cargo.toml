@@ -27,7 +27,7 @@ ffi = ["dep:xrpl-ffi"]
 # the confidential MPT prediction (src/mempool/confidential.rs), which the live listener does not call.
 # Since 2026-12-21 also AlphaNet c755b98's QuantumSunset, PaymentChannelRotate, QuantumRecover and ConfidentialMPTMigrate
 # (`docs/post-quantum/key-moves-2026-12-21.md`), whose receipts it checks through the SDK's `zk-receipts` (`xrpl-zk`).
-pq = ["dep:ml-kem", "dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice", "dep:xrpl-zk"]
+pq = ["dep:ml-kem", "dep:ml-dsa", "dep:xrpl-falcon", "dep:xrpl-uov", "dep:slh-dsa", "dep:xrpl-shrincs", "dep:xrpl-lattice", "dep:xrpl-zk", "xrpl-ledger/code"]
 # LAB ONLY, never in a normal build: receipt checks against image IDs the lab gives (`mempool::set_lab_image_ids`), for a
 # lab server whose guests we built ourselves (a guest's image ID depends on its build). The same checks as the SDK's,
 # with the ID as a parameter; risc0-zkvm and bincode are the ones `xrpl-zk` already brings (no new crate).

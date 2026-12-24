@@ -92,7 +92,7 @@ pub fn rippled() -> &'static Definitions {
 /// Feature `pq`: AlphaNet's `server_definitions` answer at xrpld 5f17c29 (AlphaNet's build, read 2026-12-13 and pinned
 /// in `docs/post-quantum/lether-2026-12-14.md` §1), vendored. It is the SDK's bundled AlphaNet set plus one field,
 /// `ConfidentialAdds` (UInt8 245, an `MPToken` field, in no transaction format), and the formats' `optionality`
-/// (`docs/post-quantum/lether-l2-2026-12-14.md` §1). The SDK revision the engine builds with stays a5cd7d7.
+/// (`docs/post-quantum/lether-l2-2026-12-14.md` §1). The SDK revision the engine built with stayed a5cd7d7 until 2026-12-23, late.
 #[cfg(feature = "pq")]
 pub const ALPHANET_5F17C29_JSON: &str = include_str!("../tests/vectors/server_definitions_alphanet_5f17c29_2026-12-14.json");
 
@@ -283,10 +283,9 @@ mod tests {
         assert_eq!(a.hash(), Some("2E6A6538037E37F408722A0553C1A120C6E38DFBB927886E1B99A0D1C1824065"));
         #[cfg(not(feature = "pq"))]
         assert_eq!(a.hash(), Some(xrpl_core::codec::definitions::ALPHANET_DEFINITIONS_HASH));
-        // With `pq`, xrpld 5f17c29's one more field: ConfidentialAdds (UInt8 245); without it the SDK's set lacks it.
-        // And c755b98's: PreviousKeyExpiration (UInt32 186), PreviousPublicKey (Blob 244).
-        assert_eq!(a.field_by_id(16, 245).is_some(), cfg!(feature = "pq"));
-        assert_eq!(a.field_by_id(2, 186).is_some() && a.field_by_id(7, 244).is_some(), cfg!(feature = "pq"));
+        // xrpld 5f17c29's ConfidentialAdds (UInt8 245), and c755b98's PreviousKeyExpiration (UInt32 186) and PreviousPublicKey (Blob
+        // 244): in the engine's own copy (`pq`), and since 2026-12-23 in the SDK's too.
+        assert!(a.field_by_id(16, 245).is_some() && a.field_by_id(2, 186).is_some() && a.field_by_id(7, 244).is_some());
         assert_eq!(a.network_id(), None);
         assert_eq!(a.transaction_type_code("PQKeySet").unwrap(), 242);
         assert_eq!(a.field_by_id(7, 246).map(|f| f.name.as_str()), Some("PQPublicKey"));

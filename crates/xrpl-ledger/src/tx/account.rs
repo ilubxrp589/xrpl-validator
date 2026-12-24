@@ -348,6 +348,147 @@ pub const MAX_DELETABLE_DIR_ENTRIES: usize = 1000;
 /// AccountDelete transactor.
 pub struct AccountDeleteTransactor;
 
+/// `checkAccountDeletable`: whether an account may go: no token of its own out, `delta` ledgers old, and nothing in its directory that
+/// somebody relies on. A contract's account may at once (`deletePreclaim`, AlphaNet).
+pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_json::Value, delta: u32) -> TxResult {
+    // AccountDelete.cpp:256-303, in rippled's order and all BEFORE the
+    // directory walk (an NFT-holding or too-young account answers here
+    // even when its directory also holds obligations):
+    //   (*sle)[~sfMintedNFTokens] != (*sle)[~sfBurnedNFTokens]  → tecHAS_OBLIGATIONS
+    //   any NFTokenPage in [nftokenPageMin, nftokenPageMax]      → tecHAS_OBLIGATIONS
+    //   Sequence + 255 > view.seq()                              → tecTOO_SOON
+    //   FirstNFTokenSequence + MintedNFTokens + 255 > view.seq() → tecTOO_SOON
+    // Finding 222 (#106605216 8A58D560B941): rfbtMnEG holds 15 NFTokenPages
+    // — not owner-directory entries, so the walk below saw nothing and we
+    // deleted an account mainnet keeps (tecHAS_OBLIGATIONS). The optionals
+    // compare as rippled's std::optional does: absent == absent, absent !=
+    // present.
+    let minted = acct.get("MintedNFTokens").and_then(|v| v.as_u64());
+    let burned = acct.get("BurnedNFTokens").and_then(|v| v.as_u64());
+    if minted != burned {
+        return TxResult::HasObligations;
+    }
+    // NFTokenUtils keeps an owner's LAST page at nftokenPageMax for as
+    // long as any page exists, so that one key answers "owns any NFT".
+    let mut page_max = keylet::nftoken_page_key(account);
+    page_max.0[20..32].fill(0xFF);
+    if sandbox.exists(&page_max) {
+        return TxResult::HasObligations;
+    }
+    let acct_seq = acct["Sequence"].as_u64().unwrap_or(0) as u32;
+    let view_seq = sandbox.base().header.sequence.saturating_add(1);
+    if acct_seq.saturating_add(delta) > view_seq {
+        return TxResult::TooSoon;
+    }
+    let first_nft_seq = acct.get("FirstNFTokenSequence").and_then(|v| v.as_u64()).unwrap_or(0);
+    if first_nft_seq.saturating_add(minted.unwrap_or(0)).saturating_add(u64::from(delta)) > u64::from(view_seq) {
+        return TxResult::TooSoon;
+    }
+
+    // OwnerCount ZERO IS NOT THE SAME AS OWNING NOTHING — and owning
+    // SOMETHING is not the same as an obligation. rippled has NO
+    // OwnerCount rule here at all: the directory walk below decides, and
+    // an obligation answers tecHAS_OBLIGATIONS whatever the count says.
+    // #106066467 248BF6E3: rhokiAcW holds obligations at a nonzero count;
+    // mainnet says HAS_OBLIGATIONS, the old count-first gate said
+    // NO_PERMISSION — right refusal, wrong code, from a rule rippled
+    // never had. The count-gate survives only BELOW the walk, as the
+    // stand-in for the doApply deleter we don't model yet (rippled
+    // deletes an all-deletable directory along with the account).
+    //
+    // rippled
+    // walks the owner DIRECTORY and refuses on any entry whose type has no
+    // `nonObligationDeleter` (AccountDelete.cpp):
+    //     if (dirIsEmpty(ctx.view, ownerDirKeylet)) return tesSUCCESS;
+    //     do {
+    //         auto sleItem = ctx.view.read(keylet::child(dirEntry));
+    //         if (nonObligationDeleter(nodeType) == nullptr)
+    //             return tecHAS_OBLIGATIONS;
+    //     } while (cdirNext(...));
+    // Deletable: Offer, SignerList, Ticket, DepositPreauth, NFTokenOffer,
+    // DID, Oracle, Credential, Delegate. Everything else is an obligation.
+    //
+    // #106322004 77C5E61D: the account holds OwnerCount 0 and one ESCROW.
+    // An escrow that names this account as DESTINATION is linked into its
+    // directory but does NOT raise its OwnerCount — the reserve sits with
+    // the escrow's creator. So the count says "owns nothing" while the
+    // directory says otherwise, and mainnet refuses. We deleted the account
+    // and paid its balance away: 2 mutations against mainnet's 1, and an
+    // account destroyed that mainnet keeps.
+    //
+    // The walk also counts: each deletable entry, AFTER its type was found
+    // deletable, is `if (++deletableDirEntryCount > kMaxDeletableDirEntries)
+    // return tefTOO_BIG;` (AccountDelete.cpp:340-346 at 3.4.1, :341-347 at
+    // 3.5.0; kMaxDeletableDirEntries = 1000; ungated). So the
+    // 1,001st deletable entry is tefTOO_BIG, nothing applied, and an
+    // obligation answers tecHAS_OBLIGATIONS only if the walk reaches it
+    // first. An unreadable entry (unhydrated, not absent: see below) is
+    // counted as a deletable one.
+    // The last four are AlphaNet's: no other network has an entry of them.
+    const DELETABLE: [&str; 13] = [
+        "Offer", "SignerList", "Ticket", "DepositPreauth", "NFTokenOffer",
+        "DID", "Oracle", "Credential", "Delegate",
+        "Contract", "PQPublicKey", "WithdrawPreauth", "AMMBinHolding",
+    ];
+    let dir_root = keylet::owner_dir_key(account);
+    let mut page_key = dir_root;
+    let mut deletable_entries = 0usize;
+    for _ in 0..1000 {
+        let Some(page) = sandbox
+            .read(&page_key)
+            .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+        else { break };
+        for idx in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten() {
+            let Some(k) = idx.as_str().and_then(|s| {
+                hex::decode(s).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            }) else { continue };
+            let kind = sandbox
+                .read(&xrpl_core::types::Hash256(k))
+                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
+                .and_then(|o| o.get("LedgerEntryType").and_then(|t| t.as_str()).map(str::to_string));
+            match kind {
+                // Unreadable means unhydrated, not absent — refusing on it
+                // would invent obligations. Anything we CAN read decides.
+                None => {}
+                Some(t) if DELETABLE.contains(&t.as_str()) => {}
+                Some(_) => return TxResult::HasObligations,
+            }
+            deletable_entries += 1;
+            if deletable_entries > MAX_DELETABLE_DIR_ENTRIES {
+                return TxResult::TefTooBig;
+            }
+        }
+        let next = page
+            .get("IndexNext")
+            .and_then(|v| {
+                v.as_u64().or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
+            })
+            .unwrap_or(0);
+        if next == 0 {
+            break;
+        }
+        page_key = keylet::dir_page_key(&dir_root, next);
+    }
+
+    // Finding 41 (#106669431 535CFFF6): the count-gate that stood in for
+    // the unmodeled deleter is gone — the walk above is the whole rule.
+    // An all-deletable directory falls through to do_apply's cascade,
+    // exactly rippled's shape (obligations already refused per entry).
+
+    // Finding 189: `(*sleAccount)[sfSequence] + kSeqDelta > ctx.view.seq()`
+    // → tecTOO_SOON, with kSeqDelta = 255 and `view.seq()` the ledger being
+    // BUILT — the parent's sequence plus one (AccountDelete.cpp:287-289).
+    // This compared sequence + 256 against the PARENT and answered
+    // tecNO_PERMISSION: two ledgers too strict and the wrong code.
+    // #106800984 6E3A8F3606D0 (rPt8AyBFLR, Sequence 106800728, deleting
+    // into rpiydPTiX7 at ledger 106800984 = 106800728 + 256): mainnet
+    // deletes the account, we claimed tecNO_PERMISSION.
+    // The Sequence rule (finding 189) now runs above the walk, where
+    // rippled has it: tecTOO_SOON is decided before the directory is read.
+
+    TxResult::Success
+}
+
 impl Transactor for AccountDeleteTransactor {
     fn preflight(&self, tx: &TxFields) -> TxResult {
         if tx.tx_type != "AccountDelete" {
@@ -411,140 +552,7 @@ impl Transactor for AccountDeleteTransactor {
                 return TxResult::NoPermission;
             }
         }
-        // AccountDelete.cpp:256-303, in rippled's order and all BEFORE the
-        // directory walk (an NFT-holding or too-young account answers here
-        // even when its directory also holds obligations):
-        //   (*sle)[~sfMintedNFTokens] != (*sle)[~sfBurnedNFTokens]  → tecHAS_OBLIGATIONS
-        //   any NFTokenPage in [nftokenPageMin, nftokenPageMax]      → tecHAS_OBLIGATIONS
-        //   Sequence + 255 > view.seq()                              → tecTOO_SOON
-        //   FirstNFTokenSequence + MintedNFTokens + 255 > view.seq() → tecTOO_SOON
-        // Finding 222 (#106605216 8A58D560B941): rfbtMnEG holds 15 NFTokenPages
-        // — not owner-directory entries, so the walk below saw nothing and we
-        // deleted an account mainnet keeps (tecHAS_OBLIGATIONS). The optionals
-        // compare as rippled's std::optional does: absent == absent, absent !=
-        // present.
-        let minted = acct.get("MintedNFTokens").and_then(|v| v.as_u64());
-        let burned = acct.get("BurnedNFTokens").and_then(|v| v.as_u64());
-        if minted != burned {
-            return TxResult::HasObligations;
-        }
-        // NFTokenUtils keeps an owner's LAST page at nftokenPageMax for as
-        // long as any page exists, so that one key answers "owns any NFT".
-        let mut page_max = keylet::nftoken_page_key(&tx.account);
-        page_max.0[20..32].fill(0xFF);
-        if sandbox.exists(&page_max) {
-            return TxResult::HasObligations;
-        }
-        let acct_seq = acct["Sequence"].as_u64().unwrap_or(0) as u32;
-        let view_seq = sandbox.base().header.sequence.saturating_add(1);
-        if acct_seq.saturating_add(255) > view_seq {
-            return TxResult::TooSoon;
-        }
-        let first_nft_seq = acct.get("FirstNFTokenSequence").and_then(|v| v.as_u64()).unwrap_or(0);
-        if first_nft_seq.saturating_add(minted.unwrap_or(0)).saturating_add(255) > u64::from(view_seq) {
-            return TxResult::TooSoon;
-        }
-
-        // OwnerCount ZERO IS NOT THE SAME AS OWNING NOTHING — and owning
-        // SOMETHING is not the same as an obligation. rippled has NO
-        // OwnerCount rule here at all: the directory walk below decides, and
-        // an obligation answers tecHAS_OBLIGATIONS whatever the count says.
-        // #106066467 248BF6E3: rhokiAcW holds obligations at a nonzero count;
-        // mainnet says HAS_OBLIGATIONS, the old count-first gate said
-        // NO_PERMISSION — right refusal, wrong code, from a rule rippled
-        // never had. The count-gate survives only BELOW the walk, as the
-        // stand-in for the doApply deleter we don't model yet (rippled
-        // deletes an all-deletable directory along with the account).
-        //
-        // rippled
-        // walks the owner DIRECTORY and refuses on any entry whose type has no
-        // `nonObligationDeleter` (AccountDelete.cpp):
-        //     if (dirIsEmpty(ctx.view, ownerDirKeylet)) return tesSUCCESS;
-        //     do {
-        //         auto sleItem = ctx.view.read(keylet::child(dirEntry));
-        //         if (nonObligationDeleter(nodeType) == nullptr)
-        //             return tecHAS_OBLIGATIONS;
-        //     } while (cdirNext(...));
-        // Deletable: Offer, SignerList, Ticket, DepositPreauth, NFTokenOffer,
-        // DID, Oracle, Credential, Delegate. Everything else is an obligation.
-        //
-        // #106322004 77C5E61D: the account holds OwnerCount 0 and one ESCROW.
-        // An escrow that names this account as DESTINATION is linked into its
-        // directory but does NOT raise its OwnerCount — the reserve sits with
-        // the escrow's creator. So the count says "owns nothing" while the
-        // directory says otherwise, and mainnet refuses. We deleted the account
-        // and paid its balance away: 2 mutations against mainnet's 1, and an
-        // account destroyed that mainnet keeps.
-        //
-        // The walk also counts: each deletable entry, AFTER its type was found
-        // deletable, is `if (++deletableDirEntryCount > kMaxDeletableDirEntries)
-        // return tefTOO_BIG;` (AccountDelete.cpp:340-346 at 3.4.1, :341-347 at
-        // 3.5.0; kMaxDeletableDirEntries = 1000; ungated). So the
-        // 1,001st deletable entry is tefTOO_BIG, nothing applied, and an
-        // obligation answers tecHAS_OBLIGATIONS only if the walk reaches it
-        // first. An unreadable entry (unhydrated, not absent: see below) is
-        // counted as a deletable one.
-        const DELETABLE: [&str; 9] = [
-            "Offer", "SignerList", "Ticket", "DepositPreauth", "NFTokenOffer",
-            "DID", "Oracle", "Credential", "Delegate",
-        ];
-        let dir_root = keylet::owner_dir_key(&tx.account);
-        let mut page_key = dir_root;
-        let mut deletable_entries = 0usize;
-        for _ in 0..1000 {
-            let Some(page) = sandbox
-                .read(&page_key)
-                .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-            else { break };
-            for idx in page.get("Indexes").and_then(|v| v.as_array()).into_iter().flatten() {
-                let Some(k) = idx.as_str().and_then(|s| {
-                    hex::decode(s).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-                }) else { continue };
-                let kind = sandbox
-                    .read(&xrpl_core::types::Hash256(k))
-                    .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
-                    .and_then(|o| o.get("LedgerEntryType").and_then(|t| t.as_str()).map(str::to_string));
-                match kind {
-                    // Unreadable means unhydrated, not absent — refusing on it
-                    // would invent obligations. Anything we CAN read decides.
-                    None => {}
-                    Some(t) if DELETABLE.contains(&t.as_str()) => {}
-                    Some(_) => return TxResult::HasObligations,
-                }
-                deletable_entries += 1;
-                if deletable_entries > MAX_DELETABLE_DIR_ENTRIES {
-                    return TxResult::TefTooBig;
-                }
-            }
-            let next = page
-                .get("IndexNext")
-                .and_then(|v| {
-                    v.as_u64().or_else(|| v.as_str().and_then(|s| u64::from_str_radix(s, 16).ok()))
-                })
-                .unwrap_or(0);
-            if next == 0 {
-                break;
-            }
-            page_key = keylet::dir_page_key(&dir_root, next);
-        }
-
-        // Finding 41 (#106669431 535CFFF6): the count-gate that stood in for
-        // the unmodeled deleter is gone — the walk above is the whole rule.
-        // An all-deletable directory falls through to do_apply's cascade,
-        // exactly rippled's shape (obligations already refused per entry).
-
-        // Finding 189: `(*sleAccount)[sfSequence] + kSeqDelta > ctx.view.seq()`
-        // → tecTOO_SOON, with kSeqDelta = 255 and `view.seq()` the ledger being
-        // BUILT — the parent's sequence plus one (AccountDelete.cpp:287-289).
-        // This compared sequence + 256 against the PARENT and answered
-        // tecNO_PERMISSION: two ledgers too strict and the wrong code.
-        // #106800984 6E3A8F3606D0 (rPt8AyBFLR, Sequence 106800728, deleting
-        // into rpiydPTiX7 at ledger 106800984 = 106800728 + 256): mainnet
-        // deletes the account, we claimed tecNO_PERMISSION.
-        // The Sequence rule (finding 189) now runs above the walk, where
-        // rippled has it: tecTOO_SOON is decided before the directory is read.
-
-        TxResult::Success
+        nothing_owed(sandbox, &tx.account, &acct, 255)
     }
 
     fn do_apply(&self, tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
@@ -771,6 +779,15 @@ impl Transactor for AccountDeleteTransactor {
                     }
                     Some("Credential") => {
                         crate::tx::credential::delete_credential_object(sandbox, kh);
+                    }
+                    // AlphaNet: a bin's holding counts for nobody's reserve and leaves the directory's first page.
+                    Some(kind @ ("Contract" | "PQPublicKey" | "WithdrawPreauth" | "AMMBinHolding")) => {
+                        let bin = kind == "AMMBinHolding";
+                        crate::ledger::directory::owner_dir_remove(sandbox, &tx.account, kh, hint_of(obj, "OwnerNode"), bin);
+                        if !bin {
+                            crate::tx::offer::owner_count_add(sandbox, &tx.account, -1);
+                        }
+                        sandbox.delete(*kh);
                     }
                     _ => return TxResult::NoPermission,
                 }

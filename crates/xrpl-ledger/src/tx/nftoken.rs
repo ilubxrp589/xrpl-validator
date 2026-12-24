@@ -1160,9 +1160,16 @@ fn pay_xrp_with_transfer_fee(
     }
 }
 
+/// `nft::findToken`: the token as its owner's pages hold it.
+pub(crate) fn held(sandbox: &Sandbox, owner: &[u8; 20], id: &Hash256) -> Option<serde_json::Value> {
+    let (_, page) = nftpage::locate_token(sandbox, owner, id)?;
+    let want = hex::encode_upper(id.0);
+    page["NFTokens"].as_array()?.iter().map(|t| &t["NFToken"]).find(|t| t["NFTokenID"].as_str().is_some_and(|i| i.eq_ignore_ascii_case(&want))).cloned()
+}
+
 /// Move the token from seller's pages to buyer's, carrying URI along, and
 /// settle the reserve deltas from page churn.
-fn transfer_token(
+pub(crate) fn transfer_token(
     sandbox: &mut Sandbox,
     seller: &[u8; 20],
     buyer: &[u8; 20],

@@ -564,6 +564,8 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     xrpl_ledger::ledger::invariants::enforced_begin();
     // rippled 3.5.0 bounds each Batch inner's record inside the Batch (tx::batch); the record builder is ours.
     xrpl_ledger::tx::batch::set_inner_record_len(inner_record_len);
+    #[cfg(feature = "pq")]
+    crate::alphanet_code::install();
     // Number's mantissa scale for this transaction, from the ledger's amendments (rippled's
     // CurrentTransactionRulesGuard, Rules.cpp:35-74): Small unless SingleAssetVault or LendingProtocol is on.
     let _number_scale = xrpl_ledger::ledger::amendments::number_scale_guard(&Sandbox::new(state));
@@ -688,18 +690,16 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         if !early {
             xrpl_ledger::ledger::transactor::stamp_account_txn_id(tx, &mut sb, txn_id_armed);
         }
-        if tx.tx_type == "Batch" {
+        // A contract's call that sent transactions of its own (AlphaNet) is filed as a Batch is.
+        let sent = tx.tx_type == "ContractCall" && xrpl_ledger::tx::batch::outer_changes().is_some();
+        if tx.tx_type == "Batch" || sent {
             return filed_batch(tx, state, sb);
         }
         filed(tx, TxResult::Success, sb)
     } else if applied.is_claimed() {
         // tecEXPIRED keeps its NFTokenOffer / Credential erasures (finding 245,
         // rippled's processPersistentChanges) — same settlement as apply.rs.
-        if applied == TxResult::Expired {
-            xrpl_ledger::ledger::apply::settle_expired(&mut sb, snap);
-        } else if applied != TxResult::Killed {
-            sb.restore_snapshot(snap);
-        }
+        xrpl_ledger::ledger::apply::settle(&mut sb, snap, applied);
         filed(tx, applied, sb)
     } else {
         (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default())

@@ -57,6 +57,13 @@ fn balance_of(acct: &serde_json::Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// `calculateAdditionalReserve`: how many entries an escrow counts for, one, or one for each 500 bytes of its code begun
+/// (AlphaNet, `SmartEscrow`).
+fn items(code: Option<&serde_json::Value>) -> u64 {
+    const PER_ITEM: usize = 500;
+    code.and_then(|c| c.as_str()).map_or(1, |c| (c.len() / 2).div_ceil(PER_ITEM).max(1) as u64)
+}
+
 /// Read OwnerCount from an AccountRoot JSON value.
 fn owner_count_of(acct: &serde_json::Value) -> u64 {
     acct["OwnerCount"].as_u64().unwrap_or(0)
@@ -164,10 +171,17 @@ impl Transactor for EscrowCreateTransactor {
                 return TxResult::BadExpiration;
             }
         }
-        // Must have at least FinishAfter or Condition (or both)
+        // Must have at least FinishAfter or Condition (or both); on AlphaNet code will do, with a CancelAfter.
         let has_finish_after = finish_after.is_some();
         let has_condition = tx.fields.get("Condition").is_some();
-        if !has_finish_after && !has_condition {
+        let has_code = tx.fields.get("Bytecode").is_some();
+        if has_code && cancel_after.is_none() {
+            return TxResult::BadExpiration;
+        }
+        if !has_finish_after && !has_condition && !has_code {
+            return TxResult::Malformed;
+        }
+        if tx.fields.get("Data").is_some() && !has_code {
             return TxResult::Malformed;
         }
         // The Condition must deserialize (EscrowCreate.cpp:165-176 at 3.4.1,
@@ -182,6 +196,13 @@ impl Transactor for EscrowCreateTransactor {
         }
 
         TxResult::Success
+    }
+
+    fn preflight_in(&self, tx: &TxFields, rules: &Sandbox) -> TxResult {
+        if ["Bytecode", "Data"].iter().any(|f| tx.fields.get(*f).is_some()) && !crate::tx::alphanet::escrow_code_on(rules) {
+            return TxResult::Disabled;
+        }
+        self.preflight(tx)
     }
 
     /// val-071: State validation — read-only checks.
@@ -373,6 +394,10 @@ impl Transactor for EscrowCreateTransactor {
             }
         }
 
+        if let Err(refused) = crate::tx::alphanet::may_escrow_code(tx, sandbox) {
+            return refused;
+        }
+
         // doApply's FIRST act (EscrowCreate.cpp:422-428): a CancelAfter or
         // FinishAfter already at-or-before the parent close time is
         // tecNO_PERMISSION — `after(closeTime, mark)` is strictly `>`
@@ -411,7 +436,7 @@ impl Transactor for EscrowCreateTransactor {
         // reserve(OC + 1) — the network escrows (or, short of reserve +
         // amount, answers tecUNFUNDED) where we said tecINSUFFICIENT_RESERVE.
         let oc = acct["OwnerCount"].as_u64().unwrap_or(0).saturating_sub(u64::from(tx.uses_ticket()));
-        let reserve = crate::ledger::fees::account_reserve(sandbox, oc + 1);
+        let reserve = crate::ledger::fees::account_reserve(sandbox, oc + items(tx.fields.get("Bytecode")));
         if post_fee < reserve {
             return TxResult::InsufficientReserve;
         }
@@ -467,7 +492,7 @@ impl Transactor for EscrowCreateTransactor {
         }
 
         let oc = owner_count_of(&sender);
-        sender["OwnerCount"] = serde_json::Value::Number((oc + 1).into());
+        sender["OwnerCount"] = serde_json::Value::Number((oc + items(tx.fields.get("Bytecode"))).into());
 
         sandbox.write(sender_key, serde_json::to_vec(&sender).expect("serializing valid JSON Value"));
 
@@ -494,7 +519,7 @@ impl Transactor for EscrowCreateTransactor {
         });
 
         // Optional fields
-        for f in ["FinishAfter", "CancelAfter", "Condition", "SourceTag", "DestinationTag"] {
+        for f in ["FinishAfter", "CancelAfter", "Condition", "SourceTag", "DestinationTag", "Bytecode", "Data"] {
             if let Some(v) = tx.fields.get(f) {
                 escrow[f] = v.clone();
             }
@@ -946,6 +971,10 @@ impl Transactor for EscrowFinishTransactor {
             return TxResult::NoTarget;
         }
 
+        if let Err(refused) = crate::tx::alphanet::may_run_escrow_code(tx, sandbox, &esc_key) {
+            return refused;
+        }
+
         // Finding 332: `escrowFinishPreclaimHelper<MPTIssue>` (Escrow.cpp:
         // 741-772) — the destination, unless it is the issuer, must pass the
         // issuance's weak auth and not be frozen.
@@ -1032,6 +1061,18 @@ impl Transactor for EscrowFinishTransactor {
                 return TxResult::NoPermission;
             }
         }
+        // AlphaNet (SmartEscrow): who may pay the destination is asked ahead of the condition.
+        let code_on = crate::tx::alphanet::escrow_code_on(sandbox);
+        if code_on {
+            let dest = escrow.get("Destination").and_then(parse_account_id);
+            let Some((id, root)) = dest.and_then(|d| Some((d, crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&d))?))) else {
+                return TxResult::NoDst;
+            };
+            let r = crate::tx::misc::verify_deposit_preauth(sandbox, tx, &tx.account, &id, &root);
+            if !matches!(r, TxResult::Success) {
+                return r;
+            }
+        }
         // Finding 353 — the crypto-condition (EscrowFinish.cpp:255-306): a
         // Fulfillment that does not satisfy the transaction's Condition, a
         // Condition on a finish of an escrow created without one, or a
@@ -1082,11 +1123,16 @@ impl Transactor for EscrowFinishTransactor {
         };
         // Finding 356: verifyDepositPreauth (EscrowFinish.cpp:316) — right
         // after tecNO_DST, before any delivery.
-        {
+        if !code_on {
             let r = crate::tx::misc::verify_deposit_preauth(sandbox, tx, &tx.account, &dest_id, &dest);
             if !matches!(r, TxResult::Success) {
                 return r;
             }
+        }
+        // AlphaNet: the escrow's own code says whether it is finished, and may write its data anew.
+        let mut escrow = escrow;
+        if let Err(refused) = crate::tx::alphanet::run_escrow_code(tx, sandbox, &esc_key, &mut escrow) {
+            return refused;
         }
 
         // Finding 164: a token escrow's delivery, `escrowUnlockApplyHelper`
@@ -1258,7 +1304,7 @@ impl Transactor for EscrowFinishTransactor {
         };
 
         let oc = owner_count_of(&owner_acct);
-        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(1).into());
+        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(items(escrow.get("Bytecode"))).into());
         sandbox.write(owner_key, serde_json::to_vec(&owner_acct).expect("serializing valid JSON Value"));
 
         escrow_dir_teardown(sandbox, &escrow, &esc_key, &owner_id, true);
@@ -1399,7 +1445,7 @@ impl Transactor for EscrowCancelTransactor {
         owner_acct["Balance"] = serde_json::Value::String(new_owner_balance.to_string());
 
         let oc = owner_count_of(&owner_acct);
-        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(1).into());
+        owner_acct["OwnerCount"] = serde_json::Value::Number(oc.saturating_sub(items(escrow.get("Bytecode"))).into());
 
         sandbox.write(owner_key, serde_json::to_vec(&owner_acct).expect("serializing valid JSON Value"));
 

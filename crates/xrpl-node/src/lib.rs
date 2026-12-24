@@ -15,6 +15,8 @@
 //! - **Validator** — full consensus participation with validation signing
 
 #[cfg(feature = "pq")]
+pub mod alphanet_code;
+#[cfg(feature = "pq")]
 pub mod alphanet_exam;
 pub mod native_apply;
 pub mod meta_check;

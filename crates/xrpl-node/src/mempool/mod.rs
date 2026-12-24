@@ -88,3 +88,20 @@ pub use validate::{predict_unchecked, validate_transaction_predicted};
 pub use key_moves::{image_ids, RETIRED_BY_SUNSET};
 #[cfg(feature = "lab-image-ids")]
 pub use key_moves::set_lab_image_ids;
+
+/// Feature `pq`: whether a key of any kind signed this message (xrpld's `verify(PublicKey, …)`), whatever the rules: what a
+/// contract's or an escrow's code asks. A reference to a published key signs nothing here.
+#[cfg(feature = "pq")]
+pub(crate) fn verify_with_key(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    use crate::pq;
+    if pq::is_dilithium_key(key) {
+        return pq::verify(key, message, signature);
+    }
+    if pq::is_falcon_key(key) {
+        return pq::falcon_verify(key, message, signature);
+    }
+    if pq::Algo::of(key).is_some() {
+        return pq::algo_verify(key, message, signature) == Some(true);
+    }
+    matches!(sign::verify_classic(key, message, signature), sign::KeyCheck::Good)
+}

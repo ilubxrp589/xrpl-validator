@@ -65,7 +65,7 @@ pub(super) fn sum(asset: HeldAsset, n: Number, how: Math) -> Said<Amount> {
     Amount::from_number(asset, n, how.0).map_err(|_| TxResult::TefException)
 }
 
-fn plus(a: &Amount, b: &Amount) -> Said<Amount> {
+pub(super) fn plus(a: &Amount, b: &Amount) -> Said<Amount> {
     match a.asset {
         HeldAsset::Iou { .. } => a.iou_add(*b, Rounding::ToNearest).map_err(|_| TxResult::TefException),
         _ => sum(a.asset, NEAR.add(a.number(), b.number())?, NEAR),

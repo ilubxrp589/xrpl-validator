@@ -695,7 +695,8 @@ impl Invariant for ValidPseudoAccounts {
             self.errors.push(format!("pseudo-account has {n} pseudo-account fields set: {at}"));
         }
         if let Some(before) = change.before {
-            if u32_of(before, "Sequence").unwrap_or(0) != seq_after {
+            // A contract's account counts what the contract sends (AlphaNet).
+            if u32_of(before, "Sequence").unwrap_or(0) != seq_after && after.get("ContractID").is_none() {
                 self.errors.push(format!("pseudo-account sequence changed: {at}"));
             }
         }

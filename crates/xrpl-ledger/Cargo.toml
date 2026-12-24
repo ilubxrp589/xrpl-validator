@@ -17,6 +17,8 @@ default = ["std"]
 std = ["serde/std", "serde_json", "thiserror/std"]
 sled-backend = ["sled"]
 live-tests = []
+# AlphaNet's escrow code and contracts (xrpl-node's feature `pq`): XRPLF's WebAssembly machine, vendor/xrplf-wasm.
+code = ["dep:xrpl-wasm-vm", "dep:xrpl-host-functions", "dep:wasmi", "dep:wasmparser"]
 
 [dependencies]
 xrpl-core = { workspace = true }
@@ -26,6 +28,12 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 parking_lot = { workspace = true }
+
+xrpl-wasm-vm = { path = "../../vendor/xrplf-wasm/xrpl-wasm-vm", optional = true }
+# The versions XRPLF pins, held here too since Cargo.lock is not tracked: another one could count fuel differently.
+wasmi = { version = "=2.0.0", default-features = false, optional = true }
+wasmparser = { version = "=0.228.0", default-features = false, optional = true }
+xrpl-host-functions = { path = "../../vendor/xrplf-wasm/xrpl-host-functions", optional = true }
 
 # Optional persistent storage
 sled = { version = "0.34", optional = true }

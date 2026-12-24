@@ -182,6 +182,13 @@ async fn validate_10_consecutive_ledgers() {
                 }
 
                 let mut fields = tx.clone();
+                // The engine reads accounts as 40 hex digits. (Until 2026-12-23 only a Payment's were turned into them, and the
+                // first escrow in the ten ledgers was "temMALFORMED".)
+                for f in ["Destination", "Owner", "Issuer", "Holder", "Authorize", "Unauthorize", "RegularKey", "Subject"] {
+                    if let Some(address) = tx[f].as_str().filter(|a| a.starts_with('r')) {
+                        fields[f] = serde_json::Value::String(hex::encode(decode_address(address)));
+                    }
+                }
 
                 // For Payment, also fetch destination
                 if tx_type == "Payment" {

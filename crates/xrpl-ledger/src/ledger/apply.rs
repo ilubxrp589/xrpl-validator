@@ -34,6 +34,31 @@ pub struct AppliedTx {
     pub fee: u64,
 }
 
+/// What a claimed failure of doApply leaves of its writes over `snapshot` (the common changes): nothing, but for tecEXPIRED's
+/// erasures ([`settle_expired`]), tecKILLED's (an OfferCreate restores by itself what does not stay) and, on AlphaNet, the data
+/// that an escrow's code wrote before it refused (`modifyWasmDataFields`).
+pub fn settle(sandbox: &mut Sandbox, snapshot: HashMap<Hash256, SandboxEntry>, result: TxResult) {
+    match result {
+        TxResult::Expired => settle_expired(sandbox, snapshot),
+        TxResult::Killed => {}
+        TxResult::Own(crate::tx::alphanet::REJECTED) => {
+            let json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok();
+            let written: Vec<_> = sandbox.modifications().iter().filter_map(|(k, e)| match e {
+                SandboxEntry::Modified(b) => json(b).filter(|v| v["LedgerEntryType"] == "Escrow").and_then(|v| Some((*k, v.get("Data")?.clone()))),
+                _ => None,
+            }).collect();
+            sandbox.restore_snapshot(snapshot);
+            for (k, data) in written {
+                if let Some(mut escrow) = sandbox.read(&k).as_deref().and_then(json) {
+                    escrow["Data"] = data;
+                    sandbox.write(k, serde_json::to_vec(&escrow).unwrap_or_default());
+                }
+            }
+        }
+        _ => sandbox.restore_snapshot(snapshot),
+    }
+}
+
 /// A tecEXPIRED keeps its erasures. rippled's tec reset discards doApply's
 /// writes and then RE-APPLIES the deletions it harvested from the discarded
 /// view — for tecEXPIRED the ltNFTOKEN_OFFER and ltCREDENTIAL objects
@@ -274,11 +299,7 @@ pub fn apply_transaction_set(
                         // reset re-applies the NFTokenOffer / Credential
                         // deletions it harvested from the discarded view —
                         // `settle_expired` rolls back everything else.
-                        if apply_result == TxResult::Expired {
-                            settle_expired(&mut sandbox, common_snapshot);
-                        } else if apply_result != TxResult::Killed {
-                            sandbox.restore_snapshot(common_snapshot);
-                        }
+                        settle(&mut sandbox, common_snapshot, apply_result);
                         let mods = sandbox.into_modifications();
                         apply_modifications(&mut new_state, mods)?;
                         (apply_result, tx.fee)

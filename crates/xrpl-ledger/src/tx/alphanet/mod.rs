@@ -21,6 +21,10 @@ use crate::tx::st_number::Amount;
 
 pub(crate) mod beneficiary;
 pub(crate) mod channels;
+#[cfg(feature = "code")]
+pub mod code;
+#[cfg(feature = "code")]
+mod contracts;
 pub(crate) mod coupons;
 mod keys;
 pub(crate) mod loans;
@@ -92,6 +96,14 @@ pub fn get(tx_type: &str) -> Option<Box<dyn Transactor>> {
         "PerpOrderCreate" => own("PerpetualFutures", perps::order_preclaim, perps::order),
         "PerpOrderCancel" => own("PerpetualFutures", perps::cancel_preclaim, perps::cancel),
         "PerpLiquidate" => own("PerpetualFutures", perps::liquidate_preclaim, perps::liquidate),
+        #[cfg(feature = "code")]
+        "ContractCreate" => own("SmartContract", contracts::create_preclaim, contracts::create),
+        #[cfg(feature = "code")]
+        "ContractModify" => own("SmartContract", contracts::modify_preclaim, contracts::modify),
+        #[cfg(feature = "code")]
+        "ContractDelete" => own("SmartContract", contracts::delete_preclaim, contracts::delete),
+        #[cfg(feature = "code")]
+        "ContractCall" => own("SmartContract", contracts::call_preclaim, contracts::call),
         "LoanTransfer" => own("StructuredCredit", loans::transfer_preclaim, loans::transfer),
         "PQKeySet" => own("QuantumUOV", keys::set_preclaim, keys::set),
         "PaymentChannelClawback" => own("TokenPaychan", channels::clawback_preclaim, channels::clawback),
@@ -195,6 +207,76 @@ fn now(sb: &Sandbox) -> u32 {
 fn expired(sb: &Sandbox, at: Option<u32>) -> bool {
     holding::has_expired(sb, at, ExpiryComparison::Inclusive)
 }
+
+/// The base fee in drops, of the ledger's fees.
+#[cfg(feature = "code")]
+fn base_fee(sb: &Sandbox) -> u64 {
+    let fees = json_at(sb, &keylet::fee_settings_key()).unwrap_or_default();
+    let drops = fees["BaseFeeDrops"].as_str().and_then(|d| d.parse().ok());
+    drops.or_else(|| u64::from_str_radix(fees["BaseFee"].as_str()?, 16).ok()).unwrap_or(10)
+}
+
+// ---- an escrow's code (`SmartEscrow`): what `tx/escrow.rs` asks ------------------------------------------------------
+
+pub(crate) fn escrow_code_on(sb: &Sandbox) -> bool {
+    enabled(sb, "SmartEscrow")
+}
+
+/// `sfGasLimit` and its like, of the ledger's fees.
+fn fee_setting(sb: &Sandbox, field: &str) -> u64 {
+    json_at(sb, &keylet::fee_settings_key()).and_then(|f| f[field].as_u64()).unwrap_or(0)
+}
+
+/// `EscrowCreate::preclaim`, of the code it carries. A module the machine does not take reaches no ledger.
+pub(crate) fn may_escrow_code(tx: &TxFields, sb: &Sandbox) -> Step {
+    let Some(code) = tx.fields["Bytecode"].as_str() else { return Ok(()) };
+    let limit = fee_setting(sb, "BytecodeSizeLimit");
+    no(limit == 0 || fee_setting(sb, "GasLimit") == 0, TxResult::Own("tefTEMP_DISABLED"))?;
+    no((code.len() / 2) as u64 > limit, TxResult::Own("tefEXCEEDS_LIMIT"))?;
+    #[cfg(feature = "code")]
+    no(!hex::decode(code).is_ok_and(|c| code::takes(&c, code::ESCROW)), TxResult::Own("temINVALID_BYTECODE"))?;
+    Ok(())
+}
+
+/// `EscrowFinish::preclaim`, of an escrow with code or without.
+pub(crate) fn may_run_escrow_code(tx: &TxFields, sb: &Sandbox, key: &Hash256) -> Step {
+    if !escrow_code_on(sb) {
+        return Ok(());
+    }
+    let gas = u32_of(&tx.fields, "Gas");
+    if !json_at(sb, key).is_some_and(|e| has(&e, "Bytecode")) {
+        return no(gas.is_some(), TxResult::Own("tefNO_BYTECODE"));
+    }
+    let gas = gas.ok_or(TxResult::Own("tefBYTECODE_NOT_INCLUDED"))?;
+    let limit = fee_setting(sb, "GasLimit");
+    no(limit == 0, TxResult::Own("tefTEMP_DISABLED"))?;
+    no(u64::from(gas) > limit, TxResult::Own("tefEXCEEDS_LIMIT"))
+}
+
+/// `EscrowFinish::doApply`: the code runs; what it says decides, and the data it leaves stays even if it refuses.
+pub(crate) fn run_escrow_code(tx: &TxFields, sb: &mut Sandbox, key: &Hash256, escrow: &mut Value) -> Step {
+    let Some(code) = escrow["Bytecode"].as_str().filter(|_| escrow_code_on(sb)) else { return Ok(()) };
+    #[cfg(not(feature = "code"))]
+    {
+        let _ = (tx, key, code);
+        Err(TxResult::TefInternal)
+    }
+    #[cfg(feature = "code")]
+    {
+        let code = hex::decode(code).map_err(|_| TxResult::TecInternal)?;
+        let gas = u32_of(&tx.fields, "Gas").ok_or(TxResult::TecInternal)?;
+        let host = code::Host::new(tx, sb, *key, None);
+        let said = code::run(&host, &code, gas, code::ESCROW)?;
+        if let Some(data) = host.data() {
+            escrow["Data"] = json!(hex::encode_upper(data));
+            put_json(sb, *key, escrow);
+        }
+        no(said <= 0, TxResult::Own(REJECTED))
+    }
+}
+
+/// The code of a function that said no.
+pub(crate) const REJECTED: &str = "tecBYTECODE_REJECTED";
 
 // ---- the owner's side of an entry -----------------------------------------------------------------------------------
 
