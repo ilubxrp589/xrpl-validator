@@ -317,6 +317,41 @@ fn a_check_is_cashed_in_its_own_currency() {
     }
 }
 
+/// Finding 434: a token is sold for 4 dollars. The sale ends where one side is below zero after it: a seller who owes the gateway 20 (3 is fine), or
+/// a buyer who can't pay the gateway's fee on top.
+#[test]
+fn a_token_sale_leaves_nobody_below_zero() {
+    for (sellers, rate, buyers, want) in [("-3", 0u64, "50", TxResult::Success), ("-20", 0, "50", TxResult::InsufficientFunds),
+        ("5", 1_010_000_000, "4", TxResult::InsufficientFunds), ("5", 1_010_000_000, "4.04", TxResult::Success)] {
+        let mut state = base(false, &[]);
+        [ALICE, BOB, GW].iter().for_each(|id| account(&mut state, id));
+        if rate > 0 {
+            let mut gw = get(&state, &keylet::account_root_key(&GW));
+            gw["TransferRate"] = json!(rate);
+            put(&mut state, keylet::account_root_key(&GW), &gw);
+        }
+        line(&mut state, &ALICE, &GW, b"USD", buyers, 0);
+        line(&mut state, &BOB, &GW, b"USD", sellers, 0);
+        let tx = |who: [u8; 20], kind: &str, fields: Value| {
+            let mut tx = payment(json!(null), json!(null), json!(null));
+            (tx.account, tx.tx_type, tx.fields) = (who, kind.to_string(), fields);
+            tx.sequence = 1;
+            tx
+        };
+        let (r, state) = apply(&state, &tx(BOB, "NFTokenMint", json!({"NFTokenTaxon": 0, "Flags": 8})));
+        assert_eq!(r.0, TxResult::Success);
+        let page = get(&state, &crate::ledger::nftpage::max_page_key(&BOB));
+        let id = page["NFTokens"][0]["NFToken"]["NFTokenID"].clone();
+        let mut offer = tx(ALICE, "NFTokenCreateOffer", json!({"NFTokenID": id, "Owner": hex::encode(BOB), "Amount": usd("4"), "Flags": 0}));
+        offer.sequence = get(&state, &keylet::account_root_key(&ALICE))["Sequence"].as_u64().unwrap() as u32;
+        let (r, state) = apply(&state, &offer);
+        assert_eq!(r.0, TxResult::Success);
+        let mut accept = tx(BOB, "NFTokenAcceptOffer", json!({"NFTokenBuyOffer": hex::encode(keylet::nft_offer_key(&ALICE, offer.sequence).0)}));
+        accept.sequence = get(&state, &keylet::account_root_key(&BOB))["Sequence"].as_u64().unwrap() as u32;
+        assert_eq!(apply(&state, &accept).0 .0, want, "{sellers} {rate} {buyers}");
+    }
+}
+
 // ---- P6: a stale ranked tip -------------------------------------------------
 
 /// Two strands: USD→EUR (the direct book) and USD→XRP→EUR. The direct book's

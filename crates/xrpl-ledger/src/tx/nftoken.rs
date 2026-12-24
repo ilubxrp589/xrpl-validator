@@ -1576,10 +1576,13 @@ impl Transactor for NFTokenAcceptOfferTransactor {
             } else {
                 // IOU-priced brokered sale: same shape over trust lines.
                 let bf = tx.fields.get("NFTokenBrokerFee");
-                pay_iou_with_transfer_fee(
+                let paid = pay_iou_with_transfer_fee(
                     sandbox, &buyer, &seller, &sell.nft_id, &buy.amount,
                     bf.map(|f| (&tx.account, f)),
                 );
+                if !paid.is_success() {
+                    return paid;
+                }
             }
             return transfer_token(sandbox, &seller, &buyer, &sell.nft_id);
         }
@@ -1607,7 +1610,10 @@ impl Transactor for NFTokenAcceptOfferTransactor {
                 pay_xrp_with_transfer_fee(sandbox, &buyer, &seller, &offer.nft_id, drops);
             }
         } else {
-            pay_iou_with_transfer_fee(sandbox, &buyer, &seller, &offer.nft_id, &offer.amount, None);
+            let paid = pay_iou_with_transfer_fee(sandbox, &buyer, &seller, &offer.nft_id, &offer.amount, None);
+            if !paid.is_success() {
+                return paid;
+            }
         }
         transfer_token(sandbox, &seller, &buyer, &offer.nft_id)
     }
@@ -1629,16 +1635,16 @@ fn pay_iou_with_transfer_fee(
     nft_id: &Hash256,
     amount_json: &serde_json::Value,
     broker: Option<(&[u8; 20], &serde_json::Value)>,
-) -> bool {
+) -> TxResult {
     use crate::tx::offer as ox;
     let (Some(leg), Some(value)) = (
         ox::leg_of(amount_json),
         crate::ledger::keylet::amount_mant_exp(amount_json),
     ) else {
-        return false;
+        return TxResult::Success;
     };
     if leg.xrp || value.0 == 0 {
-        return false;
+        return TxResult::Success;
     }
     let broker_cut = broker
         .and_then(|(_, fee)| crate::ledger::keylet::amount_mant_exp(fee))
@@ -1676,7 +1682,7 @@ fn pay_iou_with_transfer_fee(
     let rate = ox::transfer_rate(sandbox, &leg);
     let send = |sandbox: &mut Sandbox, to: &[u8; 20], net: crate::tx::offer::Me| {
         if net.0 == 0 || to == buyer {
-            return;
+            return true;
         }
         // Finding 400: accountSend grosses with `multiply(saAmount, transferRate)` (TokenHelpers.cpp:869) —
         // STAmount multiply, `Number{v1} * Number{v2}`, NEAREST at 16 digits — not the payment engine's
@@ -1687,17 +1693,24 @@ fn pay_iou_with_transfer_fee(
             _ => net,
         };
         ox::move_leg_gross(sandbox, buyer, to, &leg, net, gross);
+        !owes_issuer(sandbox, buyer, &leg) && !owes_issuer(sandbox, to, &leg)
     };
-    if let Some((br, _)) = broker {
-        if broker_cut.0 > 0 {
-            send(sandbox, br, broker_cut);
-        }
+    let legs = [broker.map(|(br, _)| (*br, broker_cut)), Some((nft_issuer, nft_cut)), Some((*seller, ox::me_sub(seller_side, nft_cut)))];
+    if legs.into_iter().flatten().all(|(to, net)| send(sandbox, &to, net)) { TxResult::Success } else { TxResult::InsufficientFunds }
+}
+
+/// Finding 434: `NFTokenAcceptOffer::pay` looks at both sides after each payment (`accountFunds(...).signum() < 0`): one whose line is below zero, a
+/// payer who can't cover the transfer fee or a receiver who owes the issuer more than they were paid, ends the sale with tecINSUFFICIENT_FUNDS.
+fn owes_issuer(sandbox: &Sandbox, id: &[u8; 20], leg: &crate::tx::offer::Leg) -> bool {
+    use crate::tx::offer as ox;
+    if *id == leg.issuer || ox::frozen_ter(sandbox, leg, id) == Some(TxResult::Frozen) {
+        return false;
     }
-    if nft_cut.0 > 0 {
-        send(sandbox, &nft_issuer, nft_cut);
-    }
-    send(sandbox, seller, ox::me_sub(seller_side, nft_cut));
-    true
+    json_at(sandbox, &keylet::ripple_state_key(id, &leg.issuer, &leg.cur)).is_some_and(|line| {
+        let balance = line["Balance"]["value"].as_str().unwrap_or("0");
+        let zero = keylet::amount_mant_exp(&line["Balance"]).is_none_or(|m| m.0 == 0);
+        !zero && balance.starts_with('-') == (*id < leg.issuer)
+    })
 }
 
 /// Credit the seller with `drops`, carving the transfer fee for the issuer.
