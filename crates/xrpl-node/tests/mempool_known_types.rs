@@ -524,3 +524,43 @@ fn what_the_ledger_refuses() {
     t.row("R27 a pool of dollars that do not ripple", &pool, &w, (&held("terNO_RIPPLE"), "none"));
     t.finish();
 }
+
+/// Where a type costs more than the usual: a drop short is held, as xrpld answers `telINSUF_FEE_P`.
+#[test]
+fn what_code_and_fuel_cost() {
+    let _g = serial();
+    start(&[&NEW[..], &["SmartEscrow", "TokenEscrow"]].concat());
+    let (a, b) = (secp(1), secp(2));
+    let w = World::new().root(&a.id(), 0, json!({})).root(&b.id(), 0, json!({}));
+    let escrow = json!({"LedgerEntryType": "Escrow", "Flags": 0, "Account": a.addr(), "Destination": b.addr(), "Amount": "5", "Bytecode": "00",
+                        "FinishAfter": 5, "CancelAfter": NOW + 9, "OwnerNode": "0"});
+    let w = put(w, xrpl_ledger::ledger::keylet::escrow_key(&a.id(), 3).0, escrow);
+    let mut t = Rows::default();
+    let short = ("Held telINSUF_FEE_P", "none");
+    // Ten base fees, and 5 drops for each of 100 bytes.
+    let make = |fee: u64| {
+        let e = json!({"Destination": b.addr(), "Amount": "5", "FinishAfter": NOW + 5, "CancelAfter": NOW + 9, "Bytecode": "00".repeat(100)});
+        single(typed("EscrowCreate", &a, fee, e), &a)
+    };
+    t.row("F1 code, a drop short", &make(599), &w, short);
+    t.row("F2 code", &make(600), &w, ("Valid", "unknown"));
+    // A drop for each unit where the validators voted nothing else, and the base fee.
+    let finish = |fee: u64| single(typed("EscrowFinish", &a, fee, json!({"Owner": a.addr(), "OfferSequence": 3, "Gas": 1000})), &a);
+    t.row("F3 fuel, a drop short", &finish(1009), &w, short);
+    let (verdict, _) = judged(&finish(1010), &w);
+    assert_eq!(verdict, "Valid", "F4 fuel");
+    // A base fee for each five instalments an amount pays: a hundred of 10 drops, twenty base fees.
+    let id = |b: u8| h(&[b; 32]);
+    let loan = json!({"LedgerEntryType": "Loan", "Flags": 0, "LoanBrokerID": id(8), "Borrower": a.addr(), "PaymentRemaining": 200, "LoanSequence": 1,
+                      "PeriodicPayment": "10", "NextPaymentDueDate": NOW + 100, "OwnerNode": "0", "LoanBrokerNode": "0"});
+    let broker = json!({"LedgerEntryType": "LoanBroker", "Flags": 0, "VaultID": id(7), "Owner": b.addr(), "Account": addr(&[0x88; 20]), "Sequence": 1,
+                        "LoanSequence": 2, "OwnerNode": "0", "VaultNode": "0"});
+    let vault = json!({"LedgerEntryType": "Vault", "Flags": 0, "Owner": b.addr(), "Account": addr(&[0x77; 20]), "Sequence": 1, "Asset": {"currency": "XRP"},
+                       "ShareMPTID": h(&[0x77; 24]), "OwnerNode": "0"});
+    let w = put(put(put(w, [9; 32], loan), [8; 32], broker), [7; 32], vault);
+    let pay = |fee: u64, amount: &str| single(typed("LoanPay", &a, fee, json!({"LoanID": id(9), "Amount": amount})), &a);
+    t.row("F5 a hundred instalments, a drop short", &pay(199, "1000"), &w, short);
+    t.row("F6 a hundred instalments", &pay(200, "1000"), &w, ("Valid", "none"));
+    t.row("F7 five of them", &pay(10, "50"), &w, ("Valid", "none"));
+    t.finish();
+}

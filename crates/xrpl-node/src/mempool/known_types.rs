@@ -427,6 +427,21 @@ pub(crate) fn refusal(top: &[Field<'_>], state: super::sign::State<'_>) -> Resul
     }
 }
 
+/// `LoanPay::calculateBaseFee`: what the instalments an amount pays cost (None: not a LoanPay, or not known here).
+pub(crate) fn loan_pay_fee(top: &[Field<'_>], tt: u16, state: super::sign::State<'_>, base_fee: u64) -> Option<u64> {
+    const LOAN_PAY: u16 = 84;
+    const COLLATERAL: u32 = 0x0008_0000 | 0x0010_0000;
+    let (tx, _) = decoded(top).filter(|(tx, _)| applies() && tt == LOAN_PAY && flags(tx) & COLLATERAL == 0)?;
+    let tx = TxFields::from_json(&Value::Object(tx))?;
+    let mut ledger = empty_ledger(Some(super::confidential::parent_close_time()?))?;
+    let fee = |l: &xrpl_ledger::ledger::state::LedgerState| {
+        let rules = Sandbox::new(l);
+        let _scale = number_scale_guard(&rules);
+        xrpl_ledger::tx::loan::loan_pay_base_fee(&rules, &tx, base_fee).ok()
+    };
+    super::own_rules::filled(&mut ledger, state, crate::native_apply::hexify_addresses, fee).0
+}
+
 /// `getFlagsMask`, for the types that have one of their own: a flag that is not one of theirs. (What an amendment that is
 /// off takes away is each type's.)
 fn a_flag_of_nobodys(kind: &str, tt: u16, fl: u32) -> bool {

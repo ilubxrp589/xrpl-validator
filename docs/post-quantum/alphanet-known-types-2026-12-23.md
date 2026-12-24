@@ -31,8 +31,12 @@ XRP was Valid. XRPLF's branches add something to 21 of these types besides, five
    that it does not know where AlphaNet's code differs or the reader cannot follow: a field AlphaNet added, in the transaction or an
    entry it reads; an order book or a directory; somebody else's fee or reserve, a delegate; a currency its issuer has locked.
 
+6. **What it costs**, where that is not the usual fee: an escrow with code (nine base fees more and 5 drops a byte), finishing one with
+   fuel (its gas at the validators' price, or a drop each), a loan's instalments (a base fee for each five that an amount pays). A drop
+   short was Valid here and `telINSUF_FEE_P` there.
+
 **Not told:** the results of vault and loan types (AlphaNet counts their interest in ways of its own), AccountDelete, Batch, EscrowFinish.
-**Not checked:** whether an escrow's code runs; what it costs in fees.
+**Not checked:** whether an escrow's code runs.
 
 ## How it is tested
 
@@ -50,6 +54,9 @@ XRP was Valid. XRPLF's branches add something to 21 of these types besides, five
 | | **All** | **207** | **117** | **116** | **0** | **74 of 90** |
 
 Every row was as expected. Before: the engine of commit 75e71a15.
+
+The fees (item 6) on a network of their own, KD: 9 of 9. An escrow whose program returns 1 was released at its exact fee, one whose program
+returns 0 was not (`tecBYTECODE_REJECTED`); a drop short was `telINSUF_FEE_P` in all three cases, which the engine had called Valid.
 
 ## XRPLF's other branches
 

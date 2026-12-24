@@ -273,7 +273,14 @@ pub(crate) fn preclaim(top: &[Field<'_>], ctx: &PreclaimCtx<'_>) -> Result<(), R
     super::authority::check(top, ctx.tx_type, ctx.state)?;
     // checkFee (`Transactor.cpp:522-626`): the minimum at the base load, then the payer's balance.
     let fee = get(top, 6, 8).and_then(|f| xrp_drops(f.value)).unwrap_or(0);
-    if !ctx.fee_pinned && fee < base_fee(top, ctx.tx_type, fees, Some(&root)) {
+    #[allow(unused_mut)]
+    let mut least = base_fee(top, ctx.tx_type, fees, Some(&root));
+    // LoanPay: a base fee for each five instalments the amount pays (`LoanPay::calculateBaseFee`).
+    #[cfg(feature = "pq")]
+    if let Some(more) = super::known_types::loan_pay_fee(top, ctx.tx_type, ctx.state, fees.base) {
+        least = least.max(more);
+    }
+    if !ctx.fee_pinned && fee < least {
         return Err(Refusal::Held(ter::reason("telINSUF_FEE_P")));
     }
     if fee != 0 && fee_funds(top, &id, &root, ctx.state, fees)? < fee {

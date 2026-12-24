@@ -35,6 +35,7 @@ const LIMIT_AMOUNT: (u8, u8) = (6, 3);
 const PERIOD: (u8, u8) = (2, 201);
 const CONTRACT_CODE: (u8, u8) = (7, 51);
 const GAS: (u8, u8) = (2, 84);
+const BYTECODE: (u8, u8) = (7, 47);
 /// `createByteMultiplier` (`ContractUtils.h`): drops for each byte of a contract's code.
 const CONTRACT_BYTE_DROPS: u64 = 500;
 
@@ -203,17 +204,32 @@ pub(crate) fn base_fee(top: &[Field<'_>], tt: u16, default: u64, fees: super::pr
         return None;
     }
     let code = get(top, CONTRACT_CODE.0, CONTRACT_CODE.1).map_or(0, |f| f.value.len() as u64).saturating_mul(CONTRACT_BYTE_DROPS);
+    // Fuel, in millionths of a drop, rounded up.
+    let fuel = || {
+        let gas = get(top, GAS.0, GAS.1).and_then(|f| super::stobject::be_u32(f.value)).map_or(0, u64::from);
+        gas.saturating_mul(fees.gas_price).div_ceil(1_000_000)
+    };
     match tt {
+        // EscrowCreate with code: nine base fees more, and 5 drops a byte.
+        1 => {
+            let code = get(top, BYTECODE.0, BYTECODE.1)?.value.len() as u64;
+            Some(default.saturating_add(fees.base.saturating_mul(9)).saturating_add(code.saturating_mul(5)))
+        }
+        // EscrowFinish: its fuel, and its fulfillment as ever.
+        2 => {
+            get(top, GAS.0, GAS.1)?;
+            let fulfilled = get(top, 7, 16).map_or(0, |f| fees.base.saturating_mul(32 + f.value.len() as u64 / 16));
+            Some(default.saturating_add(fulfilled).saturating_add(fuel()))
+        }
+        // SponsorshipTransfer that reaps (AccountLeasing): an owner reserve.
+        90 if super::preflight::flags(top) & 0x0008_0000 != 0 => Some(fees.increment),
         // AMMBinCreate, OptionPairCreate: an owner reserve.
         229 | 250 => Some(fees.increment),
         // ContractCreate: one more, and its code; ContractModify: only its code.
         103 => Some(default.saturating_add(fees.increment).saturating_add(code)),
         104 => Some(default.saturating_add(code)),
-        // ContractCall: its gas, in millionths of a drop, rounded up.
-        108 => {
-            let gas = get(top, GAS.0, GAS.1).and_then(|f| super::stobject::be_u32(f.value)).map_or(0, u64::from);
-            Some(default.saturating_add(gas.saturating_mul(fees.gas_price).div_ceil(1_000_000)))
-        }
+        // ContractCall: its fuel.
+        108 => Some(default.saturating_add(fuel())),
         _ => None,
     }
 }
