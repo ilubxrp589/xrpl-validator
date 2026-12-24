@@ -27,8 +27,8 @@ use super::quality_function::Quality;
 use super::st_amount::{mul_round, mul_round_strict, StAmount};
 use super::steps::Asset;
 use super::view::{
-    account_funds_iou, book_base, dir_first, is_deep_frozen, page_quality, quality_next, read_offer,
-    succ_in_book, xrp_liquid, AuthHandling, FreezeHandling, OfferEntry,
+    account_holds_signed_iou, book_base, dir_first, is_deep_frozen, page_quality, quality_next, read_offer,
+    succ_in_book, xrp_liquid, FreezeHandling, OfferEntry,
 };
 
 /// `BookTip`: the cursor over a book's directory pages, best quality first.
@@ -505,6 +505,8 @@ pub struct FlowOfferStream {
     tip: BookTip,
     book_in: Asset,
     book_out: Asset,
+    /// `book_.domain.has_value()`.
+    domain_book: bool,
     /// `expire_`: the parent ledger's close time.
     expire: u64,
     /// `offer_`: the offer the stream sits on after a successful `step`.
@@ -536,7 +538,7 @@ fn lp_token_side(sb: &crate::ledger::sandbox::Sandbox, asset: &Asset) -> LpToken
 impl FlowOfferStream {
     /// `FlowOfferStream(view, cancelView, book, when, counter, j)`.
     pub fn new(book_in: Asset, book_out: Asset, domain: Option<&Hash256>, expire: u64) -> FlowOfferStream {
-        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, expire, offer: None, owner_funds: None, perm_to_remove: Vec::new(), lp_tokens: None }
+        FlowOfferStream { tip: BookTip::new(&book_in, &book_out, domain), book_in, book_out, domain_book: domain.is_some(), expire, offer: None, owner_funds: None, perm_to_remove: Vec::new(), lp_tokens: None }
     }
 
     /// fixCleanup3_5_0, P8 (OfferStream.cpp:317-336; 9660c6069, 0641a6607):
@@ -681,8 +683,11 @@ impl FlowOfferStream {
             // `permissioned_dex::offerInDomain`): an offer carrying a DomainID
             // whose owner fails `accountInDomain` — owner, or an accepted
             // unexpired credential the domain lists — is removed for good,
-            // whichever book reached it (finding 337).
-            if let Some(d) = entry.domain {
+            // whichever book reached it (finding 337) — until fixCleanup3_3_0, which
+            // asks it in a domain's own book alone (finding 458): a hybrid offer
+            // is in the open book too, and its owner's credential is nothing there.
+            let asked = self.domain_book || !crate::ledger::amendments::fix_cleanup_3_3_0(ps.sandbox());
+            if let Some(d) = entry.domain.filter(|_| asked) {
                 if !crate::tx::misc::account_in_domain(ps.sandbox(), &offer.owner, &d) {
                     if tr { eprintln!("FLOW   stream: {} no longer in domain", hex::encode(&index.0[..6])); }
                     self.perm_rm_offer(index);
@@ -755,7 +760,8 @@ pub(crate) fn offer_owner_funds(ps: &PaymentSandbox, owner: &[u8; 20], asset_out
             if original {
                 EitherAmount::Iou(account_funds_iou_original(ps, owner, asset_out, amt))
             } else {
-                EitherAmount::Iou(account_funds_iou(ps, owner, asset_out, amt, FreezeHandling::ZeroIfFrozen, AuthHandling::IgnoreAuth))
+                // With its sign (finding 462): one who owes on the line has less than nothing, on both sides of the comparison.
+                EitherAmount::Iou(if asset_out.issuer == Some(*owner) { amt } else { account_holds_signed_iou(ps, owner, asset_out, FreezeHandling::ZeroIfFrozen) })
             }
         }
     }
@@ -778,14 +784,16 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     // `isFrozen` on the afView: the issuer's global freeze or its side of
     // the line.
     let issuer_root = ps.af_json(&keylet::account_root_key(&issuer));
+    // Nothing to spend goes through the hook too, as the live read has it (`account_holds_signed_iou`).
+    let nothing = || ps.af_balance_hook_iou(owner, &issuer, &asset.currency, IouAmount::ZERO);
     let global = issuer_root.as_ref().is_some_and(|a| a["Flags"].as_u64().unwrap_or(0) & super::view::LSF_GLOBAL_FREEZE != 0);
     if global {
-        return IouAmount::ZERO;
+        return nothing();
     }
-    let Some(line) = ps.af_json(&keylet::ripple_state_key(owner, &issuer, &asset.currency)) else { return IouAmount::ZERO };
+    let Some(line) = ps.af_json(&keylet::ripple_state_key(owner, &issuer, &asset.currency)) else { return nothing() };
     let bit: u64 = if issuer > *owner { 0x0080_0000 } else { 0x0040_0000 };
     if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {
-        return IouAmount::ZERO;
+        return nothing();
     }
     // `isDeepFrozen` on the afView (3.4.1 TokenHelpers.cpp:285-291,
     // RippleStateHelpers.cpp:150-173): either side's deep-freeze bit
@@ -795,7 +803,7 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
     // balance here, so the stream took it as "became unfunded" and only
     // stepped over it, where rippled finds it unfunded and removes it for good.
     if line["Flags"].as_u64().unwrap_or(0) & (0x0200_0000 | 0x0400_0000) != 0 {
-        return IouAmount::ZERO;
+        return nothing();
     }
     // getLineIfUsable's fixFrozenLPTokenTransfer arm on the afView (3.4.1
     // TokenHelpers.cpp:293-312; 3.5.0 :296-315): an LPToken whose pool asset
@@ -807,17 +815,12 @@ fn account_funds_iou_original(ps: &PaymentSandbox, owner: &[u8; 20], asset: &Ass
         && issuer_root.as_ref().is_none_or(|r| r.get("AMMID").is_some())
         && super::view::lp_token_line_unusable(ps.af_sandbox(), owner, &issuer)
     {
-        return IouAmount::ZERO;
+        return nothing();
     }
     let (neg, bal) = signed_value(&line["Balance"]);
     let party_low = *owner < issuer;
     let holder_neg = if party_low { neg && bal.0 > 0 } else { !neg && bal.0 > 0 };
     let b = IouAmount::from_me(holder_neg, bal);
-    // `account_holds_iou`'s shape, on the afView: a line with nothing to
-    // spend reads zero; otherwise the hooked balance.
-    if b <= IouAmount::ZERO {
-        return IouAmount::ZERO;
-    }
     ps.af_balance_hook_iou(owner, &issuer, &asset.currency, b)
 }
 

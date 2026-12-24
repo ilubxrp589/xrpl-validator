@@ -17,7 +17,7 @@ use super::amounts::{EitherAmount, Unit};
 use super::offer_stream::offer_delete;
 use super::payment_sandbox::PaymentSandbox;
 use super::quality_function::{Quality, QualityFunction};
-use super::steps::{check_near, DebtDirection, FlowError, OffersToRemove, OfferCrossing, Strand};
+use super::steps::{check_near, DebtDirection, FlowError, OffersToRemove, OfferCrossing, Step, Strand, StrandDirection};
 use crate::ledger::transactor::TxResult;
 use xrpl_core::types::Hash256;
 
@@ -38,6 +38,15 @@ fn is_direct_xrp_to_xrp(strand: &Strand, in_unit: Unit, out_unit: Unit) -> bool 
 
 fn is_zero(a: &EitherAmount) -> bool {
     a.is_zero() || a.signum() < 0
+}
+
+/// Step `i` of the strand, about to run in this direction, after a look at the one before it.
+fn next_up<'s>(sb: &PaymentSandbox, strand: &'s mut Strand, i: usize, dir: StrandDirection) -> &'s mut dyn Step {
+    let (before, rest) = strand.split_at_mut(i);
+    if let Some(prev) = before.last() {
+        rest[0].look_back(sb, prev.as_ref(), dir);
+    }
+    rest[0].as_mut()
 }
 
 /// `flow(baseView, strand, maxIn, out)`: runs the strand inside a pushed
@@ -75,7 +84,7 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
         let mut i = s;
         while i > 0 {
             i -= 1;
-            let r = match strand[i].rev(sb, &mut ofrs_to_rm, &step_out) {
+            let r = match next_up(sb, strand, i, StrandDirection::Reverse).rev(sb, &mut ofrs_to_rm, &step_out) {
                 Ok(r) => r,
                 Err(e) => {
                     if std::env::var("XRPL_FLOW_TRACE").is_ok() {
@@ -104,7 +113,7 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
                 sb.discard();
                 sb.push();
                 limiting_step = i;
-                r = match strand[i].fwd(sb, &mut ofrs_to_rm, &m) {
+                r = match next_up(sb, strand, i, StrandDirection::Forward).fwd(sb, &mut ofrs_to_rm, &m) {
                     Ok(r) => r,
                     Err(_) => {
                         sb.discard();
@@ -130,7 +139,7 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
                 sb.push();
                 limiting_step = i;
                 step_out = r.1;
-                r = match strand[i].rev(sb, &mut ofrs_to_rm, &step_out) {
+                r = match next_up(sb, strand, i, StrandDirection::Reverse).rev(sb, &mut ofrs_to_rm, &step_out) {
                     Ok(r) => r,
                     Err(_) => {
                         sb.discard();
@@ -162,7 +171,7 @@ pub fn flow_strand(sb: &mut PaymentSandbox, strand: &mut Strand, max_in: Option<
         let mut step_in = limit_step_out;
         let mut i = limiting_step + 1;
         while i < s {
-            let r = match strand[i].fwd(sb, &mut ofrs_to_rm, &step_in) {
+            let r = match next_up(sb, strand, i, StrandDirection::Forward).fwd(sb, &mut ofrs_to_rm, &step_in) {
                 Ok(r) => r,
                 Err(e) => {
                     if std::env::var("XRPL_FLOW_TRACE").is_ok() {
@@ -252,7 +261,11 @@ pub fn limit_out(sb: &PaymentSandbox, strand: &Strand, remaining_out: EitherAmou
     let out = match remaining_out {
         EitherAmount::Xrp(_) | EitherAmount::Mpt(_) => {
             use crate::tx::number::{Number, Rounding};
-            let mut drops = out.to_drops(Rounding::ToNearest).unwrap_or(0);
+            // `XRPAmount{*out}`, which throws for what no int64 holds (finding 464).
+            let Ok(mut drops) = out.to_drops(Rounding::ToNearest) else {
+                super::exception::throw_overflow();
+                return remaining_out;
+            };
             // MPTokensV2: a drop too many can be worse than the limit, and is left.
             if crate::ledger::amendments::enabled(sb.sandbox(), crate::ledger::amendments::MPTOKENS_V2) {
                 let whole = Number::new(drops, 0, Rounding::ToNearest).unwrap_or(out);

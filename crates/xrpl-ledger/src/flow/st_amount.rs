@@ -126,7 +126,10 @@ impl StAmount {
         // under `mode` at Number's scale, `fromNumber`'s sixteen digits
         // under `mode` again (the same value at the Small scale), then
         // IOUAmount's clamp.
-        let n = Number::from_parts(negative, mantissa, exponent, mode).map_err(|_| StError::Overflow)?;
+        // `iou()` takes the mantissa as an int64: one past 63 bits, which a quotient of more XRP than sixteen digits hold can have, is below nothing
+        // (finding 494).
+        let signed = if negative { (mantissa as u64 as i64).wrapping_neg() } else { mantissa as u64 as i64 };
+        let n = Number::from_parts(signed < 0, signed.unsigned_abs() as u128, exponent, mode).map_err(|_| StError::Overflow)?;
         let (negative, mantissa, exponent) = n.iou_parts(mode).map_err(|_| StError::Overflow)?;
         if mantissa == 0 || exponent < K_MIN_OFFSET {
             return Ok(StAmount::zero(false));

@@ -35,12 +35,13 @@ pub struct AppliedTx {
 }
 
 /// What a claimed failure of doApply leaves of its writes over `snapshot` (the common changes): nothing, but for tecEXPIRED's
-/// erasures ([`settle_expired`]), tecKILLED's (an OfferCreate restores by itself what does not stay) and, on AlphaNet, the data
+/// erasures ([`settle_expired`]), tecKILLED's (an OfferCreate restores by itself what does not stay, and a thousand dead offers go) and, on AlphaNet, the data
 /// that an escrow's code wrote before it refused (`modifyWasmDataFields`).
 pub fn settle(sandbox: &mut Sandbox, snapshot: HashMap<Hash256, SandboxEntry>, result: TxResult) {
     match result {
         TxResult::Expired => settle_expired(sandbox, snapshot),
-        TxResult::Killed => {}
+        TxResult::Killed => super::post_apply::settle_killed(sandbox, snapshot),
+        TxResult::Incomplete => {} // AMMDelete has kept only what goes
         TxResult::Own(crate::tx::alphanet::REJECTED) => {
             let json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).ok();
             let written: Vec<_> = sandbox.modifications().iter().filter_map(|(k, e)| match e {
@@ -110,9 +111,13 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
         let before_type = before.as_deref().and_then(entry_type);
         let keep = match (&entry, before_type.as_deref()) {
             (SandboxEntry::Deleted, Some("NFTokenOffer" | "Credential" | "DirectoryNode")) => true,
-            (SandboxEntry::Modified(_), Some("DirectoryNode")) => true,
+            // Also one that an earlier transaction of the same Batch created (finding 484).
+            (SandboxEntry::Modified(_) | SandboxEntry::Created(_), Some("DirectoryNode")) => true,
             (SandboxEntry::Modified(after), Some("AccountRoot")) => {
-                only_owner_count_moved(before.as_deref().unwrap_or(&[]), after)
+                if let Some(root) = owner_count_moved(before.as_deref().unwrap_or(&[]), after) {
+                    snapshot.insert(key, SandboxEntry::Modified(root));
+                }
+                false
             }
             _ => false,
         };
@@ -123,21 +128,29 @@ pub fn settle_expired(sandbox: &mut Sandbox, mut snapshot: HashMap<Hash256, Sand
     sandbox.restore_snapshot(snapshot);
 }
 
-/// True when the two AccountRoot images differ in OwnerCount alone, and in the counts of who pays for what (AlphaNet, `Sponsor`).
-fn only_owner_count_moved(before: &[u8], after: &[u8]) -> bool {
-    let (Ok(mut a), Ok(mut b)) = (
-        serde_json::from_slice::<serde_json::Value>(before),
-        serde_json::from_slice::<serde_json::Value>(after),
-    ) else {
-        return false;
-    };
-    if let (Some(a), Some(b)) = (a.as_object_mut(), b.as_object_mut()) {
-        for count in ["OwnerCount", "SponsoredOwnerCount", "SponsoringOwnerCount"] {
-            a.remove(count);
-            b.remove(count);
+/// The AccountRoot as it was, with the owner counts it has now (its own, and those of who pays for what: AlphaNet, `Sponsor`), when nothing else of
+/// it moved but the id that a transaction stamps ahead of its doApply (AccountTxnID; finding 452): that goes with the rest.
+fn owner_count_moved(before: &[u8], after: &[u8]) -> Option<Vec<u8>> {
+    let mut was: serde_json::Value = serde_json::from_slice(before).ok()?;
+    let mut now: serde_json::Value = serde_json::from_slice(after).ok()?;
+    let (was, now) = (was.as_object_mut()?, now.as_object_mut()?);
+    let id = was.get("AccountTxnID").cloned();
+    let counts = ["OwnerCount", "SponsoredOwnerCount", "SponsoringOwnerCount"].map(|c| (c, was.remove(c), now.remove(c)));
+    if counts.iter().all(|(_, was, now)| was == now) {
+        return None;
+    }
+    if let (Some(id), Some(stamped)) = (id, now.get_mut("AccountTxnID")) {
+        *stamped = id;
+    }
+    if was != now {
+        return None;
+    }
+    for (count, _, now) in counts {
+        if let Some(now) = now {
+            was.insert(count.into(), now);
         }
     }
-    a == b
+    serde_json::to_vec(was).ok()
 }
 
 /// Apply a transaction set to produce a new ledger state.

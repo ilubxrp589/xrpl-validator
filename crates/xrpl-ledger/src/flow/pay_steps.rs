@@ -83,20 +83,7 @@ impl PathElement {
     pub fn from_json(v: &serde_json::Value) -> Option<PathElement> {
         let mut t = v.get("type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
         let account = v.get("account").and_then(|x| x.as_str()).and_then(decode20);
-        let currency = v.get("currency").and_then(|x| x.as_str()).and_then(|s| {
-            if s == "XRP" {
-                Some([0u8; 20])
-            } else if s.len() == 40 {
-                hex::decode(s).ok().and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())
-            } else if s.len() == 3 {
-                // A standard currency code: bytes 12..15 of the 20-byte form.
-                let mut c = [0u8; 20];
-                c[12..15].copy_from_slice(s.as_bytes());
-                Some(c)
-            } else {
-                None
-            }
-        });
+        let currency = v.get("currency").and_then(|x| x.as_str()).and_then(crate::tx::offer::currency20);
         let issuer = v.get("issuer").and_then(|x| x.as_str()).and_then(decode20);
         let token = v.get("mpt_issuance_id").and_then(|x| x.as_str()).and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok());
         if t == 0 {
@@ -130,9 +117,9 @@ fn is_no_account(id: &[u8; 20]) -> bool {
     id == &[0xFFu8; 20]
 }
 
-/// `isConsistent(Issue)`: XRP has no issuer, an IOU has one.
+/// `isConsistent`: XRP has no issuer, another currency has one that is not nobody (the account of all zeros); a token always is.
 fn is_consistent(asset: &Asset) -> bool {
-    asset.is_xrp() == asset.issuer.is_none()
+    asset.mpt.is_some() || is_xrp_id(&asset.currency) == asset.issuer.is_none_or(|id| is_xrp_id(&id))
 }
 
 /// The `Issue` the walk carries (`curIssue`): currency + account.
@@ -312,7 +299,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if self.seen_direct_issues[1].iter().any(|(a,)| *a == output) {
             return Err(TxResult::BadPath);
         }
-        let issuer_exists = |a: &Asset| match a.issuer {
+        // Nobody "exists" (`isXRP(issuer) ||`): only a token can name that account here.
+        let issuer_exists = |a: &Asset| match a.issuer.filter(|id| !is_xrp_id(id)) {
             None => true,
             Some(id) => crate::tx::offer::json_at(self.sb.sandbox(), &crate::ledger::keylet::account_root_key(&id)).is_some(),
         };
@@ -521,8 +509,8 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
                     // Last step: insert the XRP endpoint step.
                     b.make_xrp_endpoint(true, next.account)?;
                 } else {
-                    // Inserting implied account after offer.
-                    b.make_direct(i == n - 2, cur.account, next.account, cur.currency)?;
+                    // Inserting implied account after offer. Its context does not say that it is the last (`ctx()`), also where it is.
+                    b.make_direct(false, cur.account, next.account, cur.currency)?;
                 }
             }
             i += 1;

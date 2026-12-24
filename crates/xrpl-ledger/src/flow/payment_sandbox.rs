@@ -368,12 +368,6 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
         self.sandbox
     }
 
-    /// The view the flow opened with — the `cancelView` an OfferStream
-    /// reads "original funds" from: the base ledger beneath every layer.
-    pub fn base_view(&self) -> &Sandbox<'a> {
-        self.sandbox
-    }
-
     /// `afView` read as JSON: the entry as it stood when the innermost
     /// layer opened (rippled's "all funds" view — `PaymentSandbox
     /// afView(&baseView)` at the top of a strand's flow).

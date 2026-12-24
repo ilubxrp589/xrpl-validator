@@ -586,7 +586,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
             return (pf.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
         }
         let mut sb = Sandbox::new(state);
-        let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.do_apply(tx, &mut sb) };
+        let applied = { REACHED_DO_APPLY.with(|r| r.set(true)); transactor.run(tx, &mut sb) };
         // A pseudo-transaction runs Transactor::operator() too (Change.cpp): the cap and the checks apply.
         if xrpl_ledger::ledger::post_apply::over_cap(&sb, &HashMap::new()) {
             let r = xrpl_ledger::ledger::post_apply::oversize_claim(tx, &mut sb, &HashMap::new());

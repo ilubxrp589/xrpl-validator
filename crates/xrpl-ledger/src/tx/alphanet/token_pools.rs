@@ -573,8 +573,8 @@ fn a_place(sb: &mut Sandbox, who: &Id, asset: &HeldAsset, t: &Terms) -> Step {
 
 /// `deleteAMMAccountIfEmpty`.
 fn left_with(sb: &mut Sandbox, p: &mut Pool, shares: Amount) -> Step {
-    if shares.is_zero() {
-        crate::tx::amm::delete_amm(sb, &p.key, &p.id);
+    // A pool with too many lines stays, empty (`tecINCOMPLETE`; finding 476).
+    if shares.is_zero() && crate::tx::amm::delete_amm(sb, &p.key, &p.id)? {
         return Ok(());
     }
     p.entry["LPTokenBalance"] = shares.to_json();

@@ -276,6 +276,16 @@ with AlphaNet's five kinds beside the main network's three.
 What looks like a mistake in XRPLF's options code (the lab repo's `findings/2026-12-23-options-settling.md`) is ported as it is: a ledger has to
 come out as theirs.
 
+## The released rules, read once more
+
+On 24 December the main engine was read beside the source of XRPLF's released 3.5.0 and drilled against it, and about eighty rules of rare
+transactions were put right there (`main`, findings 424 to 506). They are in this engine too, in the form AlphaNet's rules give them: who pays for
+an entry, tokens in books and paths, what an account that is nobody's may be sent.
+
+After it, every recording made so far, of AlphaNet's code and of the released 3.5.0: 1,505 files, 2,589,354 of 2,589,356 ledgers the same to the byte,
+and AlphaNet's own ledgers as before. The two are from recordings that lack a transaction's id where code sent one. On a network without AlphaNet's
+amendments the exam has to be run as the validator runs, with `XRPL_FLOW_ENGINE=port`; otherwise the older payment engine answers.
+
 ## What is left
 
 Five of the 141 types:

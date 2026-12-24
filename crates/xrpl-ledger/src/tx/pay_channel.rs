@@ -305,12 +305,13 @@ impl Transactor for PaymentChannelCreateTransactor {
                 return TxResult::Unfunded;
             }
         }
-        if sender_balance < amount {
-            return TxResult::Unfunded;
-        }
+        // Preclaim has seen that there was enough before the fee. Finding 447: when a fee above the reserve has taken it, the balance goes below
+        // zero and the invariants say so (XRPBalanceChecks): tecINVARIANT_FAILED, the fee and nothing else.
+        let Some(left) = sender_balance.checked_sub(amount) else {
+            return TxResult::InvariantFailed;
+        };
+        sender_acct["Balance"] = serde_json::Value::String(left.to_string());
 
-        sender_acct["Balance"] =
-            serde_json::Value::String((sender_balance - amount).to_string());
         sandbox.write(sender_key, serde_json::to_vec(&sender_acct).unwrap());
         sponsor::owner_count(sandbox, &tx.account, by, 1);
 

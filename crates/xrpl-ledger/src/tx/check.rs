@@ -455,6 +455,11 @@ impl Transactor for CheckCashTransactor {
         let (Some(leg), Some(value)) = (ox::leg_of(&sm_json), crate::ledger::keylet::amount_mant_exp(&value_json)) else {
             return TxResult::Malformed;
         };
+        // Finding 431: another currency or issuer than the check's is temMALFORMED (CheckCash::preclaim). Alone it is in no ledger, but in a Batch
+        // it fails its inner.
+        if ox::leg_of(&value_json).is_none_or(|v| (v.xrp, v.cur, v.issuer) != (leg.xrp, leg.cur, leg.issuer)) {
+            return TxResult::Malformed;
+        }
         let cap = crate::ledger::keylet::amount_mant_exp(&sm_json).unwrap_or(value);
         // CheckCash::preclaim: `sendMax < value => tecPATH_PARTIAL`.
         if ox::me_cmp(value, cap).is_gt() {
@@ -476,7 +481,9 @@ impl Transactor for CheckCashTransactor {
         // the apply code and answered with the wrong tec. Both are real; this
         // one fires first.
         {
-            let mut available = ox::available(sandbox, &creator, &leg);
+            // Finding 446: before the fee, which the writer has paid when it is the one that sends this for the casher.
+            let fee = if tx.delegate() == Some(creator) { tx.fee } else { 0 };
+            let mut available = ox::available_before(sandbox, &creator, &leg, fee);
             if leg.xrp && check.get("Sponsor").is_none() {
                 available = (available.0.saturating_add(crate::ledger::fees::reserve_inc(sandbox) as u128), available.1);
             }
@@ -608,65 +615,30 @@ impl Transactor for CheckCashTransactor {
                 } else {
                     value_json.clone()
                 };
-                let synth = TxFields {
-                    account: creator,
-                    tx_type: "Payment".to_string(),
-                    fee: 0,
-                    sequence: 0,
-                    ticket_seq: None,
-                    last_ledger_seq: None,
-                    fields: serde_json::json!({
-                        "Amount": flow_amt.clone(),
-                        "SendMax": sm_json.clone(),
-                        "Flags": if partial { 0x0002_0000u64 } else { 0 },
-                    }),
-                    inner_batch: false,
+                // rippled cashes an IOU check with `flow()` (CheckCash.cpp:567-586): writer → issuer → casher over the default path, the owner pays
+                // the transfer fee, SendMax is the check's, and DeliverMin makes it a partial payment for as much as there is. Its result stands as
+                // it is, also where a strand cannot be built: toStrand checks each step as it adds it (DirectStepI::check), hop 1 entirely before
+                // hop 2, with fixCleanup3_5_0's LPToken authorization (P8). Whatever the code, the transaction's own changes (the line, the lifted
+                // limit) go. Finding 432: a model of the flow stood here and said tecPATH_PARTIAL to checks that the network cashed.
+                let (Some(deliver), Some(send_max)) =
+                    (crate::flow::payment_flow::amount_from_json(&flow_amt), crate::flow::payment_flow::amount_from_json(&sm_json))
+                else {
+                    return TxResult::Malformed;
                 };
-                let mut delivered = None;
-                // rippled cashes an IOU check with `flow()` (CheckCash.cpp:567-586) and returns its result as it
-                // stands, so a strand `flow()` cannot build is the result: toStrands over the default path, writer →
-                // issuer, then issuer → casher (one step when a party IS the issuer), with CheckCash's inputs (owner
-                // pays the transfer fee, SendMax the check's). The direct route below models the flow itself, not
-                // its strand checks, so the strand is built here first, as `flow()` builds it. That keeps rippled's
-                // order: toStrand checks each step as it adds it (DirectStepI::check, DirectStep.cpp:825-924 at
-                // 3.5.0), hop 1 entirely before hop 2, and within a hop the freeze (two-step strands only), NoRipple
-                // and loop checks, then fixCleanup3_5_0's LPToken authorization (P8, DirectStep.cpp:906-922;
-                // 9660c6069: an LPToken check reaches nobody unauthorized for both pool assets,
-                // LPTokenTransfer_test.cpp testRequireAuthPayment: tecNO_AUTH), then the line, auth and capacity
-                // checks. Mainnet today (3.4.1 StepChecks.h checkFreeze): a casher whose own account has GlobalFreeze
-                // is terNO_LINE, not applied (the route answered tecPATH_DRY, fee claimed). Read-only: building a
-                // strand writes nothing. Whatever the code, the transaction's own changes (the line, the lifted
-                // limit) go.
-                {
-                    use crate::flow::{amm, pay_steps, payment_sandbox::PaymentSandbox, steps};
-                    let issue = steps::Asset::iou(leg.cur, leg.issuer);
-                    let amm_ctx: amm::SharedAmmContext = std::rc::Rc::new(std::cell::RefCell::new(amm::AmmContext::new(creator, false)));
-                    let inputs = pay_steps::StrandInputs {
-                        src: creator,
-                        dst: casher,
-                        deliver: issue,
-                        limit_quality: None,
-                        send_max_issue: Some(issue),
-                        owner_pays_transfer_fee: true,
-                        offer_crossing: steps::OfferCrossing::No,
-                        amm_ctx: &amm_ctx,
-                        domain: None,
-                    };
-                    let ps = PaymentSandbox::new(&mut *sandbox);
-                    if let Err(ter) = pay_steps::to_strands(&ps, &inputs, &[], true) {
-                        return ter;
-                    }
-                }
-                let r = crate::tx::payment::PaymentTransactor
-                    .apply_iou_direct_out(&synth, sandbox, &flow_amt, &casher, partial, &mut delivered);
+                let (ter, out) = {
+                    let mut ps = crate::flow::payment_sandbox::PaymentSandbox::new(&mut *sandbox);
+                    let no = crate::flow::steps::OfferCrossing::No;
+                    let r = crate::flow::payment_flow::flow_thrown_as(TxResult::TefException, &mut ps, &deliver, creator, casher, &[], true, partial, true, no, None, Some(&send_max), None);
+                    (r.ter, r.out.mantissa_exp())
+                };
                 if let Some(old) = saved_limit {
                     if let Some(mut l) = ox::json_at(sandbox, &line_key) {
                         l[limit_field]["value"] = old;
                         ox::put_json(sandbox, line_key, &l);
                     }
                 }
-                if !matches!(r, TxResult::Success) {
-                    return r;
+                if ter != TxResult::Success {
+                    return ter;
                 }
                 // Finding 410: DeliverMin is judged on what the flow delivered (`result.actualAmountOut`,
                 // CheckCash.cpp), not on the casher's balance difference. #107344641 48AADD252342: 1,034,740
@@ -674,18 +646,16 @@ impl Transactor for CheckCashTransactor {
                 // difference was 1,034,739.9999999996, under DeliverMin 1,034,740; mainnet cashed it, we claimed
                 // tecPATH_PARTIAL.
                 if let Some(dm) = deliver_min.as_ref().and_then(crate::ledger::keylet::amount_mant_exp) {
-                    if ox::me_cmp(delivered.unwrap_or((0, 0)), dm).is_lt() {
+                    if ox::me_cmp(out, dm).is_lt() {
                         return TxResult::PathPartial;
                     }
                 }
                 // "Set the delivered amount metadata in all cases" (CheckCash.cpp:593-595).
-                if let Some(d) = delivered {
-                    crate::tx::deliver(serde_json::json!({
-                        "currency": value_json["currency"].clone(),
-                        "issuer": value_json["issuer"].clone(),
-                        "value": ox::me_to_value_string(d),
-                    }));
-                }
+                crate::tx::deliver(serde_json::json!({
+                    "currency": value_json["currency"].clone(),
+                    "issuer": value_json["issuer"].clone(),
+                    "value": ox::me_to_value_string(out),
+                }));
             }
         }
 

@@ -216,7 +216,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         if !pf.is_success() {
             return (pf, false);
         }
-        let applied = transactor.do_apply(tx, sb);
+        let applied = transactor.run(tx, sb);
         if crate::ledger::post_apply::over_cap(sb, entry) {
             let r = crate::ledger::post_apply::oversize_claim(tx, sb, entry);
             return (r, r.is_claimed());

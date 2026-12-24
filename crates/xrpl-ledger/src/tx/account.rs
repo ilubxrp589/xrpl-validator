@@ -368,11 +368,7 @@ pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_j
     if minted != burned {
         return TxResult::HasObligations;
     }
-    // NFTokenUtils keeps an owner's LAST page at nftokenPageMax for as
-    // long as any page exists, so that one key answers "owns any NFT".
-    let mut page_max = keylet::nftoken_page_key(account);
-    page_max.0[20..32].fill(0xFF);
-    if sandbox.exists(&page_max) {
+    if crate::ledger::nftpage::has_pages(sandbox, account) {
         return TxResult::HasObligations;
     }
     // An account somebody pays for leaves its XRP to them, and one that pays for others stays (AlphaNet, `Sponsor`).
@@ -444,7 +440,8 @@ pub(crate) fn nothing_owed(sandbox: &Sandbox, account: &[u8; 20], acct: &serde_j
     let dir_root = keylet::owner_dir_key(account);
     let mut page_key = dir_root;
     let mut deletable_entries = 0usize;
-    for _ in 0..1000 {
+    // Every page (finding 454): there may be more than a thousand, with few entries on each.
+    loop {
         let Some(page) = sandbox
             .read(&page_key)
             .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())
@@ -672,7 +669,7 @@ impl Transactor for AccountDeleteTransactor {
             let dir_root = keylet::owner_dir_key(&tx.account);
             let mut cascade: Vec<(xrpl_core::types::Hash256, serde_json::Value)> = Vec::new();
             let mut page_key = dir_root;
-            for _ in 0..1000 {
+            loop {
                 let Some(page) = sandbox
                     .read(&page_key)
                     .and_then(|d| serde_json::from_slice::<serde_json::Value>(&d).ok())

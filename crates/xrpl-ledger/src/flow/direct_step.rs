@@ -47,7 +47,7 @@ pub struct DirectStep {
     currency: [u8; 20],
     is_last: bool,
     /// What the previous step answers to `lineQualityIn` and
-    /// `debtDirection` — captured at construction (see BookStep).
+    /// `debtDirection`, as of the last `look_back`.
     prev: Option<PrevStep>,
     cache: Option<Cache>,
 }
@@ -55,8 +55,7 @@ pub struct DirectStep {
 #[derive(Clone, Copy, Debug)]
 struct PrevStep {
     line_quality_in: u32,
-    debt_dir_reverse: DebtDirection,
-    debt_dir_forward: DebtDirection,
+    debt_dir: DebtDirection,
     direct_src: Option<[u8; 20]>,
     is_book: bool,
 }
@@ -70,8 +69,7 @@ impl DirectStep {
         let kind = if ctx.offer_crossing == OfferCrossing::No { DirectKind::Payment } else { DirectKind::OfferCrossing };
         let prev = prev.map(|p| PrevStep {
             line_quality_in: p.line_quality_in(sb),
-            debt_dir_reverse: p.debt_direction(sb, StrandDirection::Reverse),
-            debt_dir_forward: p.debt_direction(sb, StrandDirection::Forward),
+            debt_dir: p.debt_direction(sb, StrandDirection::Reverse),
             direct_src: p.direct_step_src_acct(),
             is_book: p.book_step_book().is_some(),
         });
@@ -151,16 +149,11 @@ impl DirectStep {
         (src_q_out, dst_q_in)
     }
 
-    fn qualities(&self, sb: &PaymentSandbox, src_debt_dir: DebtDirection, strand_dir: StrandDirection) -> (u32, u32) {
+    fn qualities(&self, sb: &PaymentSandbox, src_debt_dir: DebtDirection) -> (u32, u32) {
         if redeems(src_debt_dir) {
             return self.qualities_src_redeems(sb);
         }
-        let prev_dir = match (self.prev, strand_dir) {
-            (Some(p), StrandDirection::Reverse) => p.debt_dir_reverse,
-            (Some(p), StrandDirection::Forward) => p.debt_dir_forward,
-            (None, _) => DebtDirection::Issues,
-        };
-        self.qualities_src_issues(sb, prev_dir)
+        self.qualities_src_issues(sb, self.prev.map_or(DebtDirection::Issues, |p| p.debt_dir))
     }
 
     /// The issuer `rippleCredit` moves the amount in: the destination when
@@ -202,7 +195,7 @@ impl DirectStep {
     pub fn rev_imp(&mut self, sb: &mut PaymentSandbox, out: IouAmount) -> Result<(IouAmount, IouAmount), FlowError> {
         self.cache = None;
         let (max_src_to_dst, src_debt_dir) = self.max_flow(sb, out);
-        let (src_q_out, dst_q_in) = self.qualities(sb, src_debt_dir, StrandDirection::Reverse);
+        let (src_q_out, dst_q_in) = self.qualities(sb, src_debt_dir);
         let asset = self.src_to_dst_asset(src_debt_dir);
         if max_src_to_dst.signum() <= 0 {
             self.cache = Some(Cache { input: IouAmount::ZERO, src_to_dst: IouAmount::ZERO, out: IouAmount::ZERO, src_debt_dir });
@@ -226,7 +219,7 @@ impl DirectStep {
     pub fn fwd_imp(&mut self, sb: &mut PaymentSandbox, input: IouAmount) -> Result<(IouAmount, IouAmount), FlowError> {
         let cache = self.cache.expect("DirectStepI::fwdImp : cache is set");
         let (max_src_to_dst, src_debt_dir) = self.max_flow(sb, cache.src_to_dst);
-        let (src_q_out, dst_q_in) = self.qualities(sb, src_debt_dir, StrandDirection::Forward);
+        let (src_q_out, dst_q_in) = self.qualities(sb, src_debt_dir);
         let asset = self.src_to_dst_asset(src_debt_dir);
         if max_src_to_dst.signum() <= 0 {
             self.cache = Some(Cache { input: IouAmount::ZERO, src_to_dst: IouAmount::ZERO, out: IouAmount::ZERO, src_debt_dir });
@@ -346,6 +339,12 @@ impl Step for DirectStep {
     }
     fn direct_step_accts(&self) -> Option<([u8; 20], [u8; 20])> {
         Some((self.src, self.dst))
+    }
+
+    fn look_back(&mut self, sb: &PaymentSandbox, prev: &dyn Step, dir: StrandDirection) {
+        if let Some(p) = self.prev.as_mut() {
+            (p.line_quality_in, p.debt_dir) = (prev.line_quality_in(sb), prev.debt_direction(sb, dir));
+        }
     }
 
     /// `debtDirection`: the cached direction on a forward pass, else by

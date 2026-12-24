@@ -87,7 +87,7 @@ static PERMISSION_NAMES: LazyLock<HashMap<u64, String>> = LazyLock::new(|| {
 });
 
 /// The codec's JSON respelled as rippled's: UInt64 hex short and in lower case, each path step with its
-/// `type` (account 0x01, currency 0x10, issuer 0x20; `STPathSet::getJson`), which the bytes hold as flags, and
+/// `type` (account 0x01, currency 0x10, issuer 0x20, MPT 0x40; `STPathSet::getJson`), which the bytes hold as flags, and
 /// `PermissionValue` by name.
 pub fn respell(v: &mut Value) {
     match v {
@@ -98,7 +98,8 @@ pub fn respell(v: &mut Value) {
                         if let Some(e) = step.as_object_mut() {
                             let t = u64::from(e.contains_key("account"))
                                 | (if e.contains_key("currency") { 0x10 } else { 0 })
-                                | (if e.contains_key("issuer") { 0x20 } else { 0 });
+                                | (if e.contains_key("issuer") { 0x20 } else { 0 })
+                                | (if e.contains_key("mpt_issuance_id") { 0x40 } else { 0 });
                             e.insert("type".into(), json!(t));
                         }
                     }
@@ -429,7 +430,8 @@ mod tests {
         let mut v = json!({
             "OwnerNode": "0000000000000E30", "IndexNext": "0000000000000000", "ExchangeRate": "4F205ADBF46F1800",
             "MaximumAmount": "100", "Sequence": 5,
-            "Paths": [[{"currency": "USD", "issuer": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}, {"account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}]],
+            "Paths": [[{"currency": "USD", "issuer": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}, {"account": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}],
+                      [{"mpt_issuance_id": "00".repeat(24)}, {"mpt_issuance_id": "00".repeat(24), "issuer": "rrrrrrrrrrrrrrrrrrrrrhoLvTp"}]],
             "AffectedNodes": [{"ModifiedNode": {"FinalFields": {"HighNode": "000000000000032F"}}}],
             "Permissions": [{"Permission": {"PermissionValue": 28}}, {"Permission": {"PermissionValue": 65_537}},
                             {"Permission": {"PermissionValue": 70_000}}],
@@ -443,6 +445,7 @@ mod tests {
         assert_eq!(v["MaximumAmount"], "100", "base 10 stays");
         assert_eq!(v["Paths"][0][0]["type"], 48);
         assert_eq!(v["Paths"][0][1]["type"], 1);
+        assert_eq!((&v["Paths"][1][0]["type"], &v["Paths"][1][1]["type"]), (&json!(64), &json!(96)), "a token, alone and with its issuer");
         assert_eq!(v["AffectedNodes"][0]["ModifiedNode"]["FinalFields"]["HighNode"], "32f", "inside records too");
     }
 

@@ -591,19 +591,7 @@ fn amount_asset(v: &serde_json::Value) -> Option<Asset> {
     if v.get("mpt_issuance_id").is_some() {
         return crate::tx::mpt::parse_asset(v).map(|a| Asset::from(&a));
     }
-    let cur = v.get("currency").and_then(|c| c.as_str()).and_then(|s| {
-        if s.len() == 40 {
-            let raw = hex::decode(s).ok()?;
-            <[u8; 20]>::try_from(raw.as_slice()).ok()
-        } else if s.len() == 3 && s != "XRP" {
-            // A standard three-letter code: bytes 12..15 of the 20-byte form.
-            let mut c = [0u8; 20];
-            c[12..15].copy_from_slice(s.as_bytes());
-            Some(c)
-        } else {
-            None
-        }
-    })?;
+    let cur = v.get("currency").and_then(|c| c.as_str()).filter(|s| *s != "XRP").and_then(crate::tx::offer::currency20)?;
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
     Some(Asset::iou(cur, issuer))
 }

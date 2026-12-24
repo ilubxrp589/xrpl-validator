@@ -113,6 +113,23 @@ impl SHAMap {
         out
     }
 
+    /// The first key after `key` (`SHAMap::upper_bound`), found down one path of the tree.
+    pub fn succ(&self, key: &Hash256) -> Option<Hash256> {
+        // `on_path`: everything above is as in `key`, so what is below may still be at or before it.
+        fn first(node: &SHAMapNode, key: &Hash256, depth: usize, on_path: bool) -> Option<Hash256> {
+            match node {
+                SHAMapNode::Leaf(leaf) => (!on_path || leaf.key().0 > key.0).then(|| *leaf.key()),
+                SHAMapNode::Inner(inner) => {
+                    let byte = key.0.get(depth / 2).copied().unwrap_or(0);
+                    let own = if depth % 2 == 0 { byte >> 4 } else { byte & 0x0F };
+                    let from = if on_path { own } else { 0 };
+                    (from..16).find_map(|i| first(inner.get_child_node(i)?, key, depth + 1, on_path && i == own))
+                }
+            }
+        }
+        first(&self.root, key, 0, true)
+    }
+
     pub fn lookup(&self, key: &Hash256) -> Option<&[u8]> {
         lookup_in(&self.root, key, 0)
     }

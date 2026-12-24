@@ -683,196 +683,6 @@ pub(crate) fn fee_n(tfee: u16) -> Me {
     n_norm((tfee as u128, -5))
 }
 
-/// `feeMultHalf` — half the trading fee is charged on a single-asset deposit,
-/// because only the half that crosses the pool pays it.
-fn fee_half_n(tfee: u16) -> Me {
-    n_div(fee_n(tfee), N_TWO, Rnd::Near)
-}
-
-/// rippled `lpTokensOut` (AMMHelpers.cpp, "Equation 3") — the LP tokens minted
-/// by a SINGLE-ASSET deposit of `deposit` into a pool holding `balance` of that
-/// asset, against `lpt` outstanding:
-///
-/// ```text
-/// f1 = 1 - tfee/100000
-/// f2 = (1 - tfee/200000) / f1
-/// r  = deposit / balance
-/// c  = sqrt(f2^2 + r/f1) - f2
-/// t  = lpt * (r - c) / (1 + c)
-/// ```
-///
-/// Only the final multiply is directed — fixAMMv1_3 does it Downward, commented
-/// "minimize tokens out"; every intermediate runs at the ambient ToNearest.
-/// ⚠ The doc comment ABOVE the function in rippled writes the root as
-/// `sqrt(f2**2 - b/(B*f1))`; the CODE adds. Trust the code — with a minus the
-/// root goes imaginary for any real deposit.
-///
-/// Pinned to mainnet #105719563 `98A6B1C4`: 4435 PLX into a 1793413.846406219
-/// pool at fee 250 against 152935.7034799657 LPT mints 188.7469143481687.
-pub(crate) fn lp_tokens_out(balance: Me, deposit: Me, lpt: Me, tfee: u16) -> Me {
-    if balance.0 == 0 || deposit.0 == 0 || lpt.0 == 0 {
-        return (0, 0);
-    }
-    let f1 = n_sub(N_ONE, fee_n(tfee), Rnd::Near);
-    if f1.0 == 0 {
-        return (0, 0);
-    }
-    let f2 = n_div(n_sub(N_ONE, fee_half_n(tfee), Rnd::Near), f1, Rnd::Near);
-    let r = n_div(deposit, balance, Rnd::Near);
-    let under = n_add(n_mul(f2, f2, Rnd::Near), n_div(r, f1, Rnd::Near), Rnd::Near);
-    let c = n_sub(n_sqrt(under), f2, Rnd::Near);
-    let num = n_sub(r, c, Rnd::Near);
-    if num.0 == 0 {
-        return (0, 0);
-    }
-    // `multiply(lptAMMBalance, frac, Downward)` (AMMHelpers.cpp:78, 292-298):
-    // the product and its `toSTAmount` under one Downward guard.
-    st_iou(n_mul(lpt, n_div(num, n_add(N_ONE, c, Rnd::Near), Rnd::Near), Rnd::Down), Rnd::Down)
-}
-
-/// rippled `ammAssetIn` (AMMHelpers.cpp, "Equation 4") — the single-asset
-/// deposit that mints exactly `lp_tokens`, i.e. Equation 3 solved for the
-/// asset:
-///
-/// ```text
-/// f1 = 1 - tfee/100000,  f2 = (1 - tfee/200000)/f1
-/// t1 = lp_tokens/lpt,  t2 = 1 + t1,  d = f2 - t1/t2
-/// a  = 1/t2^2,  b = 2d/t2 - 1/f1,  c = d^2 - f2^2
-/// frac = (-b + sqrt(b^2 - 4ac)) / (2a)          (solveQuadraticEq)
-/// in   = multiply(balance, frac, UPWARD)        ("maximize deposit")
-/// ```
-///
-/// ⚠ `c` is NEGATIVE in every real regime (d < f2), so `-4ac` ADDS to the
-/// discriminant; `b` is positive, so the root is `sqrt(D) - b` — a cancellation
-/// of two ~1.0 values down to ~3e-4. rippled cancels identically, so mirroring
-/// it is the point; do not "improve" it algebraically.
-/// Signs are tracked explicitly because `Me` is unsigned.
-pub(crate) fn amm_asset_in(balance: Me, lpt: Me, lp_tokens: Me, tfee: u16, xrp: bool) -> Option<Me> {
-    if balance.0 == 0 || lpt.0 == 0 || lp_tokens.0 == 0 {
-        return None;
-    }
-    let f1 = n_sub(N_ONE, fee_n(tfee), Rnd::Near);
-    if f1.0 == 0 {
-        return None;
-    }
-    let f2 = n_div(n_sub(N_ONE, fee_half_n(tfee), Rnd::Near), f1, Rnd::Near);
-    let t1 = n_div(lp_tokens, lpt, Rnd::Near);
-    let t2 = n_add(N_ONE, t1, Rnd::Near);
-    let t1t2 = n_div(t1, t2, Rnd::Near);
-    let (d, d_neg) = match n_cmp(f2, t1t2) {
-        Ordering::Less => (n_sub(t1t2, f2, Rnd::Near), true),
-        _ => (n_sub(f2, t1t2, Rnd::Near), false),
-    };
-    let a = n_div(N_ONE, n_mul(t2, t2, Rnd::Near), Rnd::Near);
-    if a.0 == 0 {
-        return None;
-    }
-    // b = 2d/t2 - 1/f1
-    let lhs = n_div(n_mul(N_TWO, d, Rnd::Near), t2, Rnd::Near);
-    let rhs = n_div(N_ONE, f1, Rnd::Near);
-    let (b, b_neg) = if d_neg {
-        (n_add(lhs, rhs, Rnd::Near), true)
-    } else {
-        match n_cmp(lhs, rhs) {
-            Ordering::Less => (n_sub(rhs, lhs, Rnd::Near), true),
-            _ => (n_sub(lhs, rhs, Rnd::Near), false),
-        }
-    };
-    // c = d^2 - f2^2
-    let (d2, f22) = (n_mul(d, d, Rnd::Near), n_mul(f2, f2, Rnd::Near));
-    let (c, c_neg) = match n_cmp(d2, f22) {
-        Ordering::Less => (n_sub(f22, d2, Rnd::Near), true),
-        _ => (n_sub(d2, f22, Rnd::Near), false),
-    };
-    // D = b^2 - 4ac
-    let b2 = n_mul(b, b, Rnd::Near);
-    let four_ac = n_mul(n_mul(N_FOUR, a, Rnd::Near), c, Rnd::Near);
-    let disc = if c_neg {
-        n_add(b2, four_ac, Rnd::Near)
-    } else if n_cmp(b2, four_ac) == Ordering::Less {
-        return None;
-    } else {
-        n_sub(b2, four_ac, Rnd::Near)
-    };
-    let root = n_sqrt(disc);
-    let num = if b_neg {
-        n_add(root, b, Rnd::Near)
-    } else if n_cmp(root, b) != Ordering::Greater {
-        return None;
-    } else {
-        n_sub(root, b, Rnd::Near)
-    };
-    let frac = n_div(num, n_mul(N_TWO, a, Rnd::Near), Rnd::Near);
-    if frac.0 == 0 {
-        return None;
-    }
-    Some(to_amount(n_mul(balance, frac, Rnd::Up), xrp, Rnd::Up))
-}
-
-/// rippled `adjustAssetInByTokens` (AMMHelpers.cpp) — a single-asset deposit
-/// pays what the ADJUSTED tokens are actually worth, not what was asked for.
-///
-/// `ammAssetIn` rounds the asset UP, so it can land ABOVE the requested amount;
-/// rippled's comment is literally "Rounding didn't work the right way". It then
-/// pulls the request down by the overshoot, re-derives the tokens from that
-/// smaller amount, and re-prices — returning `min(amount, assetAdj)`.
-///
-/// #105813899 `2C8C37F9` is the specimen: 396118 drops requested, mainnet
-/// deposits **396117** and mints for that, which is why its LP credit is
-/// 0.0651047 lower than a mint priced on the full 396118.
-pub(crate) fn adjust_asset_in_by_tokens(
-    balance: Me,
-    amount: Me,
-    lpt: Me,
-    tokens: Me,
-    tfee: u16,
-    xrp: bool,
-) -> (Me, Me) {
-    let Some(mut asset_adj) = amm_asset_in(balance, lpt, tokens, tfee, xrp) else {
-        return (tokens, amount);
-    };
-    let mut tokens_adj = tokens;
-    if n_cmp(asset_adj, amount) == Ordering::Greater {
-        // rippled (AMMHelpers.cpp adjustAssetInByTokens, fixAMMv1_3):
-        //     adjAmount = amount - (assetAdj - amount);
-        //     t         = lpTokensOut(balance, adjAmount, lptAMMBalance, tfee);
-        //     tokensAdj = adjustLPTokens(lptAMMBalance, t, IsDeposit::Yes);
-        // and the caller refuses `tokensAdj == 0` with tecAMM_INVALID_TOKENS
-        // (a negative one dies the same way in deposit(): "adjusted tokens
-        // zero"). So a deposit whose rounded-up asset-in overshoots by as much
-        // as it is worth — the adjusted amount reaching zero, or the tokens
-        // it buys rounding to zero — yields NO tokens: the answer is the
-        // refusal, not the unadjusted grant.
-        //
-        // Finding 108 (#106724081 8DC704493796): a tfSingleAsset deposit of
-        // ONE drop into the XRP/SPY pool (23,896,311.69 LP tokens). The drop
-        // is worth 0.00117353 LP tokens, ammAssetIn for those rounds up to
-        // 2 drops, the adjusted amount is 0, and mainnet answers
-        // tecAMM_INVALID_TOKENS, fee only. We bailed out with the original
-        // tokens and minted them.
-        // `amount - (assetAdj - amount)` on STAmounts (AMMHelpers.cpp:381).
-        let over = st_amount(n_sub(asset_adj, amount, Rnd::Near), xrp, Rnd::Near);
-        let adj_amount = st_amount(n_sub(amount, over, Rnd::Near), xrp, Rnd::Near);
-        if adj_amount.0 == 0 {
-            return ((0, 0), amount);
-        }
-        let t = adjust_lp_tokens(lpt, lp_tokens_out(balance, adj_amount, lpt, tfee), true);
-        if t.0 == 0 {
-            return ((0, 0), amount);
-        }
-        tokens_adj = t;
-        match amm_asset_in(balance, lpt, tokens_adj, tfee, xrp) {
-            Some(v) => asset_adj = v,
-            None => return ((0, 0), amount),
-        }
-    }
-    let deposited = match n_cmp(amount, asset_adj) {
-        Ordering::Less => amount,
-        _ => asset_adj,
-    };
-    (tokens_adj, deposited)
-}
-
 /// rippled `adjustAssetOutByTokens` (AMMHelpers.cpp) — the withdraw mirror of
 /// `adjust_asset_in_by_tokens`. A single-asset withdrawal pays what the
 /// ADJUSTED tokens are worth, not what was asked for.
@@ -897,15 +707,16 @@ pub(crate) fn adjust_asset_out_by_tokens(
         // `amount - (assetAdj - amount)` on STAmounts (AMMHelpers.cpp:405).
         let over = st_amount(n_sub(asset_adj, amount, Rnd::Near), xrp, Rnd::Near);
         let adj_amount = st_amount(n_sub(amount, over, Rnd::Near), xrp, Rnd::Near);
+        // Finding 474: where the smaller amount is worth no tokens there are none, which the caller refuses; not what was asked for at first.
         if adj_amount.0 == 0 {
-            return (tokens, amount);
+            return ((0, 0), amount);
         }
         let Some(t) = lp_tokens_in(balance, adj_amount, lpt, tfee) else {
-            return (tokens, amount);
+            return ((0, 0), amount);
         };
         let t = adjust_lp_tokens(lpt, t, false);
         if t.0 == 0 {
-            return (tokens, amount);
+            return ((0, 0), amount);
         }
         tokens_adj = t;
         match amm_asset_out(balance, lpt, tokens_adj, tfee, xrp) {
@@ -976,8 +787,13 @@ pub(crate) fn st_iou(x: Me, rnd: Rnd) -> Me {
     if large_scale() {
         to_amount_ambient(x, false, rnd, rnd)
     } else {
-        x
+        smallest(x)
     }
+}
+
+/// `IOUAmount`'s own floor: below 1e-81 it is nothing (findings 498 to 500). Beyond the largest it throws, which is the caller's to see.
+fn smallest(x: Me) -> Me {
+    if x.0 != 0 && crate::tx::offer::norm16(x).1 < -96 { (0, 0) } else { x }
 }
 
 /// [`st_iou`] for an amount that may be XRP: whole drops are left alone
@@ -1006,11 +822,11 @@ pub(crate) fn to_amount_ambient(x: Me, xrp: bool, rnd: Rnd, ambient: Rnd) -> Me 
             // to an amount's sixteen (IOUAmount.cpp:28-37, STAmount.h:567-583).
             let mode = rounding(ambient);
             return match me_number(x, mode).and_then(|n| n.iou_parts(mode)) {
-                Ok((false, m, e)) => (m as u128, e),
+                Ok((false, m, e)) => smallest((m as u128, e)),
                 _ => (0, 0),
             };
         }
-        return n_norm(x);
+        return smallest(n_norm(x));
     }
     // `XRPAmount{Number}` is `Number::operator rep()` (tx::number `to_drops`):
     // the fraction's digits go through the guard and the mode decides the
@@ -1105,7 +921,9 @@ pub(crate) fn swap_asset_out(pool_in: Me, pool_out: Me, asset_out: Me, tfee: u16
     let den = n_sub(pool_out, asset_out, Rnd::Down);
     let den = if out_xrp { den } else { to_amount_ambient(den, false, Rnd::Down, Rnd::Down) };
     if den.0 == 0 {
-        return None;
+        // `denom.signum() <= 0`: the most that there can be (`toMaxAmount`). Where all is asked for the callers have no use for that.
+        let most = if in_xrp { (100_000_000_000_000_000, 0) } else { (9_999_999_999_999_999, 80) };
+        return n_cmp(asset_out, pool_out).is_lt().then_some(most);
     }
     let ratio = n_div(num, den, Rnd::Up);
     let num2 = n_sub(ratio, pool_in, Rnd::Up);
@@ -2850,37 +2668,8 @@ mod tests {
         assert_eq!(amm_lp_tokens((0, 0), (10, 0)), (0, 0));
     }
 
-    /// Equation 3 against #105719563 `98A6B1C4`'s pool: 4435 PLX into
-    /// 1793413.846406219 at fee 250, against 152935.7034799657 LPT.
-    ///
-    /// ⚠ Asserted with a TOLERANCE, deliberately. `c = sqrt(f2^2 + r/f1) - f2`
-    /// subtracts two ~1.0012 values to get ~0.00124, so ~3 digits die in the
-    /// cancellation and the last few digits of the result depend on the
-    /// mantissa width — and rippled's `Number` has three configurable scales
-    /// (Small 16-digit, LargeLegacy/Large 19-digit) where our `Me` only ever
-    /// models 16. Pinning an exact string here would assert our own rounding,
-    /// not rippled's. Exactness is judged where it is observable: DX_VALCHECK
-    /// on the stored LPTokenBalance and LP trust line.
     #[test]
-    fn single_asset_deposit_mints_mainnets_lp_tokens() {
-        let minted = lp_tokens_out(
-            me("1793413.846406219"),
-            me("4435"),
-            me("152935.7034799657"),
-            250,
-        );
-        let got: f64 = crate::tx::offer::me_to_value_string(minted).parse().unwrap();
-        let exact = 188.746914348168_72_f64; // 50-digit reference of Equation 3
-        assert!(
-            ((got - exact) / exact).abs() < 1e-11,
-            "Equation 3 gave {got}, expected ≈{exact}"
-        );
-
-        // Shape guards: a fee-free pool still mints, and nothing is minted for
-        // a zero deposit or against a pool with no tokens outstanding.
-        assert!(lp_tokens_out(me("1000"), me("100"), me("500"), 0).0 > 0);
-        assert_eq!(lp_tokens_out(me("1000"), (0, 0), me("500"), 250), (0, 0));
-        assert_eq!(lp_tokens_out(me("1000"), me("100"), (0, 0), 250), (0, 0));
+    fn the_mint_is_quantised_to_the_pools_last_digit() {
         // fixAMMv1_3 then quantizes the mint to the POOL's ulp: #105666725
         // 4FAE75AC's pool is 22752296.08014551 (ulp 1e-8), so Equation 3's
         // 32.98772104121774 is credited as exactly 32.98772104.
@@ -2893,11 +2682,6 @@ mod tests {
         );
         // A pool small enough to represent the whole amount leaves it alone.
         assert_eq!(adjust_lp_tokens_out(me("10"), me("1.5")), me("1.5"));
-
-        // Charging a fee mints strictly fewer tokens for the same deposit.
-        let free = lp_tokens_out(me("1000"), me("100"), me("500"), 0);
-        let charged = lp_tokens_out(me("1000"), me("100"), me("500"), 1000);
-        assert!(n_cmp(charged, free) == Ordering::Less);
     }
 
     fn me(s: &str) -> Me {

@@ -7,12 +7,8 @@
 //! page may hold. Every owner with tokens has a "max" page at bound
 //! `FFFF…FF`; earlier pages (from splits) chain via `PreviousPageMin` /
 //! `NextPageMin` (full 64-hex page keys). A token with low-96 `t` belongs on
-//! the first page (ascending bound order) whose bound ≥ `t`.
-//!
-//! Page splitting on overflow (> 32 tokens) is not implemented yet — none of
-//! the differential corpus exercises a split; `page_insert` appends past 32
-//! rather than splitting, which will surface as a mutation divergence the day
-//! a split case appears.
+//! the first page (ascending bound order) whose bound > `t`, found by the
+//! keys, not along the links.
 
 use xrpl_core::types::Hash256;
 
@@ -84,35 +80,19 @@ fn entry_id(entry: &serde_json::Value) -> String {
         .to_uppercase()
 }
 
-/// Find the page a token with `id` belongs on: walk backward from the max
-/// page while the previous page's bound still covers the token's low-96.
+/// `locatePage`: the page a token with `id` is on, or belongs on: the first of the owner's pages whose key is STRICTLY above the token's
+/// (#106008702 0740822A: a token whose low 96 bits are a page's own belongs one page later). By the keys alone: a page behind a gap in the links,
+/// as two accounts of the main network have it from before fixNFTokenPageLinks, is the owner's like any other (finding 480).
 pub fn find_page(sandbox: &Sandbox, owner: &[u8; 20], id: &Hash256) -> Option<Hash256> {
-    let t = low96(id);
-    let mut candidate = max_page_key(owner);
-    read_page(sandbox, &candidate)?;
-    for _ in 0..100_000 {
-        let page = read_page(sandbox, &candidate)?;
-        let Some(prev) = parse_page_ref(page.get("PreviousPageMin")) else {
-            break;
-        };
-        let mut prev_bound = [0u8; 12];
-        prev_bound.copy_from_slice(&prev.0[20..32]);
-        // STRICTLY greater: "The low 96-bits of NFT ID must be strictly
-        // less than the low 96-bits of the enclosing page's index"
-        // (NFTokenHelpers.cpp:180-184), and getPageForToken looks for the
-        // first page with a key strictly greater than nftpage(base, id).
-        // A page whose bound EQUALS the token's low96 cannot hold it — the
-        // token belongs one page later. The inclusive walk sent #106008702
-        // 0740822A's token (low96 == the BAE35151… boundary, a returning
-        // token whose id once DEFINED that split) into the 21-slot page,
-        // skipping the FULL E6061704… page mainnet splits (7v9).
-        if prev_bound > t && read_page(sandbox, &prev).is_some() {
-            candidate = prev;
-        } else {
-            break;
-        }
-    }
-    Some(candidate)
+    let last = max_page_key(owner);
+    // The last page's key is all ones below the owner, so nothing of the owner's is above it.
+    sandbox.succ(&page_key(owner, &low96(id)), &last).or_else(|| sandbox.exists(&last).then_some(last))
+}
+
+/// Whether the owner has any page at all (`succ(nftokenPageMin, nftokenPageMax.next())`).
+pub fn has_pages(sandbox: &Sandbox, owner: &[u8; 20]) -> bool {
+    let last = max_page_key(owner);
+    sandbox.exists(&last) || sandbox.succ(&page_key(owner, &[0; 12]), &last).is_some()
 }
 
 /// Insert a token entry (`{"NFToken": {"NFTokenID": …, "URI"?: …}}`) into the
@@ -151,7 +131,7 @@ fn next_id(id: &Hash256) -> Hash256 {
 /// of tokens sharing the middle token's low-96 bits, because "all equivalent
 /// NFTs must be kept on the same page", so the split may be lopsided.
 ///
-/// Returns true when a page was created (the caller owes OwnerCount +1).
+/// `Some(true)`: a page was created (the caller owes OwnerCount +1). `None`: no page can take it (finding 449).
 fn split_and_insert(
     sandbox: &mut Sandbox,
     owner: &[u8; 20],
@@ -159,14 +139,14 @@ fn split_and_insert(
     cp: &mut serde_json::Value,
     entry: serde_json::Value,
     id: &Hash256,
-) -> bool {
+) -> Option<bool> {
     let mut narr: Vec<serde_json::Value> =
         cp["NFTokens"].as_array().cloned().unwrap_or_default();
     if narr.len() != PAGE_MAX {
-        return false;
+        return Some(false);
     }
     let half = PAGE_MAX / 2;
-    let Some(mid) = entry_hash(&narr[half - 1]) else { return false };
+    let mid = entry_hash(&narr[half - 1])?;
     let cmp = low96(&mid);
 
     // First entry at or past the midpoint whose low-96 differs from cmp.
@@ -180,12 +160,12 @@ fn split_and_insert(
             .iter()
             .position(|o| entry_hash(o).map(|h| low96(&h) == cmp).unwrap_or(false));
     }
-    let Some(mut split) = split else { return false };
+    let mut split = split?;
 
     if split == 0 {
         // The whole page is one equivalence class.
         match low96(id).cmp(&cmp) {
-            std::cmp::Ordering::Equal => return false, // cannot be stored
+            std::cmp::Ordering::Equal => return None, // cannot be stored
             std::cmp::Ordering::Greater => split = narr.len(), // keep all, new token goes alone
             std::cmp::Ordering::Less => {}             // move all, new token goes alone
         }
@@ -197,11 +177,9 @@ fn split_and_insert(
     // of the enclosing page's index", so a full lower half is keyed one above
     // its largest token.
     let token_for_new_page = if narr.len() == PAGE_MAX {
-        let Some(last) = entry_hash(&narr[PAGE_MAX - 1]) else { return false };
-        next_id(&last)
+        next_id(&entry_hash(&narr[PAGE_MAX - 1])?)
     } else {
-        let Some(first) = carr.first().and_then(entry_hash) else { return false };
-        first
+        carr.first().and_then(entry_hash)?
     };
     let np_key = page_key(owner, &low96(&token_for_new_page));
 
@@ -234,14 +212,15 @@ fn split_and_insert(
 
     sandbox.write(np_key, serde_json::to_vec(&np).unwrap_or_default());
     sandbox.write(*cp_key, serde_json::to_vec(cp).unwrap_or_default());
-    true
+    Some(true)
 }
 
-pub fn page_insert(sandbox: &mut Sandbox, owner: &[u8; 20], entry: serde_json::Value) -> bool {
+/// `insertToken`: whether a page was created for it (the caller owes OwnerCount +1); `None` is tecNO_SUITABLE_NFTOKEN_PAGE.
+pub fn page_insert(sandbox: &mut Sandbox, owner: &[u8; 20], entry: serde_json::Value) -> Option<bool> {
     let id_hex = entry_id(&entry);
-    let Ok(idb) = hex::decode(&id_hex) else { return false };
+    let Ok(idb) = hex::decode(&id_hex) else { return Some(false) };
     if idb.len() != 32 {
-        return false;
+        return Some(false);
     }
     let mut id = [0u8; 32];
     id.copy_from_slice(&idb);
@@ -279,7 +258,7 @@ pub fn page_insert(sandbox: &mut Sandbox, owner: &[u8; 20], entry: serde_json::V
                     .unwrap_or(arr.len());
                 arr.insert(pos, entry);
                 sandbox.write(pk, serde_json::to_vec(&page).unwrap_or_default());
-                return false;
+                return Some(false);
             }
         }
     }
@@ -305,7 +284,7 @@ pub fn page_insert(sandbox: &mut Sandbox, owner: &[u8; 20], entry: serde_json::V
         max_page_key(owner),
         serde_json::to_vec(&page).unwrap_or_default(),
     );
-    true
+    Some(true)
 }
 
 /// Result of removing a token from an owner's pages.
@@ -381,164 +360,120 @@ pub struct PageRemoval {
     pub pages_merged: u32,
 }
 
-/// Remove the token `id` from the owner's pages, searching the chain by
-/// membership (robust against bound drift). Deleting an emptied page relinks
-/// its neighbours' NextPageMin/PreviousPageMin.
+/// `removeToken`: take the token `id` off its page. Deleting an emptied page relinks its neighbours' NextPageMin/PreviousPageMin.
 pub fn page_remove(sandbox: &mut Sandbox, owner: &[u8; 20], id: &Hash256) -> Option<PageRemoval> {
     let id_hex = hex::encode_upper(id.0);
-    let mut cur = max_page_key(owner);
-    for _ in 0..100_000 {
-        let Some(mut page) = read_page(sandbox, &cur) else { return None };
-        let found = page["NFTokens"]
-            .as_array()
-            .map(|a| a.iter().any(|e| entry_id(e) == id_hex))
-            .unwrap_or(false);
-        if !found {
-            let Some(prev) = parse_page_ref(page.get("PreviousPageMin")) else {
-                return None;
-            };
-            cur = prev;
-            continue;
+    let (cur, mut page) = locate_token(sandbox, owner, id)?;
+    let mut removed = serde_json::Value::Null;
+    if let Some(arr) = page.get_mut("NFTokens").and_then(|v| v.as_array_mut()) {
+        if let Some(pos) = arr.iter().position(|e| entry_id(e) == id_hex) {
+            removed = arr.remove(pos);
         }
-        let mut removed = serde_json::Value::Null;
-        if let Some(arr) = page.get_mut("NFTokens").and_then(|v| v.as_array_mut()) {
-            if let Some(pos) = arr.iter().position(|e| entry_id(e) == id_hex) {
-                removed = arr.remove(pos);
-            }
-        }
-        let empty = page["NFTokens"].as_array().map(|a| a.is_empty()).unwrap_or(true);
-        if !empty {
-            sandbox.write(cur, serde_json::to_vec(&page).unwrap_or_default());
-            // A page that merely SHRANK still has to be consolidated with its
-            // neighbours — rippled removeToken: "The current page isn't empty.
-            // Update it and then try to consolidate pages. Note that this
-            // consolidation attempt may actually merge three pages into one!"
-            //
-            // #105952436 41292DD9E9B4: the seller's chain is 228A/233D/243B and
-            // the sold token lived in 243B. Losing it let 233D merge into 243B,
-            // so mainnet Deletes 233D and Modifies 228A (relinked) — 9 nodes to
-            // our 7. We removed the token and stopped.
-            let prev = parse_page_ref(page.get("PreviousPageMin"));
-            let next = parse_page_ref(page.get("NextPageMin"));
-            let mut pages_merged = 0u32;
-            if let Some(pk) = prev {
-                if merge_pages(sandbox, &pk, &cur) {
-                    pages_merged += 1;
-                }
-            }
-            if let Some(nk) = next {
-                if merge_pages(sandbox, &cur, &nk) {
-                    pages_merged += 1;
-                }
-            }
-            return Some(PageRemoval { entry: removed, page_deleted: false, pages_merged });
-        }
-        // Page emptied — delete it and relink neighbours.
+    }
+    let empty = page["NFTokens"].as_array().map(|a| a.is_empty()).unwrap_or(true);
+    if !empty {
+        sandbox.write(cur, serde_json::to_vec(&page).unwrap_or_default());
+        // A page that merely SHRANK still has to be consolidated with its
+        // neighbours — rippled removeToken: "The current page isn't empty.
+        // Update it and then try to consolidate pages. Note that this
+        // consolidation attempt may actually merge three pages into one!"
+        //
+        // #105952436 41292DD9E9B4: the seller's chain is 228A/233D/243B and
+        // the sold token lived in 243B. Losing it let 233D merge into 243B,
+        // so mainnet Deletes 233D and Modifies 228A (relinked) — 9 nodes to
+        // our 7. We removed the token and stopped.
         let prev = parse_page_ref(page.get("PreviousPageMin"));
         let next = parse_page_ref(page.get("NextPageMin"));
-        // fixNFTokenPageLinks (NFTokenHelpers.cpp:433-467): the owner's LAST
-        // page (the max key) never goes away while an earlier page exists. The
-        // earlier page's tokens move into it, it takes over that page's
-        // PreviousPageMin (relinking the page before, if any), and the EARLIER
-        // page is erased — one page fewer, as with a plain delete.
-        if let Some(pk) = prev {
-            if cur == max_page_key(owner)
-                && super::amendments::enabled(sandbox, FIX_NFTOKEN_PAGE_LINKS)
-            {
-                if let Some(pp) = read_page(sandbox, &pk) {
-                    page["NFTokens"] = pp["NFTokens"].clone();
-                    match parse_page_ref(pp.get("PreviousPageMin")) {
-                        Some(ppk) => {
-                            page["PreviousPageMin"] = serde_json::json!(hex::encode_upper(ppk.0));
-                            if let Some(mut np) = read_page(sandbox, &ppk) {
-                                np["NextPageMin"] = serde_json::json!(hex::encode_upper(cur.0));
-                                sandbox.write(ppk, serde_json::to_vec(&np).unwrap_or_default());
-                            }
-                        }
-                        None => {
-                            page.as_object_mut().map(|o| o.remove("PreviousPageMin"));
-                        }
-                    }
-                    sandbox.write(cur, serde_json::to_vec(&page).unwrap_or_default());
-                    sandbox.delete(pk);
-                    return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged: 0 });
-                }
-            }
-        }
-        sandbox.delete(cur);
-        if let Some(pk) = prev {
-            if let Some(mut pp) = read_page(sandbox, &pk) {
-                match next {
-                    Some(n) => pp["NextPageMin"] = serde_json::json!(hex::encode_upper(n.0)),
-                    None => {
-                        pp.as_object_mut().map(|o| o.remove("NextPageMin"));
-                    }
-                }
-                sandbox.write(pk, serde_json::to_vec(&pp).unwrap_or_default());
-            }
-        }
-        if let Some(nk) = next {
-            if let Some(mut np) = read_page(sandbox, &nk) {
-                match prev {
-                    Some(p) => np["PreviousPageMin"] = serde_json::json!(hex::encode_upper(p.0)),
-                    None => {
-                        np.as_object_mut().map(|o| o.remove("PreviousPageMin"));
-                    }
-                }
-                sandbox.write(nk, serde_json::to_vec(&np).unwrap_or_default());
-            }
-        }
-        // removeToken (NFTokenHelpers.cpp:500-511) then tries to consolidate
-        // the two pages that now neighbour each other ("should always return
-        // false", kept by rippled in case that analysis is wrong).
         let mut pages_merged = 0u32;
-        if let (Some(pk), Some(nk)) = (prev, next) {
-            if merge_pages(sandbox, &pk, &nk) {
+        if let Some(pk) = prev {
+            if merge_pages(sandbox, &pk, &cur) {
                 pages_merged += 1;
             }
         }
-        return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged });
+        if let Some(nk) = next {
+            if merge_pages(sandbox, &cur, &nk) {
+                pages_merged += 1;
+            }
+        }
+        return Some(PageRemoval { entry: removed, page_deleted: false, pages_merged });
     }
-    None
+    // Page emptied — delete it and relink neighbours.
+    let prev = parse_page_ref(page.get("PreviousPageMin"));
+    let next = parse_page_ref(page.get("NextPageMin"));
+    // fixNFTokenPageLinks (NFTokenHelpers.cpp:433-467): the owner's LAST
+    // page (the max key) never goes away while an earlier page exists. The
+    // earlier page's tokens move into it, it takes over that page's
+    // PreviousPageMin (relinking the page before, if any), and the EARLIER
+    // page is erased — one page fewer, as with a plain delete.
+    if let Some(pk) = prev {
+        if cur == max_page_key(owner)
+            && super::amendments::enabled(sandbox, FIX_NFTOKEN_PAGE_LINKS)
+        {
+            if let Some(pp) = read_page(sandbox, &pk) {
+                page["NFTokens"] = pp["NFTokens"].clone();
+                match parse_page_ref(pp.get("PreviousPageMin")) {
+                    Some(ppk) => {
+                        page["PreviousPageMin"] = serde_json::json!(hex::encode_upper(ppk.0));
+                        if let Some(mut np) = read_page(sandbox, &ppk) {
+                            np["NextPageMin"] = serde_json::json!(hex::encode_upper(cur.0));
+                            sandbox.write(ppk, serde_json::to_vec(&np).unwrap_or_default());
+                        }
+                    }
+                    None => {
+                        page.as_object_mut().map(|o| o.remove("PreviousPageMin"));
+                    }
+                }
+                sandbox.write(cur, serde_json::to_vec(&page).unwrap_or_default());
+                sandbox.delete(pk);
+                return Some(PageRemoval { entry: removed, page_deleted: true, pages_merged: 0 });
+            }
+        }
+    }
+    sandbox.delete(cur);
+    if let Some(pk) = prev {
+        if let Some(mut pp) = read_page(sandbox, &pk) {
+            match next {
+                Some(n) => pp["NextPageMin"] = serde_json::json!(hex::encode_upper(n.0)),
+                None => {
+                    pp.as_object_mut().map(|o| o.remove("NextPageMin"));
+                }
+            }
+            sandbox.write(pk, serde_json::to_vec(&pp).unwrap_or_default());
+        }
+    }
+    if let Some(nk) = next {
+        if let Some(mut np) = read_page(sandbox, &nk) {
+            match prev {
+                Some(p) => np["PreviousPageMin"] = serde_json::json!(hex::encode_upper(p.0)),
+                None => {
+                    np.as_object_mut().map(|o| o.remove("PreviousPageMin"));
+                }
+            }
+            sandbox.write(nk, serde_json::to_vec(&np).unwrap_or_default());
+        }
+    }
+    // removeToken (NFTokenHelpers.cpp:500-511) then tries to consolidate
+    // the two pages that now neighbour each other ("should always return
+    // false", kept by rippled in case that analysis is wrong).
+    let mut pages_merged = 0u32;
+    if let (Some(pk), Some(nk)) = (prev, next) {
+        if merge_pages(sandbox, &pk, &nk) {
+            pages_merged += 1;
+        }
+    }
+    Some(PageRemoval { entry: removed, page_deleted: true, pages_merged })
 }
 
-/// Find (without modifying) the page holding `id` and return its key + parsed
-/// body — the read-side of `page_remove`, used by NFTokenModify.
-pub fn locate_token(
-    sandbox: &Sandbox,
-    owner: &[u8; 20],
-    id: &Hash256,
-) -> Option<(Hash256, serde_json::Value)> {
+/// `findToken`: the page that holds `id`, its key and body. A token that is not on the page it belongs on is not the owner's.
+pub fn locate_token(sandbox: &Sandbox, owner: &[u8; 20], id: &Hash256) -> Option<(Hash256, serde_json::Value)> {
     let id_hex = hex::encode_upper(id.0);
-    let dx = std::env::var("DX_NFT").is_ok();
-    let mut cur = max_page_key(owner);
-    for hop in 0..100_000 {
-        let Some(page) = read_page(sandbox, &cur) else {
-            if dx {
-                eprintln!("DX_NFT locate hop={hop} PAGE ABSENT {}", hex::encode_upper(cur.0));
-            }
-            return None;
-        };
-        let found = page["NFTokens"]
-            .as_array()
-            .map(|a| a.iter().any(|e| entry_id(e) == id_hex))
-            .unwrap_or(false);
-        if found {
-            return Some((cur, page));
-        }
-        let Some(next) = parse_page_ref(page.get("PreviousPageMin")) else {
-            if dx {
-                eprintln!(
-                    "DX_NFT locate hop={hop} CHAIN END at {} (prev={:?})",
-                    hex::encode_upper(cur.0),
-                    page.get("PreviousPageMin")
-                );
-            }
-            return None;
-        };
-        cur = next;
+    let key = find_page(sandbox, owner, id)?;
+    let page = read_page(sandbox, &key)?;
+    let held = page["NFTokens"].as_array().is_some_and(|a| a.iter().any(|e| entry_id(e) == id_hex));
+    if !held && std::env::var("DX_NFT").is_ok() {
+        eprintln!("DX_NFT locate {id_hex}: not on {}", hex::encode_upper(key.0));
     }
-    None
+    held.then_some((key, page))
 }
 
 #[cfg(test)]
@@ -648,7 +583,7 @@ mod tests {
         let mut sb = Sandbox::new(&state);
         // Low-96 above every existing token, so it belongs in the surviving page.
         let created = page_insert(&mut sb, &owner, tok(0xF0, 0));
-        assert!(created, "a split creates a page, so the caller owes OwnerCount +1");
+        assert_eq!(created, Some(true), "a split creates a page, so the caller owes OwnerCount +1");
 
         let survivor: serde_json::Value =
             serde_json::from_slice(&sb.read(&max_key).expect("max page survives")).unwrap();

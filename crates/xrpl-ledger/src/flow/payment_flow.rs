@@ -35,8 +35,26 @@ use xrpl_core::types::Hash256;
 /// while the model engine in `tx::offer` / `tx::payment` is calibrated at
 /// sixteen digits and has not been audited for nineteen.
 pub fn port_enabled() -> bool {
+    #[cfg(test)]
+    if PORT.with(std::cell::Cell::get) {
+        return true;
+    }
     crate::tx::number::mantissa_scale() != crate::tx::number::MantissaScale::Small
         || std::env::var("XRPL_FLOW_ENGINE").map(|v| v == "port").unwrap_or(false)
+}
+
+#[cfg(test)]
+thread_local! {
+    static PORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with this engine at sixteen digits, as the live validator runs it.
+#[cfg(test)]
+pub(crate) fn with_port<R>(f: impl FnOnce() -> R) -> R {
+    PORT.with(|p| p.set(true));
+    let r = f();
+    PORT.with(|p| p.set(false));
+    r
 }
 
 /// An amount from a transaction field: XRP drops or an IOU with its asset.
@@ -56,20 +74,7 @@ pub fn amount_from_json(v: &serde_json::Value) -> Option<StAmountJson> {
         return Some(StAmountJson { asset: Asset::token(&id), amount: EitherAmount::Mpt(value as i128) });
     }
     let cur = v.get("currency").and_then(|c| c.as_str())?;
-    let currency: [u8; 20] = if cur == "XRP" {
-        [0; 20]
-    } else if cur.len() == 40 {
-        hex::decode(cur).ok().and_then(|b| <[u8; 20]>::try_from(b.as_slice()).ok())?
-    } else {
-        // A 3-letter code: rippled's standard currency layout.
-        let mut c = [0u8; 20];
-        let b = cur.as_bytes();
-        if b.len() != 3 {
-            return None;
-        }
-        c[12..15].copy_from_slice(b);
-        c
-    };
+    let currency = crate::tx::offer::currency20(cur)?;
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
     let (neg, me): (bool, Me) = crate::tx::offer::signed_value(v);
     Some(StAmountJson { asset: Asset::iou(currency, issuer), amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })
@@ -95,8 +100,29 @@ fn quality_of(input: EitherAmount, out: EitherAmount) -> Option<Quality> {
 /// ownerPaysTransferFee, offerCrossing, limitQuality, sendMax, domainID)`
 /// — Flow.cpp. Returns the result; on success the flow's writes are in
 /// `ps`'s live view already (the flow's own view is applied onto it).
+/// What it throws is caught, as a payment and an offer do: tecINTERNAL.
 #[allow(clippy::too_many_arguments)]
 pub fn flow(
+    ps: &mut PaymentSandbox,
+    deliver: &StAmountJson,
+    src: [u8; 20],
+    dst: [u8; 20],
+    paths: &[Vec<PathElement>],
+    default_paths: bool,
+    partial_payment: bool,
+    owner_pays_transfer_fee: bool,
+    offer_crossing: OfferCrossing,
+    limit_quality: Option<Quality>,
+    send_max: Option<&StAmountJson>,
+    domain: Option<Hash256>,
+) -> FlowResult {
+    flow_thrown_as(TxResult::TecInternal, ps, deliver, src, dst, paths, default_paths, partial_payment, owner_pays_transfer_fee, offer_crossing, limit_quality, send_max, domain)
+}
+
+/// [`flow`] with the code that a throw comes to at the caller's: tecINTERNAL where it is caught, tefEXCEPTION where it is not (CheckCash).
+#[allow(clippy::too_many_arguments)]
+pub fn flow_thrown_as(
+    thrown: TxResult,
     ps: &mut PaymentSandbox,
     deliver: &StAmountJson,
     src: [u8; 20],
@@ -143,12 +169,12 @@ pub fn flow(
     amm_ctx.borrow_mut().set_multi_path(strands.len() > 1);
     // The flow's own view: a layer over the caller's, applied on success.
     ps.push();
-    // A throw anywhere in the flow is tecINTERNAL, nothing applied and no
-    // offer removed (3.4.1 RippleCalc.cpp:95-103, OfferCreate.cpp:577-581).
+    // After a throw anywhere in the flow nothing is applied and no offer
+    // removed (3.4.1 RippleCalc.cpp:95-103, OfferCreate.cpp:577-581).
     let guard = super::exception::FlowGuard::enter(crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()));
     let mut r = flow_strands(ps, &mut strands, deliver.amount, partial_payment, offer_crossing, limit_quality, send_max.map(|s| s.amount), &amm_ctx);
     if super::exception::thrown() {
-        r = FlowResult { input: EitherAmount::zero(src_issue.unit()), out: EitherAmount::zero(deliver.asset.unit()), removable_offers: Default::default(), ter: TxResult::TecInternal };
+        r = FlowResult { input: EitherAmount::zero(src_issue.unit()), out: EitherAmount::zero(deliver.asset.unit()), removable_offers: Default::default(), ter: thrown };
     }
     drop(guard);
     if r.ter == TxResult::Success {

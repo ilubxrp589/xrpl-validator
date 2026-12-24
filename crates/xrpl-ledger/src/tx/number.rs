@@ -976,6 +976,8 @@ impl Number {
     /// same at either scale: nothing is normalised, and `doRound` treats an
     /// exact guard and a rounded-down one alike.
     pub fn rep_from_raw(negative: bool, mantissa: u128, exponent: i32, mode: Rounding) -> Result<i64, NumberError> {
+        // `operator rep()` starts from `mantissa()` and `exponent()`: more than 63 bits lose their last digit there, before the guard (finding 495).
+        let (mantissa, exponent) = if mantissa > K_MAX_REP { (mantissa / 10, exponent + 1) } else { (mantissa, exponent) };
         rep_of(negative, mantissa, exponent, mode, Range::of(mantissa_scale()))
     }
 
