@@ -63,8 +63,10 @@ struct PrevStep {
 
 impl DirectStep {
     /// `make_DirectStepI(ctx, src, dst, currency)` — the step and its
-    /// `check`; `prev` is the strand's previous step, if any.
-    pub fn make(ctx: &StrandContext, sb: &PaymentSandbox, prev: Option<&dyn Step>, src: [u8; 20], dst: [u8; 20], currency: [u8; 20]) -> Result<DirectStep, StepCheckError> {
+    /// `check`; `prev` is the strand's previous step, if any. `loops`: whether
+    /// the strand has been here before (the strand builder's); it is asked
+    /// where xrpld asks it, after the freeze and the NoRipple checks.
+    pub fn make(ctx: &StrandContext, sb: &PaymentSandbox, prev: Option<&dyn Step>, src: [u8; 20], dst: [u8; 20], currency: [u8; 20], loops: &mut dyn FnMut() -> bool) -> Result<DirectStep, StepCheckError> {
         let kind = if ctx.offer_crossing == OfferCrossing::No { DirectKind::Payment } else { DirectKind::OfferCrossing };
         let prev = prev.map(|p| PrevStep {
             line_quality_in: p.line_quality_in(sb),
@@ -74,7 +76,7 @@ impl DirectStep {
             is_book: p.book_step_book().is_some(),
         });
         let step = DirectStep { kind, src, dst, currency, is_last: ctx.is_last, prev, cache: None };
-        step.check(ctx, sb)?;
+        step.check(ctx, sb, loops)?;
         Ok(step)
     }
 
@@ -106,7 +108,7 @@ impl DirectStep {
     /// its positive balance (redeems) or the destination's limit plus the
     /// (non-positive) balance (issues).
     fn max_payment_flow(&self, sb: &PaymentSandbox) -> (IouAmount, DebtDirection) {
-        let asset = Asset { currency: self.currency, issuer: Some(self.dst) };
+        let asset = Asset::iou(self.currency, self.dst);
         let src_owed = account_holds_signed_iou(sb, &self.src, &asset, FreezeHandling::IgnoreFreeze);
         if src_owed.signum() > 0 {
             return (src_owed, DebtDirection::Redeems);
@@ -156,7 +158,7 @@ impl DirectStep {
     /// The issuer `rippleCredit` moves the amount in: the destination when
     /// the source redeems, the source when it issues.
     fn src_to_dst_asset(&self, src_debt_dir: DebtDirection) -> Asset {
-        Asset { currency: self.currency, issuer: Some(if redeems(src_debt_dir) { self.dst } else { self.src }) }
+        Asset::iou(self.currency, if redeems(src_debt_dir) { self.dst } else { self.src })
     }
 
     fn set_cache_limiting(&mut self, fwd_in: IouAmount, fwd_src_to_dst: IouAmount, fwd_out: IouAmount, src_debt_dir: DebtDirection) {
@@ -240,7 +242,7 @@ impl DirectStep {
     }
 
     /// `DirectStepI::check(ctx)` and the derived `check(ctx, sleSrc)`.
-    pub fn check(&self, ctx: &StrandContext, sb: &PaymentSandbox) -> Result<(), StepCheckError> {
+    pub fn check(&self, ctx: &StrandContext, sb: &PaymentSandbox, loops: &mut dyn FnMut() -> bool) -> Result<(), StepCheckError> {
         let zero = [0u8; 20];
         if self.src == zero || self.dst == zero {
             return Err(StepCheckError::BadPath);
@@ -259,7 +261,11 @@ impl DirectStep {
                 check_no_ripple(sb.sandbox(), &prev_src, &self.src, &self.dst, &self.currency)?;
             }
         }
-        // (seenBookOuts / seenDirectIssues loop checks: the strand builder's.)
+        // seenBookOuts, seenDirectAssets. A step that is refused above is not
+        // malformed, though the strand loops: the payment is claimed.
+        if loops() {
+            return Err(StepCheckError::BadPathLoop);
+        }
         // ── fixCleanup3_5_0, P8 (DirectStep.cpp:906-922; 9660c6069) ──
         // "As in the offer stream, an unauthorized holder may neither receive
         // the LPToken from the AMM nor give it back through the AMM": the hop's
@@ -342,7 +348,7 @@ impl Step for DirectStep {
                 return c.src_debt_dir;
             }
         }
-        let asset = Asset { currency: self.currency, issuer: Some(self.dst) };
+        let asset = Asset::iou(self.currency, self.dst);
         let src_owed = account_holds_signed_iou(sb, &self.src, &asset, FreezeHandling::IgnoreFreeze);
         if src_owed.signum() > 0 { DebtDirection::Redeems } else { DebtDirection::Issues }
     }

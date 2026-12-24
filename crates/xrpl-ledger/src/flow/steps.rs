@@ -56,10 +56,30 @@ pub struct Asset {
     pub currency: [u8; 20],
     /// None for XRP.
     pub issuer: Option<[u8; 20]>,
+    /// Of a token (MPT), which a path may name: the sequence number its id begins with. Without `MPTokensV2` no book has one and no payment
+    /// that names a path begins or ends with one, so a token is only ever the asset of an empty book in the middle of a strand.
+    pub mpt: Option<[u8; 4]>,
 }
 
 impl Asset {
-    pub const XRP: Asset = Asset { currency: [0; 20], issuer: None };
+    pub const XRP: Asset = Asset { currency: [0; 20], issuer: None, mpt: None };
+    pub fn iou(currency: [u8; 20], issuer: [u8; 20]) -> Asset {
+        Asset { currency, issuer: Some(issuer), mpt: None }
+    }
+    /// The token of this id: its sequence number and its issuer.
+    pub fn token(id: &[u8; 24]) -> Asset {
+        let (mut n, mut issuer) = ([0; 4], [0; 20]);
+        n.copy_from_slice(&id[..4]);
+        issuer.copy_from_slice(&id[4..]);
+        Asset { currency: [0; 20], issuer: Some(issuer), mpt: Some(n) }
+    }
+    /// `MPTID`, of a token.
+    pub fn token_id(&self) -> Option<[u8; 24]> {
+        let mut id = [0; 24];
+        id[..4].copy_from_slice(&self.mpt?);
+        id[4..].copy_from_slice(&self.issuer?);
+        Some(id)
+    }
     pub fn is_xrp(&self) -> bool {
         self.issuer.is_none()
     }

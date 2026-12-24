@@ -69,7 +69,7 @@ pub fn amount_from_json(v: &serde_json::Value) -> Option<StAmountJson> {
     };
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
     let (neg, me): (bool, Me) = crate::tx::offer::signed_value(v);
-    Some(StAmountJson { asset: Asset { currency, issuer: Some(issuer) }, amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })
+    Some(StAmountJson { asset: Asset::iou(currency, issuer), amount: EitherAmount::Iou(IouAmount::from_me(neg && me.0 > 0, me)) })
 }
 
 /// `getMaxSourceAmount(account, dstAmount, sendMax)`.
@@ -80,7 +80,7 @@ fn max_source_amount(account: &[u8; 20], dst: &StAmountJson, send_max: Option<&S
     if dst.asset.is_xrp() {
         return *dst;
     }
-    StAmountJson { asset: Asset { currency: dst.asset.currency, issuer: Some(*account) }, amount: dst.amount }
+    StAmountJson { asset: Asset::iou(dst.asset.currency, *account), amount: dst.amount }
 }
 
 /// `Quality{Amounts(in, out)}` = `getRate(out, in)`.
@@ -112,7 +112,7 @@ pub fn flow(
         Some(sm) => sm.asset,
         None => {
             if !deliver.asset.is_xrp() {
-                Asset { currency: deliver.asset.currency, issuer: Some(src) }
+                Asset::iou(deliver.asset.currency, src)
             } else {
                 Asset::XRP
             }

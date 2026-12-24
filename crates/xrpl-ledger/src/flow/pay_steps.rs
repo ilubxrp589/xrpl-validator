@@ -19,7 +19,8 @@ use xrpl_core::types::Hash256;
 pub const TYPE_ACCOUNT: u8 = 0x01;
 pub const TYPE_CURRENCY: u8 = 0x10;
 pub const TYPE_ISSUER: u8 = 0x20;
-const TYPE_ALL: u8 = TYPE_ACCOUNT | TYPE_CURRENCY | TYPE_ISSUER;
+pub const TYPE_MPT: u8 = 0x40;
+const TYPE_ALL: u8 = TYPE_ACCOUNT | TYPE_CURRENCY | TYPE_ISSUER | TYPE_MPT;
 
 /// `STPathElement`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,14 +29,26 @@ pub struct PathElement {
     pub account: [u8; 20],
     pub currency: [u8; 20],
     pub issuer: [u8; 20],
+    /// A token (MPT), beside no currency.
+    pub token: Option<[u8; 24]>,
 }
 
 impl PathElement {
     pub fn account(id: [u8; 20]) -> PathElement {
-        PathElement { node_type: TYPE_ACCOUNT, account: id, currency: [0; 20], issuer: [0; 20] }
+        PathElement { node_type: TYPE_ACCOUNT, account: id, currency: [0; 20], issuer: [0; 20], token: None }
     }
-    pub fn all(account: [u8; 20], currency: [u8; 20], issuer: [u8; 20]) -> PathElement {
-        PathElement { node_type: TYPE_ALL, account, currency, issuer }
+    /// Where a strand starts: who pays, and what.
+    fn start(account: [u8; 20], of: &Issue) -> PathElement {
+        let kind = if of.token.is_some() { TYPE_MPT } else { TYPE_CURRENCY };
+        PathElement { node_type: TYPE_ACCOUNT | TYPE_ISSUER | kind, account, currency: of.currency, issuer: of.account, token: of.token }
+    }
+    /// A book that gives this.
+    pub fn book(out: &Asset) -> PathElement {
+        let mut e = PathElement::offer(Some(out.currency), Some(out.issuer.unwrap_or([0; 20])));
+        if let Some(id) = out.token_id() {
+            (e.node_type, e.token) = (TYPE_MPT | TYPE_ISSUER, Some(id));
+        }
+        e
     }
     pub fn offer(currency: Option<[u8; 20]>, issuer: Option<[u8; 20]>) -> PathElement {
         let mut t = 0u8;
@@ -45,7 +58,7 @@ impl PathElement {
         if issuer.is_some() {
             t |= TYPE_ISSUER;
         }
-        PathElement { node_type: t, account: [0; 20], currency: currency.unwrap_or([0; 20]), issuer: issuer.unwrap_or([0; 20]) }
+        PathElement { node_type: t, account: [0; 20], currency: currency.unwrap_or([0; 20]), issuer: issuer.unwrap_or([0; 20]), token: None }
     }
     pub fn is_account(&self) -> bool {
         self.node_type & TYPE_ACCOUNT != 0
@@ -58,6 +71,11 @@ impl PathElement {
     }
     pub fn has_issuer(&self) -> bool {
         self.node_type & TYPE_ISSUER != 0
+    }
+
+    /// `hasAsset`: a currency or a token.
+    fn has_asset(&self) -> bool {
+        self.node_type & (TYPE_CURRENCY | TYPE_MPT) != 0
     }
 
     /// One element of a transaction's `Paths` JSON.
@@ -79,7 +97,11 @@ impl PathElement {
             }
         });
         let issuer = v.get("issuer").and_then(|x| x.as_str()).and_then(decode20);
+        let token = v.get("mpt_issuance_id").and_then(|x| x.as_str()).and_then(|s| hex::decode(s).ok()).and_then(|b| <[u8; 24]>::try_from(b.as_slice()).ok());
         if t == 0 {
+            if token.is_some() {
+                t |= TYPE_MPT;
+            }
             if account.is_some() {
                 t |= TYPE_ACCOUNT;
             }
@@ -90,7 +112,7 @@ impl PathElement {
                 t |= TYPE_ISSUER;
             }
         }
-        Some(PathElement { node_type: t, account: account.unwrap_or([0; 20]), currency: currency.unwrap_or([0; 20]), issuer: issuer.unwrap_or([0; 20]) })
+        Some(PathElement { node_type: t, account: account.unwrap_or([0; 20]), currency: currency.unwrap_or([0; 20]), issuer: issuer.unwrap_or([0; 20]), token })
     }
 }
 
@@ -117,11 +139,27 @@ fn is_consistent(asset: &Asset) -> bool {
 struct Issue {
     currency: [u8; 20],
     account: [u8; 20],
+    /// A token's id; its issuer is `account` for good.
+    token: Option<[u8; 24]>,
 }
 
 impl Issue {
+    /// `curAsset` at the start: a currency as the sender's own, a token as it is.
+    fn sent(asset: &Asset, src: [u8; 20]) -> Issue {
+        match (asset.token_id(), asset.issuer) {
+            (Some(id), Some(issuer)) => Issue { currency: [0; 20], account: issuer, token: Some(id) },
+            _ if is_xrp_id(&asset.currency) => Issue { currency: [0; 20], account: [0; 20], token: None },
+            _ => Issue { currency: asset.currency, account: src, token: None },
+        }
+    }
+    fn is_xrp(&self) -> bool {
+        self.token.is_none() && is_xrp_id(&self.currency)
+    }
     fn asset(&self) -> Asset {
-        if is_xrp_id(&self.currency) { Asset::XRP } else { Asset { currency: self.currency, issuer: Some(self.account) } }
+        if let Some(id) = self.token {
+            return Asset::token(&id);
+        }
+        if is_xrp_id(&self.currency) { Asset::XRP } else { Asset::iou(self.currency, self.account) }
     }
 }
 
@@ -187,34 +225,39 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     /// in the context (`seenBookOuts`, `seenDirectIssues`).
     fn make_direct(&mut self, is_last: bool, src: [u8; 20], dst: [u8; 20], currency: [u8; 20]) -> Result<(), TxResult> {
         let ctx = self.ctx(is_last);
-        let src_issue = Asset { currency, issuer: Some(src) };
-        let dst_issue = Asset { currency, issuer: Some(dst) };
-        if self.seen_book_outs.contains(&src_issue) {
-            let Some(prev) = self.prev() else { return Err(TxResult::BadPath) };
-            match prev.book_step_book() {
-                Some(book) if book.output != src_issue => return Err(TxResult::BadPath),
-                _ => {}
+        let src_issue = Asset::iou(currency, src);
+        let dst_issue = Asset::iou(currency, dst);
+        let (outs, direct) = (&self.seen_book_outs, &mut self.seen_direct_issues);
+        let prev = self.result.last().map(|b| b.as_ref());
+        let mut loops = || {
+            if outs.contains(&src_issue) {
+                match prev.map(|p| p.book_step_book()) {
+                    None => return true,
+                    Some(Some(book)) if book.output != src_issue => return true,
+                    _ => {}
+                }
             }
-        }
-        if self.seen_direct_issues[0].iter().any(|(a,)| *a == src_issue) || self.seen_direct_issues[1].iter().any(|(a,)| *a == dst_issue) {
-            return Err(TxResult::BadPath);
-        }
-        self.seen_direct_issues[0].push((src_issue,));
-        self.seen_direct_issues[1].push((dst_issue,));
-        let step = DirectStep::make(&ctx, self.sb, self.prev(), src, dst, currency).map_err(ter)?;
+            if direct[0].contains(&(src_issue,)) || direct[1].contains(&(dst_issue,)) {
+                return true;
+            }
+            direct[0].push((src_issue,));
+            direct[1].push((dst_issue,));
+            false
+        };
+        let step = DirectStep::make(&ctx, self.sb, prev, src, dst, currency, &mut loops).map_err(ter)?;
         self.result.push(Box::new(step));
         Ok(())
     }
 
     fn make_xrp_endpoint(&mut self, is_last: bool, acc: [u8; 20]) -> Result<(), TxResult> {
         let ctx = self.ctx(is_last);
-        // fix1781: the XRP issue is seen on the side the endpoint sits.
+        let step = XrpEndpointStep::make(&ctx, self.sb, acc).map_err(ter)?;
+        // fix1781: the XRP issue is seen on the side the endpoint sits. Asked last, as xrpld does.
         let idx = if is_last { 0 } else { 1 };
         if self.seen_direct_issues[idx].iter().any(|(a,)| *a == Asset::XRP) {
             return Err(TxResult::BadPath);
         }
         self.seen_direct_issues[idx].push((Asset::XRP,));
-        let step = XrpEndpointStep::make(&ctx, self.sb, acc).map_err(ter)?;
         self.result.push(Box::new(step));
         Ok(())
     }
@@ -226,6 +269,10 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         let ctx = self.ctx(is_last);
         if input == output || !is_consistent(&input) || !is_consistent(&output) {
             return Err(TxResult::BadPath);
+        }
+        // An issuer that pays with its own token issues it into the first book.
+        if ctx.is_first && input.mpt.is_some() && input.issuer == Some(self.strand_src) && !self.seen_direct_issues[0].contains(&(input,)) {
+            self.seen_direct_issues[0].push((input,));
         }
         if self.seen_book_outs.contains(&output) || self.seen_direct_issues[0].iter().any(|(a,)| *a == output) {
             return Err(TxResult::BadPath);
@@ -242,7 +289,7 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
             return Err(TxResult::NoIssuer);
         }
         if let Some(prev) = self.prev() {
-            if let Some(prev_src) = prev.direct_step_src_acct() {
+            if let Some(prev_src) = prev.direct_step_src_acct().filter(|_| input.mpt.is_none()) {
                 let cur = input.issuer.unwrap_or([0; 20]);
                 let Some(line) = crate::tx::offer::json_at(self.sb.sandbox(), &crate::ledger::keylet::ripple_state_key(&prev_src, &cur, &input.currency)) else {
                     return Err(TxResult::TerNoLine);
@@ -251,6 +298,12 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
                 if line["Flags"].as_u64().unwrap_or(0) & bit != 0 {
                     return Err(TxResult::NoRipple);
                 }
+            }
+        }
+        for side in [&input, &output] {
+            let r = super::view::can_trade(self.sb.sandbox(), side);
+            if r != TxResult::Success {
+                return Err(r);
             }
         }
         let step = BookStep::new(&ctx, input, output, self.prev(), self.sb, self.inputs.amm_ctx);
@@ -264,11 +317,15 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
     /// `toStep(ctx, e1, e2, curIssue)`.
     fn to_step(&mut self, is_last: bool, e1: &PathElement, e2: &PathElement, cur: Issue) -> Result<(), TxResult> {
         let is_first = self.result.is_empty();
-        if is_first && e1.is_account() && e1.has_currency() && is_xrp_id(&e1.currency) {
+        if is_first && e1.is_account() && e1.has_currency() && e1.token.is_none() && is_xrp_id(&e1.currency) {
             return self.make_xrp_endpoint(is_last, e1.account);
         }
-        if is_last && e1.is_account() && is_xrp_id(&e1.account) && e2.is_account() {
+        if is_last && e1.node_type == TYPE_ACCOUNT && is_xrp_id(&e1.account) && e2.is_account() {
             return self.make_xrp_endpoint(is_last, e2.account);
+        }
+        if e1.is_account() && e2.is_account() && cur.token.is_some() {
+            // `makeMptEndpointStep`: only a payment that begins or ends with a token gets here, and none with a path does before `MPTokensV2`.
+            return Err(TxResult::BadPath);
         }
         if e1.is_account() && e2.is_account() {
             return self.make_direct(is_last, e1.account, e2.account, cur.currency);
@@ -276,12 +333,16 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if e1.is_offer() && e2.is_account() {
             return Err(TxResult::BadPath);
         }
+        let out_token = if e2.has_asset() { e2.token } else { cur.token };
+        if let Some(id) = out_token {
+            return self.make_book(is_last, cur.asset(), Asset::token(&id));
+        }
         let out_currency = if e2.has_currency() { e2.currency } else { cur.currency };
         let out_issuer = if e2.has_issuer() { e2.issuer } else { cur.account };
-        if is_xrp_id(&cur.currency) && is_xrp_id(&out_currency) {
+        if cur.is_xrp() && is_xrp_id(&out_currency) {
             return Err(TxResult::BadPath);
         }
-        let output = if is_xrp_id(&out_currency) { Asset::XRP } else { Asset { currency: out_currency, issuer: Some(out_issuer) } };
+        let output = if is_xrp_id(&out_currency) { Asset::XRP } else { Asset::iou(out_currency, out_issuer) };
         self.make_book(is_last, cur.asset(), output)
     }
 }
@@ -296,7 +357,7 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
     if inputs.send_max_issue.and_then(|s| s.issuer).is_some_and(|a| is_no_account(&a)) || is_no_account(&src) || is_no_account(&dst) || deliver.issuer.is_some_and(|a| is_no_account(&a)) {
         return Err(TxResult::BadPath);
     }
-    for pe in path {
+    for (i, pe) in path.iter().enumerate() {
         let t = pe.node_type;
         if (t & !TYPE_ALL) != 0 || t == 0 {
             return Err(TxResult::BadPath);
@@ -320,15 +381,21 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
         if has_account && is_no_account(&pe.account) {
             return Err(TxResult::BadPath);
         }
+        let has_token = t & TYPE_MPT != 0;
+        if has_token && (has_currency || has_account || (has_issuer && pe.token.is_none_or(|id| id[4..] != pe.issuer))) {
+            return Err(TxResult::BadPath);
+        }
+        // After a token its issuer has nothing to change hands with.
+        if i > 0 && path[i - 1].node_type & TYPE_MPT != 0 && (has_account || (has_issuer && !pe.has_asset())) {
+            return Err(TxResult::BadPath);
+        }
     }
-    let mut cur = {
-        let currency = inputs.send_max_issue.map(|s| s.currency).unwrap_or(deliver.currency);
-        if is_xrp_id(&currency) { Issue { currency: [0; 20], account: [0; 20] } } else { Issue { currency, account: src } }
-    };
+    let first = Issue::sent(&inputs.send_max_issue.unwrap_or(deliver), src);
+    let mut cur = first;
     let deliver_account = deliver.issuer.unwrap_or([0; 20]);
     // Normalise the path.
     let mut norm: Vec<PathElement> = Vec::with_capacity(4 + path.len());
-    norm.push(PathElement::all(src, cur.currency, cur.account));
+    norm.push(PathElement::start(src, &cur));
     if let Some(smi) = inputs.send_max_issue {
         let sm_account = smi.issuer.unwrap_or([0; 20]);
         if sm_account != src && (path.is_empty() || !path[0].is_account() || path[0].account != sm_account) {
@@ -337,9 +404,9 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
     }
     norm.extend_from_slice(path);
     {
-        let last_currency = norm.iter().rev().find(|pe| pe.has_currency()).copied().unwrap_or(norm[0]);
-        if last_currency.currency != deliver.currency || (inputs.offer_crossing != OfferCrossing::No && last_currency.issuer != deliver_account) {
-            norm.push(PathElement::offer(Some(deliver.currency), Some(deliver_account)));
+        let last = norm.iter().rev().find(|pe| pe.has_asset()).copied().unwrap_or(norm[0]);
+        if last.currency != deliver.currency || last.token != deliver.token_id() || (inputs.offer_crossing != OfferCrossing::No && last.issuer != deliver_account) {
+            norm.push(PathElement::book(&deliver));
         }
     }
     {
@@ -377,32 +444,47 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
     while i + 1 < n {
         let mut cur_pe = norm[i];
         let next = norm[i + 1];
-        if cur_pe.is_account() {
+        if cur.token.is_some() && cur_pe.has_currency() {
+            cur = Issue { currency: [0; 20], account: [0; 20], token: None };
+        }
+        if cur.token.is_some() {
+        } else if cur_pe.is_account() {
             cur.account = cur_pe.account;
         } else if cur_pe.has_issuer() {
             cur.account = cur_pe.issuer;
         }
-        if cur_pe.has_currency() {
+        if let Some(id) = cur_pe.token {
+            cur = Issue::sent(&Asset::token(&id), src);
+        } else if cur_pe.has_currency() {
             cur.currency = cur_pe.currency;
             if is_xrp_id(&cur.currency) {
                 cur.account = [0; 20];
             }
         }
         if cur_pe.is_account() && next.is_account() {
-            if !is_xrp_id(&cur.currency) && cur.account != cur_pe.account && cur.account != next.account {
+            if !cur.is_xrp() && cur.account != cur_pe.account && cur.account != next.account {
+                if cur.token.is_some() {
+                    return Err(TxResult::BadPath);
+                }
                 // Inserting implied account.
                 b.make_direct(false, cur_pe.account, cur.account, cur.currency)?;
                 cur_pe = PathElement::account(cur.account);
             }
         } else if cur_pe.is_account() && next.is_offer() {
             if cur.account != cur_pe.account {
+                if cur.token.is_some() {
+                    return Err(TxResult::BadPath);
+                }
                 // Inserting implied account before offer.
                 b.make_direct(false, cur_pe.account, cur.account, cur.currency)?;
                 cur_pe = PathElement::account(cur.account);
             }
         } else if cur_pe.is_offer() && next.is_account() {
             if cur.account != next.account && !is_xrp_id(&next.account) {
-                if is_xrp_id(&cur.currency) {
+                if cur.token.is_some() {
+                    return Err(TxResult::BadPath);
+                }
+                if cur.is_xrp() {
                     if i != n - 2 {
                         return Err(TxResult::BadPath);
                     }
@@ -416,7 +498,7 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
             i += 1;
             continue;
         }
-        if !next.is_offer() && next.has_currency() && next.currency != cur.currency {
+        if !next.is_offer() && next.has_asset() && (next.currency != cur.currency || next.token != cur.token) {
             return Err(TxResult::BadPath);
         }
         b.to_step(i == n - 2, &cur_pe, &next, cur)?;
@@ -425,10 +507,7 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
     // `checkStrand`: accounts chain from src to dst, issues chain through.
     {
         let mut cur_acc = src;
-        let mut cur_iss = {
-            let currency = inputs.send_max_issue.map(|s| s.currency).unwrap_or(deliver.currency);
-            if is_xrp_id(&currency) { Issue { currency: [0; 20], account: [0; 20] } } else { Issue { currency, account: src } }
-        };
+        let mut cur_iss = first;
         for s in b.result.iter() {
             let accts = match s.direct_step_accts() {
                 Some(a) => a,
@@ -444,13 +523,13 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
                 if cur_iss.asset() != bk.input {
                     return Err(TxResult::BadPath);
                 }
-                cur_iss = Issue { currency: bk.output.currency, account: bk.output.issuer.unwrap_or([0; 20]) };
-            } else {
+                cur_iss = Issue { currency: bk.output.currency, account: bk.output.issuer.unwrap_or([0; 20]), token: bk.output.token_id() };
+            } else if cur_iss.token.is_none() {
                 cur_iss.account = accts.1;
             }
             cur_acc = accts.1;
         }
-        if cur_acc != dst || cur_iss.currency != deliver.currency || (cur_iss.account != deliver_account && cur_iss.account != dst) {
+        if cur_acc != dst || cur_iss.currency != deliver.currency || cur_iss.token != deliver.token_id() || (cur_iss.account != deliver_account && cur_iss.account != dst) {
             return Err(TxResult::BadPath);
         }
     }

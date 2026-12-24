@@ -10062,7 +10062,7 @@ impl Transactor for OfferCreateTransactor {
         // Track 2: the ported flow engine crosses the books when
         // XRPL_FLOW_ENGINE=port (CreateOffer::flowCross, flow/offer_cross.rs).
         let mut port_after_in: Option<Me> = None;
-        let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) } };
+        let asset_of = |l: &Leg| crate::flow::steps::Asset { currency: l.cur, issuer: if l.xrp { None } else { Some(l.issuer) }, mpt: None };
         let amt_of = |l: &Leg, m: Me| if l.xrp { crate::flow::amounts::EitherAmount::Xrp(me_rescale(m, 0, false) as i128) } else { crate::flow::amounts::EitherAmount::Iou(crate::flow::amounts::IouAmount::from_me(false, m)) };
         // flowCross's first test (3.4.1 OfferCreate.cpp:388-409): a taker
         // whose `accountFunds(psb, TakerGets, ZeroIfFrozen)` is not positive is
@@ -13603,7 +13603,7 @@ mod tests {
         // doors — the model's `require_auth_known` (an AMM pool, amm_swap.rs)
         // and the port's `is_authorized` (BookStep.cpp:768, book_step.rs) —
         // and both must answer as `requireAuth` does at every stage.
-        let asset = crate::flow::steps::Asset { currency: cur, issuer: Some(issuer) };
+        let asset = crate::flow::steps::Asset::iou(cur, issuer);
         let all = |sb: &Sandbox| {
             (require_auth_ter(sb, &leg, &pool, false), require_auth_known(sb, &leg, &pool), crate::flow::view::is_authorized(sb, &asset, &pool))
         };

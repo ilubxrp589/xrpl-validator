@@ -164,11 +164,11 @@ fn iou(value: &str) -> IouAmount {
 }
 
 fn usd_asset() -> Asset {
-    Asset { currency: cur(b"USD"), issuer: Some(GW) }
+    Asset::iou(cur(b"USD"), GW)
 }
 
 fn eur_asset() -> Asset {
-    Asset { currency: cur(b"EUR"), issuer: Some(EGW) }
+    Asset::iou(cur(b"EUR"), EGW)
 }
 
 fn amt(v: &str) -> EitherAmount {
@@ -185,6 +185,68 @@ fn apply(state: &LedgerState, tx: &TxFields) -> ((TxResult, bool), LedgerState) 
     let mut after = state.clone();
     apply_modifications(&mut after, mods).unwrap();
     (r, after)
+}
+
+/// A path that comes to the destination twice is malformed (`temBAD_PATH_LOOP`), unless the step that closes the loop is refused for another
+/// reason, which xrpld asks first: then the payment is claimed. Here the second gateway does not let its lines ripple.
+#[test]
+fn a_loop_is_asked_after_no_ripple() {
+    const HIGH_NO_RIPPLE: u64 = 0x0020_0000;
+    for (flags, want) in [(HIGH_NO_RIPPLE, TxResult::PathDry), (0, TxResult::BadPath)] {
+        let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+        [ALICE, BOB, GW, EGW].iter().for_each(|id| account(&mut state, id));
+        line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+        line(&mut state, &BOB, &GW, b"USD", "5", 0);
+        line(&mut state, &BOB, &EGW, b"USD", "5", flags);
+        let theirs = json!({"currency": "USD", "issuer": hex::encode(EGW), "value": "1"});
+        let pay = payment(theirs, usd("9"), json!([[{"account": hex::encode(BOB)}]]));
+        assert_eq!(apply(&state, &pay).0 .0, want, "{flags:#x}");
+    }
+}
+
+/// A path may name a token (MPT) though no book has one before `MPTokensV2`: the payment goes another way, or is claimed; it is not malformed.
+#[test]
+fn a_token_in_a_path_is_an_empty_book() {
+    const CAN_TRADE: u64 = 0x10;
+    let id = |issuer: &[u8; 20]| [&[0, 0, 0, 5][..], issuer].concat();
+    let step = |issuer: &[u8; 20]| json!([[{"mpt_issuance_id": hex::encode_upper(id(issuer))}]]);
+    let world = |flags: u64| {
+        let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+        [ALICE, BOB, GW, EGW].iter().for_each(|who| account(&mut state, who));
+        line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+        line(&mut state, &BOB, &GW, b"USD", "5", 0);
+        line(&mut state, &BOB, &EGW, b"EUR", "5", 0);
+        let key = keylet::mpt_issuance_key(&id(&GW).try_into().unwrap());
+        put(&mut state, key, &json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": hex::encode(GW), "Sequence": 5, "Flags": flags, "OutstandingAmount": "0"}));
+        state
+    };
+    let said = |state: &LedgerState, amount: Value, paths: Value| apply(state, &payment(amount, usd("9"), paths)).0 .0;
+    // Nothing sells euros: the token's empty book does not either (without the partial-payment flag that is `tecPATH_PARTIAL`).
+    assert_eq!(said(&world(CAN_TRADE), eur("1"), step(&GW)), TxResult::PathPartial);
+    // Somebody does: the payment goes that way, and the token's strand is no obstacle.
+    let mut sells = world(CAN_TRADE);
+    account(&mut sells, &MAKER1);
+    line(&mut sells, &MAKER1, &GW, b"USD", "0", 0);
+    line(&mut sells, &MAKER1, &EGW, b"EUR", "50", 0);
+    place(&mut sells, &[(MAKER1, 2, usd("10"), eur("10"))]);
+    assert_eq!(said(&sells, eur("1"), step(&GW)), TxResult::Success);
+    // Dollars that become a token and dollars again are a loop.
+    assert_eq!(said(&world(CAN_TRADE), usd("1"), step(&GW)), TxResult::BadPath);
+    // By that path alone (`tfNoRippleDirect`): a token that may not be traded, and one of an issuer that is not there.
+    let alone = |state: &LedgerState, paths: Value| {
+        let mut tx = payment(eur("1"), usd("9"), paths);
+        tx.fields["Flags"] = json!(0x0001_0000);
+        apply(state, &tx).0 .0
+    };
+    assert_eq!(alone(&world(CAN_TRADE), step(&GW)), TxResult::PathPartial);
+    assert_eq!(alone(&world(0), step(&GW)), TxResult::NoPermission);
+    assert_eq!(alone(&world(CAN_TRADE), step(&[0x77; 20])), TxResult::NoIssuer);
+    // With another account's name beside it.
+    let other = json!([[{"mpt_issuance_id": hex::encode_upper(id(&GW)), "issuer": hex::encode(EGW)}]]);
+    assert_eq!(said(&world(CAN_TRADE), eur("1"), other), TxResult::BadPath);
+    // After a token no account can hand on.
+    let then = json!([[{"mpt_issuance_id": hex::encode_upper(id(&GW))}, {"account": hex::encode(EGW)}]]);
+    assert_eq!(said(&world(CAN_TRADE), eur("1"), then), TxResult::BadPath);
 }
 
 // ---- P6: a stale ranked tip -------------------------------------------------

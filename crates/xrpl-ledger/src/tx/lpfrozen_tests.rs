@@ -85,7 +85,7 @@ fn lpt_amount(value: &str) -> Value {
 }
 
 fn lpt_asset() -> Asset {
-    Asset { currency: lpt(), issuer: Some(AMM_ACCT) }
+    Asset::iou(lpt(), AMM_ACCT)
 }
 
 fn lpt_iou(v: u64) -> EitherAmount {

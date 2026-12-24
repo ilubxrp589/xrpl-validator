@@ -101,6 +101,9 @@ impl AmmLiquidity {
     /// with a non-zero LPTokenBalance → `AMMLiquidity(view, ammAccount,
     /// getTradingFee(view, amm, ctx.account()), in, out, ctx)`.
     pub fn discover(sb: &Sandbox, ctx: &SharedAmmContext, asset_in: &Asset, asset_out: &Asset) -> Option<AmmLiquidity> {
+        if asset_in.mpt.is_some() || asset_out.mpt.is_some() {
+            return None; // no pool holds a token before `MPTokensV2`
+        }
         let (li, lo) = (leg(asset_in), leg(asset_out));
         let key = keylet::amm_key(&li.cur, &li.issuer, &lo.cur, &lo.issuer);
         let obj = json_at(sb, &key);

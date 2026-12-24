@@ -429,6 +429,9 @@ pub fn transfer_rate(sb: &Sandbox, issuer: &[u8; 20]) -> u32 {
 
 /// `getBookBase(book)`: the 24-byte prefix every page of a book shares.
 pub fn book_base(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Hash256 {
+    if input.mpt.is_some() || output.mpt.is_some() {
+        return token_book(input, output, domain);
+    }
     let (pi, gi) = (input.issuer.unwrap_or([0; 20]), output.issuer.unwrap_or([0; 20]));
     let mut k = match domain {
         Some(d) => keylet::book_base_domain(&input.currency, &output.currency, &pi, &gi, d),
@@ -438,6 +441,61 @@ pub fn book_base(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Has
     // quality — zeroed, so `succ(base, next)` starts BEFORE the best page.
     k.0[24..32].copy_from_slice(&[0u8; 8]);
     k
+}
+
+/// A book with a token on one side or on both: a mark says which.
+fn token_book(input: &Asset, output: &Asset, domain: Option<&Hash256>) -> Hash256 {
+    let mut b = vec![0x00, 0x42];
+    match (input.token_id(), output.token_id()) {
+        (None, Some(o)) => {
+            b.push(1);
+            b.extend(input.currency);
+            b.extend(o);
+            b.extend(input.issuer.unwrap_or([0; 20]));
+        }
+        (Some(i), None) => {
+            b.push(2);
+            b.extend(i);
+            b.extend(output.currency);
+            b.extend(output.issuer.unwrap_or([0; 20]));
+        }
+        (i, o) => {
+            b.push(3);
+            b.extend(i.unwrap_or([0; 24]));
+            b.extend(o.unwrap_or([0; 24]));
+        }
+    }
+    b.extend(domain.iter().flat_map(|d| d.0));
+    let mut k = xrpl_core::crypto::signing::sha512_half(&b);
+    k[24..].fill(0);
+    Hash256(k)
+}
+
+/// `canTrade`: a token may be traded when its issuer allows it; a share of a vault, only if what it holds may be too.
+pub fn can_trade(sb: &Sandbox, asset: &Asset) -> crate::ledger::transactor::TxResult {
+    asset.token_id().map_or(crate::ledger::transactor::TxResult::Success, |id| can_trade_token(sb, &id, 0))
+}
+
+fn can_trade_token(sb: &Sandbox, id: &[u8; 24], depth: u8) -> crate::ledger::transactor::TxResult {
+    use crate::ledger::transactor::TxResult;
+    use crate::tx::mpt::{self, HeldAsset};
+    const CAN_TRADE: u64 = 0x10;
+    let Some(i) = json_at(sb, &keylet::mpt_issuance_key(id)) else { return TxResult::ObjectNotFound };
+    if i["Flags"].as_u64().unwrap_or(0) & CAN_TRADE == 0 {
+        return TxResult::NoPermission;
+    }
+    if i.get("ReferenceHolding").is_some() && crate::ledger::amendments::fix_cleanup_3_2_0(sb) {
+        if depth >= mpt::MAX_ASSET_CHECK_DEPTH {
+            return TxResult::TecInternal;
+        }
+        let of = mpt::key_field(&i, "ReferenceHolding").and_then(|k| json_at(sb, &k)).and_then(|h| mpt::asset_of_holding(&i, &h));
+        return match of {
+            Some(HeldAsset::Mpt(id)) => can_trade_token(sb, &id, depth + 1),
+            Some(_) => TxResult::Success,
+            None => TxResult::TefInternal,
+        };
+    }
+    TxResult::Success
 }
 
 /// `view.succ(key, last)`: the first existing key strictly greater than
@@ -538,7 +596,7 @@ fn amount_asset(v: &serde_json::Value) -> Option<Asset> {
         }
     })?;
     let issuer = v.get("issuer").and_then(|i| i.as_str()).and_then(decode20)?;
-    Some(Asset { currency: cur, issuer: Some(issuer) })
+    Some(Asset::iou(cur, issuer))
 }
 
 /// Read an Offer ledger entry (None when the key holds anything else).
@@ -739,7 +797,7 @@ mod line_end_tests {
         let mut sb = Sandbox::new(&state);
         let mut ps = PaymentSandbox::new(&mut sb);
         assert_eq!(xrp_liquid(&ps, &HOLDER, 0), 100);
-        ripple_credit_pub(&mut ps, &HOLDER, &GW, &Asset { currency: usd, issuer: Some(GW) }, IouAmount { mantissa: 5_000_000_000_000_000, exponent: -15, negative: false });
+        ripple_credit_pub(&mut ps, &HOLDER, &GW, &Asset::iou(usd, GW), IouAmount { mantissa: 5_000_000_000_000_000, exponent: -15, negative: false });
         assert!(json_at(ps.sandbox(), &line_key).is_none(), "the line has ended");
         assert_eq!(owner_counts(ps.sandbox(), &HOLDER).count(), 2);
         assert_eq!(xrp_liquid(&ps, &HOLDER, 0), 100, "and its reserve pays for nothing more in this payment");

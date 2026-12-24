@@ -617,7 +617,7 @@ impl Transactor for CheckCashTransactor {
                 // limit) go.
                 {
                     use crate::flow::{amm, pay_steps, payment_sandbox::PaymentSandbox, steps};
-                    let issue = steps::Asset { currency: leg.cur, issuer: Some(leg.issuer) };
+                    let issue = steps::Asset::iou(leg.cur, leg.issuer);
                     let amm_ctx: amm::SharedAmmContext = std::rc::Rc::new(std::cell::RefCell::new(amm::AmmContext::new(creator, false)));
                     let inputs = pay_steps::StrandInputs {
                         src: creator,
