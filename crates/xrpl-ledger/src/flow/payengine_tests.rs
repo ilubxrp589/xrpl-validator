@@ -241,12 +241,94 @@ fn a_token_in_a_path_is_an_empty_book() {
     assert_eq!(alone(&world(CAN_TRADE), step(&GW)), TxResult::PathPartial);
     assert_eq!(alone(&world(0), step(&GW)), TxResult::NoPermission);
     assert_eq!(alone(&world(CAN_TRADE), step(&[0x77; 20])), TxResult::NoIssuer);
+    // One whose id names nobody at all is asked for itself: nobody's account "exists" (`issuerExists`), as XRP's does.
+    assert_eq!(alone(&world(CAN_TRADE), step(&[0; 20])), TxResult::ObjectNotFound);
     // With another account's name beside it.
     let other = json!([[{"mpt_issuance_id": hex::encode_upper(id(&GW)), "issuer": hex::encode(EGW)}]]);
     assert_eq!(said(&world(CAN_TRADE), eur("1"), other), TxResult::BadPath);
     // After a token no account can hand on.
     let then = json!([[{"mpt_issuance_id": hex::encode_upper(id(&GW))}, {"account": hex::encode(EGW)}]]);
     assert_eq!(said(&world(CAN_TRADE), eur("1"), then), TxResult::BadPath);
+}
+
+/// A currency that nobody issues is malformed (`isConsistent`), and with it the whole payment: after XRP or a token a path has to name the issuer.
+#[test]
+fn a_currency_without_its_issuer_is_malformed() {
+    let token = hex::encode_upper([&[0, 0, 0, 5][..], &GW].concat());
+    let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+    [ALICE, BOB, GW, EGW].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+    line(&mut state, &BOB, &EGW, b"EUR", "5", 0);
+    let key = keylet::mpt_issuance_key(&hex::decode(&token).unwrap().try_into().unwrap());
+    put(&mut state, key, &json!({"LedgerEntryType": "MPTokenIssuance", "Issuer": hex::encode(GW), "Sequence": 5, "Flags": 0x10, "OutstandingAmount": "0"}));
+    let to_eur = json!({"currency": "EUR", "issuer": hex::encode(EGW)});
+    for (send_max, path) in [(usd("9"), json!([[{"currency": "XRP"}, {"currency": "USD"}]])), (xrp(9_000_000), json!([[{"currency": "USD"}]])),
+        (usd("9"), json!([[{"mpt_issuance_id": token}, {"currency": "JPY"}, to_eur]]))] {
+        assert_eq!(apply(&state, &payment(eur("1"), send_max, path.clone())).0 .0, TxResult::BadPath, "{path}");
+    }
+}
+
+/// The step that toStrand adds behind the last offer is not told that it is the last: what the destination credits above par for the offer's issuer
+/// counts there. EGW takes GW's euros at 1.1, so 1.1 of its own cost one of GW's.
+#[test]
+fn the_implied_step_after_an_offer_keeps_its_quality() {
+    let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+    [ALICE, GW, EGW, MAKER1].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &MAKER1, &GW, b"EUR", "50", 0);
+    line(&mut state, &EGW, &GW, b"EUR", "0", 0);
+    let key = keylet::ripple_state_key(&EGW, &GW, &cur(b"EUR"));
+    let mut trusts = get(&state, &key);
+    trusts["HighQualityIn"] = json!(1_100_000_000);
+    put(&mut state, key, &trusts);
+    let gws = |v: &str| json!({"currency": "EUR", "issuer": hex::encode(GW), "value": v});
+    place(&mut state, &[(MAKER1, 2, xrp(10_000_000), gws("10"))]);
+    let mut pay = payment(eur("1.1"), xrp(9_000_000), json!([[{"currency": "EUR", "issuer": hex::encode(GW)}]]));
+    pay.fields["Destination"] = json!(hex::encode(EGW));
+    let (r, after) = apply(&state, &pay);
+    assert_eq!((r.0, held(&Sandbox::new(&after), &MAKER1, &GW, b"EUR")), (TxResult::Success, iou("49")));
+    assert_eq!(get(&after, &keylet::account_root_key(&ALICE))["Balance"], json!((FUNDS - 1_000_000 - 10).to_string()));
+}
+
+/// Finding 435: a step asks the one before it in every pass whether it redeems or issues. EGW holds 11 of GW's euros and GW takes EGW's too, so a
+/// payment of 30 by way of both goes in two passes: 11 are redeemed, and give 10 after GW's fee; 20 more are issued, for which GW takes none.
+#[test]
+fn a_line_that_changes_sides_between_two_passes_pays_no_fee_after() {
+    let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+    [ALICE, BOB, GW, EGW].iter().for_each(|id| account(&mut state, id));
+    let mut gw = get(&state, &keylet::account_root_key(&GW));
+    gw["TransferRate"] = json!(1_100_000_000);
+    put(&mut state, keylet::account_root_key(&GW), &gw);
+    line(&mut state, &ALICE, &EGW, b"EUR", "50", 0);
+    line(&mut state, &BOB, &GW, b"EUR", "5", 0);
+    line(&mut state, &EGW, &GW, b"EUR", "11", 0);
+    let key = keylet::ripple_state_key(&EGW, &GW, &cur(b"EUR"));
+    let mut both = get(&state, &key);
+    (both["Flags"], both["LowLimit"]["value"]) = (json!(0x0003_0000), json!("1000"));
+    put(&mut state, key, &both);
+    let gws = json!({"currency": "EUR", "issuer": hex::encode(GW), "value": "30"});
+    let mut pay = payment(gws, eur("50"), json!([]));
+    pay.fields.as_object_mut().unwrap().remove("Paths");
+    let (r, after) = apply(&state, &pay);
+    let sb = Sandbox::new(&after);
+    assert_eq!((r.0, held(&sb, &BOB, &GW, b"EUR")), (TxResult::Success, iou("35")));
+    assert_eq!((held(&sb, &EGW, &GW, b"EUR"), held(&sb, &ALICE, &EGW, b"EUR")), (iou("-20"), iou("19")));
+}
+
+/// Finding 427 for a destination that is not there yet: the credentials that come along are looked at first here too, and one that has expired goes.
+#[test]
+fn an_expired_credential_goes_before_the_missing_path() {
+    let mut state = base(false, &[am::SINGLE_ASSET_VAULT]);
+    [ALICE, GW].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+    let id = Hash256([0xCD; 32]);
+    put(&mut state, id, &json!({"LedgerEntryType": "Credential", "Subject": hex::encode(ALICE), "Issuer": hex::encode(GW), "CredentialType": "AB",
+        "Flags": 0x0001_0000, "Expiration": 5, "IssuerNode": "0", "SubjectNode": "0"}));
+    let mut pay = payment(xrp(50_000_000), usd("9"), json!([]));
+    pay.fields.as_object_mut().unwrap().remove("Paths");
+    (pay.fields["Flags"], pay.fields["CredentialIDs"]) = (json!(0x0001_0000), json!([hex::encode_upper(id.0)]));
+    let ((r, claimed), after) = apply(&state, &pay);
+    let sb = Sandbox::new(&after);
+    assert_eq!((r, claimed, sb.exists(&id), sb.exists(&keylet::account_root_key(&BOB))), (TxResult::Expired, true, false, false));
 }
 
 /// Finding 427: a payment that forbids the direct way and names no other is malformed, but not where the destination takes no deposit from the
@@ -301,6 +383,22 @@ fn a_check_is_cashed_by_the_payment_engine() {
     let tx = a_check(&mut state, &GW, usd("30"), json!({"DeliverMin": usd("2")}));
     let (r, after) = apply(&state, &tx);
     assert_eq!((r.0, held(&Sandbox::new(&after), &ALICE, &GW, b"USD")), (TxResult::Success, iou("20")));
+}
+
+/// Nobody catches what `flow()` throws when a check is cashed (a payment's is caught, and claimed): `tefEXCEPTION`, in no ledger. BOB credits GW's
+/// dollars at 0.4, so "as much as there is" is a number out of range on GW's side of the line.
+#[test]
+fn a_check_whose_flow_throws_is_not_applied() {
+    let mut state = base(false, &[]);
+    [ALICE, BOB, GW].iter().for_each(|id| account(&mut state, id));
+    line(&mut state, &ALICE, &GW, b"USD", "50", 0);
+    line(&mut state, &BOB, &GW, b"USD", "5", 0);
+    let key = keylet::ripple_state_key(&BOB, &GW, &cur(b"USD"));
+    let mut trusts = get(&state, &key);
+    trusts["LowQualityIn"] = json!(400_000_000);
+    put(&mut state, key, &trusts);
+    let tx = a_check(&mut state, &BOB, usd("30"), json!({"DeliverMin": usd("1")}));
+    assert_eq!(apply(&state, &tx).0, (TxResult::TefException, false));
 }
 
 /// Finding 431: another currency or another issuer than the check's is malformed.

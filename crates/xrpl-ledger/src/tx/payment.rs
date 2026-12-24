@@ -2291,12 +2291,11 @@ impl Transactor for PaymentTransactor {
         let xrp_direct = amt_json.is_string() && sendmax.as_ref().is_none_or(|s| s.is_string());
         if no_direct_flag && !xrp_direct && tx.fields.get("Paths").and_then(|p| p.as_array()).is_none_or(|a| a.is_empty()) {
             // Finding 427: a destination that takes no deposit from this account says so first (Payment.cpp, `verifyDepositPreauth` before
-            // `rippleCalculate`).
-            if let Some(root) = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)) {
-                let r = crate::tx::misc::verify_deposit_preauth(sandbox, tx, &tx.account, &dest_id, &root);
-                if r != TxResult::Success {
-                    return r;
-                }
+            // `rippleCalculate`). So is one that is not there yet: the credentials that come along may have expired.
+            let root = crate::tx::offer::json_at(sandbox, &keylet::account_root_key(&dest_id)).unwrap_or_default();
+            let r = crate::tx::misc::verify_deposit_preauth(sandbox, tx, &tx.account, &dest_id, &root);
+            if r != TxResult::Success {
+                return r;
             }
             return TxResult::RippleEmpty;
         }

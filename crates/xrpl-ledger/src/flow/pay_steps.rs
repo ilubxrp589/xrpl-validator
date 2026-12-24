@@ -129,9 +129,9 @@ fn is_no_account(id: &[u8; 20]) -> bool {
     id == &[0xFFu8; 20]
 }
 
-/// `isConsistent(Issue)`: XRP has no issuer, an IOU has one.
+/// `isConsistent`: XRP has no issuer, another currency has one that is not nobody (the account of all zeros); a token always is.
 fn is_consistent(asset: &Asset) -> bool {
-    asset.is_xrp() == asset.issuer.is_none()
+    asset.mpt.is_some() || is_xrp_id(&asset.currency) == asset.issuer.is_none_or(|id| is_xrp_id(&id))
 }
 
 /// The `Issue` the walk carries (`curIssue`): currency + account.
@@ -281,7 +281,8 @@ impl<'a, 'b, 'c> Builder<'a, 'b, 'c> {
         if self.seen_direct_issues[1].iter().any(|(a,)| *a == output) {
             return Err(TxResult::BadPath);
         }
-        let issuer_exists = |a: &Asset| match a.issuer {
+        // Nobody "exists" (`isXRP(issuer) ||`): only a token can name that account here.
+        let issuer_exists = |a: &Asset| match a.issuer.filter(|id| !is_xrp_id(id)) {
             None => true,
             Some(id) => crate::tx::offer::json_at(self.sb.sandbox(), &crate::ledger::keylet::account_root_key(&id)).is_some(),
         };
@@ -491,8 +492,8 @@ pub fn to_strand(sb: &PaymentSandbox, inputs: &StrandInputs, path: &[PathElement
                     // Last step: insert the XRP endpoint step.
                     b.make_xrp_endpoint(true, next.account)?;
                 } else {
-                    // Inserting implied account after offer.
-                    b.make_direct(i == n - 2, cur.account, next.account, cur.currency)?;
+                    // Inserting implied account after offer. Its context does not say that it is the last (`ctx()`), also where it is.
+                    b.make_direct(false, cur.account, next.account, cur.currency)?;
                 }
             }
             i += 1;

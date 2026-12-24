@@ -1649,11 +1649,12 @@ pub(crate) fn move_leg_gross(
         move_leg(sandbox, from, to, leg, net);
         return;
     }
-    if !me_is_zero(gross) && !passthrough(from, leg, PassRole::In) {
-        line_adjust(sandbox, from, leg, gross, false);
-    }
+    // The receiver first, as in `move_leg`.
     if !me_is_zero(net) && !passthrough(to, leg, PassRole::Out) {
         line_adjust(sandbox, to, leg, net, true);
+    }
+    if !me_is_zero(gross) && !passthrough(from, leg, PassRole::In) {
+        line_adjust(sandbox, from, leg, gross, false);
     }
 }
 
@@ -1853,11 +1854,13 @@ pub(crate) fn move_leg(sandbox: &mut Sandbox, from: &[u8; 20], to: &[u8; 20], le
             }
         }
     } else {
-        if !passthrough(from, leg, PassRole::In) {
-            line_adjust(sandbox, from, leg, amt, false);
-        }
+        // `directSendNoLimitIOU` credits the receiver, then takes from the sender: a line that begins and one that ends share the issuer's
+        // directory, and which goes first decides the new one's page.
         if !passthrough(to, leg, PassRole::Out) {
             line_adjust(sandbox, to, leg, amt, true);
+        }
+        if !passthrough(from, leg, PassRole::In) {
+            line_adjust(sandbox, from, leg, amt, false);
         }
     }
 }
@@ -11541,6 +11544,29 @@ mod tests {
 
         assert!(!sandbox.exists(&lkey), "default line deleted at zero balance");
         assert_eq!(owner_count(&sandbox, &holder), 0, "reserve released");
+    }
+
+    /// Money that goes from holder to holder is credited first and taken after (`directSendNoLimitIOU`). The gateway's page is full, the payer's line
+    /// on it ends with the transfer: the receiver's new line is on the next page all the same.
+    #[test]
+    fn a_transfer_credits_before_it_takes() {
+        let (buyer, seller, gw) = ([0x01u8; 20], [0x02u8; 20], [0x03u8; 20]);
+        for gross in [(5, 0), (6, 0)] {
+            let mut state = state_for_line(&buyer, &gw);
+            let root = serde_json::json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(seller), "Balance": "50000000", "Sequence": 1,
+                "OwnerCount": 0, "Flags": 0});
+            state.state_map.insert(keylet::account_root_key(&seller), serde_json::to_vec(&root).unwrap()).unwrap();
+            let mut sandbox = Sandbox::new(&state);
+            let leg = Leg { xrp: false, cur: *b"USD\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", issuer: gw };
+            line_adjust(&mut sandbox, &buyer, &leg, gross, true);
+            for n in 0..31u8 {
+                assert_eq!(crate::ledger::directory::owner_dir_insert(&mut sandbox, &gw, &Hash256([n + 1; 32])), 0);
+            }
+            move_leg_gross(&mut sandbox, &buyer, &seller, &leg, (5, 0), gross);
+            assert!(json_at(&sandbox, &keylet::ripple_state_key(&buyer, &gw, &leg.cur)).is_none(), "the payer's line has ended");
+            let line = json_at(&sandbox, &keylet::ripple_state_key(&seller, &gw, &leg.cur)).expect("the receiver's line");
+            assert_eq!((dirnum(&line["LowNode"]), dirnum(&line["HighNode"])), (0, 1), "{gross:?}");
+        }
     }
 
     /// Finding 429: two gateways on one line. The second holds 5 of the first's money and then pays it 8, or 5, of its own: whatever it held is

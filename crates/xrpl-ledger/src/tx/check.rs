@@ -604,7 +604,7 @@ impl Transactor for CheckCashTransactor {
                 let (ter, out) = {
                     let mut ps = crate::flow::payment_sandbox::PaymentSandbox::new(&mut *sandbox);
                     let no = crate::flow::steps::OfferCrossing::No;
-                    let r = crate::flow::payment_flow::flow(&mut ps, &deliver, creator, casher, &[], true, partial, true, no, None, Some(&send_max), None);
+                    let r = crate::flow::payment_flow::flow_thrown_as(TxResult::TefException, &mut ps, &deliver, creator, casher, &[], true, partial, true, no, None, Some(&send_max), None);
                     (r.ter, r.out.mantissa_exp())
                 };
                 if let Some(old) = saved_limit {

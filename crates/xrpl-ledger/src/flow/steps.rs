@@ -124,6 +124,10 @@ pub trait Step {
         input: &EitherAmount,
     ) -> Result<(EitherAmount, EitherAmount), FlowError>;
 
+    /// What this step will ask `prevStep_` in the pass that follows (`debtDirection`, `lineQualityIn`), as things are now: between two passes the
+    /// one before may have turned from redeeming to issuing. Called before each `rev` and `fwd`.
+    fn look_back(&mut self, _sb: &PaymentSandbox, _prev: &dyn Step, _dir: StrandDirection) {}
+
     /// The amounts the last pass cached, if any.
     fn cached_in(&self) -> Option<EitherAmount>;
     fn cached_out(&self) -> Option<EitherAmount>;

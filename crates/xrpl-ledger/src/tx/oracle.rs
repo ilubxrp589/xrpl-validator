@@ -175,13 +175,6 @@ impl Transactor for OracleSetTransactor {
         let existing: Option<serde_json::Value> = doc_id(tx)
             .and_then(|id| sandbox.read(&keylet::oracle_key(&tx.account, id)))
             .and_then(|d| serde_json::from_slice(&d).ok());
-        if let Some(sle) = &existing {
-            if let Some(stored) = sle.get("LastUpdateTime").and_then(|v| v.as_u64()) {
-                if lut <= stored {
-                    return TxResult::InvalidUpdateTime;
-                }
-            }
-        }
         // Finding 358 — OracleSet::preclaim (OracleSet.cpp:86-150): the pair
         // bookkeeping. A pair sent WITHOUT AssetPrice must exist in the oracle
         // (tecTOKEN_PAIR_NOT_FOUND); the merged set may not be empty
@@ -202,6 +195,14 @@ impl Transactor for OracleSetTransactor {
             let scale = price.get("Scale").and_then(|v| v.as_u64()).unwrap_or(0);
             if pair.0 == pair.1 || !named.insert(pair) || scale > 20 || (price.get("AssetPrice").is_none() && existing.is_none()) {
                 return TxResult::Malformed;
+            }
+        }
+        // Rule 3 of the time, which asks after the pairs and before the provider.
+        if let Some(sle) = &existing {
+            if let Some(stored) = sle.get("LastUpdateTime").and_then(|v| v.as_u64()) {
+                if lut <= stored {
+                    return TxResult::InvalidUpdateTime;
+                }
             }
         }
         for field in ["Provider", "AssetClass"] {
@@ -499,6 +500,10 @@ mod tests {
         assert_eq!(ask(&sb, vec![btc(), pd("ETH", None)], &[]).0, TxResult::TokenPairNotFound);
         assert_eq!(ask(&sb, vec![btc()], &[("Provider", None), ("AssetClass", None)]).0, TxResult::Success);
         assert_eq!(ask(&sb, vec![btc()], &[("AssetClass", Some(serde_json::json!("00")))]).0, TxResult::Malformed, "another class");
+        // An update as old as the last one: the pairs are looked at before that, the class after.
+        let old = ("LastUpdateTime", Some(tx.fields["LastUpdateTime"].clone()));
+        assert_eq!(ask(&sb, vec![btc(), btc()], &[old.clone()]).0, TxResult::Malformed, "a pair twice, and old");
+        assert_eq!(ask(&sb, vec![btc()], &[old, ("AssetClass", Some(serde_json::json!("00")))]).0, TxResult::InvalidUpdateTime);
     }
 
     /// Finding 428: an oracle that joins a full directory is on its second page, and says so; when it goes, it is found there.

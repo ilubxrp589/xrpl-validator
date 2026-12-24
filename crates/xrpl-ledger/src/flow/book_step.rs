@@ -69,14 +69,11 @@ pub struct BookStep {
     strand_src: [u8; 20],
     strand_dst: [u8; 20],
     /// `prevStep_->directStepSrcAcct()` and `prevStep_->bookStepBook()`
-    /// are the only two things this step asks its predecessor; they are
-    /// captured at construction (the strand is immutable once built).
+    /// stay what they are once the strand is built.
     prev_direct_src: Option<[u8; 20]>,
     prev_is_book: bool,
-    /// `prevStep_->debtDirection(sb, dir)` for each pass, captured too.
-    prev_debt_dir: Option<fn(StrandDirection) -> DebtDirection>,
-    prev_dir_reverse: DebtDirection,
-    prev_dir_forward: DebtDirection,
+    /// `prevStep_->debtDirection(sb, dir)`, as of the last `look_back`.
+    prev_dir: DebtDirection,
     owner_pays_transfer_fee: bool,
     max_offers_to_consume: u32,
     inactive: bool,
@@ -98,14 +95,13 @@ impl BookStep {
                 quality_threshold: ctx.limit_quality.expect("Offer requires quality."),
             },
         };
-        let (prev_direct_src, prev_is_book, prev_dir_reverse, prev_dir_forward) = match prev {
+        let (prev_direct_src, prev_is_book, prev_dir) = match prev {
             Some(p) => (
                 p.direct_step_src_acct(),
                 p.book_step_book().is_some(),
                 p.debt_direction(sb, StrandDirection::Reverse),
-                p.debt_direction(sb, StrandDirection::Forward),
             ),
-            None => (None, false, DebtDirection::Issues, DebtDirection::Issues),
+            None => (None, false, DebtDirection::Issues),
         };
         BookStep {
             book: Book { input, output, domain: ctx.domain },
@@ -114,9 +110,7 @@ impl BookStep {
             strand_dst: ctx.strand_dst,
             prev_direct_src,
             prev_is_book,
-            prev_debt_dir: None,
-            prev_dir_reverse,
-            prev_dir_forward,
+            prev_dir,
             owner_pays_transfer_fee: ctx.owner_pays_transfer_fee,
             // fix1515 is live: 1000.
             max_offers_to_consume: 1000,
@@ -528,7 +522,7 @@ impl BookStep {
                 Ok(offer.fully_consumed())
             }
         };
-        let prev_dir = self.prev_dir_reverse;
+        let prev_dir = self.prev_dir;
         let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer)?;
         self.offers_used = consumed;
         ofrs_to_rm.extend(to_rm.into_iter().map(|k| k.0));
@@ -618,7 +612,7 @@ impl BookStep {
             // the offer may be spent even when stpAmt.in > remainingIn.
             Ok(process_more || offer.fully_consumed())
         };
-        let prev_dir = self.prev_dir_forward;
+        let prev_dir = self.prev_dir;
         let (to_rm, consumed) = self.for_each_offer(sb, prev_dir, &mut each_offer)?;
         self.offers_used = consumed;
         ofrs_to_rm.extend(to_rm.into_iter().map(|k| k.0));
@@ -750,6 +744,10 @@ impl Step for BookStep {
     }
     fn cached_out(&self) -> Option<EitherAmount> {
         self.cache.map(|c| c.1)
+    }
+
+    fn look_back(&mut self, sb: &PaymentSandbox, prev: &dyn Step, dir: StrandDirection) {
+        self.prev_dir = prev.debt_direction(sb, dir);
     }
 
     fn debt_direction(&self, _sb: &PaymentSandbox, _dir: StrandDirection) -> DebtDirection {

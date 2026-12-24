@@ -93,8 +93,29 @@ fn quality_of(input: EitherAmount, out: EitherAmount) -> Option<Quality> {
 /// ownerPaysTransferFee, offerCrossing, limitQuality, sendMax, domainID)`
 /// — Flow.cpp. Returns the result; on success the flow's writes are in
 /// `ps`'s live view already (the flow's own view is applied onto it).
+/// What it throws is caught, as a payment and an offer do: tecINTERNAL.
 #[allow(clippy::too_many_arguments)]
 pub fn flow(
+    ps: &mut PaymentSandbox,
+    deliver: &StAmountJson,
+    src: [u8; 20],
+    dst: [u8; 20],
+    paths: &[Vec<PathElement>],
+    default_paths: bool,
+    partial_payment: bool,
+    owner_pays_transfer_fee: bool,
+    offer_crossing: OfferCrossing,
+    limit_quality: Option<Quality>,
+    send_max: Option<&StAmountJson>,
+    domain: Option<Hash256>,
+) -> FlowResult {
+    flow_thrown_as(TxResult::TecInternal, ps, deliver, src, dst, paths, default_paths, partial_payment, owner_pays_transfer_fee, offer_crossing, limit_quality, send_max, domain)
+}
+
+/// [`flow`] with the code that a throw comes to at the caller's: tecINTERNAL where it is caught, tefEXCEPTION where it is not (CheckCash).
+#[allow(clippy::too_many_arguments)]
+pub fn flow_thrown_as(
+    thrown: TxResult,
     ps: &mut PaymentSandbox,
     deliver: &StAmountJson,
     src: [u8; 20],
@@ -139,12 +160,12 @@ pub fn flow(
     amm_ctx.borrow_mut().set_multi_path(strands.len() > 1);
     // The flow's own view: a layer over the caller's, applied on success.
     ps.push();
-    // A throw anywhere in the flow is tecINTERNAL, nothing applied and no
-    // offer removed (3.4.1 RippleCalc.cpp:95-103, OfferCreate.cpp:577-581).
+    // After a throw anywhere in the flow nothing is applied and no offer
+    // removed (3.4.1 RippleCalc.cpp:95-103, OfferCreate.cpp:577-581).
     let guard = super::exception::FlowGuard::enter(crate::ledger::amendments::fix_cleanup_3_5_0(ps.sandbox()));
     let mut r = flow_strands(ps, &mut strands, deliver.amount, partial_payment, offer_crossing, limit_quality, send_max.map(|s| s.amount), &amm_ctx);
     if super::exception::thrown() {
-        r = FlowResult { input: EitherAmount::zero(src_issue.is_xrp()), out: EitherAmount::zero(deliver.asset.is_xrp()), removable_offers: Default::default(), ter: TxResult::TecInternal };
+        r = FlowResult { input: EitherAmount::zero(src_issue.is_xrp()), out: EitherAmount::zero(deliver.asset.is_xrp()), removable_offers: Default::default(), ter: thrown };
     }
     drop(guard);
     if r.ter == TxResult::Success {
