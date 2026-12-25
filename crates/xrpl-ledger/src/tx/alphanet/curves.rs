@@ -434,8 +434,8 @@ fn product_out(fee: u32, held: (&Amount, &Amount), n: Number) -> Said<Amount> {
     let product = UP.mul(x, y)?;
     let mut then = DOWN.sub(y, n)?;
     if !held.1.integral() {
-        // One amount less another is an amount: sixteen digits.
-        then = then.iou_rounded(Rounding::Downward).map_err(|_| TxResult::TefException)?;
+        // One amount less another is an amount: sixteen digits, and nothing below 1e-81.
+        then = sum(held.1.asset, then, DOWN)?.number();
     }
     no(then <= ZERO, FAILED)?;
     let gross = UP.sub(UP.div(product, then)?, x)?;
@@ -799,4 +799,27 @@ fn bins_swapped(sb: &mut Sandbox, key: &Hash256, pool: &mut Value, taken: &Amoun
         put_json(sb, *key, pool);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tx::number::{MantissaScale, ScaleGuard};
+
+    /// Finding 510: what stays in the pool is an amount, and below 1e-81 that is nothing: a pool with 2.35e-81 dollars left gives no offer for
+    /// ninety-nine hundredths of them (`swapAssetOut`: the most there can be, which `maxOffer` does not take). The numbers are a recording's.
+    #[test]
+    fn a_pool_of_dust_sells_nothing() {
+        let usd = HeldAsset::Iou { currency: [1; 20], issuer: [2; 20] };
+        for scale in [MantissaScale::Small, MantissaScale::Large330] {
+            let _g = ScaleGuard::new(scale);
+            let held = |m: u128| Amount::new(usd, m, -96, false, Rounding::ToNearest).unwrap();
+            let tokens = Amount::new(HeldAsset::Mpt([3; 24]), 20_000_000_000_000_000, 0, false, Rounding::ToNearest).unwrap();
+            let sold = product_out(30, (&tokens, &held(2_354_225_966_388_934)), held(2_330_683_706_725_045).number());
+            assert!(sold.is_err(), "{scale:?}: {sold:?}");
+            // With as much left as an amount can be, it sells.
+            let sold = product_out(30, (&tokens, &held(4_000_000_000_000_000)), held(2_000_000_000_000_000).number());
+            assert!(sold.is_ok(), "{scale:?}: {sold:?}");
+        }
+    }
 }

@@ -452,8 +452,9 @@ impl TxResult {
             | TxResult::InvariantFailed
             // The 5,200-entry cap (Transactor.cpp:1604-1605, 3.4.1), a fee claim in every pass.
             | TxResult::Oversize
-            | TxResult::Unsupported
-            | TxResult::Own(_) => true,
+            | TxResult::Unsupported => true,
+            // AlphaNet's own codes by their class (finding 509).
+            TxResult::Own(code) => code.starts_with("tec"),
             // tem/tef: not claimed
             _ => false,
         }
@@ -1034,6 +1035,14 @@ mod claim_tests {
     /// engine threw it (BookStep.cpp:920, fixAMMOverflowOffer: "AMM pool
     /// product invariant failed"). Unclaimed, the transaction wrote nothing:
     /// no fee, the sequence left in place.
+    /// Finding 509: AlphaNet's own codes are claimed by their class, as xrpld's are (`isTecClaim`).
+    #[test]
+    fn a_code_of_alphanets_own_is_claimed_by_its_class() {
+        for (code, claimed) in [("tecBALLOT_CLOSED", true), ("tecOUT_OF_GAS", true), ("tefNO_TICKET", false), ("temINVALID_BYTECODE", false), ("terTICKET_RESERVED", false)] {
+            assert_eq!(TxResult::Own(code).is_claimed(), claimed, "{code}");
+        }
+    }
+
     #[test]
     fn tec_invariant_failed_is_claimed() {
         assert_eq!(TxResult::InvariantFailed.code_str(), "tecINVARIANT_FAILED");

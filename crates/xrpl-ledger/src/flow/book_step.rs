@@ -687,6 +687,9 @@ impl BookStep {
         let in_issuer = self.book.input.issuer.unwrap_or([0; 20]);
         let out_issuer = self.book.output.issuer.unwrap_or([0; 20]);
         if !offer.check_invariant(ofr_amt.input, ofr_amt.output) {
+            if std::env::var("XRPL_FLOW_TRACE").is_ok() {
+                eprintln!("FLOW   the pool's check fails: {:?} takes {:?} for {:?}", offer.amm, ofr_amt.input, ofr_amt.output);
+            }
             // fixAMMOverflowOffer: tecINVARIANT_FAILED.
             return Err(FlowError(crate::ledger::transactor::TxResult::InvariantFailed));
         }

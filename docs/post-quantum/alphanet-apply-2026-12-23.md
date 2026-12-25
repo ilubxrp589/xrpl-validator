@@ -282,12 +282,21 @@ On 24 December the main engine was read beside the source of XRPLF's released 3.
 transactions were put right there (`main`, findings 424 to 508). They are in this engine too, in the form AlphaNet's rules give them: who pays for
 an entry, tokens in books and paths, what an account that is nobody's may be sent.
 
-After it, every recording made so far, of AlphaNet's code and of the released 3.5.0: 2,431 files, 2,872,043 of 2,872,045 ledgers the same to the byte,
+After it, every recording made so far, of AlphaNet's code and of the released 3.5.0: 2,510 files, 3,000,248 of 3,000,250 ledgers the same to the byte,
 and AlphaNet's own ledgers as before. The two are from recordings that lack a transaction's id where code sent one. On a network without AlphaNet's
 amendments the exam has to be run as the validator runs, with `XRPL_FLOW_ENGINE=port`; otherwise the older payment engine answers.
 
 The last two of them (507 and 508) came from transactions changed as raw bytes: a server's JSON refuses some fields that its binary reader takes, so
 ledgers made through JSON never show them.
+
+The same was then done with AlphaNet's own types: a field changed, added (any that XRPLF's server lists for the type) or left out, signed again, alone or in
+a Batch. 79 runs, 130,303 ledgers, 15,701 things changed, of which XRPLF's code put 5,776 into a ledger. Three things were wrong here, and are right now:
+
+- a transaction refused with one of AlphaNet's own `tef`, `tem` or `ter` codes inside a Batch used up its number, as if a fee had been claimed (509);
+- a pool with a token in it that has hardly more than 1e-81 left made an offer; what stays in a pool is an amount, and below that it is nothing (510);
+- with `MPTokensV2` an offer whose price cannot be written does not rest, whether there is a token in it or not (511).
+
+The exam also asks more: a ledger counts as wrong when one of its transactions, or a record, is not written back to its own bytes. All of them are.
 
 ## What is left
 

@@ -71,6 +71,20 @@ struct Tx {
     fuel: Option<u64>,
     /// The Batch or the contract's call that sent it.
     parent: Option<String>,
+    /// Why it, or its record, is not written back as it was read: a node that takes its ledgers from peers refuses such a ledger whole
+    /// (`peer_source::assemble`).
+    unwritten: Option<String>,
+}
+
+/// Why `bytes`, read as `v`, are not written back the same.
+fn unwritten(what: &str, bytes: &[u8], v: &Value) -> Option<String> {
+    let mut v = v.clone();
+    canon_for_encode(&mut v);
+    match DEFS.encode(&v) {
+        Ok(b) if b == bytes => None,
+        Ok(b) => Some(format!("{what} is written back otherwise from byte {}", b.iter().zip(bytes).take_while(|(a, b)| a == b).count())),
+        Err(e) => Some(format!("{what} is not written back: {e}")),
+    }
 }
 
 fn transactions(ledger: &Value) -> Vec<Tx> {
@@ -83,7 +97,9 @@ fn transactions(ledger: &Value) -> Vec<Tx> {
             // What cannot be read would be a transaction that nobody sat for: never silently.
             let read = |bytes: &[u8]| DEFS.decode(bytes).unwrap_or_else(|e| panic!("ledger {}: {e}: {}", ledger["seq"], hex::encode_upper(bytes)));
             let mut json = read(&blob);
-            let meta = read(&hex::decode(t["meta"].as_str()?).ok()?);
+            let record = hex::decode(t["meta"].as_str()?).ok()?;
+            let meta = read(&record);
+            let unwritten = unwritten("it", &blob, &json).or_else(|| unwritten("its record", &record, &meta));
             let nodes = meta["AffectedNodes"].as_array().cloned().unwrap_or_default();
             let touched = nodes.iter().filter_map(|n| Some(n.as_object()?.values().next()?["LedgerIndex"].as_str()?.to_uppercase())).collect();
             // The hash of its bytes, unless the ledger holds it under another id (`tx::batch::FILED_AS`).
@@ -97,6 +113,7 @@ fn transactions(ledger: &Value) -> Vec<Tx> {
                 hash,
                 fuel: meta["GasUsed"].as_u64(),
                 parent: meta["ParentBatchID"].as_str().map(str::to_string),
+                unwritten,
             };
             Some((meta["TransactionIndex"].as_u64()?, tx))
         })
@@ -325,6 +342,14 @@ fn sit_with(paths: &[std::path::PathBuf], only: Option<String>, mut show: usize,
                 lists.iter().for_each(|k| drop(keys.remove(&k.0)));
             }
             let mut wrong = false;
+            for tx in &txs {
+                let Some(why) = &tx.unwritten else { continue };
+                wrong = true;
+                if show > 0 {
+                    said.push(format!("{net} #{seq} {} {}: {why}", tx.kind, &tx.hash[..12]));
+                    show -= 1;
+                }
+            }
             for k in keys {
                 let name = hex::encode_upper(k);
                 let theirs = match changed.get(&name) {

@@ -244,3 +244,39 @@ fn rest(tx: &TxFields, sb: &mut Sandbox, pays: &StAmountJson, gets: &StAmountJso
     put_json(sb, key, &entry);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::ledger::invariants::testkit::{put, state_with, tx};
+    use crate::ledger::keylet;
+    use crate::ledger::sandbox::Sandbox;
+    use crate::ledger::transactor::TxResult;
+    use serde_json::json;
+
+    /// Finding 511: under `MPTokensV2` no offer rests whose price cannot be written, with a token in it or not: 1e-81 dollars asked for 40 XRP.
+    /// Nor does the issuer's tick size round such a price. Without the amendment it rests at the book's own page, and a tick size ends it.
+    #[test]
+    fn an_offer_whose_price_is_none_does_not_rest() {
+        const A: [u8; 20] = [0xA1; 20];
+        const GW: [u8; 20] = [0xC3; 20];
+        let said = |rules: &[&str], tick: Option<u8>| {
+            let mut state = state_with(rules);
+            for id in [A, GW] {
+                let mut root = json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(id), "Balance": "1000000000", "Sequence": 5, "OwnerCount": 0, "Flags": 0});
+                if let Some(t) = tick.filter(|_| id == GW) {
+                    root["TickSize"] = json!(t);
+                }
+                put(&mut state, keylet::account_root_key(&id), &root);
+            }
+            let offer = tx(json!({"TransactionType": "OfferCreate", "Account": hex::encode(A), "Fee": "10", "Sequence": 5, "TakerGets": "40000000",
+                "TakerPays": {"currency": "USD", "issuer": hex::encode(GW), "value": "1e-81"}}));
+            let mut sb = Sandbox::new(&state);
+            let (r, _) = crate::tx::dispatch::apply_on_sandbox(&offer, &mut sb);
+            (r, sb.exists(&keylet::offer_key(&A, 5)))
+        };
+        assert_eq!(said(&["MPTokensV2"], None), (TxResult::Killed, false));
+        assert_eq!(said(&["MPTokensV2"], Some(5)), (TxResult::Killed, false));
+        assert_eq!(said(&[], None), (TxResult::Success, true));
+        assert_eq!(said(&[], Some(5)), (TxResult::TefException, false));
+    }
+}

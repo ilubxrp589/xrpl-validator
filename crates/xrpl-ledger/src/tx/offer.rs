@@ -9927,7 +9927,8 @@ impl Transactor for OfferCreateTransactor {
         // divides TakerPays by it — "division by zero" thrown out of doApply,
         // tefEXCEPTION, nothing applied (STAmount.cpp:1229-1230,
         // applySteps.cpp:488). apply_tick_size would leave both untouched.
-        if tick < 16 && rate_of_me_native(tp0, pays_leg.xrp, tg0, gets_leg.xrp).is_none() {
+        // With MPTokensV2 the price is left alone, and what crosses nothing does not rest (finding 511, below).
+        if tick < 16 && !crate::flow::tokens::enabled(sandbox) && rate_of_me_native(tp0, pays_leg.xrp, tg0, gets_leg.xrp).is_none() {
             return if sell { TxResult::Success } else { TxResult::TefException };
         }
         let (tp0, tg0, below_nothing) = apply_tick_size(tp0, tg0, sell, tick, pays_leg.xrp, gets_leg.xrp);
@@ -10373,6 +10374,15 @@ impl Transactor for OfferCreateTransactor {
             // Pure-placement refusal (preclaim tecUNFUNDED_OFFER; fee-only meta).
             return TxResult::UnfundedOffer;
         }
+        // Finding 511: with MPTokensV2 an offer whose price is getRate's 0 does not rest, a token in it or not (OfferCreate.cpp:918-931).
+        if crate::flow::tokens::enabled(sandbox) && keylet::rate_encode_native(tp0.0, tp0.1, pays_leg.xrp, tg0.0, tg0.1, gets_leg.xrp).unwrap_or(0) == 0 {
+            if crossed == 0 {
+                sandbox.restore_snapshot(snap);
+                reap(sandbox, &hard_stale(&stale));
+                return TxResult::Killed;
+            }
+            return TxResult::Success; // keep fills, never place
+        }
         // Reserve gate, OfferCreate.cpp:835-851: `preFeeBalance_` — the balance
         // as of BEFORE this transaction's fee was taken — against the reserve for
         // one more object at the CURRENT owner count. Below it the remainder is
@@ -10678,7 +10688,7 @@ impl Transactor for OfferCreateTransactor {
         // An own price that is not representable is getRate's 0 (STAmount.cpp:
         // 422-443) and the offer still rests, at `keylet::quality(book, 0)` —
         // the book base itself, ExchangeRate 0 (3.4.1 OfferCreate.cpp:945-961;
-        // only MPTokensV2 refuses to place it, :873-885). It used to be written
+        // only MPTokensV2 refuses to place it, :873-885, above). It used to be written
         // with no BookDirectory and no page (found by the libxrpl 3.4.1
         // overflow differential, scenario nonpassive_zero).
         {

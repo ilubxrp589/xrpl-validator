@@ -119,3 +119,40 @@ pub(crate) fn spent(tx: &TxFields, sb: &Sandbox) -> i64 {
 pub(crate) fn ticket_kept(sb: &Sandbox, tx: &TxFields) -> bool {
     tx.uses_ticket() && tx.ticket_seq.is_some_and(|n| waiting(sb, &tx.account, n).is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::invariants::testkit::{put, state_with};
+    use crate::ledger::sandbox::apply_modifications;
+
+    /// Finding 509: a transaction of a Batch that is refused with a `tef` leaves no trace, whatever code it is, and takes no number from the next:
+    /// the ticket that was to be kept is not there, so the proposal is no entry, and the payment after it, one number on, waits for ever.
+    #[test]
+    fn a_proposal_for_no_ticket_leaves_no_trace_in_a_batch() {
+        const A: Id = [0xA1; 20];
+        const B: Id = [0xB2; 20];
+        let mut state = state_with(&["Cosign", "BatchV1_1", "BatchV1_2"]);
+        for id in [A, B] {
+            put(&mut state, keylet::account_root_key(&id), &json!({"LedgerEntryType": "AccountRoot", "Account": hex::encode(id), "Balance": "1000000000",
+                "Sequence": 5, "OwnerCount": 0, "Flags": 0}));
+        }
+        let pay = |more: Value| {
+            let mut t = json!({"TransactionType": "Payment", "Account": hex::encode(A), "Destination": hex::encode(B), "Amount": "1", "Fee": "0", "SigningPubKey": ""});
+            t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            t
+        };
+        let proposal = json!({"TransactionType": "TransactionProposalCreate", "Account": hex::encode(A), "Fee": "0", "Sequence": 6, "Flags": 0x4000_0000u64,
+            "SigningPubKey": "", "ProposedTransaction": pay(json!({"Sequence": 0, "TicketSequence": 77}))});
+        let after = pay(json!({"Sequence": 7, "Flags": 0x4000_0000u64}));
+        let batch = TxFields { account: A, tx_type: "Batch".into(), fee: 10, sequence: 5, ticket_seq: None, last_ledger_seq: None, inner_batch: false,
+            fields: json!({"Flags": 0x0008_0000, "RawTransactions": [{"RawTransaction": proposal}, {"RawTransaction": after}]}) };
+        let mut sb = Sandbox::new(&state);
+        let (r, _) = crate::tx::dispatch::apply_on_sandbox(&batch, &mut sb);
+        assert_eq!((r, crate::tx::batch::take_inner_results()[0].as_str()), (TxResult::Success, "tefNO_TICKET"));
+        let mods = sb.into_modifications();
+        let mut now = state.clone();
+        apply_modifications(&mut now, mods).unwrap();
+        assert_eq!(root(&Sandbox::new(&now), &A).unwrap()["Sequence"], json!(6), "only the Batch's own number is used");
+    }
+}
