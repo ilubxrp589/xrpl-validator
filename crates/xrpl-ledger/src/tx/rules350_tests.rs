@@ -1504,3 +1504,24 @@ fn tokens_of_another_pool() {
     };
     assert_eq!((claw("9e95"), claw("9e80")), ((TxResult::TefException, false), (TxResult::Success, true)));
 }
+
+/// Finding 508: "no account" is the number one, `rrrrrrrrrrrrrrrrrrrrBZbvji`, and the account of all ones is one like any other. What the first
+/// issued cannot be paid for its form; what the second did is claimed, for there is no way to it.
+#[test]
+fn nobody_is_the_account_with_the_number_one() {
+    let mut one = [0u8; 20];
+    one[19] = 1;
+    let state = world();
+    let said = |issuer: [u8; 20], more: Value| {
+        let mut pay = json!({"Destination": hex::encode(BOB), "Amount": {"currency": "USD", "issuer": hex::encode(issuer), "value": "1"}});
+        pay.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        crate::flow::payment_flow::with_port(|| apply(&state, &next(&state, ALICE, "Payment", pay))).0
+    };
+    assert_eq!(said([0xFF; 20], json!({})), TxResult::PathDry);
+    assert_eq!(said(one, json!({})), TxResult::BadPath);
+    let max = |id: [u8; 20]| json!({"SendMax": {"currency": "EUR", "issuer": hex::encode(id), "value": "1"}});
+    assert_eq!((said(GW, max(one)), said(GW, max([0xFF; 20]))), (TxResult::BadPath, TxResult::PathDry));
+    assert_eq!(said([0xFF; 20], json!({"SendMax": "1000"})), TxResult::NoIssuer);
+    let by = |id: [u8; 20]| json!({"SendMax": "1000", "Paths": [[{"account": hex::encode(id)}]]});
+    assert_eq!(said(GW, by(one)), TxResult::BadPath);
+}

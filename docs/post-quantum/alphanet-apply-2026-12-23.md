@@ -279,12 +279,15 @@ come out as theirs.
 ## The released rules, read once more
 
 On 24 December the main engine was read beside the source of XRPLF's released 3.5.0 and drilled against it, and about eighty rules of rare
-transactions were put right there (`main`, findings 424 to 506). They are in this engine too, in the form AlphaNet's rules give them: who pays for
+transactions were put right there (`main`, findings 424 to 508). They are in this engine too, in the form AlphaNet's rules give them: who pays for
 an entry, tokens in books and paths, what an account that is nobody's may be sent.
 
-After it, every recording made so far, of AlphaNet's code and of the released 3.5.0: 1,505 files, 2,589,354 of 2,589,356 ledgers the same to the byte,
+After it, every recording made so far, of AlphaNet's code and of the released 3.5.0: 2,431 files, 2,872,043 of 2,872,045 ledgers the same to the byte,
 and AlphaNet's own ledgers as before. The two are from recordings that lack a transaction's id where code sent one. On a network without AlphaNet's
 amendments the exam has to be run as the validator runs, with `XRPL_FLOW_ENGINE=port`; otherwise the older payment engine answers.
+
+The last two of them (507 and 508) came from transactions changed as raw bytes: a server's JSON refuses some fields that its binary reader takes, so
+ledgers made through JSON never show them.
 
 ## What is left
 

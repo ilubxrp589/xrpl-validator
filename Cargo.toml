@@ -25,7 +25,7 @@ exclude = ["vendor/xrplf-wasm"]
 # All three from the same commit, so one `rev` pins them; Cargo.lock (not tracked) records it again.
 # Since 2026-12-23 (late) xrpl-core comes from the branch `pq/contract-parameters` (its codec, on top of a5cd7d7, also
 # reads and writes a contract's parameters (`Data`, `DataType`) and what it keeps (`Json`), and a path step that names an MPT and its issuer).
-xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "e5dd4d1fe489bcec9372a962bc07b0fcb44dda12" }
+xrpl-core = { package = "halcyon-xrpl-core", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "e608a0464673c731422c7be9adbd31819a8cab77" }
 xrpl-falcon = { package = "halcyon-xrpl-falcon", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 xrpl-uov = { package = "halcyon-xrpl-uov", git = "https://github.com/ilubxrp589/xrpl-sdk", rev = "a5cd7d73564eba6ce1df67fba4029d42e5a1fbb2" }
 # - `halcyon-xrpl-shrincs` (feature `pq` only, 2026-12-14): SHRINCS as xrpld 5f17c29 verifies it, AppliedPQC's

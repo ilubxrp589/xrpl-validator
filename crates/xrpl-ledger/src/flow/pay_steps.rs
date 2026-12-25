@@ -112,9 +112,9 @@ fn is_xrp_id(id: &[u8; 20]) -> bool {
     id == &[0u8; 20]
 }
 
-/// `noAccount()`: the account id of all ones.
+/// `noAccount()`: the account with the number one (`rrrrrrrrrrrrrrrrrrrrBZbvji`), not that of all ones (finding 508).
 fn is_no_account(id: &[u8; 20]) -> bool {
-    id == &[0xFFu8; 20]
+    id[..19] == [0; 19] && id[19] == 1
 }
 
 /// `isConsistent`: XRP has no issuer, another currency has one that is not nobody (the account of all zeros); a token always is.
