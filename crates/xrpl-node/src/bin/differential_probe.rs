@@ -3393,6 +3393,17 @@ fn run() -> i32 {
         }
     }
 
+    // DX_PRELOAD=<index>[,<index>...]: objects the ledger needs and no metadata names, read at the parent ledger. A
+    // line erased and made again unchanged leaves both owners' directory pages as they were, so mainnet lists neither
+    // (#109310618, line 517C8E57); without them the engine opens new pages and the replay differs for no fault of it.
+    if let Ok(list) = std::env::var("DX_PRELOAD") {
+        for k in list.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            load_object(&mut state, &rpc_url, k, seq - 1);
+            let have = hex::decode(k).ok().and_then(|b| <[u8; 32]>::try_from(b).ok()).is_some_and(|b| state.state_map.lookup(&Hash256(b)).is_some());
+            eprintln!("DX_PRELOAD {}: {}", &k[..k.len().min(8)], if have { "loaded" } else { "NOT FOUND" });
+        }
+    }
+
     // Independence 3.2(b) (DX_PASSES): the ledger rebuilt from its set alone, on a copy of the pre-state:
     // rippled's canonical order (3.1) and apply passes (3.2), each attempt judged by the engine's own result,
     // against mainnet's positions and results.
