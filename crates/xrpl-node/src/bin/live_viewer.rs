@@ -2986,7 +2986,9 @@ fn format_message(msg: &PeerMessage) -> (String, String, Option<u32>, Option<Str
 
             let detail = if let Some(ref info) = tx_info {
                 let sig_icon = if info.sig_verified { "OK" } else { "FAIL" };
-                format!("{} from {} fee={} sig={sig_icon}", info.tx_type, &info.account[..8], info.fee)
+                // A pseudo-transaction has no sender: its account decodes to "".
+                let sender = if info.account.is_empty() { "(no sender)" } else { info.account.get(..8).unwrap_or(&info.account) };
+                format!("{} from {sender} fee={} sig={sig_icon}", info.tx_type, info.fee)
             } else {
                 format!("{}B undecoded", t.raw_transaction.len())
             };
