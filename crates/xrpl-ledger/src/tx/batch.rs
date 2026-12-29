@@ -1774,4 +1774,34 @@ mod tests {
         assert_eq!(at, vec![(Some(0), "tecINVARIANT_FAILED"), (Some(1), "tesSUCCESS")]);
         assert_eq!(log[0].failures[0].check, "XRPBalanceChecks");
     }
+
+    /// Step 2 receipt #109310618 (Batch 464BFBDF4FBB): from the second inner on, the payment empties the line
+    /// 517C8E57 (deleted) and makes it again with the content the first inner left. To rippled that inner's table
+    /// holds a fresh SLE (ApplyStateTable::insert over an erased item) that differs from the view's threaded copy
+    /// (ApplyStateTable.cpp:152), so the inner threads the line: its PreviousTxnID is the LAST inner's. We read the
+    /// same bytes before and after as "not touched", and the line kept the first inner's id in our state.
+    #[test]
+    fn a_line_an_inner_erased_and_made_again_unchanged_is_touched_by_it() {
+        let mut state = state_with_accounts(&[(1, 1_000_000, 1)]);
+        let (line, in_place) = (Hash256([0x51; 32]), Hash256([0x52; 32]));
+        let threaded = json!({"LedgerEntryType": "RippleState", "Flags": 0, "PreviousTxnID": "AA", "PreviousTxnLgrSeq": 1});
+        state.state_map.insert(line, serde_json::to_vec(&threaded).unwrap()).unwrap();
+        state.state_map.insert(in_place, serde_json::to_vec(&threaded).unwrap()).unwrap();
+        let fresh = serde_json::to_vec(&json!({"LedgerEntryType": "RippleState", "Flags": 0})).unwrap();
+        let mut sb = Sandbox::new(&state);
+        // An earlier inner made the line again: the sandbox holds it with no threading.
+        sb.delete(line);
+        sb.write(line, fresh.clone());
+        // This inner does the same, and writes another object back as it found it.
+        let before = sb.snapshot();
+        sb.erased_begin();
+        sb.delete(line);
+        sb.write(line, fresh.clone());
+        sb.write(in_place, serde_json::to_vec(&threaded).unwrap());
+        let (touched, view) = inner_view(&sb, before, None);
+        assert!(view.recreated.contains(&line));
+        let keys: Vec<Hash256> = touched.iter().map(InnerTouch::key).collect();
+        assert_eq!(keys, vec![line], "the line made again is this inner's; the object written back unchanged is not");
+        assert!(matches!(touched[0], InnerTouch::Modified(_)));
+    }
 }
