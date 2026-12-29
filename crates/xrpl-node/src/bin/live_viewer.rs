@@ -3163,3 +3163,27 @@ async fn fetch_close_header(
         total_drops: l["total_coins"].as_str()?.parse().ok()?,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pseudo-transaction (UNLModify, EnableAmendment, SetFee) has no sender: its `Account` field is on the wire
+    /// with no bytes (`8100`) and decodes to "". Peers pass them around at a voting ledger, and the live feed cut
+    /// the first 8 letters from that name: `byte index 8 is out of bounds` ended the peer's task at #109261055
+    /// (2026-12-26). The bytes are mainnet's UNLModify F46A9D0A in #108117248.
+    #[test]
+    fn a_transaction_with_no_sender_is_shown_and_does_not_panic() {
+        let raw = "1200662400000000260671BD006840000000000000007300701321ED8252C2F91523126EEF9A21964C7E487A10D6D63D459139700DBC70D9F7BAD542810000101100";
+        let msg = PeerMessage::Transaction(xrpl_node::peer::protocol::TmTransaction {
+            raw_transaction: hex::decode(raw).unwrap(),
+            status: 1,
+            receive_timestamp: None,
+            deferred: None,
+        });
+        let (kind, detail, _, _, _, _, info) = format_message(&msg);
+        assert_eq!(kind, "Transaction");
+        assert_eq!(info.expect("the codec reads it").account, "");
+        assert!(detail.starts_with("UNLModify from (no sender) fee=0 "), "{detail}");
+    }
+}
