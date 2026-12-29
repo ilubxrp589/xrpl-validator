@@ -462,8 +462,9 @@ fn batch_changes(
                 // it FinalFields (`tx_meta::affected_node`). Mainnet #107920533 67F550DD42ED and #107920565
                 // 60700BDAEF38: Batch inners redeem to the issuer and delete the line; the issuer's root had no
                 // FinalFields in our record. A write of the same bytes over an earlier inner's entry leaves no trace
-                // in the snapshots and is still missed.
-                (Some(_), Some(_)) if rewrote(&v.before, &v.after, &k) => {
+                // in the snapshots: the sandbox's log of the inner's writes names it (`InnerView::written`; Step 2
+                // receipt #109310996 169DCBB75496, a second inner of one Batch paying the same issuer).
+                (Some(_), Some(_)) if rewrote(&v.before, &v.after, &k) || v.written.contains(&k) => {
                     unchanged.insert(k);
                 }
                 _ => {}
@@ -1573,6 +1574,64 @@ mod batch_meta_tests {
         assert!(line_after.get("FinalFields").is_none(), "the line sorts after the root: threading only: {line_after}");
         let not_written = issuer_node(Hash256([0x00; 32]), false);
         assert!(not_written.get("FinalFields").is_none(), "not written back: threading only: {not_written}");
+    }
+
+    /// Step 2 receipt #109310996 169DCBB75496 (Batch 17C8105FB582): the SECOND inner that redeems to one issuer
+    /// and deletes its line. The first inner already wrote the issuer's root back unchanged, so the second writes
+    /// the bytes the sandbox holds: only `InnerView::written` shows it. The network's record gives the root its
+    /// FinalFields (no PreviousFields); ours left them out.
+    fn issuer_node_of_a_second_inner(logged: bool) -> Value {
+        let (issuer_key, holder_key, line_key) = (keylet::account_root_key(&ISSUER), keylet::account_root_key(&HOLDER), Hash256([0x00; 32]));
+        let usd = |issuer: [u8; 20]| json!({"currency": "USD", "issuer": hex::encode_upper(issuer), "value": "0"});
+        let line = json!({"LedgerEntryType": "RippleState", "Balance": usd([0; 20]), "Flags": 0x0022_0000,
+                          "LowLimit": usd(ISSUER), "HighLimit": usd(HOLDER), "LowNode": "0", "HighNode": "0",
+                          "PreviousTxnID": "33".repeat(32), "PreviousTxnLgrSeq": 99});
+        let mut state = LedgerState::new_unverified(LedgerHeader {
+            sequence: 199,
+            total_coins: 0,
+            parent_hash: Hash256([0; 32]),
+            transaction_hash: Hash256([0; 32]),
+            account_hash: Hash256([0; 32]),
+            parent_close_time: 0,
+            close_time: 0,
+            close_time_resolution: 10,
+            close_flags: 0,
+        });
+        for (k, v) in [(issuer_key, root(ISSUER, 0, 0x44)), (holder_key, root(HOLDER, 1, 0x55)), (line_key, line.clone())] {
+            state.state_map.insert(k, v.to_string().into_bytes()).expect("insert");
+        }
+        let issuer_as_found = SandboxEntry::Modified(root(ISSUER, 0, 0x44).to_string().into_bytes());
+        let left_by_first = HashMap::from([(issuer_key, issuer_as_found.clone())]);
+        let first = InnerView { after: left_by_first.clone(), ..InnerView::default() };
+        let second = InnerView {
+            before: left_by_first,
+            after: HashMap::from([
+                (issuer_key, issuer_as_found),
+                (line_key, SandboxEntry::Deleted),
+                (holder_key, SandboxEntry::Modified(root(HOLDER, 0, 0x55).to_string().into_bytes())),
+            ]),
+            deleted_final: HashMap::from([(line_key, line.to_string().into_bytes())]),
+            written: if logged { HashSet::from([issuer_key]) } else { HashSet::new() },
+            ..InnerView::default()
+        };
+        let views = BatchViews { outer: HashMap::new(), inners: vec![first, second] };
+        let ids = ["B1".repeat(32), "B2".repeat(32)];
+        let (_, inners) = batch_changes(&state, &"AA".repeat(32), 200, &views, &ids, &["tesSUCCESS".to_string(), "tesSUCCESS".to_string()]);
+        let nodes = xrpl_ledger::ledger::tx_meta::affected_nodes(&inners[1].changes);
+        let at = hex::encode_upper(issuer_key.0);
+        nodes.into_iter().find(|n| n["ModifiedNode"]["LedgerIndex"] == json!(at)).expect("the line's deletion threads the issuer")
+            ["ModifiedNode"]
+            .clone()
+    }
+
+    #[test]
+    fn a_second_inners_unchanged_destination_gets_final_fields_from_the_write_log() {
+        let logged = issuer_node_of_a_second_inner(true);
+        assert_eq!(logged["FinalFields"]["Account"], json!(hex::encode_upper(ISSUER)), "{logged}");
+        assert_eq!(logged["PreviousTxnID"], json!("44".repeat(32)), "{logged}");
+        assert!(logged.get("PreviousFields").is_none(), "{logged}");
+        let not_written = issuer_node_of_a_second_inner(false);
+        assert!(not_written.get("FinalFields").is_none(), "not written by this inner: threading only: {not_written}");
     }
 
     /// Step 2 receipt #108499447 A8B4782985AB (Batch 2D72AC556DE8): inner [1], an NFTokenCreateOffer, created its

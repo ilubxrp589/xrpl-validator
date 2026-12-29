@@ -89,6 +89,10 @@ pub struct InnerView {
     /// snapshots cannot show it when the object had no threading in the sandbox either (an earlier inner
     /// created it).
     pub recreated: HashSet<Hash256>,
+    /// Keys this inner wrote and that hold an object after it (`Sandbox::written`). rippled's table for the inner
+    /// holds each as modified whatever its content; the snapshots cannot show a write of the very bytes an
+    /// EARLIER inner left under the key (Step 2 receipt #109310996 169DCBB75496).
+    pub written: HashSet<Hash256>,
 }
 
 /// The views of the last Batch `do_apply` on this thread, drained on read (cleared with the thread state).
@@ -785,7 +789,8 @@ fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, deliver
             _ => None,
         })
         .collect();
-    (t, InnerView { before, after, deleted_final, delivered, recreated })
+    let written = HashSet::new();
+    (t, InnerView { before, after, deleted_final, delivered, recreated, written })
 }
 
 /// rippled 3.5.0's bound on an applied inner's record (Transactor.cpp:1802-1828, inside the inner's own
@@ -1820,5 +1825,28 @@ mod tests {
         let keys: Vec<Hash256> = touched.iter().map(InnerTouch::key).collect();
         assert_eq!(keys, vec![line], "the line made again is this inner's; the object written back unchanged is not");
         assert!(matches!(touched[0], InnerTouch::Modified(_)));
+    }
+
+
+    /// Step 2 receipt #109310996 169DCBB75496 (Batch 17C8105FB582): inners [1] and [2] both pay RIPPLE back to its
+    /// issuer rU9ft7FW. Each Payment writes the destination root back as it found it (rippled Payment.cpp
+    /// `view().update(sleDst)`), so inner [2] writes the very bytes inner [1] left in the shared sandbox: the
+    /// snapshots before and after it are the same, and only the sandbox's own log can say that it wrote the root.
+    #[test]
+    fn an_inner_that_writes_back_what_an_earlier_inner_left_reports_the_write() {
+        let state = state_with_accounts(&[(1, 1_000_000, 1), (2, 1_000_000, 1)]);
+        let (issuer, other) = (keylet::account_root_key(&acct(1)), keylet::account_root_key(&acct(2)));
+        let as_found = |k: &Hash256| state.state_map.lookup(k).unwrap().to_vec();
+        let mut sb = Sandbox::new(&state);
+        // An earlier inner wrote both roots back unchanged.
+        sb.write(issuer, as_found(&issuer));
+        sb.write(other, as_found(&other));
+        // This inner writes the issuer's root back again, and leaves the other alone.
+        let before = sb.snapshot();
+        sb.erased_begin();
+        sb.write(issuer, as_found(&issuer));
+        let (touched, view) = inner_view(&sb, before, None);
+        assert!(touched.is_empty(), "nothing changed, so nothing is threaded");
+        assert_eq!(view.written, HashSet::from([issuer]));
     }
 }
