@@ -552,6 +552,39 @@ mod tests {
         assert_eq!(ps.balance_hook_iou(&A, &B, &USD, iou(100)), iou(50));
     }
 
+    /// Step 2 receipt #109310618 (Batch 464BFBDF4FBB, eight inner self-payments through rsi3ME3 → rLEsXcc in NMC):
+    /// the strand's kept round empties the line 517C8E57 (deleted) and the book step makes it again; the flow's
+    /// next round writes the line in its own layer and is thrown away (strand dry). That rollback must leave the
+    /// kept round's note standing: to rippled the line is a fresh SLE (ApplyStateTable::insert over an erased
+    /// item), and a Batch inner's record reads the note to say so.
+    #[test]
+    fn a_discarded_round_keeps_the_note_of_a_line_an_earlier_round_made_again() {
+        let mut state = LedgerState::new_unverified(header());
+        let line = Hash256([0x51; 32]);
+        state.state_map.insert(line, br#"{"v":1}"#.to_vec()).unwrap();
+        let mut sb = Sandbox::new(&state);
+        sb.erased_begin();
+        let mut ps = PaymentSandbox::new(&mut sb);
+        // The kept round: the line ends and is made again.
+        ps.push();
+        ps.view().delete(line);
+        ps.view().write(line, br#"{"v":1}"#.to_vec());
+        assert!(ps.apply_to_parent());
+        // The next round moves the line's balance, then turns out dry.
+        ps.push();
+        ps.view().write(line, br#"{"v":2}"#.to_vec());
+        assert!(ps.discard());
+        assert_eq!(ps.sandbox().recreated(), std::collections::HashSet::from([line]));
+        // A deletion made inside the discarded round is undone with it.
+        let other = Hash256([0x52; 32]);
+        ps.view().write(other, br#"{"v":1}"#.to_vec());
+        ps.push();
+        ps.view().delete(other);
+        ps.view().write(other, br#"{"v":1}"#.to_vec());
+        assert!(ps.discard());
+        assert_eq!(ps.sandbox().recreated(), std::collections::HashSet::from([line]));
+    }
+
     #[test]
     fn owner_counts_only_grow_within_a_flow() {
         let state = LedgerState::new_unverified(header());
