@@ -99,6 +99,20 @@ pub struct Sandbox<'a> {
     /// modifications alone cannot show that. `restore_snapshot` drops the keys whose entry it changes, so a
     /// deletion a rollback undid is not reported.
     erased: Vec<Hash256>,
+    /// Keys written since the last [`Self::erased_begin`], for a Batch inner's record: rippled's table for the
+    /// inner holds an object it `update()`d as modified whatever the content, and the modifications cannot show
+    /// a write of the very bytes an earlier inner left (Step 2 receipt #109310996). A rollback to a marked
+    /// snapshot ([`Self::restore_snapshot_at`]) undoes exactly the writes logged since; an unmarked one
+    /// ([`Self::restore_snapshot`]) cannot tell which writes it undoes and empties the log, so the log never
+    /// names a write that was rolled back (the record then reads the entries alone, as it did before the log).
+    written: Vec<Hash256>,
+}
+
+/// Where a sandbox's logs of deletions and writes stand ([`Sandbox::log_mark`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogMark {
+    erased: usize,
+    written: usize,
 }
 
 impl<'a> Sandbox<'a> {
@@ -109,6 +123,7 @@ impl<'a> Sandbox<'a> {
             modifications: HashMap::new(),
             deleted_final: HashMap::new(),
             erased: Vec::new(),
+            written: Vec::new(),
         }
     }
 
@@ -191,6 +206,7 @@ impl<'a> Sandbox<'a> {
             }
         };
         self.modifications.insert(key, entry);
+        self.written.push(key);
     }
 
     /// Mark an object as deleted.
@@ -268,30 +284,44 @@ impl<'a> Sandbox<'a> {
         };
         let now = &self.modifications;
         self.erased.retain(|k| same(now.get(k), snapshot.get(k)));
+        self.written.clear();
         self.modifications = snapshot;
     }
 
-    /// Where the log of deletions stands: taken beside a [`Self::snapshot`], for [`Self::restore_snapshot_at`].
-    pub fn erased_mark(&self) -> usize {
-        self.erased.len()
+    /// Where the logs of deletions and writes stand: taken beside a [`Self::snapshot`], for
+    /// [`Self::restore_snapshot_at`].
+    pub fn log_mark(&self) -> LogMark {
+        LogMark { erased: self.erased.len(), written: self.written.len() }
     }
 
-    /// [`Self::restore_snapshot`] for a snapshot taken when the log of deletions stood at `mark`
-    /// ([`Self::erased_mark`]): exactly the deletions logged since are undone, and every earlier one stands.
+    /// [`Self::restore_snapshot`] for a snapshot taken when the logs stood at `mark` ([`Self::log_mark`]):
+    /// exactly the deletions and writes logged since are undone, and every earlier one stands.
     /// Without the mark the rollback can only compare entries, and it dropped an EARLIER deletion's note when the
     /// rolled-back part had written the same key again: Step 2 receipt #109310618 (Batch 464BFBDF4FBB), where a
     /// payment's kept round deleted the line 517C8E57 and made it again, and its next round wrote the line and
     /// was discarded. The inner's record then left the line out (rippled: a ModifiedNode with FinalFields and no
     /// threading, ApplyStateTable.cpp:152 `*curNode == *origNode` is false for the fresh SLE), and the line kept
     /// the first inner's PreviousTxnID in our state.
-    pub fn restore_snapshot_at(&mut self, snapshot: HashMap<Hash256, SandboxEntry>, mark: usize) {
-        self.erased.truncate(mark);
+    pub fn restore_snapshot_at(&mut self, snapshot: HashMap<Hash256, SandboxEntry>, mark: LogMark) {
+        self.erased.truncate(mark.erased);
+        self.written.truncate(mark.written);
         self.modifications = snapshot;
     }
 
-    /// Start a new log of deletions (a Batch calls it before each inner).
+    /// Start new logs of deletions and writes (a Batch calls it before each inner).
     pub fn erased_begin(&mut self) {
         self.erased.clear();
+        self.written.clear();
+    }
+
+    /// The keys written since [`Self::erased_begin`] that hold an object: what a Batch inner wrote, a write of
+    /// the bytes the key already held included.
+    pub fn written(&self) -> HashSet<Hash256> {
+        self.written
+            .iter()
+            .filter(|k| **k != AUX_KEY && matches!(self.modifications.get(*k), Some(SandboxEntry::Created(_)) | Some(SandboxEntry::Modified(_))))
+            .copied()
+            .collect()
     }
 
     /// The keys deleted since [`Self::erased_begin`] that hold an object again: erased, then written anew.
@@ -597,6 +627,32 @@ mod tests {
         let SandboxChanges { mods: m, deleted_final: finals, unchanged } = sb.into_changes();
         assert!(matches!(m.get(&line), Some(SandboxEntry::Modified(b)) if *b == fresh));
         assert!(finals.is_empty() && unchanged.is_empty());
+    }
+
+    /// Step 2 receipt #109310996: the log of an inner's writes names a write of the same bytes, and follows
+    /// rollbacks: a marked one undoes the writes made since, an unmarked one empties the log.
+    #[test]
+    fn the_write_log_names_what_was_written_and_follows_rollbacks() {
+        let mut state = test_state();
+        let (same, rolled_back, deleted, earlier) = (key(1), key(2), key(3), key(4));
+        for k in [same, rolled_back, deleted, earlier] {
+            state.state_map.insert(k, br#"{"v":1}"#.to_vec()).unwrap();
+        }
+        let mut sb = Sandbox::new(&state);
+        sb.write(earlier, br#"{"v":1}"#.to_vec()); // an earlier inner's
+        sb.write(same, br#"{"v":1}"#.to_vec());
+        sb.erased_begin();
+        assert!(sb.written().is_empty());
+        sb.write(same, br#"{"v":1}"#.to_vec()); // the very bytes the entry holds
+        sb.write(deleted, br#"{"v":2}"#.to_vec());
+        sb.delete(deleted);
+        let (snap, mark) = (sb.snapshot(), sb.log_mark());
+        sb.write(rolled_back, br#"{"v":1}"#.to_vec());
+        sb.restore_snapshot_at(snap, mark);
+        assert_eq!(sb.written(), HashSet::from([same]));
+        let snap = sb.snapshot();
+        sb.restore_snapshot(snap);
+        assert!(sb.written().is_empty(), "an unmarked rollback cannot tell which writes it undid");
     }
 
     #[test]

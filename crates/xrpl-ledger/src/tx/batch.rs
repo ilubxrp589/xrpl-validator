@@ -789,7 +789,7 @@ fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, deliver
             _ => None,
         })
         .collect();
-    let written = HashSet::new();
+    let written = sandbox.written();
     (t, InnerView { before, after, deleted_final, delivered, recreated, written })
 }
 
