@@ -578,6 +578,27 @@ mod tests {
         assert_eq!(sb.recreated(), HashSet::from([k]));
     }
 
+    /// The case receipt #109310618's fix must leave alone: a PLAIN transaction (no Batch) that erases a line and
+    /// makes it again with the same content. Its fresh copy carries no threading, so it differs from the ledger's
+    /// threaded one and stays among the changes (rippled: a ModifiedNode with FinalFields and no PreviousTxnID),
+    /// whether or not a rollback ran in between.
+    #[test]
+    fn a_plain_transaction_that_makes_a_line_again_unchanged_still_changes_it() {
+        let mut state = test_state();
+        let line = key(1);
+        state.state_map.insert(line, br#"{"LedgerEntryType":"RippleState","Flags":0,"PreviousTxnID":"AA","PreviousTxnLgrSeq":1}"#.to_vec()).unwrap();
+        let fresh = br#"{"LedgerEntryType":"RippleState","Flags":0}"#.to_vec();
+        let mut sb = Sandbox::new(&state);
+        sb.delete(line);
+        sb.write(line, fresh.clone());
+        let snap = sb.snapshot();
+        sb.write(line, br#"{"LedgerEntryType":"RippleState","Flags":1}"#.to_vec());
+        sb.restore_snapshot(snap); // a round that was thrown away
+        let SandboxChanges { mods: m, deleted_final: finals, unchanged } = sb.into_changes();
+        assert!(matches!(m.get(&line), Some(SandboxEntry::Modified(b)) if *b == fresh));
+        assert!(finals.is_empty() && unchanged.is_empty());
+    }
+
     #[test]
     fn a_deletion_undone_by_a_snapshot_leaves_no_final() {
         let mut state = test_state();
