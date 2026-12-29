@@ -255,6 +255,9 @@ impl DeferredCredits {
 /// opened (the `afView` and the rollback), and the layer's own table.
 struct Layer<'a> {
     snapshot: HashMap<Hash256, SandboxEntry>,
+    /// The sandbox's log of deletions when the layer opened (`Sandbox::erased_mark`): a discard undoes the
+    /// deletions made since, and no earlier one.
+    erased_mark: usize,
     tab: DeferredCredits,
     /// The `afView` as a [`Sandbox`] ([`PaymentSandbox::af_sandbox`]), built
     /// at its first use: `snapshot` does not change while the layer is open.
@@ -278,7 +281,8 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// `PaymentSandbox(PaymentSandbox* base)`: open a nested view.
     pub fn push(&mut self) {
         let snapshot = self.sandbox.snapshot();
-        self.layers.push(Layer { snapshot, tab: DeferredCredits::default(), af: std::cell::OnceCell::new() });
+        let erased_mark = self.sandbox.erased_mark();
+        self.layers.push(Layer { snapshot, erased_mark, tab: DeferredCredits::default(), af: std::cell::OnceCell::new() });
     }
 
     /// `child.apply(parent)`: keep the writes, fold the table into the
@@ -296,7 +300,7 @@ impl<'a, 'b> PaymentSandbox<'a, 'b> {
     /// table is forgotten.
     pub fn discard(&mut self) -> bool {
         let Some(layer) = self.layers.pop() else { return false };
-        self.sandbox.restore_snapshot(layer.snapshot);
+        self.sandbox.restore_snapshot_at(layer.snapshot, layer.erased_mark);
         true
     }
 

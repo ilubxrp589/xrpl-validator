@@ -271,6 +271,24 @@ impl<'a> Sandbox<'a> {
         self.modifications = snapshot;
     }
 
+    /// Where the log of deletions stands: taken beside a [`Self::snapshot`], for [`Self::restore_snapshot_at`].
+    pub fn erased_mark(&self) -> usize {
+        self.erased.len()
+    }
+
+    /// [`Self::restore_snapshot`] for a snapshot taken when the log of deletions stood at `mark`
+    /// ([`Self::erased_mark`]): exactly the deletions logged since are undone, and every earlier one stands.
+    /// Without the mark the rollback can only compare entries, and it dropped an EARLIER deletion's note when the
+    /// rolled-back part had written the same key again: Step 2 receipt #109310618 (Batch 464BFBDF4FBB), where a
+    /// payment's kept round deleted the line 517C8E57 and made it again, and its next round wrote the line and
+    /// was discarded. The inner's record then left the line out (rippled: a ModifiedNode with FinalFields and no
+    /// threading, ApplyStateTable.cpp:152 `*curNode == *origNode` is false for the fresh SLE), and the line kept
+    /// the first inner's PreviousTxnID in our state.
+    pub fn restore_snapshot_at(&mut self, snapshot: HashMap<Hash256, SandboxEntry>, mark: usize) {
+        self.erased.truncate(mark);
+        self.modifications = snapshot;
+    }
+
     /// Start a new log of deletions (a Batch calls it before each inner).
     pub fn erased_begin(&mut self) {
         self.erased.clear();
