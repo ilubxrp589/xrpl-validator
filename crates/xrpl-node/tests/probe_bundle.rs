@@ -45,15 +45,38 @@ fn probe_bundle() {
     let txf = build_txfields(tx).expect("txfields");
     // PROBE_META=1: the transaction record our engine writes (a Batch outer's, then each inner's), as JSON:
     // a record receipt's drill reads PreviousFields and FinalFields here.
-    if std::env::var("PROBE_META").is_ok() {
+    // A bundle with "metas" ({transaction id: the network's metadata, hex}; a drill adds them from the `tx`
+    // method, binary) also has each record compared with the network's bytes: "PROBE RECORD … EXACT".
+    let metas = bundle["metas"].as_object();
+    let mut record_bad = 0;
+    if std::env::var("PROBE_META").is_ok() || metas.is_some() {
         let mut txf_m = txf.clone();
         if txf_m.fields.get("hash").is_none() {
             txf_m.fields["hash"] = Value::String(tx_hash.to_uppercase());
         }
         let tc = xrpl_node::native_apply::native_apply_one_changes(&state, &txf_m, tx_hash, seq);
-        println!("PROBE META {} {}", &tx_hash[..12], xrpl_node::meta_check::our_meta(&tc, 0));
+        let theirs = |id: &str| -> Option<Vec<u8>> {
+            let m = metas?;
+            let h = m.iter().find(|(k, _)| k.eq_ignore_ascii_case(id))?.1.as_str()?;
+            hex::decode(h.trim()).ok()
+        };
+        let mut judge = |id: &str, ours: &dyn Fn(u64) -> Value| {
+            if std::env::var("PROBE_META").is_ok() {
+                println!("PROBE META {}{} {}", if id.eq_ignore_ascii_case(tx_hash) { "" } else { "inner " }, &id[..12.min(id.len())], ours(0));
+            }
+            let Some(t) = theirs(id) else { return };
+            let index = xrpl_node::meta_check::tx_index(&t).unwrap_or(0);
+            match xrpl_node::meta_check::compare(&ours(index), &t) {
+                Ok(()) => println!("PROBE RECORD {}: EXACT ({} bytes)", &id[..12.min(id.len())], t.len()),
+                Err(e) => {
+                    println!("PROBE RECORD {}: DIFF {e}", &id[..12.min(id.len())]);
+                    record_bad += 1;
+                }
+            }
+        };
+        judge(tx_hash, &|i| xrpl_node::meta_check::our_meta(&tc, i));
         for inner in &tc.inners {
-            println!("PROBE META inner {} {}", &inner.id[..12.min(inner.id.len())], xrpl_node::meta_check::inner_meta(inner, 0, tx_hash));
+            judge(&inner.id, &|i| xrpl_node::meta_check::inner_meta(inner, i, tx_hash));
         }
     }
     let (ter, mut mods) = native_apply_one(&state, &txf);
@@ -68,7 +91,7 @@ fn probe_bundle() {
     assert_eq!(ter, want_ter, "mainnet's result for this tx");
 
     let pre = |k: &Hash256| state.state_map.lookup(k).map(|b| b.to_vec());
-    let mut bad = 0;
+    let mut bad = record_bad;
     if is_batch {
         // Each inner threads what it touched with its OWN id, and its verdict
         // is judged the way the live shadow judges it (campaign23_vector.rs):
