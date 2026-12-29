@@ -760,7 +760,24 @@ fn inner_view(sandbox: &Sandbox, before: HashMap<Hash256, SandboxEntry>, deliver
     let base = |k: &Hash256| sandbox.base().read_json(k);
     let after = sandbox.snapshot();
     let recreated = sandbox.recreated();
-    let t = touched_keys(&before, &after, &base);
+    let mut t = touched_keys(&before, &after, &base);
+    // A key this inner erased and made again with no threading of its own is a fresh SLE in its table
+    // (ApplyStateTable::insert over an erased item): it differs from the view's threaded copy whatever its
+    // content (ApplyStateTable.cpp:152), so the inner threads it. Where the content came out as the inner found
+    // it, the comparison above saw nothing: Step 2 receipt #109310618, the NMC line 517C8E57 that each of eight
+    // inner payments emptied and made again kept the FIRST inner's PreviousTxnID in our state.
+    let unthreaded = |k: &Hash256| match after.get(k) {
+        Some(SandboxEntry::Created(b)) | Some(SandboxEntry::Modified(b)) => {
+            serde_json::from_slice::<Value>(b).is_ok_and(|v| v.get("PreviousTxnID").is_none())
+        }
+        _ => false,
+    };
+    let mut again: Vec<Hash256> = recreated.iter().filter(|k| unthreaded(k) && !t.iter().any(|x| x.key() == **k)).copied().collect();
+    if !again.is_empty() {
+        again.sort_unstable_by_key(|h| h.0);
+        t.extend(again.into_iter().map(InnerTouch::Modified));
+        t.sort_by_key(|x| x.key().0);
+    }
     let deleted_final = t
         .iter()
         .filter_map(|x| match x {
