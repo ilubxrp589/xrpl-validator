@@ -1307,6 +1307,29 @@ mod tests {
         }
     }
 
+    /// Step 2 receipt #109364826 4B729435C2DF (Batch EFFF83258325, an NFTokenMint sent by a delegate, with an
+    /// offer whose Destination is that delegate): the inner pays no fee, so rippled never updates the delegate's
+    /// root (Transactor.cpp:635) and the inner's record names it only for the threading of the new offer. Our
+    /// apply wrote the root back as found; the inner's write log (`InnerView::written`) then named it and the
+    /// record gave it FinalFields.
+    #[test]
+    fn a_delegated_inner_does_not_write_the_delegates_root() {
+        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1), (3, 20_000_000, 7)]);
+        let d = json!({"LedgerEntryType": "Delegate", "Account": hexa(3), "Authorize": hexa(2), "Flags": 0,
+                       "OwnerNode": "0", "Permissions": [{"Permission": {"PermissionValue": 1}}]});
+        st.state_map.insert(keylet::delegate_key(&acct(3), &acct(2)), serde_json::to_vec(&d).unwrap()).unwrap();
+        let mut inner = inner_payment(3, 1, 1, 7);
+        inner["RawTransaction"]["Delegate"] = json!(hexa(2));
+        let o = outer(TF_INDEPENDENT, vec![inner, inner_payment(1, 3, 1, 6)], Some(vec![2]));
+        let (_sb, r, inners) = run(&o, &st);
+        assert_eq!((r.as_str(), inners), ("tesSUCCESS", vec!["tesSUCCESS".to_string(); 2]));
+        let views = take_views().expect("views");
+        let delegate_root = keylet::account_root_key(&acct(2));
+        assert!(!views.inners[0].written.contains(&delegate_root), "the delegate pays nothing: its root is not written");
+        assert!(views.inners[0].written.contains(&keylet::account_root_key(&acct(3))), "the sender's root is");
+        assert!(!views.inners[0].after.contains_key(&delegate_root), "nor is it in the sandbox at all");
+    }
+
     /// Finding 396 (review of F390): an inner's own id — stamped into its
     /// account's AccountTxnID — is hashed from the inner re-spelled exactly as
     /// `native_apply::batch_inner_ids` re-spells it: rippled's JSON prints the

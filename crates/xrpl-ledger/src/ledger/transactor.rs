@@ -1178,6 +1178,43 @@ mod tests {
         assert_eq!(fee_charged(&tx, &sandbox), 5);
     }
 
+    /// Step 2 receipt #109364826 4B729435C2DF (Batch EFFF83258325): a delegated inner of a Batch carries Fee 0.
+    /// rippled's `payFee` peeks the fee payer and returns before `view().update(sle)` when nothing is paid
+    /// (Transactor.cpp:635), so the delegate's root is not in the inner's table. We wrote it back as found, and
+    /// since the sandbox logs every write (`Sandbox::written`) the inner's record gave the root FinalFields the
+    /// network's does not have. With a fee the delegate's root is written as before.
+    #[test]
+    fn a_delegate_that_pays_no_fee_is_not_written() {
+        let (acct, delegate) = ([0x05u8; 20], [0x06u8; 20]);
+        let mut state = test_state_with_account(&acct, 1_000_000, 1);
+        let root = serde_json::json!({
+            "LedgerEntryType": "AccountRoot",
+            "Account": hex::encode(delegate),
+            "Balance": "500",
+            "Sequence": 1,
+            "OwnerCount": 0,
+        });
+        let delegate_key = keylet::account_root_key(&delegate);
+        state.state_map.insert(delegate_key, serde_json::to_vec(&root).unwrap()).unwrap();
+        for (fee, written) in [(0u64, false), (12, true)] {
+            let mut tx = test_tx(acct, fee, 1);
+            tx.fields = serde_json::json!({ "Delegate": hex::encode(delegate) });
+            let mut sandbox = Sandbox::new(&state);
+            sandbox.erased_begin();
+            assert_eq!(apply_common(&tx, &mut sandbox), TxResult::Success);
+            assert_eq!(sandbox.written().contains(&delegate_key), written, "fee {fee}");
+            assert_eq!(sandbox.modifications().contains_key(&delegate_key), written, "fee {fee}");
+            assert!(sandbox.written().contains(&keylet::account_root_key(&acct)), "the account's own root is always written");
+            let v: serde_json::Value = serde_json::from_slice(&sandbox.read(&delegate_key).unwrap()).unwrap();
+            assert_eq!(v["Balance"], (500 - fee).to_string());
+        }
+        // The fee payer must still exist (rippled: tefINTERNAL from the peek, before the zero-fee return).
+        let alone = test_state_with_account(&acct, 1_000_000, 1);
+        let mut tx = test_tx(acct, 0, 1);
+        tx.fields = serde_json::json!({ "Delegate": hex::encode(delegate) });
+        assert_eq!(apply_common(&tx, &mut Sandbox::new(&alone)), TxResult::NoAccount);
+    }
+
     #[test]
     fn apply_common_no_account() {
         let acct = [0x03u8; 20];
