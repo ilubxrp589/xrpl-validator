@@ -114,7 +114,7 @@ fn same_amount(a: Option<&Value>, b: Option<&Value>) -> bool {
 /// The cap's claim: `processPersistentChanges(tecOVERSIZE, fee)` (Transactor.cpp:1430-1538 at 3.4.1).
 /// - Harvest the unfunded offer removals from the view as `apply()` left it ([`unfunded_offer_removals`]).
 /// - `reset(fee)` (:1295-1376): discard everything since `entry`, charge the fee (capped at what the payer
-///   holds) and consume the sequence or ticket again ([`apply_common`]). No AccountTxnID: reset does not set it.
+///   holds) and consume the sequence or ticket again ([`claim_common`]). No AccountTxnID: reset does not set it.
 /// - `removeUnfundedOffers` (:1212-1226): each harvested offer still there is erased again with `offerDelete`,
 ///   at most [`UNFUNDED_OFFER_REMOVE_LIMIT`].
 ///
@@ -187,7 +187,7 @@ pub fn fee_of(tx: &TxFields, sb: &Sandbox, entry: &Snapshot) -> u64 {
 /// - Only an applied result is checked: tesSUCCESS or a claimed tec ([`TxResult::is_claimed`]; not our
 ///   `Unsupported` placeholder).
 /// - `sb` holds the transaction as it will be filed, over `entry`. A failure resets it to a fee claim
-///   ([`apply_common`] after discarding everything since `entry`) and checks the claim with result
+///   ([`claim_common`] after discarding everything since `entry`) and checks the claim with result
 ///   tecINVARIANT_FAILED; a second failure (or a crashed check, rippled's exception path) discards everything:
 ///   tefINVARIANT_FAILED. A reset with no account to charge is tefINTERNAL, nothing applied.
 /// - `inner`: a Batch inner's position, for the log ([`invariants::take_enforced`]).
@@ -337,7 +337,7 @@ mod tests {
     use crate::ledger::keylet;
     use crate::ledger::sandbox::apply_modifications;
     use crate::ledger::state::LedgerState;
-    use crate::ledger::transactor::Transactor;
+    use crate::ledger::transactor::{apply_common, Transactor};
     use crate::tx::dispatch::apply_on_sandbox;
     use serde_json::json;
 
