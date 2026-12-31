@@ -179,7 +179,7 @@ pub fn apply_transaction_set(
                 // Claimed preflight failure (e.g. Unsupported IOU) — deduct fee
                 let mut sandbox = Sandbox::new(&new_state);
                 let charged = super::transactor::fee_charged(tx, &sandbox);
-                let common = apply_common(tx, &mut sandbox);
+                let common = super::transactor::claim_common(tx, &mut sandbox);
                 if common.is_success() {
                     let mods = sandbox.into_modifications();
                     apply_modifications(&mut new_state, mods)?;
@@ -224,7 +224,7 @@ pub fn apply_transaction_set(
             } else if !preclaim.is_success() {
                 // tec — claimed, deduct fee only (capped at what the payer holds: tecINSUFF_FEE)
                 let charged = super::transactor::fee_charged(tx, &sandbox);
-                let common = apply_common(tx, &mut sandbox);
+                let common = super::transactor::claim_common(tx, &mut sandbox);
                 if common.is_success() {
                     let mods = sandbox.into_modifications();
                     apply_modifications(&mut new_state, mods)?;
@@ -276,7 +276,7 @@ pub fn apply_transaction_set(
                         // reset re-applies the NFTokenOffer / Credential
                         // deletions it harvested from the discarded view —
                         // `settle_expired` rolls back everything else.
-                        super::post_apply::settle_claimed(apply_result, &mut sandbox, common_snapshot);
+                        super::post_apply::settle_claimed(tx, apply_result, &mut sandbox, common_snapshot);
                         let mods = sandbox.into_modifications();
                         apply_modifications(&mut new_state, mods)?;
                         (apply_result, tx.fee)

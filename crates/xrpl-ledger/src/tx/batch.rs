@@ -1330,6 +1330,32 @@ mod tests {
         assert!(!views.inners[0].after.contains_key(&delegate_root), "nor is it in the sandbox at all");
     }
 
+    /// The other half of rippled's rule: a delegated inner that ends in a tec is reset to a fee claim, and
+    /// `reset` updates the payer whatever the fee (Transactor.cpp:1405-1407). The delegate's root is in the
+    /// inner's table, unchanged: written (so a record that threads it gives it FinalFields), not touched (so
+    /// nothing threads it on this account alone, ApplyStateTable.cpp:152).
+    #[test]
+    fn a_delegated_inner_that_only_claims_writes_the_delegates_root_back() {
+        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1), (3, 20_000_000, 7)]);
+        let d = json!({"LedgerEntryType": "Delegate", "Account": hexa(3), "Authorize": hexa(2), "Flags": 0,
+                       "OwnerNode": "0", "Permissions": [{"Permission": {"PermissionValue": 1}}]});
+        st.state_map.insert(keylet::delegate_key(&acct(3), &acct(2)), serde_json::to_vec(&d).unwrap()).unwrap();
+        // One drop to an account that does not exist: tecNO_DST_INSUF_XRP.
+        let mut inner = inner_payment(3, 9, 1, 7);
+        inner["RawTransaction"]["Delegate"] = json!(hexa(2));
+        let o = outer(TF_INDEPENDENT, vec![inner, inner_payment(1, 3, 1, 6)], Some(vec![2]));
+        let (sb, r, inners) = run(&o, &st);
+        assert_eq!((r.as_str(), inners), ("tesSUCCESS", vec!["tecNO_DST_INSUF_XRP".to_string(), "tesSUCCESS".to_string()]));
+        let views = take_views().expect("views");
+        let touched = take_inner_touched();
+        let delegate_root = keylet::account_root_key(&acct(2));
+        assert!(views.inners[0].written.contains(&delegate_root), "reset updates the payer at Fee 0 too");
+        assert!(!touched[0].iter().any(|t| t.key() == delegate_root), "unchanged: not a touch: {:?}", touched[0]);
+        assert!(touched[0].contains(&InnerTouch::Modified(keylet::account_root_key(&acct(3)))), "the sequence is consumed");
+        let v: Value = serde_json::from_slice(&sb.read(&delegate_root).unwrap()).unwrap();
+        assert_eq!(v["Balance"], "20000000");
+    }
+
     /// The neighbours of receipt #109364826's case: what a delegated Fee-0 inner must still write.
     #[test]
     fn a_delegated_inners_own_effects_on_the_delegate_are_still_written() {

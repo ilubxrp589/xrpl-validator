@@ -25,7 +25,7 @@ use xrpl_core::types::Hash256;
 
 use super::invariants::{self, Enforced, Mode};
 use super::sandbox::{Sandbox, SandboxEntry};
-use super::transactor::{apply_common, fee_charged, TxFields, TxResult};
+use super::transactor::{claim_common, fee_charged, reset_updates_payer, TxFields, TxResult};
 
 /// `kOversizeMetaDataCap` (rippled Protocol.h:52 at 3.4.1, :56 at 3.5.0): the most entries one transaction may
 /// write; above it the transaction is a tecOVERSIZE fee claim.
@@ -122,7 +122,7 @@ fn same_amount(a: Option<&Value>, b: Option<&Value>) -> bool {
 pub fn oversize_claim(tx: &TxFields, sb: &mut Sandbox, entry: &Snapshot) -> TxResult {
     let offers = unfunded_offer_removals(sb, entry);
     sb.restore_snapshot(entry.clone());
-    if !apply_common(tx, sb).is_success() {
+    if !claim_common(tx, sb).is_success() {
         sb.restore_snapshot(entry.clone());
         return TxResult::TefInternal;
     }
@@ -160,13 +160,15 @@ pub fn settle_killed(sb: &mut Sandbox, snapshot: Snapshot) {
 }
 
 /// What stays of a transaction that only claims a fee: `snapshot`, which is what `apply_common` left, and what its result keeps besides.
-pub fn settle_claimed(result: TxResult, sb: &mut Sandbox, snapshot: Snapshot) {
+/// `reset` also updates a payer that paid nothing ([`reset_updates_payer`]; the snapshot was taken after `payFee`, which does not).
+pub fn settle_claimed(tx: &TxFields, result: TxResult, sb: &mut Sandbox, snapshot: Snapshot) {
     match result {
         TxResult::Expired => super::apply::settle_expired(sb, snapshot),
         TxResult::Killed => settle_killed(sb, snapshot),
         TxResult::Incomplete => {} // AMMDelete has kept only what goes
         _ => sb.restore_snapshot(snapshot),
     }
+    reset_updates_payer(tx, sb);
 }
 
 /// What one transaction burned, for the checks' `fee`: the Fee capped at what its payer held when it started
@@ -272,7 +274,7 @@ pub fn claim_and_recheck(
     claim_failures: &mut Vec<invariants::Failure>,
 ) -> TxResult {
     sb.restore_snapshot(entry.clone());
-    if !apply_common(tx, sb).is_success() {
+    if !claim_common(tx, sb).is_success() {
         sb.restore_snapshot(entry.clone());
         return TxResult::TefInternal;
     }

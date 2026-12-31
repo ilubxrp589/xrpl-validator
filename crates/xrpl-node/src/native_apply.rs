@@ -601,7 +601,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     if !preflight.is_success() {
         if preflight.is_claimed() {
             let mut sb = Sandbox::new(state);
-            let common = apply_common(tx, &mut sb);
+            let common = xrpl_ledger::ledger::transactor::claim_common(tx, &mut sb);
             if common.is_success() {
                 return filed(tx, preflight, sb);
             }
@@ -637,7 +637,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     let fee = xrpl_ledger::ledger::transactor::check_fee(tx, &sb);
     if !fee.is_success() {
         if fee.is_claimed() {
-            let common = apply_common(tx, &mut sb);
+            let common = xrpl_ledger::ledger::transactor::claim_common(tx, &mut sb);
             if common.is_success() {
                 return filed(tx, fee, sb);
             }
@@ -650,7 +650,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
         return (preclaim.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default());
     }
     if !preclaim.is_success() {
-        let common = apply_common(tx, &mut sb);
+        let common = xrpl_ledger::ledger::transactor::claim_common(tx, &mut sb);
         if common.is_success() {
             return filed(tx, preclaim, sb);
         }
@@ -696,7 +696,7 @@ fn apply_core(state: &LedgerState, tx: &TxFields) -> Applied {
     } else if applied.is_claimed() {
         // tecEXPIRED keeps its NFTokenOffer / Credential erasures (finding 245,
         // rippled's processPersistentChanges) — same settlement as apply.rs.
-        xrpl_ledger::ledger::post_apply::settle_claimed(applied, &mut sb, snap);
+        xrpl_ledger::ledger::post_apply::settle_claimed(tx, applied, &mut sb, snap);
         filed(tx, applied, sb)
     } else {
         (applied.code_str().to_string(), xrpl_ledger::ledger::sandbox::SandboxChanges::default())

@@ -889,6 +889,37 @@ pub fn fee_charged(tx: &TxFields, sandbox: &Sandbox) -> u64 {
 /// - The charge is the Fee, capped at what the payer holds ([`fee_charged`]).
 /// - The cap only bites on a tecINSUFF_FEE claim: the pipelines run [`check_fee`] first, which
 ///   stops every other payer short of the Fee.
+/// What `Transactor::reset` leaves of a transaction that only claims its fee (Transactor.cpp:1295-1410): the
+/// fee and the sequence or ticket again, as [`apply_common`], and one write more. `reset` has no early return
+/// for a fee of zero: it ends with `view().update(txnAcct)` and, when another account pays,
+/// `view().update(payerSle)` (:1405-1407), where `payFee` only peeks a payer that pays nothing (:635). So the
+/// delegate of a Fee-0 claim (a Batch inner that ends in a tec) is in the table as modified, unchanged: the
+/// record names it with FinalFields when something threads it, and leaves it out otherwise
+/// (ApplyStateTable.cpp:152).
+pub fn claim_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
+    let r = apply_common(tx, sandbox);
+    if r.is_success() {
+        reset_updates_payer(tx, sandbox);
+    }
+    r
+}
+
+/// `reset`'s `view().update(payerSle)` for a payer that paid nothing (see [`claim_common`]): the delegate's root
+/// is written back as it stands. With a fee [`apply_common`] has written it already.
+pub fn reset_updates_payer(tx: &TxFields, sandbox: &mut Sandbox) {
+    if tx.fee != 0 {
+        return;
+    }
+    if let Some(d) = tx.delegate() {
+        let dk = keylet::account_root_key(&d);
+        if let Some(root) = sandbox.read(&dk) {
+            sandbox.write(dk, root);
+        }
+    }
+}
+
+/// `Transactor::apply`'s common part ahead of `doApply`: the sequence or ticket and `payFee`. A transaction that
+/// only claims its fee goes through `reset` instead: [`claim_common`].
 pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
     let acct_key = keylet::account_root_key(&tx.account);
 
@@ -1213,6 +1244,21 @@ mod tests {
             assert!(sandbox.written().contains(&keylet::account_root_key(&acct)), "the account's own root is always written");
             let v: serde_json::Value = serde_json::from_slice(&sandbox.read(&delegate_key).unwrap()).unwrap();
             assert_eq!(v["Balance"], (500 - fee).to_string());
+        }
+        // A fee claim goes through `reset`, which updates the payer whatever the fee (Transactor.cpp:1405-1407).
+        for fee in [0u64, 12] {
+            let mut tx = test_tx(acct, fee, 1);
+            tx.fields = serde_json::json!({ "Delegate": hex::encode(delegate) });
+            let mut sandbox = Sandbox::new(&state);
+            sandbox.erased_begin();
+            assert_eq!(claim_common(&tx, &mut sandbox), TxResult::Success);
+            assert!(sandbox.written().contains(&delegate_key), "claim, fee {fee}");
+            let v: serde_json::Value = serde_json::from_slice(&sandbox.read(&delegate_key).unwrap()).unwrap();
+            assert_eq!((v["Balance"].clone(), v), (serde_json::json!((500 - fee).to_string()), {
+                let mut r = root.clone();
+                r["Balance"] = serde_json::json!((500 - fee).to_string());
+                r
+            }));
         }
         // The fee payer must still exist (rippled: tefINTERNAL from the peek, before the zero-fee return).
         let alone = test_state_with_account(&acct, 1_000_000, 1);

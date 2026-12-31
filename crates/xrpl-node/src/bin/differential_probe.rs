@@ -2697,7 +2697,7 @@ fn native_apply_one(state: &LedgerState, tx: &TxFields) -> (String, HashMap<Hash
         // snapshot instead, so a Payment naming an expired credential
         // (campaign 23, devnet #5533675 7E7F5D06640B) kept the credential
         // the network deleted.
-        xrpl_ledger::ledger::post_apply::settle_claimed(applied, &mut sb, snap);
+        xrpl_ledger::ledger::post_apply::settle_claimed(tx, applied, &mut sb, snap);
         (applied.code_str().to_string(), sb.into_modifications())
     } else {
         (applied.code_str().to_string(), HashMap::new())

@@ -230,7 +230,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
     let preflight = crate::ledger::preflight::run_preflight(&*transactor, tx, sb);
     if !preflight.is_success() {
         if preflight.is_claimed() {
-            let common = apply_common(tx, sb);
+            let common = crate::ledger::transactor::claim_common(tx, sb);
             if common.is_success() {
                 return (preflight, true);
             }
@@ -264,7 +264,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         return (preclaim, false);
     }
     if !preclaim.is_success() {
-        let common = apply_common(tx, sb);
+        let common = crate::ledger::transactor::claim_common(tx, sb);
         if common.is_success() {
             return (preclaim, true);
         }
@@ -295,7 +295,7 @@ fn pipeline(tx: &TxFields, sb: &mut Sandbox, entry_snap: &crate::ledger::post_ap
         }
         (TxResult::Success, true)
     } else if applied.is_claimed() {
-        crate::ledger::post_apply::settle_claimed(applied, sb, post_common);
+        crate::ledger::post_apply::settle_claimed(tx, applied, sb, post_common);
         (applied, true)
     } else {
         sb.restore_snapshot(entry.clone());
