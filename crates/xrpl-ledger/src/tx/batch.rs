@@ -1378,12 +1378,9 @@ mod tests {
         let v: Value = serde_json::from_slice(&sb.read(&root(2)).unwrap()).unwrap();
         assert_eq!(v["Balance"], "20000001");
         // The delegate is the outer's account: the outer wrote its root (fee, sequence), the inner does not.
-        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (3, 20_000_000, 7)]);
+        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1), (3, 20_000_000, 7)]);
         grant(&mut st, 3, 1);
-        let mut inner = inner_payment(3, 3, 1, 7);
-        inner["RawTransaction"]["TransactionType"] = json!("AccountSet");
-        inner["RawTransaction"].as_object_mut().unwrap().remove("Destination");
-        inner["RawTransaction"].as_object_mut().unwrap().remove("Amount");
+        let mut inner = inner_payment(3, 2, 1, 7);
         inner["RawTransaction"]["Delegate"] = json!(hexa(1));
         let o = outer(TF_INDEPENDENT, vec![inner, inner_payment(1, 3, 1, 6)], None);
         let (sb, r, inners) = run(&o, &st);
