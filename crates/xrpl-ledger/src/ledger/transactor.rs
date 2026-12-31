@@ -884,11 +884,6 @@ pub fn fee_charged(tx: &TxFields, sandbox: &Sandbox) -> u64 {
     fee_payer_balance(tx, sandbox).map_or(0, |balance| balance.min(tx.fee))
 }
 
-/// Charges the fee and consumes the sequence or ticket: rippled's `payFee`, and on a claimed tec
-/// its `reset`.
-/// - The charge is the Fee, capped at what the payer holds ([`fee_charged`]).
-/// - The cap only bites on a tecINSUFF_FEE claim: the pipelines run [`check_fee`] first, which
-///   stops every other payer short of the Fee.
 /// What `Transactor::reset` leaves of a transaction that only claims its fee (Transactor.cpp:1295-1410): the
 /// fee and the sequence or ticket again, as [`apply_common`], and one write more. `reset` has no early return
 /// for a fee of zero: it ends with `view().update(txnAcct)` and, when another account pays,
@@ -918,8 +913,12 @@ pub fn reset_updates_payer(tx: &TxFields, sandbox: &mut Sandbox) {
     }
 }
 
-/// `Transactor::apply`'s common part ahead of `doApply`: the sequence or ticket and `payFee`. A transaction that
-/// only claims its fee goes through `reset` instead: [`claim_common`].
+/// Charges the fee and consumes the sequence or ticket: rippled's `Transactor::apply` ahead of `doApply`
+/// (`payFee`). A transaction that only claims its fee goes through `reset` instead: [`claim_common`].
+/// - The charge is the Fee, capped at what the payer holds ([`fee_charged`]).
+/// - The cap only bites on a tecINSUFF_FEE claim: the pipelines run [`check_fee`] first, which
+///   stops every other payer short of the Fee.
+/// - A payer that pays nothing (the delegate of a Fee-0 Batch inner) is read, not written (Transactor.cpp:635).
 pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
     let acct_key = keylet::account_root_key(&tx.account);
 
