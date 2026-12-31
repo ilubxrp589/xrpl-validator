@@ -1330,6 +1330,46 @@ mod tests {
         assert!(!views.inners[0].after.contains_key(&delegate_root), "nor is it in the sandbox at all");
     }
 
+    /// The neighbours of receipt #109364826's case: what a delegated Fee-0 inner must still write.
+    #[test]
+    fn a_delegated_inners_own_effects_on_the_delegate_are_still_written() {
+        let grant = |st: &mut LedgerState, from: u8, to: u8| {
+            let d = json!({"LedgerEntryType": "Delegate", "Account": hexa(from), "Authorize": hexa(to), "Flags": 0,
+                           "OwnerNode": "0", "Permissions": [{"Permission": {"PermissionValue": 1}}]});
+            st.state_map.insert(keylet::delegate_key(&acct(from), &acct(to)), serde_json::to_vec(&d).unwrap()).unwrap();
+        };
+        let root = |n: u8| keylet::account_root_key(&acct(n));
+        // The inner pays its own delegate: the Payment writes the delegate's root, as a destination.
+        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (2, 20_000_000, 1), (3, 20_000_000, 7)]);
+        grant(&mut st, 3, 2);
+        let mut inner = inner_payment(3, 2, 1, 7);
+        inner["RawTransaction"]["Delegate"] = json!(hexa(2));
+        let o = outer(TF_INDEPENDENT, vec![inner, inner_payment(1, 3, 1, 6)], Some(vec![2]));
+        let (sb, r, inners) = run(&o, &st);
+        assert_eq!((r.as_str(), inners), ("tesSUCCESS", vec!["tesSUCCESS".to_string(); 2]));
+        let views = take_views().expect("views");
+        assert!(views.inners[0].written.contains(&root(2)), "paid by the inner: written");
+        let v: Value = serde_json::from_slice(&sb.read(&root(2)).unwrap()).unwrap();
+        assert_eq!(v["Balance"], "20000001");
+        // The delegate is the outer's account: the outer wrote its root (fee, sequence), the inner does not.
+        let mut st = state_with_accounts(&[(1, 50_000_000, 5), (3, 20_000_000, 7)]);
+        grant(&mut st, 3, 1);
+        let mut inner = inner_payment(3, 3, 1, 7);
+        inner["RawTransaction"]["TransactionType"] = json!("AccountSet");
+        inner["RawTransaction"].as_object_mut().unwrap().remove("Destination");
+        inner["RawTransaction"].as_object_mut().unwrap().remove("Amount");
+        inner["RawTransaction"]["Delegate"] = json!(hexa(1));
+        let o = outer(TF_INDEPENDENT, vec![inner, inner_payment(1, 3, 1, 6)], None);
+        let (sb, r, inners) = run(&o, &st);
+        assert_eq!((r.as_str(), inners.clone()), ("tesSUCCESS", vec!["tesSUCCESS".to_string(); 2]), "{inners:?}");
+        let views = take_views().expect("views");
+        assert!(!views.inners[0].written.contains(&root(1)), "the delegate pays nothing in the inner");
+        assert!(views.inners[0].written.contains(&root(3)));
+        assert!(views.inners[1].written.contains(&root(1)), "an inner with no delegate writes its own root at Fee 0");
+        let v: Value = serde_json::from_slice(&sb.read(&root(1)).unwrap()).unwrap();
+        assert_eq!((v["Balance"].clone(), v["Sequence"].clone()), (json!("49998999"), json!(7)), "the outer's fee and both sequences stand");
+    }
+
     /// Finding 396 (review of F390): an inner's own id — stamped into its
     /// account's AccountTxnID — is hashed from the inner re-spelled exactly as
     /// `native_apply::batch_inner_ids` re-spells it: rippled's JSON prints the

@@ -915,10 +915,16 @@ pub fn apply_common(tx: &TxFields, sandbox: &mut Sandbox) -> TxResult {
         else {
             return TxResult::NoAccount;
         };
-        // Capped at the balance: Transactor::reset (Transactor.cpp:1347).
-        let balance = fee_bal(&payer);
-        payer["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
-        sandbox.write(dk, serde_json::to_vec(&payer).unwrap_or_default());
+        // A payer that pays nothing is only peeked: `payFee` returns before `view().update(sle)` when the fee is
+        // zero (Transactor.cpp:635), so the delegate's root is not in the transaction's table. Only a Batch
+        // inner reaches this (Fee 0). Writing the root back as found gave it FinalFields in the inner's record:
+        // Step 2 receipt #109364826 4B729435C2DF.
+        if tx.fee != 0 {
+            // Capped at the balance: Transactor::reset (Transactor.cpp:1347).
+            let balance = fee_bal(&payer);
+            payer["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
+            sandbox.write(dk, serde_json::to_vec(&payer).unwrap_or_default());
+        }
     } else {
         let balance = fee_bal(&acct);
         acct["Balance"] = serde_json::Value::String(balance.saturating_sub(tx.fee).to_string());
