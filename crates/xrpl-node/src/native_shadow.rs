@@ -270,10 +270,9 @@ pub struct NativeShadow {
     /// is the only sequence it will apply. Anything else marks a gap.
     at_seq: u32,
     pub hydrated: bool,
-    /// Monotonic instant of the last hydration — the caller gates re-entry
-    /// (v3's death loop: hydrate → 2-min stall → lag → overlay gap →
-    /// re-hydrate). At most one hydration per cooldown window.
-    pub last_hydrate: Option<std::time::Instant>,
+    /// When the mirror may be loaded again. It keeps v3's death loop away
+    /// (hydrate → 2-min stall → lag → overlay gap → re-hydrate).
+    reload_gate: crate::reload_gate::ReloadGate,
     log: Option<std::fs::File>,
     /// A hydration in flight on its own thread (WS-lag fix step 2,
     /// 2026-09-01): the mirror is built from a RocksDB snapshot while the
@@ -564,13 +563,9 @@ impl NativeShadow {
 
     /// May the caller hydrate now? Only near the live edge (a mid-catch-up
     /// hydration guarantees the next overlay ledger gaps past the mirror)
-    /// and not more than once per 10 minutes.
+    /// and as often as [`crate::reload_gate::ReloadGate`] lets it.
     pub fn can_hydrate(&self, lag: u32) -> bool {
-        lag <= 2
-            && self
-                .last_hydrate
-                .map(|t| t.elapsed() > std::time::Duration::from_secs(600))
-                .unwrap_or(true)
+        self.reload_gate.may_reload(std::time::Instant::now(), lag)
     }
 }
 
@@ -590,7 +585,7 @@ impl NativeShadow {
             state,
             at_seq,
             hydrated: true,
-            last_hydrate: None,
+            reload_gate: Default::default(),
             log: None,
             hydrating: None,
             pending: Vec::new(),
@@ -656,7 +651,7 @@ impl NativeShadow {
             state: LedgerState::new_unverified(header),
             at_seq: 0,
             hydrated: false,
-            last_hydrate: None,
+            reload_gate: Default::default(),
             log,
             hydrating: None,
             pending: Vec::new(),
@@ -807,14 +802,14 @@ impl NativeShadow {
                 );
                 // Arm the cooldown so the next attempt is 600s out, not
                 // every ledger.
-                self.last_hydrate = Some(std::time::Instant::now());
+                self.reload_gate.skipped_low_memory(std::time::Instant::now());
                 return;
             }
         }
         let audit = std::env::var("XRPL_SHADOW_HYDRATE_AUDIT").map(|v| v != "0").unwrap_or(true);
         let snap = crate::ffi_engine::OwnedSnapshot::new(db.clone());
         let header = self.state.header.clone();
-        self.last_hydrate = Some(std::time::Instant::now());
+        self.reload_gate.started(std::time::Instant::now());
         eprintln!("[native-shadow] hydrating in the background from a snapshot at #{as_of} — the sync loop keeps flowing");
         match std::thread::Builder::new()
             .name("shadow-hydrate".into())
@@ -903,7 +898,7 @@ impl NativeShadow {
         self.state.complete = true;
         self.at_seq = as_of;
         self.hydrated = true;
-        self.last_hydrate = Some(std::time::Instant::now());
+        self.reload_gate.finished(std::time::Instant::now());
         stats().hydrated.store(1, Ordering::Relaxed);
         stats().hydrate_objects.store(n, Ordering::Relaxed);
         stats().hydrate_decode_err.store(bad, Ordering::Relaxed);
@@ -2731,7 +2726,7 @@ mod tests {
             state,
             at_seq,
             hydrated: true,
-            last_hydrate: None,
+            reload_gate: Default::default(),
             log: Some(std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap()),
             hydrating: None,
             pending: Vec::new(),
@@ -3049,6 +3044,36 @@ mod tests {
         assert!(!sh.hydrated, "a stale entry the engine only read would fail again: rebuild");
         assert_eq!(sh.patching, None);
         assert_eq!(sh.distrust, Some(seq));
+    }
+
+    /// 2026-12-29, ledgers 109310618, 619 and 631: the first failure is patched, the second drops the mirror, and
+    /// the third comes 12 ledgers later, right after the reload. The mirror was then out for the full 10 minutes,
+    /// every ledger unsigned.
+    #[test]
+    fn two_failures_within_20_ledgers_reload_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, trigger) = (dir.path().join("receipts.jsonl"), dir.path().join("native_shadow.canary"));
+        let (seq, _, _, _, _, state, _) = payment_ledger();
+        let mut sh = shadow(state, seq - 1, &log, &trigger);
+        sh.abort(seq, true);
+        assert!(sh.hydrated, "the first is patched");
+        sh.abort(seq + 1, true);
+        assert!(!sh.hydrated && sh.can_hydrate(0), "the second drops the mirror; nothing was loaded before it");
+        let reload = |sh: &mut NativeShadow| {
+            let now = std::time::Instant::now();
+            sh.reload_gate.started(now);
+            sh.reload_gate.finished(now);
+            sh.hydrated = true;
+        };
+        reload(&mut sh);
+        sh.abort(seq + 13, true);
+        assert!(!sh.hydrated, "the third is within {PATCH_GAP} ledgers of the second");
+        assert!(sh.can_hydrate(0), "and the mirror is loaded again at once, not after 10 minutes");
+        // Still capped: after the third load the next one waits.
+        reload(&mut sh);
+        reload(&mut sh);
+        sh.abort(seq + 26, true);
+        assert!(!sh.hydrated && !sh.can_hydrate(0), "three loads in half an hour: now it waits");
     }
 
     #[test]

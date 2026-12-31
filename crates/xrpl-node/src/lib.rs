@@ -59,6 +59,7 @@ pub mod node;
 pub mod offer_books;
 pub mod overlay;
 pub mod paths;
+pub mod reload_gate;
 pub mod resume;
 pub mod peer;
 pub mod rpc;
