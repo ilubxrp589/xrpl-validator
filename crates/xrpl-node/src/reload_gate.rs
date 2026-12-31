@@ -110,7 +110,7 @@ mod tests {
         for load in [SEC, LOAD] {
             let (mut gate, begin) = (ReloadGate::new(), Instant::now());
             let (mut t, mut starts) = (begin, Vec::new());
-            while t < begin + 12 * WINDOW {
+            while t < begin + WINDOW * 12 {
                 if gate.may_reload(t, 0) {
                     gate.started(t);
                     starts.push(t);
@@ -122,7 +122,7 @@ mod tests {
             }
             assert!((36..=38).contains(&starts.len()), "{} in six hours", starts.len());
             for s in &starts {
-                let near = starts.iter().filter(|x| (*s..*s + WINDOW).contains(x)).count();
+                let near = starts.iter().filter(|x| (*s..*s + WINDOW).contains(*x)).count();
                 assert!(near <= 5, "{near} in half an hour");
             }
         }
