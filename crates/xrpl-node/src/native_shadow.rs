@@ -844,11 +844,11 @@ impl NativeShadow {
         match h.join() {
             Ok(Some(out)) => self.install_hydrate(out),
             Ok(None) => {
-                eprintln!("[native-shadow] hydrate build produced no mirror — will retry after the cooldown");
+                eprintln!("[native-shadow] hydrate build produced no mirror — will retry when the reload gate allows");
                 self.pending.clear();
             }
             Err(_) => {
-                eprintln!("[native-shadow] hydrate thread PANICKED — mirror not installed; retry after the cooldown");
+                eprintln!("[native-shadow] hydrate thread PANICKED — mirror not installed; will retry when the reload gate allows");
                 self.pending.clear();
             }
         }
