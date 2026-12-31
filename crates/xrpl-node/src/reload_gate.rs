@@ -7,6 +7,7 @@
 //! The wait is there for a reason: in August 2026 a reload made the node fall behind, falling behind broke the
 //! copy again, and it reloaded forever. So quick reloads are capped, not free.
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 /// The wait once the quick reloads are used up, and after a reload skipped for lack of memory.
@@ -21,8 +22,12 @@ pub const MAX_LAG: u32 = 2;
 /// Decides whether the copy may be loaded now. It keeps no clock: every call is given the time.
 #[derive(Debug, Default)]
 pub struct ReloadGate {
+    /// When the latest reloads started, at most [`QUICK_RELOADS`] of them, the oldest first.
+    starts: VecDeque<Instant>,
     /// When the latest reload started or finished.
     last: Option<Instant>,
+    /// When a reload was last skipped for lack of memory.
+    skipped: Option<Instant>,
 }
 
 impl ReloadGate {
@@ -32,11 +37,17 @@ impl ReloadGate {
 
     /// May a reload start at `now`, `lag` ledgers behind the network?
     pub fn may_reload(&self, now: Instant, lag: u32) -> bool {
-        lag <= MAX_LAG && self.last.is_none_or(|t| now.duration_since(t) > COOLDOWN)
+        let cooled = |since: Option<Instant>| since.is_none_or(|t| now.duration_since(t) > COOLDOWN);
+        let recent = self.starts.iter().filter(|t| now.duration_since(**t) < WINDOW).count();
+        lag <= MAX_LAG && cooled(self.skipped) && (recent < QUICK_RELOADS || cooled(self.last))
     }
 
     /// A reload started.
     pub fn started(&mut self, now: Instant) {
+        if self.starts.len() == QUICK_RELOADS {
+            self.starts.pop_front();
+        }
+        self.starts.push_back(now);
         self.last = Some(now);
     }
 
@@ -47,7 +58,7 @@ impl ReloadGate {
 
     /// A reload was due and there was too little free memory for it.
     pub fn skipped_low_memory(&mut self, now: Instant) {
-        self.last = Some(now);
+        self.skipped = Some(now);
     }
 }
 
