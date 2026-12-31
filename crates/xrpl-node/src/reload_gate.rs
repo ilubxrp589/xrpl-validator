@@ -103,18 +103,28 @@ mod tests {
         assert!(gate.may_reload(done + COOLDOWN + SEC, 0), "then one more, though three are still inside the window");
     }
 
-    /// The August loop: every reload breaks again at once. After the quick ones it is never faster than before.
+    /// The August loop: every reload breaks again as soon as it is in place, for six hours. The old rule allowed 36
+    /// quick failures or 28 full loads in that time; the quick ones may not add up to more than a few.
     #[test]
-    fn a_loop_of_failing_reloads_settles_at_one_per_cooldown() {
-        let mut gate = ReloadGate::new();
-        let mut done = reloads(&mut gate, Instant::now(), 3);
-        for _ in 0..6 {
-            assert!(!gate.may_reload(done + COOLDOWN, 0));
-            let start = done + COOLDOWN + SEC;
-            assert!(gate.may_reload(start, 0));
-            gate.started(start);
-            done = start + LOAD;
-            gate.finished(done);
+    fn a_loop_of_failing_reloads_stays_rare() {
+        for load in [SEC, LOAD] {
+            let (mut gate, begin) = (ReloadGate::new(), Instant::now());
+            let (mut t, mut starts) = (begin, Vec::new());
+            while t < begin + 12 * WINDOW {
+                if gate.may_reload(t, 0) {
+                    gate.started(t);
+                    starts.push(t);
+                    t += load;
+                    gate.finished(t);
+                } else {
+                    t += SEC;
+                }
+            }
+            assert!((36..=38).contains(&starts.len()), "{} in six hours", starts.len());
+            for s in &starts {
+                let near = starts.iter().filter(|x| (*s..*s + WINDOW).contains(x)).count();
+                assert!(near <= 5, "{near} in half an hour");
+            }
         }
     }
 
